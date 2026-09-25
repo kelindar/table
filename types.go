@@ -11,8 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/kelindar/async"
-	"github.com/kelindar/s3"
+	"github.com/kelindar/table/internal/store"
+	"github.com/kelindar/table/internal/upload"
 	"github.com/kelindar/table/internal/wal"
 )
 
@@ -76,9 +76,9 @@ var (
 	// ErrClosed reports an operation after the store has started closing.
 	ErrClosed = errors.New("table: store is closed")
 	// ErrBackpressure reports a full pending-write queue.
-	ErrBackpressure = errors.New("table: pending writes full")
+	ErrBackpressure = upload.ErrBackpressure
 	// ErrTooLarge reports a value, mutation, or stored object above its configured limit.
-	ErrTooLarge = errors.New("table: value too large")
+	ErrTooLarge = store.ErrTooLarge
 	// ErrInvalidSegment reports a stored segment or checkpoint that violates
 	// the table schema or timestamp format.
 	ErrInvalidSegment = errors.New("table: invalid segment")
@@ -131,7 +131,6 @@ type Receipt struct {
 // Write also syncs the local log before returning. A Store is safe for
 // concurrent use.
 type Store struct {
-	bucket  *s3.Bucket
 	storage objectStore
 	prefix  string
 	actor   string
@@ -142,9 +141,7 @@ type Store struct {
 	budgetMu      sync.Mutex
 	pendingWrites int
 	pendingBytes  int64
-	tasks         chan async.Task[struct{}]
-	consumeOnce   sync.Once
-	consume       async.Awaiter
+	uploads       *upload.Pool
 	state         atomic.Uint32
 	newSegmentID  func() (string, error)
 	encodeSegment func(segment) ([]byte, error)

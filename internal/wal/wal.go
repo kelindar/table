@@ -65,10 +65,10 @@ type Replayer interface {
 // Replay delivers records in append order while holding the log lock. It stops
 // at the first error or cancellation; already delivered records are not undone.
 func (w *Log) Replay(ctx context.Context, target Replayer) error {
-	if err := ctx.Err(); err != nil {
+	switch err := ctx.Err(); {
+	case err != nil:
 		return err
-	}
-	if w == nil {
+	case w == nil:
 		return nil
 	}
 	w.mu.Lock()
@@ -78,10 +78,10 @@ func (w *Log) Replay(ctx context.Context, target Replayer) error {
 		return fmt.Errorf("table: read WAL first index: %w", err)
 	}
 	last, err := w.log.LastIndex()
-	if err != nil {
+	switch {
+	case err != nil:
 		return fmt.Errorf("table: read WAL last index: %w", err)
-	}
-	if last == 0 || first > last {
+	case last == 0 || first > last:
 		return nil
 	}
 	for index := first; index <= last; index++ {

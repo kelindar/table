@@ -14,6 +14,8 @@ import (
 	"github.com/kelindar/s3"
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/identity"
+	"github.com/kelindar/table/internal/store"
+	"github.com/kelindar/table/internal/upload"
 	"github.com/kelindar/table/internal/wal"
 )
 
@@ -45,13 +47,12 @@ func New(bucket *s3.Bucket, prefix string, options ...Options) (*Store, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	refreshCtx, cancelRefresh := context.WithCancel(context.Background())
 	return &Store{
-		bucket:        bucket,
-		storage:       s3Objects{bucket: bucket, maxObjectBytes: opts.MaxObjectBytes},
+		storage:       store.New(bucket, opts.MaxObjectBytes),
 		prefix:        strings.Trim(prefix, "/"),
 		actor:         actor,
 		tables:        make(map[string]*Table),
 		options:       opts,
-		tasks:         make(chan async.Task[struct{}], maxUploads),
+		uploads:       upload.New(ctx, maxUploads),
 		ctx:           ctx,
 		cancel:        cancel,
 		refreshCtx:    refreshCtx,
@@ -87,7 +88,7 @@ func (s *Store) Create(ctx context.Context, id string, schema Schema) (*Table, e
 	case int64(len(data)) > s.options.MaxObjectBytes:
 		return nil, ErrTooLarge
 	}
-	_, created, err := s.storage.create(ctx, s.key(id, "schema.bin"), data)
+	_, created, err := s.storage.Create(ctx, s.key(id, "schema.bin"), data)
 	switch {
 	case err != nil:
 		return nil, fmt.Errorf("table: create schema: %w", err)
@@ -274,32 +275,9 @@ func (s *Store) waitRefresh(ctx context.Context) error {
 	}
 }
 
-// enqueue starts the shared upload consumer on first use and queues one task.
-func (s *Store) enqueue(ctx context.Context, task async.Task[struct{}]) error {
-	s.consumeOnce.Do(func() {
-		s.consume = async.Consume(s.ctx, maxUploads, s.tasks)
-	})
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case s.tasks <- task:
-		return nil
-	default:
-		return ErrBackpressure
-	}
-}
-
 // stopUploads closes the shared queue after all table work has drained.
 func (s *Store) stopUploads() error {
-	close(s.tasks)
-	s.consumeOnce.Do(func() {})
-	if s.consume == nil {
-		if s.cancel != nil {
-			s.cancel()
-		}
-		return nil
-	}
-	err := s.consume.Wait()
+	err := s.uploads.Stop()
 	if s.cancel != nil {
 		s.cancel()
 	}
@@ -310,9 +288,7 @@ func (s *Store) stopUploads() error {
 	}
 	s.mu.RUnlock()
 	for _, table := range tables {
-		if closeErr := table.wal.Close(); err == nil {
-			err = closeErr
-		}
+		err = cmp.Or(err, table.wal.Close())
 	}
 	return err
 }

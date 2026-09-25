@@ -733,7 +733,7 @@ func TestResourceLimits(t *testing.T) {
 	}
 
 	server.PutObject("resource-limits/tables/items/segments/oversized.bin", make([]byte, opts.MaxObjectBytes+1))
-	_, err = store.storage.read(ctx, "resource-limits/tables/items/segments/oversized.bin")
+	_, err = store.storage.Read(ctx, "resource-limits/tables/items/segments/oversized.bin")
 	assert.ErrorIs(t, err, ErrTooLarge)
 	require.NoError(t, store.Close(ctx))
 }
@@ -1106,12 +1106,12 @@ type failCheckpointReplace struct {
 	fail bool
 }
 
-func (s *failCheckpointReplace) replace(ctx context.Context, key, etag string, data []byte) (string, bool, error) {
+func (s *failCheckpointReplace) Replace(ctx context.Context, key, etag string, data []byte) (string, bool, error) {
 	if s.fail {
 		s.fail = false
 		return "", false, errInjectedCheckpointCrash
 	}
-	return s.objectStore.replace(ctx, key, etag, data)
+	return s.objectStore.Replace(ctx, key, etag, data)
 }
 
 type failCheckpointDelete struct {
@@ -1120,7 +1120,7 @@ type failCheckpointDelete struct {
 	fail                bool
 }
 
-func (s *failCheckpointDelete) delete(ctx context.Context, key string) error {
+func (s *failCheckpointDelete) Delete(ctx context.Context, key string) error {
 	if s.fail && s.deleteBeforeFailure == 0 {
 		s.fail = false
 		return errInjectedCheckpointCrash
@@ -1128,7 +1128,7 @@ func (s *failCheckpointDelete) delete(ctx context.Context, key string) error {
 	if s.fail {
 		s.deleteBeforeFailure--
 	}
-	return s.objectStore.delete(ctx, key)
+	return s.objectStore.Delete(ctx, key)
 }
 
 type checkpointReplaceBarrier struct {
@@ -1137,7 +1137,7 @@ type checkpointReplaceBarrier struct {
 	release chan struct{}
 }
 
-func (s *checkpointReplaceBarrier) replace(ctx context.Context, key, etag string, data []byte) (string, bool, error) {
+func (s *checkpointReplaceBarrier) Replace(ctx context.Context, key, etag string, data []byte) (string, bool, error) {
 	select {
 	case s.entered <- struct{}{}:
 	default:
@@ -1147,7 +1147,7 @@ func (s *checkpointReplaceBarrier) replace(ctx context.Context, key, etag string
 	case <-ctx.Done():
 		return "", false, ctx.Err()
 	}
-	return s.objectStore.replace(ctx, key, etag, data)
+	return s.objectStore.Replace(ctx, key, etag, data)
 }
 
 type checkpointListBarrier struct {
@@ -1157,8 +1157,8 @@ type checkpointListBarrier struct {
 	release chan struct{}
 }
 
-func (s *checkpointListBarrier) list(ctx context.Context, key string) ([]fs.DirEntry, error) {
-	entries, err := s.objectStore.list(ctx, key)
+func (s *checkpointListBarrier) List(ctx context.Context, key string) ([]fs.DirEntry, error) {
+	entries, err := s.objectStore.List(ctx, key)
 	if err != nil {
 		return nil, err
 	}
@@ -1340,7 +1340,7 @@ type countRefreshList struct {
 	fail         bool
 }
 
-func (s *countRefreshList) list(ctx context.Context, key string) ([]fs.DirEntry, error) {
+func (s *countRefreshList) List(ctx context.Context, key string) ([]fs.DirEntry, error) {
 	if strings.HasSuffix(key, "/segments") {
 		s.mu.Lock()
 		s.segmentLists++
@@ -1350,7 +1350,7 @@ func (s *countRefreshList) list(ctx context.Context, key string) ([]fs.DirEntry,
 			return nil, errInjectedRefresh
 		}
 	}
-	return s.objectStore.list(ctx, key)
+	return s.objectStore.List(ctx, key)
 }
 
 func (s *countRefreshList) count() int {
@@ -1434,7 +1434,7 @@ type stalledObjects struct {
 	release chan struct{}
 }
 
-func (s *stalledObjects) write(ctx context.Context, key string, data []byte) error {
+func (s *stalledObjects) Write(ctx context.Context, key string, data []byte) error {
 	if strings.Contains(key, "/segments/") {
 		select {
 		case s.entered <- struct{}{}:
@@ -1446,7 +1446,7 @@ func (s *stalledObjects) write(ctx context.Context, key string, data []byte) err
 			return ctx.Err()
 		}
 	}
-	return s.objectStore.write(ctx, key, data)
+	return s.objectStore.Write(ctx, key, data)
 }
 
 type responseLossTransport struct {

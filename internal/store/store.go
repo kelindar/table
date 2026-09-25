@@ -1,0 +1,102 @@
+// Package store provides bounded S3 object operations.
+package store
+
+import (
+	"context"
+	"errors"
+	"io"
+	"io/fs"
+
+	"github.com/kelindar/s3"
+)
+
+// ErrTooLarge reports an object exceeding the configured byte limit.
+var ErrTooLarge = errors.New("table: value too large")
+
+// New creates an object store with a positive encoded-object byte limit.
+func New(bucket *s3.Bucket, maxObjectBytes int64) *Store {
+	return &Store{bucket: bucket, maxObjectBytes: maxObjectBytes}
+}
+
+// Store reads and writes opaque objects and is safe for concurrent use.
+// Reads return owned bytes. Writes borrow bytes until the call returns.
+type Store struct {
+	bucket         *s3.Bucket
+	maxObjectBytes int64
+}
+
+// Read fetches an object within the configured byte limit.
+func (s Store) Read(ctx context.Context, key string) ([]byte, error) {
+	data, _, err := s.ReadVersion(ctx, key)
+	return data, err
+}
+
+// ReadVersion fetches an object and its ETag for conditional replacement.
+func (s Store) ReadVersion(ctx context.Context, key string) ([]byte, string, error) {
+	f, err := s.bucket.OpenContext(ctx, key)
+	if err != nil {
+		return nil, "", err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, "", err
+	}
+	if info.Size() > s.maxObjectBytes {
+		return nil, "", ErrTooLarge
+	}
+	data, err := io.ReadAll(io.LimitReader(f, s.maxObjectBytes+1))
+	if err != nil {
+		return nil, "", err
+	}
+	if int64(len(data)) > s.maxObjectBytes {
+		return nil, "", ErrTooLarge
+	}
+	file, ok := f.(*s3.File)
+	if !ok {
+		return data, "", nil
+	}
+	return data, file.Reader.ETag, nil
+}
+
+// List returns the objects under a prefix.
+func (s Store) List(ctx context.Context, key string) ([]fs.DirEntry, error) {
+	var entries []fs.DirEntry
+	for entry, err := range s.bucket.List(ctx, key) {
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, entry)
+	}
+	return entries, nil
+}
+
+// Write stores an object, replacing any existing value.
+func (s Store) Write(ctx context.Context, key string, data []byte) error {
+	if int64(len(data)) > s.maxObjectBytes {
+		return ErrTooLarge
+	}
+	_, err := s.bucket.Write(ctx, key, data)
+	return err
+}
+
+// Create stores an object only if absent, returning its ETag and whether it was created.
+func (s Store) Create(ctx context.Context, key string, data []byte) (string, bool, error) {
+	if int64(len(data)) > s.maxObjectBytes {
+		return "", false, ErrTooLarge
+	}
+	return s.bucket.WriteIf(ctx, key, data, s3.IfNoneMatch("*"))
+}
+
+// Replace stores an object only if its ETag matches, returning the new ETag and success.
+func (s Store) Replace(ctx context.Context, key, etag string, data []byte) (string, bool, error) {
+	if int64(len(data)) > s.maxObjectBytes {
+		return "", false, ErrTooLarge
+	}
+	return s.bucket.WriteIf(ctx, key, data, s3.IfMatch(etag))
+}
+
+// Delete removes an object.
+func (s Store) Delete(ctx context.Context, key string) error {
+	return s.bucket.Delete(ctx, key)
+}

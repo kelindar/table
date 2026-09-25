@@ -245,18 +245,15 @@ func prepareMutation(current recordState, m mutation) ([]byte, error) {
 		if old, ok := current.Fields[field]; ok && !newer(value.Stamp, old) {
 			return nil
 		}
-		if raw == nil {
-			if len(current.Payload) == 0 {
-				raw = []byte("{}")
-			} else {
-				var err error
-				raw, err = decompressRowPayload(current.Payload, 0)
-				if err != nil {
-					return fmt.Errorf("table: decode row payload: %w", err)
-				}
+		var err error
+		switch {
+		case raw == nil && len(current.Payload) == 0:
+			raw = []byte("{}")
+		case raw == nil:
+			if raw, err = decompressRowPayload(current.Payload, 0); err != nil {
+				return fmt.Errorf("table: decode row payload: %w", err)
 			}
 		}
-		var err error
 		raw, err = patchRowJSON(raw, field, value.Value)
 		if err != nil {
 			return fmt.Errorf("table: patch row field %q: %w", field, err)

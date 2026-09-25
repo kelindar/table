@@ -12,6 +12,7 @@ import (
 
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/identity"
+	"github.com/kelindar/table/internal/upload"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -48,7 +49,7 @@ func (t *Table) Checkpoint(ctx context.Context) error {
 			return ErrTooLarge
 		}
 		checkpointKey := t.key(path.Join("checkpoints", id+".bin"))
-		_, created, err := t.store.storage.create(ctx, checkpointKey, data)
+		_, created, err := t.store.storage.Create(ctx, checkpointKey, data)
 		switch {
 		case err != nil:
 			return fmt.Errorf("table: publish checkpoint object: %w", err)
@@ -62,16 +63,16 @@ func (t *Table) Checkpoint(ctx context.Context) error {
 		var advanced bool
 		switch {
 		case found:
-			_, advanced, err = t.store.storage.replace(ctx, t.key("checkpoint.bin"), etag, pointerData)
+			_, advanced, err = t.store.storage.Replace(ctx, t.key("checkpoint.bin"), etag, pointerData)
 		default:
-			_, advanced, err = t.store.storage.create(ctx, t.key("checkpoint.bin"), pointerData)
+			_, advanced, err = t.store.storage.Create(ctx, t.key("checkpoint.bin"), pointerData)
 		}
 		switch {
 		case err != nil:
 			return fmt.Errorf("table: advance checkpoint pointer: %w", err)
 		case advanced:
 			return nil
-		case !waitRetry(ctx, retryDelay(attempt)):
+		case !upload.Wait(ctx, upload.Delay(attempt)):
 			return ctx.Err()
 		}
 	}
@@ -93,7 +94,7 @@ func (t *Table) buildCheckpoint(ctx context.Context, checkpoint diskCheckpoint, 
 		}
 	}
 
-	entries, err := t.store.storage.list(ctx, t.key("segments"))
+	entries, err := t.store.storage.List(ctx, t.key("segments"))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return diskCheckpoint{}, fmt.Errorf("table: list segments for checkpoint: %w", err)
 	}
@@ -111,7 +112,7 @@ func (t *Table) buildCheckpoint(ctx context.Context, checkpoint diskCheckpoint, 
 		if _, ok := previousCoverage[name]; ok {
 			continue
 		}
-		data, err := t.store.storage.read(ctx, t.key(path.Join("segments", name)))
+		data, err := t.store.storage.Read(ctx, t.key(path.Join("segments", name)))
 		if err != nil {
 			return diskCheckpoint{}, fmt.Errorf("table: read segment %q for checkpoint: %w", name, err)
 		}
@@ -151,7 +152,7 @@ func (t *Table) readCheckpoint(ctx context.Context) (diskCheckpoint, bool, error
 }
 
 func (t *Table) readCheckpointVersion(ctx context.Context) (diskCheckpoint, bool, string, error) {
-	data, etag, err := t.store.storage.readVersion(ctx, t.key("checkpoint.bin"))
+	data, etag, err := t.store.storage.ReadVersion(ctx, t.key("checkpoint.bin"))
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return diskCheckpoint{}, false, "", nil
@@ -164,7 +165,7 @@ func (t *Table) readCheckpointVersion(ctx context.Context) (diskCheckpoint, bool
 	if err := codec.Unpack(objectCheckpointPointer, data, &id); err != nil || validateID(id) != nil {
 		return diskCheckpoint{}, false, "", ErrInvalidSegment
 	}
-	checkpointData, err := t.store.storage.read(ctx, t.key(path.Join("checkpoints", id+".bin")))
+	checkpointData, err := t.store.storage.Read(ctx, t.key(path.Join("checkpoints", id+".bin")))
 	if err != nil {
 		return diskCheckpoint{}, false, "", fmt.Errorf("table: read checkpoint object: %w", err)
 	}
@@ -209,7 +210,7 @@ func (t *Table) Prune(ctx context.Context) error {
 	if err != nil || !found {
 		return err
 	}
-	entries, err := t.store.storage.list(ctx, t.key("segments"))
+	entries, err := t.store.storage.List(ctx, t.key("segments"))
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return nil
@@ -230,7 +231,7 @@ func (t *Table) Prune(ctx context.Context) error {
 		if _, ok := covered[entry.Name()]; !ok {
 			continue
 		}
-		if err := t.store.storage.delete(ctx, t.key(path.Join("segments", entry.Name()))); err != nil {
+		if err := t.store.storage.Delete(ctx, t.key(path.Join("segments", entry.Name()))); err != nil {
 			return fmt.Errorf("table: delete covered segment %q: %w", entry.Name(), err)
 		}
 	}
@@ -302,29 +303,24 @@ func mergeRecordState(current, incoming recordState) (recordState, error) {
 		if old, ok := current.Fields[field]; ok && !newer(marker, old) {
 			continue
 		}
+		var err error
 		if source == nil {
-			var err error
-			source, err = decompressRowPayload(incoming.Payload, 0)
-			if err != nil {
+			if source, err = decompressRowPayload(incoming.Payload, 0); err != nil {
 				return recordState{}, err
 			}
 		}
-		if raw == nil {
-			if len(current.Payload) == 0 {
-				raw = []byte("{}")
-			} else {
-				var err error
-				raw, err = decompressRowPayload(current.Payload, 0)
-				if err != nil {
-					return recordState{}, err
-				}
+		switch {
+		case raw == nil && len(current.Payload) == 0:
+			raw = []byte("{}")
+		case raw == nil:
+			if raw, err = decompressRowPayload(current.Payload, 0); err != nil {
+				return recordState{}, err
 			}
 		}
 		value := gjson.GetBytes(source, jsonPath(field))
 		if !value.Exists() {
 			return recordState{}, ErrInvalidSegment
 		}
-		var err error
 		raw, err = sjson.SetRawBytesOptions(raw, jsonPath(field), []byte(value.Raw), &sjson.Options{Optimistic: true, ReplaceInPlace: true})
 		if err != nil {
 			return recordState{}, err

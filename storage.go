@@ -5,103 +5,30 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
+
 	"io/fs"
 	"maps"
 	"math"
-	"math/rand"
+
 	"path"
 	"strings"
 	"time"
 
 	"github.com/kelindar/async"
-	"github.com/kelindar/s3"
+
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/identity"
+	"github.com/kelindar/table/internal/upload"
 )
 
 type objectStore interface {
-	read(context.Context, string) ([]byte, error)
-	readVersion(context.Context, string) ([]byte, string, error)
-	list(context.Context, string) ([]fs.DirEntry, error)
-	write(context.Context, string, []byte) error
-	create(context.Context, string, []byte) (string, bool, error)
-	replace(context.Context, string, string, []byte) (string, bool, error)
-	delete(context.Context, string) error
-}
-
-type s3Objects struct {
-	bucket         *s3.Bucket
-	maxObjectBytes int64
-}
-
-func (s s3Objects) read(ctx context.Context, key string) ([]byte, error) {
-	data, _, err := s.readVersion(ctx, key)
-	return data, err
-}
-
-func (s s3Objects) readVersion(ctx context.Context, key string) ([]byte, string, error) {
-	f, err := s.bucket.OpenContext(ctx, key)
-	if err != nil {
-		return nil, "", err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, "", err
-	}
-	if info.Size() > s.maxObjectBytes {
-		return nil, "", ErrTooLarge
-	}
-	data, err := io.ReadAll(io.LimitReader(f, s.maxObjectBytes+1))
-	if err != nil {
-		return nil, "", err
-	}
-	if int64(len(data)) > s.maxObjectBytes {
-		return nil, "", ErrTooLarge
-	}
-	file, ok := f.(*s3.File)
-	if !ok {
-		return data, "", nil
-	}
-	return data, file.Reader.ETag, nil
-}
-
-func (s s3Objects) list(ctx context.Context, key string) ([]fs.DirEntry, error) {
-	var entries []fs.DirEntry
-	for entry, err := range s.bucket.List(ctx, key) {
-		if err != nil {
-			return nil, err
-		}
-		entries = append(entries, entry)
-	}
-	return entries, nil
-}
-
-func (s s3Objects) write(ctx context.Context, key string, data []byte) error {
-	if int64(len(data)) > s.maxObjectBytes {
-		return ErrTooLarge
-	}
-	_, err := s.bucket.Write(ctx, key, data)
-	return err
-}
-
-func (s s3Objects) create(ctx context.Context, key string, data []byte) (string, bool, error) {
-	if int64(len(data)) > s.maxObjectBytes {
-		return "", false, ErrTooLarge
-	}
-	return s.bucket.WriteIf(ctx, key, data, s3.IfNoneMatch("*"))
-}
-
-func (s s3Objects) replace(ctx context.Context, key, etag string, data []byte) (string, bool, error) {
-	if int64(len(data)) > s.maxObjectBytes {
-		return "", false, ErrTooLarge
-	}
-	return s.bucket.WriteIf(ctx, key, data, s3.IfMatch(etag))
-}
-
-func (s s3Objects) delete(ctx context.Context, key string) error {
-	return s.bucket.Delete(ctx, key)
+	Read(context.Context, string) ([]byte, error)
+	ReadVersion(context.Context, string) ([]byte, string, error)
+	List(context.Context, string) ([]fs.DirEntry, error)
+	Write(context.Context, string, []byte) error
+	Create(context.Context, string, []byte) (string, bool, error)
+	Replace(context.Context, string, string, []byte) (string, bool, error)
+	Delete(context.Context, string) error
 }
 
 // Refresh merges every new immutable segment currently visible in S3.
@@ -124,7 +51,7 @@ scan:
 		if err := t.loadCheckpoint(ctx); err != nil {
 			return err
 		}
-		entries, err := t.store.storage.list(ctx, t.key("segments"))
+		entries, err := t.store.storage.List(ctx, t.key("segments"))
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("table: list segments: %w", err)
 		}
@@ -144,7 +71,7 @@ scan:
 			if t.segmentKnown(name) {
 				continue
 			}
-			data, err := t.store.storage.read(ctx, t.key(path.Join("segments", name)))
+			data, err := t.store.storage.Read(ctx, t.key(path.Join("segments", name)))
 			switch {
 			case errors.Is(err, fs.ErrNotExist):
 				switch _, _, currentETag, checkpointErr := t.readCheckpointVersion(ctx); {
@@ -475,43 +402,18 @@ func (t *Table) start(b batch) {
 		t.complete(b)
 		return struct{}{}, nil
 	})
-	if err := t.store.enqueue(t.store.ctx, task); err != nil {
+	if err := t.store.uploads.Enqueue(t.store.ctx, task); err != nil {
 		t.uploadDone()
 		t.requeue([]batch{b}, err)
 	}
 }
 
 func (t *Table) uploadBatch(ctx context.Context, b *batch) error {
-	for attempt := 0; ; attempt++ {
-		attemptCtx, cancel := context.WithTimeout(ctx, storageAttemptTimeout)
-		err := t.store.storage.write(attemptCtx, b.key, b.data)
-		cancel()
-		if err == nil {
-			b.err = nil
-			return nil
-		}
-		b.err = err
-		if ctx.Err() != nil || !waitRetry(ctx, retryDelay(attempt)) {
-			return cmp.Or(ctx.Err(), err)
-		}
+	b.err = upload.Write(ctx, t.store.storage, b.key, b.data)
+	if b.err == nil {
+		return nil
 	}
-}
-
-func retryDelay(attempt int) time.Duration {
-	attempt = min(attempt, 7)
-	base := 10 * time.Millisecond << attempt
-	return base/2 + time.Duration(rand.Int63n(int64(base/2)+1))
-}
-
-func waitRetry(ctx context.Context, delay time.Duration) bool {
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
+	return cmp.Or(ctx.Err(), b.err)
 }
 
 func (t *Table) uploadStart() {
@@ -539,7 +441,7 @@ func (t *Table) requeue(batches []batch, err error) {
 	}
 	t.retry = append(t.retry, batches...)
 	if t.timer == nil && t.store.state.Load() != storeClosed {
-		t.timer = time.AfterFunc(retryDelay(0), t.flush)
+		t.timer = time.AfterFunc(upload.Delay(0), t.flush)
 	}
 	t.mu.Unlock()
 }
@@ -583,7 +485,7 @@ func (s *Store) readSchema(ctx context.Context, id string) (Schema, uint64, erro
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}
-	data, err := s.storage.read(ctx, s.key(id, "schema.bin"))
+	data, err := s.storage.Read(ctx, s.key(id, "schema.bin"))
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return nil, 0, ErrNotFound
