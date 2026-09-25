@@ -17,16 +17,11 @@ import (
 // passed by Each are borrowed and valid only during the range body.
 type Row struct {
 	id             string
-	fields         map[string]rowField
+	fields         map[string]cell // Staged edits; unchanged values stay in payload.
 	payload        []byte
 	schema         Schema
 	maxValueBytes  int
 	maxObjectBytes int64
-}
-
-type rowField struct {
-	value   cell
-	changed bool
 }
 
 // ID returns the stable row ID.
@@ -44,7 +39,7 @@ func (r Row) MarshalJSON() ([]byte, error) {
 		}
 	}
 	for field, value := range r.fields {
-		raw, err = patchRowJSON(raw, field, value.value)
+		raw, err = patchRowJSON(raw, field, value)
 		if err != nil {
 			return nil, fmt.Errorf("table: patch row JSON: %w", err)
 		}
@@ -62,7 +57,7 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 	if !raw.IsValid() || raw.Kind() != '{' {
 		return ErrInvalidValue
 	}
-	fields := make(map[string]rowField, len(r.fields))
+	fields := make(map[string]cell, len(r.fields))
 	for field, value := range r.fields {
 		fields[field] = value
 	}
@@ -84,10 +79,7 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 			err = ErrTooLarge
 			return false
 		}
-		changed := true
-		if current, exists := r.fields[field]; exists {
-			changed = current.changed || current.value != value
-		} else if len(r.payload) > 0 {
+		if _, staged := fields[field]; !staged && len(r.payload) > 0 {
 			if previous == nil {
 				previous, err = decompressRowPayload(r.payload, r.maxObjectBytes)
 				if err != nil {
@@ -95,9 +87,11 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 				}
 			}
 			current, exists := cellFromGJSON(gjson.GetBytes(previous, jsonPath(field)), definition.Type)
-			changed = !exists || current != value
+			if exists && current == value {
+				return true
+			}
 		}
-		fields[field] = rowField{value: value, changed: changed}
+		fields[field] = value
 		return true
 	})
 	if err != nil {
@@ -123,16 +117,11 @@ func (r *Row) Set[T any](field string, input T) error {
 	if r.maxValueBytes > 0 && cellBytes(value) > r.maxValueBytes {
 		return ErrTooLarge
 	}
-	fields := r.mutableFields()
-	fields[field] = rowField{value: value, changed: true}
-	return nil
-}
-
-func (r *Row) mutableFields() map[string]rowField {
 	if r.fields == nil {
-		r.fields = make(map[string]rowField)
+		r.fields = make(map[string]cell)
 	}
-	return r.fields
+	r.fields[field] = value
+	return nil
 }
 
 func cellBytes(value cell) int {
@@ -158,7 +147,7 @@ func (r Row) Get[T any](field string) (T, bool) {
 
 func (r Row) field(field string) (cell, bool) {
 	if value, ok := r.fields[field]; ok {
-		return value.value, true
+		return value, true
 	}
 	if len(r.payload) > 0 {
 		definition, ok := r.schema[field]

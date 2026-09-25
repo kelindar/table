@@ -7,14 +7,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sync"
 
 	tidwallwal "github.com/tidwall/wal"
 )
 
-// Log serializes access to a durable log. A nil Log disables persistence.
+// Log stores durable records. Its owner must serialize calls; a nil Log disables persistence.
 type Log struct {
-	mu  sync.Mutex
 	log *tidwallwal.Log
 }
 
@@ -44,8 +42,6 @@ func (w *Log) Append(payload []byte) error {
 	if w == nil {
 		return nil
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
 	last, err := w.log.LastIndex()
 	if err != nil {
 		return fmt.Errorf("table: read WAL index: %w", err)
@@ -62,7 +58,7 @@ type Replayer interface {
 	Replay([]byte) error
 }
 
-// Replay delivers records in append order while holding the log lock. It stops
+// Replay delivers records in append order. It stops
 // at the first error or cancellation; already delivered records are not undone.
 func (w *Log) Replay(ctx context.Context, target Replayer) error {
 	switch err := ctx.Err(); {
@@ -71,8 +67,6 @@ func (w *Log) Replay(ctx context.Context, target Replayer) error {
 	case w == nil:
 		return nil
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
 	first, err := w.log.FirstIndex()
 	if err != nil {
 		return fmt.Errorf("table: read WAL first index: %w", err)
@@ -104,8 +98,6 @@ func (w *Log) Reset() error {
 	if w == nil {
 		return nil
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
 	last, err := w.log.LastIndex()
 	if err != nil {
 		return fmt.Errorf("table: read WAL last index: %w", err)
@@ -121,8 +113,6 @@ func (w *Log) Close() error {
 	if w == nil {
 		return nil
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
 	if err := w.log.Close(); err != nil && err != tidwallwal.ErrClosed {
 		return err
 	}

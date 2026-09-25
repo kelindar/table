@@ -47,14 +47,14 @@ func TestEncodingHelpers(t *testing.T) {
 	assert.Empty(t, one)
 	assert.Nil(t, many)
 
-	field, one, many = rowChanges(Row{fields: map[string]rowField{"name": {value: cell{Type: TypeText, Text: "one"}, changed: true}}})
+	field, one, many = rowChanges(Row{fields: map[string]cell{"name": {Type: TypeText, Text: "one"}}})
 	assert.Equal(t, "name", field)
 	assert.Equal(t, cell{Type: TypeText, Text: "one"}, one)
 	assert.Nil(t, many)
 
-	_, _, many = rowChanges(Row{fields: map[string]rowField{
-		"name":  {value: cell{Type: TypeText, Text: "one"}, changed: true},
-		"score": {value: cell{Type: TypeNumber, Number: 2}, changed: true},
+	_, _, many = rowChanges(Row{fields: map[string]cell{
+		"name":  {Type: TypeText, Text: "one"},
+		"score": {Type: TypeNumber, Number: 2},
 	}})
 	assert.Len(t, many, 2)
 

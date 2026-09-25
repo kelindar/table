@@ -2,6 +2,7 @@ package table
 
 import (
 	"fmt"
+	"maps"
 	"sort"
 
 	kbinary "github.com/kelindar/binary"
@@ -43,37 +44,16 @@ func validateID(id string) error {
 }
 
 func rowChanges(row Row) (string, cell, map[string]cell) {
-	var field string
-	var value cell
-	count := 0
-	for id, current := range row.fields {
-		if !current.changed {
-			continue
-		}
-		if count == 0 {
-			field = id
-			value = current.value
-		}
-		count++
-	}
-	switch count {
+	switch len(row.fields) {
 	case 0:
 		return "", cell{}, nil
 	case 1:
-		current := row.fields[field]
-		current.changed = false
-		row.fields[field] = current
-		return field, value, nil
-	}
-	values := make(map[string]cell, count)
-	for id, current := range row.fields {
-		if current.changed {
-			values[id] = current.value
-			current.changed = false
-			row.fields[id] = current
+		for field, value := range row.fields {
+			return field, value, nil
 		}
 	}
-	return "", cell{}, values
+	// The queued mutation must not share the returned row's mutable edits.
+	return "", cell{}, maps.Clone(row.fields)
 }
 
 func copyRow(id string, r recordState, schema Schema) Row {

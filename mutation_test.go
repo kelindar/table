@@ -297,7 +297,7 @@ func TestCompressedRowPatch(t *testing.T) {
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"name":"original","score":4}`, string(raw))
 	require.NoError(t, row.UnmarshalJSON([]byte(`{"name":"original"}`)))
-	assert.False(t, row.fields["name"].changed)
+	assert.NotContains(t, row.fields, "name")
 }
 
 func TestMutationPayloadError(t *testing.T) {

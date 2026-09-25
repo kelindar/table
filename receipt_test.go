@@ -12,7 +12,6 @@ import (
 func TestReceiptWait(t *testing.T) {
 	receipt := newReceipt()
 	receipt.finish()
-	receipt.finish()
 
 	assert.NoError(t, receipt.Wait(context.Background()))
 	assert.NoError(t, receipt.Wait(context.Background()))
@@ -43,9 +42,9 @@ func TestReceiptConcurrent(t *testing.T) {
 	var workers sync.WaitGroup
 	for range 32 {
 		workers.Go(func() {
-			receipt.finish()
 			assert.NoError(t, receipt.Wait(context.Background()))
 		})
 	}
+	receipt.finish()
 	workers.Wait()
 }

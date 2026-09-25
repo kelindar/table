@@ -23,8 +23,8 @@ func (t *Table) Checkpoint(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	t.checkpointMu.Lock()
-	defer t.checkpointMu.Unlock()
+	t.maintenance.Lock()
+	defer t.maintenance.Unlock()
 	if err := t.loadSchema(ctx); err != nil {
 		return err
 	}
@@ -146,43 +146,48 @@ func (t *Table) buildCheckpoint(ctx context.Context, checkpoint diskCheckpoint, 
 	return checkpoint, nil
 }
 
-func (t *Table) readCheckpoint(ctx context.Context) (diskCheckpoint, bool, error) {
-	checkpoint, found, _, err := t.readCheckpointVersion(ctx)
-	return checkpoint, found, err
+func (t *Table) readCheckpointVersion(ctx context.Context) (diskCheckpoint, bool, string, error) {
+	id, found, etag, err := t.readCheckpointPointer(ctx)
+	if err != nil || !found {
+		return diskCheckpoint{}, found, etag, err
+	}
+	checkpoint, err := t.readCheckpointObject(ctx, id)
+	return checkpoint, true, etag, err
 }
 
-func (t *Table) readCheckpointVersion(ctx context.Context) (diskCheckpoint, bool, string, error) {
+func (t *Table) readCheckpointPointer(ctx context.Context) (string, bool, string, error) {
 	data, etag, err := t.store.storage.ReadVersion(ctx, t.key("checkpoint.bin"))
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		return diskCheckpoint{}, false, "", nil
+		return "", false, "", nil
 	case err != nil:
-		return diskCheckpoint{}, false, "", fmt.Errorf("table: read checkpoint: %w", err)
-	case len(data) < 6 || string(data[:4]) != "KTBL":
-		return diskCheckpoint{}, false, "", ErrInvalidSegment
+		return "", false, "", fmt.Errorf("table: read checkpoint: %w", err)
 	}
 	var id string
 	if err := codec.Unpack(objectCheckpointPointer, data, &id); err != nil || validateID(id) != nil {
-		return diskCheckpoint{}, false, "", ErrInvalidSegment
+		return "", false, "", ErrInvalidSegment
 	}
-	checkpointData, err := t.store.storage.Read(ctx, t.key(path.Join("checkpoints", id+".bin")))
-	if err != nil {
-		return diskCheckpoint{}, false, "", fmt.Errorf("table: read checkpoint object: %w", err)
-	}
-	var checkpoint diskCheckpoint
-	if err := codec.Unpack(objectCheckpoint, checkpointData, &checkpoint); err != nil {
-		return diskCheckpoint{}, false, "", fmt.Errorf("table: decode checkpoint object: %w", err)
-	}
-	if err := t.validateCheckpoint(checkpoint); err != nil {
-		return diskCheckpoint{}, false, "", err
-	}
-	return checkpoint, true, etag, nil
+	return id, true, etag, nil
 }
 
-func (t *Table) loadCheckpoint(ctx context.Context) error {
-	checkpoint, found, err := t.readCheckpoint(ctx)
-	if err != nil || !found {
-		return err
+func (t *Table) readCheckpointObject(ctx context.Context, id string) (diskCheckpoint, error) {
+	data, err := t.store.storage.Read(ctx, t.key(path.Join("checkpoints", id+".bin")))
+	if err != nil {
+		return diskCheckpoint{}, fmt.Errorf("table: read checkpoint object: %w", err)
+	}
+	var checkpoint diskCheckpoint
+	if err := codec.Unpack(objectCheckpoint, data, &checkpoint); err != nil {
+		return diskCheckpoint{}, fmt.Errorf("table: decode checkpoint object: %w", err)
+	}
+	if err := t.validateCheckpoint(checkpoint); err != nil {
+		return diskCheckpoint{}, err
+	}
+	return checkpoint, nil
+}
+
+func (t *Table) mergeCheckpoint(checkpoint diskCheckpoint, found bool) error {
+	if !found {
+		return nil
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -206,6 +211,8 @@ func (t *Table) Prune(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	t.maintenance.Lock()
+	defer t.maintenance.Unlock()
 	checkpoint, found, _, err := t.readCheckpointVersion(ctx)
 	if err != nil || !found {
 		return err

@@ -51,6 +51,7 @@ func New(bucket *s3.Bucket, prefix string, options ...Options) (*Store, error) {
 		prefix:        strings.Trim(prefix, "/"),
 		actor:         actor,
 		tables:        make(map[string]*Table),
+		lifecycle:     make(chan struct{}, 1),
 		options:       opts,
 		uploads:       upload.New(ctx, maxUploads),
 		ctx:           ctx,
@@ -72,10 +73,14 @@ func (s *Store) Create(ctx context.Context, id string, schema Schema) (*Table, e
 	if err := schema.validate(); err != nil {
 		return nil, err
 	}
+	if err := s.lockLifecycle(ctx); err != nil {
+		return nil, err
+	}
+	defer s.unlockLifecycle()
 	if s.state.Load() != storeOpen {
 		return nil, ErrClosed
 	}
-	switch _, _, err := s.readSchema(ctx, id); {
+	switch _, err := s.readSchema(ctx, id); {
 	case err == nil:
 		return nil, ErrExists
 	case !errors.Is(err, ErrNotFound):
@@ -95,7 +100,7 @@ func (s *Store) Create(ctx context.Context, id string, schema Schema) (*Table, e
 	case !created:
 		return nil, ErrExists
 	}
-	return s.openTable(ctx, id, schema, schemaHash(schema))
+	return s.openTableLocked(ctx, id, schema)
 }
 
 // Open loads an existing table and its immutable schema. It returns ErrNotFound
@@ -107,126 +112,137 @@ func (s *Store) Open(ctx context.Context, id string) (*Table, error) {
 	if err := validateID(id); err != nil {
 		return nil, err
 	}
+	if err := s.lockLifecycle(ctx); err != nil {
+		return nil, err
+	}
+	defer s.unlockLifecycle()
 	if s.state.Load() != storeOpen {
 		return nil, ErrClosed
 	}
-	schema, hash, err := s.readSchema(ctx, id)
+	schema, err := s.readSchema(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	return s.openTable(ctx, id, schema, hash)
+	return s.openTableLocked(ctx, id, schema)
 }
 
-func (s *Store) openTable(ctx context.Context, id string, schema Schema, hash uint64) (*Table, error) {
-	if s.state.Load() != storeOpen {
-		return nil, ErrClosed
+func (s *Store) lockLifecycle(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	s.mu.RLock()
-	if t := s.tables[id]; t != nil {
-		s.mu.RUnlock()
+	select {
+	case s.lifecycle <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Store) unlockLifecycle() { <-s.lifecycle }
+
+func (s *Store) openTableLocked(ctx context.Context, id string, schema Schema) (_ *Table, err error) {
+	t := s.tables[id]
+	if t != nil {
 		if !maps.Equal(t.fields, schema) {
 			return nil, ErrInvalidSchema
 		}
 		return t, nil
 	}
-	s.mu.RUnlock()
 
-	t := &Table{
+	t = &Table{
 		store:   s,
 		id:      id,
-		hash:    hash,
+		hash:    schemaHash(schema),
 		fields:  maps.Clone(schema),
 		records: make(map[string]recordState),
 		known:   make(map[string]struct{}),
 	}
-	var err error
 	t.wal, err = wal.Open(s.options.WALDir, s.prefix, id)
 	if err != nil {
 		return nil, err
 	}
+	registered := false
+	defer func() {
+		if registered {
+			return
+		}
+		s.releasePending(t.pending, t.pendingBytes)
+		_ = t.wal.Close()
+	}()
 
-	if err := t.loadSchema(ctx); err != nil {
-		_ = t.wal.Close()
-		return nil, err
-	}
-	if err := t.recoverWAL(ctx); err != nil {
-		_ = t.wal.Close()
+	// The candidate is private until registration, so replay needs no table lock.
+	if err := t.wal.Replay(ctx, recovery{table: t}); err != nil {
 		return nil, err
 	}
 	if err := t.Refresh(ctx); err != nil {
-		_ = t.wal.Close()
 		return nil, err
 	}
-	s.mu.Lock()
-	if s.state.Load() != storeOpen {
-		s.mu.Unlock()
-		return nil, ErrClosed
-	}
-	if existing := s.tables[id]; existing != nil {
-		s.mu.Unlock()
-		_ = t.wal.Close()
-		if !maps.Equal(existing.fields, schema) {
-			return nil, ErrInvalidSchema
-		}
-		return existing, nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	s.tables[id] = t
 	s.startRefreshLocked(t)
-	s.mu.Unlock()
+	registered = true
+	t.mu.Lock()
+	if t.pending > 0 {
+		t.timer = time.AfterFunc(0, t.flush)
+	}
+	t.mu.Unlock()
 	return t, nil
 }
 
 // Sync flushes and waits for writes admitted before each table takes its queue
 // snapshot. A write admitted after that snapshot may require the next Sync.
 func (s *Store) Sync(ctx context.Context) error {
-	if s.state.Load() == storeClosed {
+	if err := s.lockLifecycle(ctx); err != nil {
+		return err
+	}
+	defer s.unlockLifecycle()
+	if s.state.Load() != storeOpen {
 		return ErrClosed
 	}
-	s.mu.RLock()
-	tables := make([]*Table, 0, len(s.tables))
-	for _, t := range s.tables {
-		tables = append(tables, t)
-	}
-	s.mu.RUnlock()
-	if len(tables) == 0 {
+	return s.sync(ctx)
+}
+
+func (s *Store) sync(ctx context.Context) error {
+	if len(s.tables) == 0 {
 		return nil
 	}
-	tasks := make([]async.Task[struct{}], len(tables))
-	for i, table := range tables {
-		table := table
-		tasks[i] = async.NewTask(func(ctx context.Context) (struct{}, error) {
+	tasks := make([]async.Task[struct{}], 0, len(s.tables))
+	for _, table := range s.tables {
+		tasks = append(tasks, async.NewTask(func(ctx context.Context) (struct{}, error) {
 			return struct{}{}, table.sync(ctx)
-		})
+		}))
 	}
 	return async.InvokeAll(ctx, 0, tasks).Wait()
 }
 
 // Close flushes pending mutations. It is safe to retry after a timeout. Once
-// Close starts, Create, Open, and writes return ErrClosed; after it succeeds,
-// Sync returns ErrClosed and repeated Close calls return nil.
+// Close starts, Create, Open, Sync, and writes return ErrClosed. Repeated Close
+// calls return nil after shutdown completes.
 func (s *Store) Close(ctx context.Context) error {
 	if s.state.Load() == storeClosed {
 		return nil
 	}
 	s.state.CompareAndSwap(storeOpen, storeClosing)
-	s.mu.Lock()
-	if s.cancelRefresh != nil {
-		s.cancelRefresh()
+	s.cancelRefresh()
+
+	if err := s.lockLifecycle(ctx); err != nil {
+		return err
 	}
-	s.mu.Unlock()
-	if err := s.Sync(ctx); err != nil {
-		if s.state.Load() == storeClosed {
-			return nil
-		}
+	defer s.unlockLifecycle()
+	if s.state.Load() == storeClosed {
+		return nil
+	}
+	if err := s.sync(ctx); err != nil {
 		return err
 	}
 	if err := s.waitRefresh(ctx); err != nil {
 		return err
 	}
-	if !s.state.CompareAndSwap(storeClosing, storeClosed) {
-		return nil
-	}
-	return s.stopUploads()
+	err := s.stopUploads()
+	s.state.Store(storeClosed)
+	return err
 }
 
 func (s *Store) startRefreshLocked(t *Table) {
@@ -277,16 +293,8 @@ func (s *Store) waitRefresh(ctx context.Context) error {
 // stopUploads closes the shared queue after all table work has drained.
 func (s *Store) stopUploads() error {
 	err := s.uploads.Stop()
-	if s.cancel != nil {
-		s.cancel()
-	}
-	s.mu.RLock()
-	tables := make([]*Table, 0, len(s.tables))
+	s.cancel()
 	for _, table := range s.tables {
-		tables = append(tables, table)
-	}
-	s.mu.RUnlock()
-	for _, table := range tables {
 		err = cmp.Or(err, table.wal.Close())
 	}
 	return err

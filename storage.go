@@ -37,18 +37,18 @@ func (t *Table) Refresh(ctx context.Context) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	t.refresh.Lock()
-	defer t.refresh.Unlock()
+	t.maintenance.Lock()
+	defer t.maintenance.Unlock()
 	if err := t.loadSchema(ctx); err != nil {
 		return err
 	}
 scan:
 	for {
-		_, _, startETag, err := t.readCheckpointVersion(ctx)
+		checkpoint, found, startETag, err := t.readCheckpointVersion(ctx)
 		if err != nil {
 			return err
 		}
-		if err := t.loadCheckpoint(ctx); err != nil {
+		if err := t.mergeCheckpoint(checkpoint, found); err != nil {
 			return err
 		}
 		entries, err := t.store.storage.List(ctx, t.key("segments"))
@@ -74,7 +74,7 @@ scan:
 			data, err := t.store.storage.Read(ctx, t.key(path.Join("segments", name)))
 			switch {
 			case errors.Is(err, fs.ErrNotExist):
-				switch _, _, currentETag, checkpointErr := t.readCheckpointVersion(ctx); {
+				switch _, _, currentETag, checkpointErr := t.readCheckpointPointer(ctx); {
 				case checkpointErr != nil:
 					return checkpointErr
 				case currentETag != startETag:
@@ -110,7 +110,7 @@ scan:
 			t.known[name] = struct{}{}
 			t.mu.Unlock()
 		}
-		_, _, endETag, err := t.readCheckpointVersion(ctx)
+		_, _, endETag, err := t.readCheckpointPointer(ctx)
 		if err != nil {
 			return err
 		}
@@ -214,45 +214,33 @@ func (t *Table) sync(ctx context.Context) error {
 		t.timer = nil
 	}
 	t.mu.Unlock()
-	t.flushLocked()
+	if err := t.flushLocked(); err != nil {
+		return err
+	}
 	if err := t.waitUploads(ctx); err != nil {
 		return err
 	}
-	for {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// Uploads have drained and flushMu excludes new retry producers.
+	t.mu.Lock()
+	batches := t.retry
+	t.retry = nil
+	t.mu.Unlock()
+	for i, b := range batches {
 		if err := ctx.Err(); err != nil {
+			t.requeue(batches[i:])
 			return err
 		}
-		t.mu.Lock()
-		batches := t.retry
-		t.retry = nil
-		t.mu.Unlock()
-		if len(batches) == 0 {
-			return nil
+		if err := t.uploadBatch(ctx, b); err != nil {
+			t.requeue(batches[i:])
+			return err
 		}
-		for i, b := range batches {
-			if err := ctx.Err(); err != nil {
-				t.requeue(batches[i:])
-				return err
-			}
-			work := []batch{b}
-			if b.key == "" || b.data == nil {
-				prepared, err := t.prepareMany(b.items)
-				if err != nil {
-					t.requeue(batches[i:])
-					return err
-				}
-				work = prepared
-			}
-			for j := range work {
-				if err := t.uploadBatch(ctx, &work[j]); err != nil {
-					remaining := append(work[j:], batches[i+1:]...)
-					t.requeue(remaining)
-					return err
-				}
-				t.complete(work[j])
-			}
-		}
+		t.complete(b)
 	}
+	return ctx.Err()
 }
 
 func (t *Table) waitUploads(ctx context.Context) error {
@@ -276,11 +264,11 @@ func (t *Table) waitUploads(ctx context.Context) error {
 
 func (t *Table) flush() {
 	t.flushMu.Lock()
-	t.flushLocked()
+	_ = t.flushLocked()
 	t.flushMu.Unlock()
 }
 
-func (t *Table) flushLocked() {
+func (t *Table) flushLocked() error {
 	t.mu.Lock()
 	items := t.queue
 	t.queue = nil
@@ -289,31 +277,28 @@ func (t *Table) flushLocked() {
 	retries := t.retry
 	t.retry = nil
 	t.mu.Unlock()
-	if len(items) > 0 {
-		batches, err := t.prepareMany(items)
-		switch {
-		case err != nil:
-			t.requeue([]batch{{items: items}})
-		default:
-			for _, b := range batches {
-				t.start(b)
-			}
+
+	batches, err := t.prepareMany(items)
+	switch {
+	case err != nil:
+		t.mu.Lock()
+		t.queue = append(items, t.queue...)
+		for _, item := range items {
+			t.queueBytes += item.bytes
 		}
-	}
-	for _, retry := range retries {
-		if retry.key != "" && retry.data != nil {
-			t.start(retry)
-			continue
+		if t.timer == nil && t.store.state.Load() != storeClosed {
+			t.timer = time.AfterFunc(upload.Delay(0), t.flush)
 		}
-		batches, err := t.prepareMany(retry.items)
-		if err != nil {
-			t.requeue([]batch{retry})
-			continue
-		}
+		t.mu.Unlock()
+	default:
 		for _, b := range batches {
 			t.start(b)
 		}
 	}
+	for _, retry := range retries {
+		t.start(retry)
+	}
+	return err
 }
 
 func (t *Table) prepare(items []queued) (batch, error) {
@@ -335,10 +320,10 @@ func (t *Table) prepare(items []queued) (batch, error) {
 		encode = func(seg segment) ([]byte, error) { return codec.Pack(objectSegment, seg) }
 	}
 	data, err := encode(seg)
-	if err != nil {
+	switch {
+	case err != nil:
 		return batch{}, err
-	}
-	if int64(len(data)) > t.batchLimit() {
+	case int64(len(data)) > t.batchLimit():
 		return batch{}, ErrTooLarge
 	}
 	return batch{key: path.Join(t.key("segments"), id+".bin"), data: data, items: items}, nil
@@ -346,51 +331,50 @@ func (t *Table) prepare(items []queued) (batch, error) {
 
 func (t *Table) prepareMany(items []queued) ([]batch, error) {
 	limit := t.batchLimit()
-	var groups [][]queued
-	var group []queued
-	var size int64
-	for _, item := range items {
-		if len(group) > 0 && size+item.bytes+batchOverhead > limit {
-			groups = append(groups, group)
-			group = nil
-			size = 0
+	var batches []batch
+	start, size := 0, int64(0)
+	for end, item := range items {
+		if end > start && size+item.bytes+batchOverhead > limit {
+			var err error
+			batches, err = t.appendBatches(batches, items[start:end:end])
+			if err != nil {
+				return nil, err
+			}
+			start, size = end, 0
 		}
-		group = append(group, item)
 		size += item.bytes
 	}
-	if len(group) > 0 {
-		groups = append(groups, group)
-	}
-	batches := make([]batch, 0, len(groups))
-	for _, group := range groups {
-		b, err := t.prepare(group)
-		if err == nil {
-			batches = append(batches, b)
-			continue
-		}
-		if !errors.Is(err, ErrTooLarge) || len(group) == 1 {
+	if start < len(items) {
+		var err error
+		batches, err = t.appendBatches(batches, items[start:len(items):len(items)])
+		if err != nil {
 			return nil, err
 		}
-		mid := len(group) / 2
-		left, leftErr := t.prepareMany(group[:mid])
-		if leftErr != nil {
-			return nil, leftErr
-		}
-		right, rightErr := t.prepareMany(group[mid:])
-		if rightErr != nil {
-			return nil, rightErr
-		}
-		batches = append(batches, left...)
-		batches = append(batches, right...)
 	}
 	return batches, nil
+}
+
+func (t *Table) appendBatches(batches []batch, items []queued) ([]batch, error) {
+	b, err := t.prepare(items)
+	switch {
+	case err == nil:
+		return append(batches, b), nil
+	case !errors.Is(err, ErrTooLarge) || len(items) == 1:
+		return nil, err
+	}
+	mid := len(items) / 2
+	batches, err = t.appendBatches(batches, items[:mid:mid])
+	if err != nil {
+		return nil, err
+	}
+	return t.appendBatches(batches, items[mid:])
 }
 
 func (t *Table) start(b batch) {
 	t.uploadStart()
 	task := async.NewTask(func(ctx context.Context) (struct{}, error) {
 		defer t.uploadDone()
-		if err := t.uploadBatch(ctx, &b); err != nil {
+		if err := t.uploadBatch(ctx, b); err != nil {
 			t.requeue([]batch{b})
 			return struct{}{}, nil
 		}
@@ -403,7 +387,7 @@ func (t *Table) start(b batch) {
 	}
 }
 
-func (t *Table) uploadBatch(ctx context.Context, b *batch) error {
+func (t *Table) uploadBatch(ctx context.Context, b batch) error {
 	err := upload.Write(ctx, t.store.storage, b.key, b.data)
 	if err == nil {
 		return nil
@@ -455,35 +439,32 @@ func (t *Table) complete(b batch) {
 	for _, item := range b.items {
 		item.receipt.finish()
 	}
+	clear(b.items)
 }
 
 func (t *Table) loadSchema(ctx context.Context) error {
-	schema, hash, err := t.store.readSchema(ctx, t.id)
+	schema, err := t.store.readSchema(ctx, t.id)
 	if err != nil {
 		return err
 	}
-	if !maps.Equal(t.fields, schema) || hash != t.hash {
+	if !maps.Equal(t.fields, schema) {
 		return ErrInvalidSchema
 	}
 	return nil
 }
 
-func (s *Store) readSchema(ctx context.Context, id string) (Schema, uint64, error) {
+func (s *Store) readSchema(ctx context.Context, id string) (Schema, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	data, err := s.storage.Read(ctx, s.key(id, "schema.bin"))
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		return nil, 0, ErrNotFound
+		return nil, ErrNotFound
 	case err != nil:
-		return nil, 0, fmt.Errorf("table: read schema: %w", err)
+		return nil, fmt.Errorf("table: read schema: %w", err)
 	}
-	schema, err := decodeSchemaObject(data)
-	if err != nil {
-		return nil, 0, err
-	}
-	return schema, schemaHash(schema), nil
+	return decodeSchemaObject(data)
 }
 
 func decodeSchemaObject(data []byte) (Schema, error) {

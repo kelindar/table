@@ -1,9 +1,7 @@
 package table
 
 import (
-	"context"
 	"fmt"
-	"time"
 
 	"github.com/kelindar/table/internal/codec"
 )
@@ -11,24 +9,7 @@ import (
 // recovery exposes mutation replay internally without adding a public Table method.
 type recovery struct{ table *Table }
 
-func (t *Table) recoverWAL(ctx context.Context) error {
-	if t.wal == nil {
-		return nil
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	pending, pendingBytes := t.pending, t.pendingBytes
-	if err := t.wal.Replay(ctx, recovery{table: t}); err != nil {
-		t.store.releasePending(t.pending-pending, t.pendingBytes-pendingBytes)
-		return err
-	}
-	if t.pending > pending && t.timer == nil {
-		t.timer = time.AfterFunc(0, t.flush)
-	}
-	return nil
-}
-
-// Replay applies one persisted mutation while the table lock is held.
+// Replay applies one persisted mutation before the table is registered.
 func (r recovery) Replay(payload []byte) error {
 	t := r.table
 	var m mutation

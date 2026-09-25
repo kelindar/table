@@ -1,12 +1,53 @@
 package table
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"github.com/kelindar/table/internal/codec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestConcurrentMaintenance(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	store, err := New(bucket, "maintenance")
+	require.NoError(t, err)
+	table, err := store.Create(ctx, "items", testSchema())
+	require.NoError(t, err)
+	row, receipt := writeValues(t, table, ctx, "", map[string]any{"name": "saved"})
+	require.NoError(t, receipt.Wait(ctx))
+	require.NoError(t, table.Checkpoint(ctx))
+
+	start := make(chan struct{})
+	results := make(chan error, 3)
+	for _, operation := range []func(context.Context) error{table.Refresh, table.Checkpoint, table.Prune} {
+		go func() {
+			<-start
+			results <- operation(ctx)
+		}()
+	}
+	close(start)
+	for range 3 {
+		require.NoError(t, <-results)
+	}
+	require.NoError(t, store.Close(ctx))
+
+	reader, err := New(bucket, "maintenance")
+	require.NoError(t, err)
+	reloaded, err := reader.Open(ctx, "items")
+	require.NoError(t, err)
+	saved, found, err := reloaded.Read(ctx, row.ID())
+	require.NoError(t, err)
+	require.True(t, found)
+	name, ok := saved.Get[string]("name")
+	assert.True(t, ok)
+	assert.Equal(t, "saved", name)
+	require.NoError(t, reader.Close(ctx))
+}
 
 func TestCheckpointMerge(t *testing.T) {
 	old := stamp{Physical: 1, Actor: "a"}

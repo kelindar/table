@@ -156,7 +156,7 @@ func TestRetryDrain(t *testing.T) {
 func TestConcurrentLifecycle(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	writerStore, err := New(bucket, "concurrent-shutdown")
+	writerStore, err := New(bucket, "concurrent-shutdown", Options{WALDir: t.TempDir()})
 	require.NoError(t, err)
 	writer, err := writerStore.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
@@ -863,17 +863,40 @@ func TestWriteNoop(t *testing.T) {
 	require.NoError(t, store.Sync(ctx))
 	assert.Equal(t, baseline, len(server.ListObjects("noop/tables/items/segments/")))
 
+	var retained *Row
+	unchanged, receipt, err = table.Write(ctx, row.ID(), func(row *Row) error {
+		retained = row
+		return row.UnmarshalJSON([]byte(`{"name":"same"}`))
+	})
+	require.NoError(t, err)
+	assert.Nil(t, receipt)
+	require.NoError(t, retained.Set("name", "outside"))
+	value, ok = unchanged.Get[string]("name")
+	assert.True(t, ok)
+	assert.Equal(t, "same", value)
+
 	_, receipt, err = table.Write(ctx, row.ID(), func(row *Row) error { return row.Set("name", "same") })
 	require.NoError(t, err)
 	require.NotNil(t, receipt)
 	require.NoError(t, store.Sync(ctx))
 	assert.Equal(t, baseline+1, len(server.ListObjects("noop/tables/items/segments/")))
 
-	_, receipt, err = table.Write(ctx, "", func(*Row) error { return nil })
+	_, receipt, err = table.Write(ctx, row.ID(), func(row *Row) error {
+		if err := row.Set("name", "same"); err != nil {
+			return err
+		}
+		return row.UnmarshalJSON([]byte(`{"name":"same"}`))
+	})
 	require.NoError(t, err)
 	require.NotNil(t, receipt)
 	require.NoError(t, store.Sync(ctx))
 	assert.Equal(t, baseline+2, len(server.ListObjects("noop/tables/items/segments/")))
+
+	_, receipt, err = table.Write(ctx, "", func(*Row) error { return nil })
+	require.NoError(t, err)
+	require.NotNil(t, receipt)
+	require.NoError(t, store.Sync(ctx))
+	assert.Equal(t, baseline+3, len(server.ListObjects("noop/tables/items/segments/")))
 	require.NoError(t, store.Close(ctx))
 }
 
@@ -984,7 +1007,7 @@ func TestCheckpointPruneCoverage(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, store.Sync(ctx))
 	require.NoError(t, table.Checkpoint(ctx))
-	checkpoint, found, err := table.readCheckpoint(ctx)
+	checkpoint, found, _, err := table.readCheckpointVersion(ctx)
 	require.NoError(t, err)
 	require.True(t, found)
 	covered := append([]string(nil), checkpoint.Coverage...)
@@ -1051,7 +1074,7 @@ func TestCheckpointCoverage(t *testing.T) {
 		require.NoError(t, store.Sync(ctx))
 	}
 	require.NoError(t, table.Checkpoint(ctx))
-	checkpoint, found, err := table.readCheckpoint(ctx)
+	checkpoint, found, _, err := table.readCheckpointVersion(ctx)
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.Len(t, checkpoint.Coverage, 2)
@@ -1064,7 +1087,7 @@ func TestCheckpointCoverage(t *testing.T) {
 	require.Len(t, partial, 1)
 	remaining := strings.TrimPrefix(partial[0], "checkpoint-coverage/tables/items/segments/")
 	require.NoError(t, table.Checkpoint(ctx))
-	checkpoint, found, err = table.readCheckpoint(ctx)
+	checkpoint, found, _, err = table.readCheckpointVersion(ctx)
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.Equal(t, []string{remaining}, checkpoint.Coverage)
@@ -1077,7 +1100,7 @@ func TestCheckpointCoverage(t *testing.T) {
 		require.NoError(t, receipt.Wait(ctx))
 		require.NoError(t, store.Sync(ctx))
 		require.NoError(t, table.Checkpoint(ctx))
-		checkpoint, found, err = table.readCheckpoint(ctx)
+		checkpoint, found, _, err = table.readCheckpointVersion(ctx)
 		require.NoError(t, err)
 		require.True(t, found)
 		assert.Len(t, checkpoint.Coverage, 1)
@@ -1564,9 +1587,14 @@ func TestStorageQueue(t *testing.T) {
 	assert.ErrorIs(t, table.sync(canceled), context.Canceled)
 
 	table.flush()
+
+	// Keep timer callbacks out while inspecting and completing the queued batch.
+	table.flushMu.Lock()
 	item := queued{receipt: newReceipt()}
 	table.pending = 1
-	table.requeue([]batch{{items: []queued{item}}})
+	b, err := table.prepare([]queued{item})
+	require.NoError(t, err)
+	table.requeue([]batch{b})
 	assert.Equal(t, 1, table.pending)
 	table.mu.Lock()
 	assert.Len(t, table.retry, 1)
@@ -1578,17 +1606,18 @@ func TestStorageQueue(t *testing.T) {
 	cancel()
 
 	require.NoError(t, store.reserveWrite())
-	b := batch{key: table.key("segments/retry.bin"), items: []queued{{receipt: newReceipt()}}}
 	table.requeue([]batch{b})
 	table.mu.Lock()
 	assert.Len(t, table.retry, 1)
 	table.mu.Unlock()
 	table.pending = 1
+	receipt := b.items[0].receipt
 	table.complete(b)
-	assert.NoError(t, b.items[0].receipt.Wait(context.Background()))
+	assert.NoError(t, receipt.Wait(context.Background()))
 	table.mu.Lock()
 	table.retry = nil
 	table.mu.Unlock()
+	table.flushMu.Unlock()
 
 	table.uploadStart()
 	done := make(chan struct{})
@@ -1650,7 +1679,7 @@ func TestStorageDirectBranches(t *testing.T) {
 
 	assert.ErrorIs(t, table.loadSchema(&countContext{cancelAt: 1}), context.Canceled)
 	assert.ErrorIs(t, table.loadSchema(&countContext{cancelAt: 1}), context.Canceled)
-	_, _, err = store.readSchema(&countContext{cancelAt: 1}, "items")
+	_, err = store.readSchema(&countContext{cancelAt: 1}, "items")
 	assert.ErrorIs(t, err, context.Canceled)
 
 	otherSchema := Schema{"other": {Type: TypeText}}

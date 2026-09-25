@@ -99,6 +99,7 @@ func TestStoreValidation(t *testing.T) {
 	assert.ErrorIs(t, err, context.Canceled)
 	_, err = store.Open(canceled, "items")
 	assert.ErrorIs(t, err, context.Canceled)
+	assert.ErrorIs(t, store.Sync(canceled), context.Canceled)
 
 	for _, id := range []string{"", ".", "..", "a/b"} {
 		_, err = store.Create(ctx, id, testSchema())
@@ -133,14 +134,17 @@ func testStoreOpenBranches(t *testing.T) {
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
 	otherSchema := Schema{"other": {Type: TypeText}}
-	_, err = store.openTable(ctx, "items", otherSchema, schemaHash(otherSchema))
+	require.NoError(t, store.lockLifecycle(ctx))
+	_, err = store.openTableLocked(ctx, "items", otherSchema)
+	store.unlockLifecycle()
 	assert.ErrorIs(t, err, ErrInvalidSchema)
 
 	closing, err := New(bucket, "closing")
 	require.NoError(t, err)
 	closing.state.Store(storeClosing)
-	_, err = closing.openTable(ctx, "items", testSchema(), schemaHash(testSchema()))
+	_, err = closing.Open(ctx, "items")
 	assert.ErrorIs(t, err, ErrClosed)
+	assert.NoError(t, closing.Close(ctx))
 
 	assert.NoError(t, store.Close(ctx))
 	assert.NotNil(t, table)
@@ -214,6 +218,45 @@ func testConcurrentClose(t *testing.T) {
 	}
 	assert.NoError(t, receipt.Wait(context.Background()))
 	assert.ErrorIs(t, store.Sync(ctx), ErrClosed)
+}
+
+func TestCloseDuringOpen(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	writer, err := New(bucket, "close-during-open")
+	require.NoError(t, err)
+	_, err = writer.Create(ctx, "items", testSchema())
+	require.NoError(t, err)
+	require.NoError(t, writer.Close(ctx))
+
+	store, err := New(bucket, "close-during-open", Options{RefreshInterval: time.Millisecond})
+	require.NoError(t, err)
+	barrier := &checkpointListBarrier{objectStore: store.storage, entered: make(chan struct{}), release: make(chan struct{})}
+	store.storage = barrier
+	opened := make(chan error, 1)
+	go func() {
+		_, err := store.Open(ctx, "items")
+		opened <- err
+	}()
+	select {
+	case <-barrier.entered:
+	case <-ctx.Done():
+		t.Fatal("Open did not reach refresh")
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- store.Close(ctx) }()
+	assert.Eventually(t, func() bool { return store.state.Load() == storeClosing }, time.Second, time.Millisecond)
+	select {
+	case err := <-closed:
+		t.Fatalf("Close returned before initialization finished: %v", err)
+	default:
+	}
+	close(barrier.release)
+	require.NoError(t, <-opened)
+	require.NoError(t, <-closed)
+	assert.Contains(t, store.tables, "items")
+	assert.Equal(t, storeClosed, store.state.Load())
 }
 
 func testConcurrentWriters(t *testing.T) {

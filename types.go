@@ -122,7 +122,6 @@ type cell struct {
 // in the local table when the receipt is returned.
 type Receipt struct {
 	done chan struct{}
-	once sync.Once
 }
 
 // Store owns local table caches and S3 persistence. Writes are visible locally
@@ -130,11 +129,10 @@ type Receipt struct {
 // Write also syncs the local log before returning. A Store is safe for
 // concurrent use.
 type Store struct {
-	storage objectStore
-	prefix  string
-	actor   string
-
-	mu            sync.RWMutex // protects the table map
+	storage       objectStore
+	prefix        string
+	actor         string
+	lifecycle     chan struct{}
 	tables        map[string]*Table
 	options       Options
 	budgetMu      sync.Mutex
@@ -175,8 +173,7 @@ type Table struct {
 	flushMu      sync.Mutex // serializes timer flushes with Sync
 	uploads      int
 	uploadsDone  chan struct{}
-	refresh      sync.Mutex // prevents concurrent reads of the same S3 segments
-	checkpointMu sync.Mutex
+	maintenance  sync.Mutex
 	lastRefresh  time.Time
 	refreshErr   error
 }

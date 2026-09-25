@@ -224,7 +224,7 @@ func main() {
 			wg.Wait()
 		})
 		drainMulti()
-	}, bench.WithSamples(5), bench.WithDuration(20*time.Millisecond), bench.WithDryRun())
+	}, bench.WithSamples(5), bench.WithDuration(20*time.Millisecond))
 }
 
 func benchmarkSchema() table.Schema {

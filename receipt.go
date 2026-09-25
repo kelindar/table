@@ -6,11 +6,8 @@ func newReceipt() *Receipt {
 	return &Receipt{done: make(chan struct{})}
 }
 
-func (r *Receipt) finish() {
-	r.once.Do(func() {
-		close(r.done)
-	})
-}
+// finish is called once by the batch that owns this receipt.
+func (r *Receipt) finish() { close(r.done) }
 
 // Wait blocks until the mutation is durable or ctx expires. A wait error does
 // not roll back local state, and the durable outcome may remain unresolved.

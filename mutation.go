@@ -75,22 +75,11 @@ func (t *Table) Write(ctx context.Context, id string, edit func(*Row) error) (Ro
 	if err := ctx.Err(); err != nil {
 		return Row{}, nil, err
 	}
-	if !creating {
-		changed := false
-		for _, field := range row.fields {
-			if field.changed {
-				changed = true
-				break
-			}
-		}
-		if !changed {
-			result := copyRow(id, state, t.fields)
-			result.maxValueBytes = t.store.options.MaxValueBytes
-			result.maxObjectBytes = t.store.options.MaxObjectBytes
-			t.abortAdmission()
-			admitted = false
-			return result, nil, nil
-		}
+	if !creating && len(row.fields) == 0 {
+		row.fields = nil
+		t.abortAdmission()
+		admitted = false
+		return row, nil, nil
 	}
 	stamp := t.nextStamp()
 	field, value, values := rowChanges(row)

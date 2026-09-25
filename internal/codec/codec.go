@@ -2,6 +2,7 @@
 package codec
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 
@@ -12,20 +13,27 @@ import (
 // Version identifies the persisted KTBL format.
 const Version = 8
 const hashSize = 8
+const headerSize = 4 + 1 + 1 + 4 + hashSize
 
 // Pack encodes a value into an owned, checksummed KTBL object.
 func Pack(kind byte, value any) ([]byte, error) {
-	payload, err := kbinary.Marshal(value)
-	if err != nil {
+	var buffer bytes.Buffer
+	buffer.Grow(64)
+	var header [headerSize]byte
+	buffer.Write(header[:])
+	if err := kbinary.MarshalTo(value, &buffer); err != nil {
 		return nil, err
 	}
-	result := make([]byte, 4+1+1+4+hashSize+len(payload))
-	copy(result, []byte("KTBL"))
+	result := buffer.Bytes()
+	payload := result[headerSize:]
+	if uint64(len(payload)) > uint64(^uint32(0)) {
+		return nil, errors.New("table: object too large to encode")
+	}
+	copy(result, "KTBL")
 	result[4] = Version
 	result[5] = kind
 	binary.BigEndian.PutUint32(result[6:], uint32(len(payload)))
 	binary.BigEndian.PutUint64(result[10:], xxh3.Hash(payload))
-	copy(result[10+hashSize:], payload)
 	return result, nil
 }
 
