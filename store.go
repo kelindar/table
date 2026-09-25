@@ -80,22 +80,21 @@ func (s *Store) Create(ctx context.Context, id string, schema Schema) (*Table, e
 	case !errors.Is(err, ErrNotFound):
 		return nil, err
 	}
-	stored := diskSchemaFor(schema)
-	data, err := codec.Pack(objectSchema, stored)
-	if err != nil {
+	data, err := codec.Pack(objectSchema, schema)
+	switch {
+	case err != nil:
 		return nil, fmt.Errorf("table: encode schema: %w", err)
-	}
-	if int64(len(data)) > s.options.MaxObjectBytes {
+	case int64(len(data)) > s.options.MaxObjectBytes:
 		return nil, ErrTooLarge
 	}
 	_, created, err := s.storage.create(ctx, s.key(id, "schema.bin"), data)
-	if err != nil {
+	switch {
+	case err != nil:
 		return nil, fmt.Errorf("table: create schema: %w", err)
-	}
-	if !created {
+	case !created:
 		return nil, ErrExists
 	}
-	return s.openTable(ctx, id, schema, stored.Hash)
+	return s.openTable(ctx, id, schema, schemaHash(schema))
 }
 
 // Open loads an existing table and its immutable schema. It returns ErrNotFound
@@ -132,14 +131,13 @@ func (s *Store) openTable(ctx context.Context, id string, schema Schema, hash ui
 	s.mu.RUnlock()
 
 	t := &Table{
-		store:    s,
-		id:       id,
-		hash:     hash,
-		fields:   maps.Clone(schema),
-		records:  make(map[string]recordState),
-		payloads: make(map[string][]byte),
-		known:    make(map[string]struct{}),
-		options:  s.options,
+		store:   s,
+		id:      id,
+		hash:    hash,
+		fields:  maps.Clone(schema),
+		records: make(map[string]recordState),
+		known:   make(map[string]struct{}),
+		options: s.options,
 	}
 	var err error
 	t.wal, err = wal.Open(s.options.WALDir, s.prefix, id)
@@ -203,7 +201,9 @@ func (s *Store) Sync(ctx context.Context) error {
 	return async.InvokeAll(ctx, 0, tasks).Wait()
 }
 
-// Close flushes pending mutations. It is safe to retry after a timeout.
+// Close flushes pending mutations. It is safe to retry after a timeout. Once
+// Close starts, Create, Open, and writes return ErrClosed; after it succeeds,
+// Sync returns ErrClosed and repeated Close calls return nil.
 func (s *Store) Close(ctx context.Context) error {
 	if s.state.Load() == storeClosed {
 		return nil

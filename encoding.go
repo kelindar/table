@@ -23,10 +23,6 @@ func schemaHash(schema Schema) uint64 {
 	return xxh3.Hash(payload)
 }
 
-func diskSchemaFor(schema Schema) diskSchema {
-	return diskSchema{Version: formatVersion, Hash: schemaHash(schema), Schema: schema}
-}
-
 func (s Schema) validate() error {
 	if len(s) == 0 {
 		return fmt.Errorf("%w: no fields", ErrInvalidSchema)
@@ -80,17 +76,9 @@ func stampRow(row Row, stamp stamp) (string, stampedValue, map[string]stampedVal
 	return "", stampedValue{}, values
 }
 
-func copyRow(id string, r recordState, payload []byte, schema map[string]Field) Row {
-	var fields map[string]rowField
-	if len(r.Fields) > 0 && len(payload) == 0 {
-		fields = make(map[string]rowField, len(r.Fields))
-	}
-	if fields != nil {
-		for field, value := range r.Fields {
-			fields[field] = rowField{value: value.Value}
-		}
-	}
-	return Row{id: id, fields: fields, payload: append([]byte(nil), payload...), schema: schema}
+func copyRow(id string, r recordState, schema map[string]Field) Row {
+	// Payloads are immutable; sharing them keeps snapshots independent without a copy.
+	return Row{id: id, payload: r.Payload, schema: schema}
 }
 
 func newer(a, b stamp) bool {
@@ -102,9 +90,4 @@ func newer(a, b stamp) bool {
 	default:
 		return a.Actor > b.Actor
 	}
-}
-
-func mutationSize(m mutation) (int64, error) {
-	data, err := kbinary.Marshal(m)
-	return int64(len(data)), err
 }

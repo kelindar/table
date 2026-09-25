@@ -11,6 +11,7 @@ import (
 	"github.com/kelindar/s3"
 	"github.com/kelindar/s3/aws"
 	"github.com/kelindar/s3/mock"
+	"github.com/kelindar/table/internal/codec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -208,15 +209,15 @@ func TestTableConcurrentReads(t *testing.T) {
 }
 
 func benchmarkReadTable() *Table {
-	table := &Table{records: make(map[string]recordState, 1024)}
+	table := &Table{fields: testSchema(), records: make(map[string]recordState, 1024)}
 	for i := 0; i < 1024; i++ {
 		id := fmt.Sprintf("row-%04d", i)
+		marker := stamp{Physical: 1, Actor: "benchmark"}
 		table.records[id] = recordState{
-			Exists: true,
-			Fields: map[string]stampedValue{
-				"name":  {Value: cell{Type: TypeText, Text: id}},
-				"score": {Value: cell{Type: TypeNumber, Number: float64(i)}},
-			},
+			Exists:    true,
+			Existence: marker,
+			Fields:    map[string]stamp{"name": marker, "score": marker},
+			Payload:   codec.Compress([]byte(fmt.Sprintf(`{"name":%q,"score":%d}`, id, i))),
 		}
 	}
 	return table
@@ -291,8 +292,11 @@ func BenchmarkParallelApply(b *testing.B) {
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
 			table.mu.Lock()
-			table.apply(mutation)
+			err := table.apply(mutation)
 			table.mu.Unlock()
+			if err != nil {
+				b.Fatal(err)
+			}
 		}
 	})
 }
@@ -349,7 +353,7 @@ func BenchmarkWriteRows(b *testing.B) {
 				table.fields[id] = Field{Type: TypeNumber}
 				values[id] = stampedValue{Value: cell{Type: TypeNumber, Number: float64(i)}}
 			}
-			table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, SetExist: true, Exists: true, Values: values})
+			require.NoError(b, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, SetExist: true, Exists: true, Values: values}))
 			table.timer = time.AfterFunc(time.Hour, func() {})
 			defer table.timer.Stop()
 			ctx := context.Background()

@@ -25,6 +25,7 @@ func TestMerge(t *testing.T) {
 }
 
 func testMergeProperties(t *testing.T) {
+	schema := Schema{"name": {Type: TypeText}, "score": {Type: TypeNumber}}
 	left := &Table{records: make(map[string]recordState)}
 	right := &Table{records: make(map[string]recordState)}
 	first := mutation{ID: "row", Stamp: stamp{Physical: 1, Actor: "a"}, SetExist: true, Exists: true, Values: map[string]stampedValue{
@@ -33,21 +34,21 @@ func testMergeProperties(t *testing.T) {
 	second := mutation{ID: "row", Stamp: stamp{Physical: 2, Actor: "b"}, Values: map[string]stampedValue{
 		"score": {Stamp: stamp{Physical: 2, Actor: "b"}, Value: cell{Type: TypeNumber, Number: 2}},
 	}}
-	left.apply(first)
-	left.apply(second)
-	right.apply(second)
-	right.apply(first)
-	assert.Equal(t, left.records, right.records)
+	require.NoError(t, left.apply(first))
+	require.NoError(t, left.apply(second))
+	require.NoError(t, right.apply(second))
+	require.NoError(t, right.apply(first))
+	assertRecordSnapshots(t, left.records, right.records, schema)
 
-	left.apply(first)
-	assert.Equal(t, right.records, left.records)
+	require.NoError(t, left.apply(first))
+	assertRecordSnapshots(t, right.records, left.records, schema)
 
 	deleted := mutation{ID: "row", Stamp: stamp{Physical: 3, Actor: "c"}, SetExist: true}
 	updated := mutation{ID: "row", Stamp: stamp{Physical: 4, Actor: "d"}, Values: map[string]stampedValue{
 		"name": {Stamp: stamp{Physical: 4, Actor: "d"}, Value: cell{Type: TypeText, Text: "stale"}},
 	}}
-	left.apply(deleted)
-	left.apply(updated)
+	require.NoError(t, left.apply(deleted))
+	require.NoError(t, left.apply(updated))
 	assert.False(t, left.records["row"].Exists)
 }
 
@@ -77,7 +78,7 @@ func testMergeReplay(t *testing.T) {
 	want := &Table{records: make(map[string]recordState)}
 	for _, m := range mutations {
 		want.observe(m.Stamp)
-		want.apply(m)
+		require.NoError(t, want.apply(m))
 	}
 
 	for seed := int64(0); seed < 32; seed++ {
@@ -86,11 +87,11 @@ func testMergeReplay(t *testing.T) {
 		for _, i := range order {
 			m := mutations[i]
 			got.observe(m.Stamp)
-			got.apply(m)
+			require.NoError(t, got.apply(m))
 			got.observe(m.Stamp)
-			got.apply(m)
+			require.NoError(t, got.apply(m))
 		}
-		assert.Equal(t, want.records, got.records)
+		assertRecordSnapshots(t, want.records, got.records, Schema{"name": {Type: TypeText}, "score": {Type: TypeNumber}})
 		assert.Equal(t, want.clock, got.clock)
 	}
 
@@ -101,19 +102,19 @@ func testMergeReplay(t *testing.T) {
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
 	data, err := codec.Pack(objectSegment, segment{
-		Version: formatVersion, ID: "replay", SchemaHash: table.hash, CreatedAt: 1, Mutations: mutations,
+		ID: "replay", SchemaHash: table.hash, CreatedAt: 1, Mutations: mutations,
 	})
 	require.NoError(t, err)
 	server.PutObject("merge-replay/tables/items/segments/replay.bin", data)
 	require.NoError(t, table.Refresh(ctx))
-	assert.Equal(t, want.records, table.records)
+	assertRecordSnapshots(t, want.records, table.records, testSchema())
 	assert.Equal(t, want.clock, table.clock)
 
 	readerStore, err := New(bucket, "merge-replay")
 	require.NoError(t, err)
 	reader, err := readerStore.Open(ctx, "items")
 	require.NoError(t, err)
-	assert.Equal(t, want.records, reader.records)
+	assertRecordSnapshots(t, want.records, reader.records, testSchema())
 	assert.Equal(t, want.clock, reader.clock)
 	require.NoError(t, readerStore.Close(ctx))
 	require.NoError(t, store.Close(ctx))
@@ -270,26 +271,26 @@ func TestWriteSnapshot(t *testing.T) {
 func TestCompressedRowPatch(t *testing.T) {
 	fields := map[string]Field{"name": {Type: TypeText}, "score": {Type: TypeNumber}}
 	table := &Table{fields: fields, records: make(map[string]recordState)}
-	table.apply(mutation{ID: "row", Values: map[string]stampedValue{
+	require.NoError(t, table.apply(mutation{ID: "row", Values: map[string]stampedValue{
 		"name":  {Stamp: stamp{Physical: 3}, Value: cell{Type: TypeText, Text: "original"}},
 		"score": {Stamp: stamp{Physical: 1}, Value: cell{Type: TypeNumber, Number: 1}},
-	}})
-	snapshot := Row{payload: table.payloads["row"], schema: fields}
+	}}))
+	snapshot := copyRow("row", table.records["row"], fields)
 	update := mutation{ID: "row", Values: map[string]stampedValue{
 		"name":  {Stamp: stamp{Physical: 2}, Value: cell{Type: TypeText, Text: "loser"}},
 		"score": {Stamp: stamp{Physical: 2}, Value: cell{Type: TypeNumber, Number: 2}},
 	}}
-	table.apply(update)
-	row := Row{payload: table.payloads["row"], schema: fields}
+	require.NoError(t, table.apply(update))
+	row := copyRow("row", table.records["row"], fields)
 	raw, err := row.MarshalJSON()
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"name":"original","score":2}`, string(raw))
 	raw, err = snapshot.MarshalJSON()
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"name":"original","score":1}`, string(raw))
-	payload := table.payloads["row"]
-	table.apply(update)
-	assert.Same(t, &payload[0], &table.payloads["row"][0])
+	payload := table.records["row"].Payload
+	require.NoError(t, table.apply(update))
+	assert.Same(t, &payload[0], &table.records["row"].Payload[0])
 	require.NoError(t, row.Set("score", 4))
 	assert.Len(t, row.fields, 1)
 	assert.ErrorIs(t, row.UnmarshalJSON([]byte(`{"score":5,"score":6}`)), ErrInvalidValue)
@@ -299,6 +300,38 @@ func TestCompressedRowPatch(t *testing.T) {
 	assert.JSONEq(t, `{"name":"original","score":4}`, string(raw))
 	require.NoError(t, row.UnmarshalJSON([]byte(`{"name":"original"}`)))
 	assert.False(t, row.fields["name"].changed)
+}
+
+func TestMutationPayloadError(t *testing.T) {
+	old := stamp{Physical: 1, Actor: "a"}
+	table := &Table{records: map[string]recordState{
+		"row": {Fields: map[string]stamp{"name": old}, Payload: []byte{1}},
+	}}
+	before := table.records["row"]
+	err := table.apply(mutation{ID: "row", Field: "name", Value: stampedValue{
+		Stamp: stamp{Physical: 2, Actor: "b"}, Value: cell{Type: TypeText, Text: "new"},
+	}})
+	assert.Error(t, err)
+	assert.Equal(t, before, table.records["row"])
+}
+
+func assertRecordSnapshots(t *testing.T, want, got map[string]recordState, schema map[string]Field) {
+	t.Helper()
+	assert.Len(t, got, len(want))
+	for id, wantRecord := range want {
+		gotRecord, ok := got[id]
+		if !assert.True(t, ok, "record %q missing", id) {
+			continue
+		}
+		assert.Equal(t, wantRecord.Exists, gotRecord.Exists)
+		assert.Equal(t, wantRecord.Existence, gotRecord.Existence)
+		assert.Equal(t, wantRecord.Fields, gotRecord.Fields)
+		wantJSON, err := (Row{payload: wantRecord.Payload, schema: schema}).MarshalJSON()
+		require.NoError(t, err)
+		gotJSON, err := (Row{payload: gotRecord.Payload, schema: schema}).MarshalJSON()
+		require.NoError(t, err)
+		assert.JSONEq(t, string(wantJSON), string(gotJSON))
+	}
 }
 
 func TestMutationClock(t *testing.T) {
@@ -321,10 +354,10 @@ func FuzzMutationOrder(f *testing.F) {
 		right := &Table{records: make(map[string]recordState)}
 		one := mutation{ID: "row", Stamp: stamp{Physical: first, Actor: "a"}, Field: "value", Value: stampedValue{Stamp: stamp{Physical: first, Actor: "a"}, Value: cell{Type: TypeNumber, Number: 1}}}
 		two := mutation{ID: "row", Stamp: stamp{Physical: second, Actor: "b"}, Field: "value", Value: stampedValue{Stamp: stamp{Physical: second, Actor: "b"}, Value: cell{Type: TypeNumber, Number: 2}}}
-		left.apply(one)
-		left.apply(two)
-		right.apply(two)
-		right.apply(one)
+		require.NoError(t, left.apply(one))
+		require.NoError(t, left.apply(two))
+		require.NoError(t, right.apply(two))
+		require.NoError(t, right.apply(one))
 		assert.Equal(t, left.records, right.records)
 	})
 }

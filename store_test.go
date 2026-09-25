@@ -133,13 +133,13 @@ func testStoreOpenBranches(t *testing.T) {
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
 	otherSchema := Schema{"other": {Type: TypeText}}
-	_, err = store.openTable(ctx, "items", otherSchema, diskSchemaFor(otherSchema).Hash)
+	_, err = store.openTable(ctx, "items", otherSchema, schemaHash(otherSchema))
 	assert.ErrorIs(t, err, ErrInvalidSchema)
 
 	closing, err := New(bucket, "closing")
 	require.NoError(t, err)
 	closing.state.Store(storeClosing)
-	_, err = closing.openTable(ctx, "items", testSchema(), diskSchemaFor(testSchema()).Hash)
+	_, err = closing.openTable(ctx, "items", testSchema(), schemaHash(testSchema()))
 	assert.ErrorIs(t, err, ErrClosed)
 
 	assert.NoError(t, store.Close(ctx))

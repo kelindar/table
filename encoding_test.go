@@ -33,7 +33,7 @@ func TestEncodingValidation(t *testing.T) {
 	assert.True(t, maps.Equal(Schema{"a": {Type: TypeText}, "b": {Type: TypeNumber}}, Schema{"b": {Type: TypeNumber}, "a": {Type: TypeText}}))
 	assert.False(t, maps.Equal(testSchema(), Schema{"other": {Type: TypeText}}))
 	assert.False(t, maps.Equal(testSchema(), Schema{"name": {Name: "Name", Type: TypeText}}))
-	assert.Equal(t, diskSchemaFor(Schema{"a": {Type: TypeText}, "b": {Type: TypeNumber}}).Hash, diskSchemaFor(Schema{"b": {Type: TypeNumber}, "a": {Type: TypeText}}).Hash)
+	assert.Equal(t, schemaHash(Schema{"a": {Type: TypeText}, "b": {Type: TypeNumber}}), schemaHash(Schema{"b": {Type: TypeNumber}, "a": {Type: TypeText}}))
 
 	copy := maps.Clone(testSchema())
 	delete(copy, "name")
@@ -58,17 +58,6 @@ func TestEncodingHelpers(t *testing.T) {
 	}}, marker)
 	assert.Len(t, many, 2)
 
-	field, one, many = stampRow(Row{state: recordState{Fields: map[string]stampedValue{
-		"name": {Value: cell{Type: TypeText, Text: "one"}},
-	}}}, marker)
-	assert.Empty(t, field)
-	assert.Empty(t, one)
-	assert.Nil(t, many)
-
-	record := copyRow("row", recordState{Fields: map[string]stampedValue{"name": {Value: cell{Type: TypeText, Text: "one"}}}}, nil, nil)
-	record.fields["name"] = rowField{value: cell{Type: TypeText, Text: "changed"}}
-	assert.Equal(t, cell{Type: TypeText, Text: "changed"}, record.fields["name"].value)
-
 	assert.True(t, newer(stamp{Physical: 2}, marker))
 	assert.True(t, newer(stamp{Physical: 1, Logical: 2}, stamp{Physical: 1, Logical: 1}))
 	assert.True(t, newer(stamp{Physical: 1, Logical: 2, Actor: "b"}, stamp{Physical: 1, Logical: 2, Actor: "a"}))
@@ -76,7 +65,7 @@ func TestEncodingHelpers(t *testing.T) {
 }
 
 func TestObjectDecodeErrors(t *testing.T) {
-	original, err := codec.Pack(objectSegment, segment{Version: formatVersion, ID: "segment"})
+	original, err := codec.Pack(objectSegment, segment{ID: "segment"})
 	require.NoError(t, err)
 
 	mutations := []func([]byte){
@@ -98,24 +87,19 @@ func TestObjectDecodeErrors(t *testing.T) {
 	assert.Error(t, err)
 	assert.Error(t, codec.Unpack(objectSchema, original, &segment{}))
 
-	badVersionSchema := diskSchemaFor(testSchema())
-	badVersionSchema.Version++
-	badVersion, err := codec.Pack(objectSchema, badVersionSchema)
+	badVersion, err := codec.Pack(objectSchema, testSchema())
 	require.NoError(t, err)
-	var schema diskSchema
-	assert.NoError(t, codec.Unpack(objectSchema, badVersion, &schema))
 	badVersion[4]++
 	_, err = decodeSchemaObject(badVersion)
 	assert.Error(t, err)
 
-	badHashSchema := diskSchemaFor(testSchema())
-	badHashSchema.Hash = 1
-	badHash, err := codec.Pack(objectSchema, badHashSchema)
+	badHash, err := codec.Pack(objectSchema, testSchema())
 	require.NoError(t, err)
+	badHash[10]++
 	_, err = decodeSchemaObject(badHash)
-	assert.ErrorIs(t, err, ErrInvalidSchema)
+	assert.Error(t, err)
 
-	invalidSchema, err := codec.Pack(objectSchema, diskSchemaFor(Schema{}))
+	invalidSchema, err := codec.Pack(objectSchema, Schema{})
 	require.NoError(t, err)
 	_, err = decodeSchemaObject(invalidSchema)
 	assert.ErrorIs(t, err, ErrInvalidSchema)
@@ -124,7 +108,7 @@ func TestObjectDecodeErrors(t *testing.T) {
 }
 
 func FuzzObjectUnpack(f *testing.F) {
-	data, err := codec.Pack(objectSegment, segment{Version: formatVersion, ID: "seed"})
+	data, err := codec.Pack(objectSegment, segment{ID: "seed"})
 	require.NoError(f, err)
 	f.Add(data)
 	f.Add([]byte("bad"))
@@ -137,7 +121,7 @@ func FuzzObjectUnpack(f *testing.F) {
 func FuzzSegmentValidate(f *testing.F) {
 	marker := stamp{Physical: 1, Actor: "actor"}
 	data, err := codec.Pack(objectSegment, segment{
-		Version: formatVersion, ID: "seed", CreatedAt: 1,
+		ID: "seed", CreatedAt: 1,
 		Mutations: []mutation{{ID: "row", Stamp: marker, SetExist: true, Exists: true}},
 	})
 	require.NoError(f, err)

@@ -1,6 +1,7 @@
 package table
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -144,30 +145,28 @@ scan:
 				continue
 			}
 			data, err := t.store.storage.read(ctx, t.key(path.Join("segments", name)))
-			if errors.Is(err, fs.ErrNotExist) {
-				_, _, currentETag, checkpointErr := t.readCheckpointVersion(ctx)
-				if checkpointErr != nil {
+			switch {
+			case errors.Is(err, fs.ErrNotExist):
+				switch _, _, currentETag, checkpointErr := t.readCheckpointVersion(ctx); {
+				case checkpointErr != nil:
 					return checkpointErr
-				}
-				if currentETag != startETag {
+				case currentETag != startETag:
 					continue scan
 				}
 				return fmt.Errorf("table: read segment %q: %w", name, err)
-			}
-			if err != nil {
+			case err != nil:
 				return fmt.Errorf("table: read segment %q: %w", name, err)
 			}
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			var seg segment
-			if err := codec.Unpack(objectSegment, data, &seg); err != nil {
+			switch err := codec.Unpack(objectSegment, data, &seg); {
+			case err != nil:
 				return fmt.Errorf("table: decode segment %q: %w", name, err)
-			}
-			if seg.Version != formatVersion || seg.ID != strings.TrimSuffix(name, ".bin") {
+			case seg.ID != strings.TrimSuffix(name, ".bin"):
 				return fmt.Errorf("table: unsupported segment %q", name)
-			}
-			if seg.SchemaHash != 0 && seg.SchemaHash != t.hash {
+			case seg.SchemaHash != t.hash:
 				return fmt.Errorf("table: segment %q has a different schema", name)
 			}
 			if err := t.validateSegment(seg); err != nil {
@@ -175,8 +174,11 @@ scan:
 			}
 			t.mu.Lock()
 			for _, m := range seg.Mutations {
+				if err := t.apply(m); err != nil {
+					t.mu.Unlock()
+					return fmt.Errorf("table: apply segment %q: %w", name, err)
+				}
 				t.observe(m.Stamp)
-				t.apply(m)
 			}
 			t.known[name] = struct{}{}
 			t.mu.Unlock()
@@ -207,11 +209,9 @@ func (t *Table) recordRefresh(err error) {
 		return
 	}
 	t.statusMu.Lock()
+	t.refreshErr = err
 	if err == nil {
 		t.lastRefresh = time.Now()
-		t.refreshErr = nil
-	} else {
-		t.refreshErr = err
 	}
 	t.statusMu.Unlock()
 }
@@ -228,16 +228,12 @@ func (t *Table) validateSegment(seg segment) error {
 		return ErrInvalidSegment
 	}
 	for _, m := range seg.Mutations {
-		if validateID(m.ID) != nil || !validStamp(m.Stamp) {
+		switch {
+		case validateID(m.ID) != nil || !validStamp(m.Stamp),
+			m.Field != "" && len(m.Values) != 0 || !m.SetExist && m.Field == "" && len(m.Values) == 0,
+			m.Field == "" && m.Value != (stampedValue{}):
 			return ErrInvalidSegment
-		}
-		if m.Field != "" && len(m.Values) != 0 || !m.SetExist && m.Field == "" && len(m.Values) == 0 {
-			return ErrInvalidSegment
-		}
-		if m.Field == "" && m.Value != (stampedValue{}) {
-			return ErrInvalidSegment
-		}
-		if m.Field != "" {
+		case m.Field != "":
 			if err := t.validateValue(m.Field, m.Value, m.Stamp); err != nil {
 				return err
 			}
@@ -373,9 +369,10 @@ func (t *Table) flushLocked() {
 	t.mu.Unlock()
 	if len(items) > 0 {
 		batches, err := t.prepareMany(items)
-		if err != nil {
+		switch {
+		case err != nil:
 			t.requeue([]batch{{items: items}}, err)
-		} else {
+		default:
 			for _, b := range batches {
 				t.start(b)
 			}
@@ -410,7 +407,7 @@ func (t *Table) prepare(items []queued) (batch, error) {
 	for i := range items {
 		mutations[i] = items[i].mutation
 	}
-	seg := segment{Version: formatVersion, ID: id, SchemaHash: t.hash, CreatedAt: time.Now().UnixNano(), Mutations: mutations}
+	seg := segment{ID: id, SchemaHash: t.hash, CreatedAt: time.Now().UnixNano(), Mutations: mutations}
 	encode := t.store.encodeSegment
 	if encode == nil {
 		encode = func(seg segment) ([]byte, error) { return codec.Pack(objectSegment, seg) }
@@ -495,10 +492,7 @@ func (t *Table) uploadBatch(ctx context.Context, b *batch) error {
 		}
 		b.err = err
 		if ctx.Err() != nil || !waitRetry(ctx, retryDelay(attempt)) {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return err
+			return cmp.Or(ctx.Err(), err)
 		}
 	}
 }
@@ -590,31 +584,28 @@ func (s *Store) readSchema(ctx context.Context, id string) (Schema, uint64, erro
 		return nil, 0, err
 	}
 	data, err := s.storage.read(ctx, s.key(id, "schema.bin"))
-	if errors.Is(err, fs.ErrNotExist) {
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
 		return nil, 0, ErrNotFound
-	}
-	if err != nil {
+	case err != nil:
 		return nil, 0, fmt.Errorf("table: read schema: %w", err)
 	}
-	stored, err := decodeSchemaObject(data)
-	return stored.Schema, stored.Hash, err
+	schema, err := decodeSchemaObject(data)
+	if err != nil {
+		return nil, 0, err
+	}
+	return schema, schemaHash(schema), nil
 }
 
-func decodeSchemaObject(data []byte) (diskSchema, error) {
-	var stored diskSchema
-	if err := codec.Unpack(objectSchema, data, &stored); err != nil {
-		return diskSchema{}, fmt.Errorf("table: decode schema: %w", err)
+func decodeSchemaObject(data []byte) (Schema, error) {
+	var schema Schema
+	if err := codec.Unpack(objectSchema, data, &schema); err != nil {
+		return nil, fmt.Errorf("table: decode schema: %w", err)
 	}
-	if stored.Version != formatVersion {
-		return diskSchema{}, errors.New("table: unsupported schema version")
+	if err := schema.validate(); err != nil {
+		return nil, err
 	}
-	if err := stored.Schema.validate(); err != nil {
-		return diskSchema{}, err
-	}
-	if stored.Hash != schemaHash(stored.Schema) {
-		return diskSchema{}, ErrInvalidSchema
-	}
-	return stored, nil
+	return schema, nil
 }
 
 func (s *Store) key(id, suffix string) string {
@@ -626,7 +617,7 @@ func (t *Table) key(suffix string) string {
 }
 
 func (t *Table) mutationFits(m mutation) bool {
-	seg := segment{Version: formatVersion, ID: "xxxxxxxxxxxxxxxxxxxxxx", SchemaHash: t.hash, CreatedAt: time.Now().UnixNano(), Mutations: []mutation{m}}
+	seg := segment{ID: "xxxxxxxxxxxxxxxxxxxxxx", SchemaHash: t.hash, CreatedAt: time.Now().UnixNano(), Mutations: []mutation{m}}
 	data, err := codec.Pack(objectSegment, seg)
 	return err == nil && int64(len(data)) <= t.batchLimit()
 }

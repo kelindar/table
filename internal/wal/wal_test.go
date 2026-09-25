@@ -1,11 +1,19 @@
 package wal
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type replayRecords [][]byte
+
+func (r *replayRecords) Replay(payload []byte) error {
+	*r = append(*r, payload)
+	return nil
+}
 
 func TestReplay(t *testing.T) {
 	root := t.TempDir()
@@ -16,9 +24,9 @@ func TestReplay(t *testing.T) {
 	require.NoError(t, log.Close())
 	log, err = Open(root, "prefix", "items")
 	require.NoError(t, err)
-	records, err := log.Replay()
-	require.NoError(t, err)
-	assert.Equal(t, [][]byte{payload}, records)
+	var records replayRecords
+	require.NoError(t, log.Replay(context.Background(), &records))
+	assert.Equal(t, replayRecords{payload}, records)
 	require.NoError(t, log.Reset())
 	require.NoError(t, log.Close())
 }

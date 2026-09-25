@@ -57,3 +57,31 @@ func TestTableWALRecovery(t *testing.T) {
 	require.NoError(t, readerStore.Close(ctx))
 	require.NoError(t, writerStore.Close(ctx))
 }
+
+func TestWALRollback(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx := context.Background()
+	store, err := New(bucket, "wal-rollback", Options{WALDir: t.TempDir(), FlushInterval: time.Hour})
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, store.Close(ctx)) })
+	table, err := store.Create(ctx, "items", testSchema())
+	require.NoError(t, err)
+	row, _, err := table.Write(ctx, "", func(row *Row) error {
+		return row.Set("name", "original")
+	})
+	require.NoError(t, err)
+	require.NoError(t, table.wal.Close())
+	pending := table.pending
+	_, receipt, err := table.Write(ctx, row.ID(), func(row *Row) error {
+		return row.Set("name", "rejected")
+	})
+	require.Error(t, err)
+	assert.Nil(t, receipt)
+	assert.Equal(t, pending, table.pending)
+	current, found, err := table.Read(ctx, row.ID())
+	require.NoError(t, err)
+	require.True(t, found)
+	name, ok := current.Get[string]("name")
+	assert.True(t, ok)
+	assert.Equal(t, "original", name)
+}

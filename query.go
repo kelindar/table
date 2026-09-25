@@ -8,11 +8,9 @@ import (
 	"iter"
 	"math"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 )
 
 // Row is a table row. Rows returned by Read and Write own their values. Rows
@@ -20,7 +18,6 @@ import (
 type Row struct {
 	id             string
 	fields         map[string]rowField
-	state          recordState
 	payload        []byte
 	schema         map[string]Field
 	maxValueBytes  int
@@ -38,31 +35,21 @@ func (r Row) ID() string { return r.id }
 // MarshalJSON returns the row's schema values as a JSON object. The row keeps
 // its compressed payload opaque until a caller asks for its values.
 func (r Row) MarshalJSON() ([]byte, error) {
+	raw := []byte("{}")
+	var err error
 	if len(r.payload) > 0 {
-		raw, err := decompressRowPayload(r.payload, r.maxObjectBytes)
+		raw, err = decompressRowPayload(r.payload, r.maxObjectBytes)
 		if err != nil {
 			return nil, err
 		}
-		if len(r.fields) == 0 {
-			return raw, nil
-		}
-		options := &sjson.Options{Optimistic: true, ReplaceInPlace: true}
-		for field, value := range r.fields {
-			raw, err = sjson.SetBytesOptions(raw, jsonPath(field), dynamicValue(value.value), options)
-			if err != nil {
-				return nil, fmt.Errorf("table: patch row JSON: %w", err)
-			}
-		}
-		return raw, nil
-	}
-	values := make(map[string]any, len(r.state.Fields)+len(r.fields))
-	for field, value := range r.state.Fields {
-		values[field] = dynamicValue(value.Value)
 	}
 	for field, value := range r.fields {
-		values[field] = dynamicValue(value.value)
+		raw, err = patchRowJSON(raw, field, value.value)
+		if err != nil {
+			return nil, fmt.Errorf("table: patch row JSON: %w", err)
+		}
 	}
-	return jsonv2.Marshal(values)
+	return raw, nil
 }
 
 // UnmarshalJSON stages schema-validated JSON field values on the row. It is
@@ -76,11 +63,6 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 		return ErrInvalidValue
 	}
 	fields := make(map[string]rowField, len(r.fields))
-	if len(r.payload) == 0 {
-		for field, value := range r.state.Fields {
-			fields[field] = rowField{value: value.Value}
-		}
-	}
 	for field, value := range r.fields {
 		fields[field] = value
 	}
@@ -105,8 +87,6 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 		changed := true
 		if current, exists := r.fields[field]; exists {
 			changed = current.changed || current.value != value
-		} else if current, exists := r.state.Fields[field]; exists {
-			changed = current.Value != value
 		} else if len(r.payload) > 0 {
 			if previous == nil {
 				previous, err = decompressRowPayload(r.payload, r.maxObjectBytes)
@@ -151,11 +131,6 @@ func (r *Row) Set[T any](field string, input T) error {
 func (r *Row) mutableFields() map[string]rowField {
 	if r.fields == nil {
 		r.fields = make(map[string]rowField)
-		if len(r.payload) == 0 {
-			for field, stamped := range r.state.Fields {
-				r.fields[field] = rowField{value: stamped.Value}
-			}
-		}
 	}
 	return r.fields
 }
@@ -199,27 +174,16 @@ func (r Row) field(field string) (cell, bool) {
 		value := gjson.GetBytes(raw, jsonPath(field))
 		return cellFromGJSON(value, definition.Type)
 	}
-	stamped, ok := r.state.Fields[field]
-	if !ok {
-		return cell{}, false
-	}
-	return stamped.Value, true
+	return cell{}, false
 }
 
 func jsonPath(field string) string {
-	if !strings.ContainsAny(field, `\.:*?`) {
-		return field
+	path := gjson.Escape(field)
+	// SJSON treats a leading colon as a force-string-key marker.
+	if len(path) > 0 && path[0] == ':' {
+		return "\\" + path
 	}
-	var path strings.Builder
-	path.Grow(len(field))
-	for _, char := range field {
-		switch char {
-		case '\\', '.', ':', '*', '?':
-			path.WriteByte('\\')
-		}
-		path.WriteRune(char)
-	}
-	return path.String()
+	return path
 }
 
 func cellFromGJSON(value gjson.Result, kind Type) (cell, bool) {
@@ -493,11 +457,11 @@ func (t *Table) Each(ctx context.Context) iter.Seq[Row] {
 		}
 		t.mu.RLock()
 		defer t.mu.RUnlock()
-		for id, state := range t.records {
-			if !state.Exists {
+		for id, record := range t.records {
+			if !record.Exists {
 				continue
 			}
-			if !yield(Row{id: id, state: state, payload: t.payloads[id], schema: t.fields, maxValueBytes: t.options.MaxValueBytes, maxObjectBytes: t.options.MaxObjectBytes}) {
+			if !yield(Row{id: id, payload: record.Payload, schema: t.fields, maxValueBytes: t.options.MaxValueBytes, maxObjectBytes: t.options.MaxObjectBytes}) {
 				return
 			}
 			if err := ctx.Err(); err != nil {

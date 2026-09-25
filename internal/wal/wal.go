@@ -2,6 +2,7 @@
 package wal
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"os"
@@ -55,33 +56,47 @@ func (w *Log) Append(payload []byte) error {
 	return nil
 }
 
-// Replay returns owned records in append order.
-func (w *Log) Replay() ([][]byte, error) {
+// Replayer applies a record. The bytes are owned by the receiver.
+// Replay must not call methods on the log being replayed.
+type Replayer interface {
+	Replay([]byte) error
+}
+
+// Replay delivers records in append order while holding the log lock. It stops
+// at the first error or cancellation; already delivered records are not undone.
+func (w *Log) Replay(ctx context.Context, target Replayer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if w == nil {
-		return nil, nil
+		return nil
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	first, err := w.log.FirstIndex()
 	if err != nil {
-		return nil, fmt.Errorf("table: read WAL first index: %w", err)
+		return fmt.Errorf("table: read WAL first index: %w", err)
 	}
 	last, err := w.log.LastIndex()
 	if err != nil {
-		return nil, fmt.Errorf("table: read WAL last index: %w", err)
+		return fmt.Errorf("table: read WAL last index: %w", err)
 	}
 	if last == 0 || first > last {
-		return nil, nil
+		return nil
 	}
-	records := make([][]byte, 0, last-first+1)
 	for index := first; index <= last; index++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		payload, err := w.log.Read(index)
 		if err != nil {
-			return nil, fmt.Errorf("table: read WAL record: %w", err)
+			return fmt.Errorf("table: read WAL record: %w", err)
 		}
-		records = append(records, payload)
+		if err := target.Replay(payload); err != nil {
+			return err
+		}
 	}
-	return records, nil
+	return nil
 }
 
 // Reset removes all records. Call only after remote durability is confirmed.

@@ -2,23 +2,13 @@ package table
 
 import (
 	"encoding/json/jsontext"
-	jsonv2 "encoding/json/v2"
-	"fmt"
 
 	"github.com/kelindar/table/internal/codec"
+	"github.com/tidwall/sjson"
 )
 
-func encodeRowPayload(fields map[string]stampedValue) ([]byte, error) {
-	values := make(map[string]any, len(fields))
-	for field, value := range fields {
-		values[field] = dynamicValue(value.Value)
-	}
-	raw, err := jsonv2.Marshal(values)
-	if err != nil {
-		return nil, fmt.Errorf("table: encode row: %w", err)
-	}
-	payload := codec.Compress(raw)
-	return payload, nil
+func patchRowJSON(raw []byte, field string, value cell) ([]byte, error) {
+	return sjson.SetBytesOptions(raw, jsonPath(field), dynamicValue(value), &sjson.Options{Optimistic: true, ReplaceInPlace: true})
 }
 
 func decompressRowPayload(payload []byte, maxBytes int64) ([]byte, error) {
