@@ -28,11 +28,11 @@ func testMergeProperties(t *testing.T) {
 	schema := Schema{"name": {Type: TypeText}, "score": {Type: TypeNumber}}
 	left := &Table{records: make(map[string]recordState)}
 	right := &Table{records: make(map[string]recordState)}
-	first := mutation{ID: "row", Stamp: stamp{Physical: 1, Actor: "a"}, SetExist: true, Exists: true, Values: map[string]stampedValue{
-		"name": {Stamp: stamp{Physical: 1, Actor: "a"}, Value: cell{Type: TypeText, Text: "one"}},
+	first := mutation{ID: "row", Stamp: stamp{Physical: 1, Actor: "a"}, Existence: existenceVisible, Values: map[string]cell{
+		"name": {Type: TypeText, Text: "one"},
 	}}
-	second := mutation{ID: "row", Stamp: stamp{Physical: 2, Actor: "b"}, Values: map[string]stampedValue{
-		"score": {Stamp: stamp{Physical: 2, Actor: "b"}, Value: cell{Type: TypeNumber, Number: 2}},
+	second := mutation{ID: "row", Stamp: stamp{Physical: 2, Actor: "b"}, Values: map[string]cell{
+		"score": {Type: TypeNumber, Number: 2},
 	}}
 	require.NoError(t, left.apply(first))
 	require.NoError(t, left.apply(second))
@@ -43,9 +43,9 @@ func testMergeProperties(t *testing.T) {
 	require.NoError(t, left.apply(first))
 	assertRecordSnapshots(t, right.records, left.records, schema)
 
-	deleted := mutation{ID: "row", Stamp: stamp{Physical: 3, Actor: "c"}, SetExist: true}
-	updated := mutation{ID: "row", Stamp: stamp{Physical: 4, Actor: "d"}, Values: map[string]stampedValue{
-		"name": {Stamp: stamp{Physical: 4, Actor: "d"}, Value: cell{Type: TypeText, Text: "stale"}},
+	deleted := mutation{ID: "row", Stamp: stamp{Physical: 3, Actor: "c"}, Existence: existenceDeleted}
+	updated := mutation{ID: "row", Stamp: stamp{Physical: 4, Actor: "d"}, Values: map[string]cell{
+		"name": {Type: TypeText, Text: "stale"},
 	}}
 	require.NoError(t, left.apply(deleted))
 	require.NoError(t, left.apply(updated))
@@ -62,18 +62,18 @@ func testMergeReplay(t *testing.T) {
 	six := stamp{Physical: 6, Actor: "g"}
 	seven := stamp{Physical: 7, Actor: "h"}
 	mutations := []mutation{
-		{ID: "row-a", Stamp: one, SetExist: true, Exists: true, Values: map[string]stampedValue{
-			"name":  {Stamp: one, Value: cell{Type: TypeText, Text: "initial"}},
-			"score": {Stamp: one, Value: cell{Type: TypeNumber, Number: 1}},
+		{ID: "row-a", Stamp: one, Existence: existenceVisible, Values: map[string]cell{
+			"name":  {Type: TypeText, Text: "initial"},
+			"score": {Type: TypeNumber, Number: 1},
 		}},
-		{ID: "row-a", Stamp: twoB, Field: "name", Value: stampedValue{Stamp: twoB, Value: cell{Type: TypeText, Text: "newer"}}},
-		{ID: "row-a", Stamp: twoC, Field: "score", Value: stampedValue{Stamp: twoC, Value: cell{Type: TypeNumber, Number: 2}}},
-		{ID: "row-a", Stamp: three, SetExist: true, Exists: false},
-		{ID: "row-a", Stamp: twoC, Field: "name", Value: stampedValue{Stamp: twoC, Value: cell{Type: TypeText, Text: "stale"}}},
-		{ID: "row-a", Stamp: four, SetExist: true, Exists: true},
-		{ID: "row-b", Stamp: five, SetExist: true, Exists: true, Field: "name", Value: stampedValue{Stamp: five, Value: cell{Type: TypeText, Text: "hidden"}}},
-		{ID: "row-b", Stamp: six, SetExist: true, Exists: false},
-		{ID: "row-b", Stamp: seven, Field: "score", Value: stampedValue{Stamp: seven, Value: cell{Type: TypeNumber, Number: 9}}},
+		{ID: "row-a", Stamp: twoB, Field: "name", Value: cell{Type: TypeText, Text: "newer"}},
+		{ID: "row-a", Stamp: twoC, Field: "score", Value: cell{Type: TypeNumber, Number: 2}},
+		{ID: "row-a", Stamp: three, Existence: existenceDeleted},
+		{ID: "row-a", Stamp: twoC, Field: "name", Value: cell{Type: TypeText, Text: "stale"}},
+		{ID: "row-a", Stamp: four, Existence: existenceVisible},
+		{ID: "row-b", Stamp: five, Existence: existenceVisible, Field: "name", Value: cell{Type: TypeText, Text: "hidden"}},
+		{ID: "row-b", Stamp: six, Existence: existenceDeleted},
+		{ID: "row-b", Stamp: seven, Field: "score", Value: cell{Type: TypeNumber, Number: 9}},
 	}
 	want := &Table{records: make(map[string]recordState)}
 	for _, m := range mutations {
@@ -102,7 +102,7 @@ func testMergeReplay(t *testing.T) {
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
 	data, err := codec.Pack(objectSegment, segment{
-		ID: "replay", SchemaHash: table.hash, CreatedAt: 1, Mutations: mutations,
+		ID: "replay", SchemaHash: table.hash, Mutations: mutations,
 	})
 	require.NoError(t, err)
 	server.PutObject("merge-replay/tables/items/segments/replay.bin", data)
@@ -271,14 +271,12 @@ func TestWriteSnapshot(t *testing.T) {
 func TestCompressedRowPatch(t *testing.T) {
 	fields := map[string]Field{"name": {Type: TypeText}, "score": {Type: TypeNumber}}
 	table := &Table{fields: fields, records: make(map[string]recordState)}
-	require.NoError(t, table.apply(mutation{ID: "row", Values: map[string]stampedValue{
-		"name":  {Stamp: stamp{Physical: 3}, Value: cell{Type: TypeText, Text: "original"}},
-		"score": {Stamp: stamp{Physical: 1}, Value: cell{Type: TypeNumber, Number: 1}},
-	}}))
+	require.NoError(t, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 3}, Field: "name", Value: cell{Type: TypeText, Text: "original"}}))
+	require.NoError(t, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, Field: "score", Value: cell{Type: TypeNumber, Number: 1}}))
 	snapshot := copyRow("row", table.records["row"], fields)
-	update := mutation{ID: "row", Values: map[string]stampedValue{
-		"name":  {Stamp: stamp{Physical: 2}, Value: cell{Type: TypeText, Text: "loser"}},
-		"score": {Stamp: stamp{Physical: 2}, Value: cell{Type: TypeNumber, Number: 2}},
+	update := mutation{ID: "row", Stamp: stamp{Physical: 2}, Values: map[string]cell{
+		"name":  {Type: TypeText, Text: "loser"},
+		"score": {Type: TypeNumber, Number: 2},
 	}}
 	require.NoError(t, table.apply(update))
 	row := copyRow("row", table.records["row"], fields)
@@ -308,9 +306,7 @@ func TestMutationPayloadError(t *testing.T) {
 		"row": {Fields: map[string]stamp{"name": old}, Payload: []byte{1}},
 	}}
 	before := table.records["row"]
-	err := table.apply(mutation{ID: "row", Field: "name", Value: stampedValue{
-		Stamp: stamp{Physical: 2, Actor: "b"}, Value: cell{Type: TypeText, Text: "new"},
-	}})
+	err := table.apply(mutation{ID: "row", Stamp: stamp{Physical: 2, Actor: "b"}, Field: "name", Value: cell{Type: TypeText, Text: "new"}})
 	assert.Error(t, err)
 	assert.Equal(t, before, table.records["row"])
 }
@@ -352,8 +348,8 @@ func FuzzMutationOrder(f *testing.F) {
 	f.Fuzz(func(t *testing.T, first, second int64) {
 		left := &Table{records: make(map[string]recordState)}
 		right := &Table{records: make(map[string]recordState)}
-		one := mutation{ID: "row", Stamp: stamp{Physical: first, Actor: "a"}, Field: "value", Value: stampedValue{Stamp: stamp{Physical: first, Actor: "a"}, Value: cell{Type: TypeNumber, Number: 1}}}
-		two := mutation{ID: "row", Stamp: stamp{Physical: second, Actor: "b"}, Field: "value", Value: stampedValue{Stamp: stamp{Physical: second, Actor: "b"}, Value: cell{Type: TypeNumber, Number: 2}}}
+		one := mutation{ID: "row", Stamp: stamp{Physical: first, Actor: "a"}, Field: "value", Value: cell{Type: TypeNumber, Number: 1}}
+		two := mutation{ID: "row", Stamp: stamp{Physical: second, Actor: "b"}, Field: "value", Value: cell{Type: TypeNumber, Number: 2}}
 		require.NoError(t, left.apply(one))
 		require.NoError(t, left.apply(two))
 		require.NoError(t, right.apply(two))

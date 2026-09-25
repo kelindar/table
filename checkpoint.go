@@ -45,7 +45,7 @@ func (t *Table) Checkpoint(ctx context.Context) error {
 		switch {
 		case err != nil:
 			return fmt.Errorf("table: encode checkpoint: %w", err)
-		case int64(len(data)) > t.options.MaxObjectBytes:
+		case int64(len(data)) > t.store.options.MaxObjectBytes:
 			return ErrTooLarge
 		}
 		checkpointKey := t.key(path.Join("checkpoints", id+".bin"))
@@ -271,7 +271,7 @@ func (t *Table) validateCheckpoint(checkpoint diskCheckpoint) error {
 			}
 			continue
 		}
-		raw, err := decompressRowPayload(record.Payload, t.options.MaxObjectBytes)
+		raw, err := decompressRowPayload(record.Payload, t.store.options.MaxObjectBytes)
 		if err != nil || !jsontext.Value(raw).IsValid() {
 			return ErrInvalidSegment
 		}
@@ -281,7 +281,7 @@ func (t *Table) validateCheckpoint(checkpoint diskCheckpoint) error {
 			marker, exists := record.Fields[field]
 			definition, defined := t.fields[field]
 			value, ok := cellFromGJSON(input, definition.Type)
-			if !exists || !defined || !ok || newer(marker, checkpoint.MaxClock) || t.validateValue(field, stampedValue{Stamp: marker, Value: value}, marker) != nil {
+			if !exists || !defined || !ok || !validStamp(marker) || newer(marker, checkpoint.MaxClock) || t.validateValue(field, value) != nil {
 				valid = false
 				return false
 			}

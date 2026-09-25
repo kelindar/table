@@ -40,9 +40,7 @@ func TestRowFieldNames(t *testing.T) {
 		t.Run(field, func(t *testing.T) {
 			fields := Schema{field: {Type: TypeText}}
 			table := &Table{fields: fields, records: make(map[string]recordState)}
-			require.NoError(t, table.apply(mutation{ID: "row", Field: field, Value: stampedValue{
-				Stamp: stamp{Physical: 1}, Value: cell{Type: TypeText, Text: "original"},
-			}}))
+			require.NoError(t, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, Field: field, Value: cell{Type: TypeText, Text: "original"}}))
 			row := copyRow("row", table.records["row"], fields)
 			value, ok := row.Get[string](field)
 			require.True(t, ok)
@@ -58,7 +56,7 @@ func TestRowFieldNames(t *testing.T) {
 
 func TestCheckpointPayload(t *testing.T) {
 	marker := stamp{Physical: 1, Actor: "actor"}
-	table := &Table{fields: testSchema(), hash: 1}
+	table := &Table{store: &Store{}, fields: testSchema(), hash: 1}
 	for _, tc := range []struct {
 		name string
 		json string

@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	kbinary "github.com/kelindar/binary"
+	"github.com/kelindar/table/internal/codec"
 )
 
 // recovery exposes mutation replay internally without adding a public Table method.
@@ -32,7 +32,7 @@ func (t *Table) recoverWAL(ctx context.Context) error {
 func (r recovery) Replay(payload []byte) error {
 	t := r.table
 	var m mutation
-	if err := kbinary.Unmarshal(payload, &m); err != nil {
+	if err := codec.Unpack(objectMutation, payload, &m); err != nil {
 		return fmt.Errorf("table: decode WAL record: %w", err)
 	}
 	size := int64(len(payload))
@@ -48,7 +48,7 @@ func (r recovery) Replay(payload []byte) error {
 		return err
 	}
 	t.observe(m.Stamp)
-	t.queue = append(t.queue, queued{mutation: m, receipt: newReceipt(), bytes: size, accounted: true})
+	t.queue = append(t.queue, queued{mutation: m, receipt: newReceipt(), bytes: size})
 	t.queueBytes += size
 	t.pending++
 	t.pendingBytes += size

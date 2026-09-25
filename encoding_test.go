@@ -42,20 +42,20 @@ func TestEncodingValidation(t *testing.T) {
 
 func TestEncodingHelpers(t *testing.T) {
 	marker := stamp{Physical: 1, Logical: 2, Actor: "a"}
-	field, one, many := stampRow(Row{}, marker)
+	field, one, many := rowChanges(Row{})
 	assert.Empty(t, field)
 	assert.Empty(t, one)
 	assert.Nil(t, many)
 
-	field, one, many = stampRow(Row{fields: map[string]rowField{"name": {value: cell{Type: TypeText, Text: "one"}, changed: true}}}, marker)
+	field, one, many = rowChanges(Row{fields: map[string]rowField{"name": {value: cell{Type: TypeText, Text: "one"}, changed: true}}})
 	assert.Equal(t, "name", field)
-	assert.Equal(t, cell{Type: TypeText, Text: "one"}, one.Value)
+	assert.Equal(t, cell{Type: TypeText, Text: "one"}, one)
 	assert.Nil(t, many)
 
-	_, _, many = stampRow(Row{fields: map[string]rowField{
+	_, _, many = rowChanges(Row{fields: map[string]rowField{
 		"name":  {value: cell{Type: TypeText, Text: "one"}, changed: true},
 		"score": {value: cell{Type: TypeNumber, Number: 2}, changed: true},
-	}}, marker)
+	}})
 	assert.Len(t, many, 2)
 
 	assert.True(t, newer(stamp{Physical: 2}, marker))
@@ -121,8 +121,8 @@ func FuzzObjectUnpack(f *testing.F) {
 func FuzzSegmentValidate(f *testing.F) {
 	marker := stamp{Physical: 1, Actor: "actor"}
 	data, err := codec.Pack(objectSegment, segment{
-		ID: "seed", CreatedAt: 1,
-		Mutations: []mutation{{ID: "row", Stamp: marker, SetExist: true, Exists: true}},
+		ID:        "seed",
+		Mutations: []mutation{{ID: "row", Stamp: marker, Existence: existenceVisible}},
 	})
 	require.NoError(f, err)
 	f.Add(data)

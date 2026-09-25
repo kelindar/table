@@ -21,6 +21,7 @@ const (
 	objectSegment           = 2
 	objectCheckpoint        = 3
 	objectCheckpointPointer = 4
+	objectMutation          = 5
 	batchWindow             = 10 * time.Millisecond
 	maxPending              = 4096
 	maxUploads              = 4
@@ -112,10 +113,9 @@ type Schema map[string]Field
 // cell is the typed value carried by a staged edit or mutation.
 type cell struct {
 	Type   Type    // The active value type.
-	Text   string  // Set when TypeText.
+	Text   string  // Set when TypeText or TypeSelect.
 	Number float64 // Set when TypeNumber.
 	Date   int64   // Unix nanoseconds when TypeDate.
-	Select string  // Set when TypeSelect.
 }
 
 // Receipt waits for one mutation to reach S3. The mutation is already visible
@@ -123,7 +123,6 @@ type cell struct {
 type Receipt struct {
 	done chan struct{}
 	once sync.Once
-	err  error
 }
 
 // Store owns local table caches and S3 persistence. Writes are visible locally
@@ -159,9 +158,9 @@ type Table struct {
 	store  *Store
 	id     string
 	hash   uint64
-	fields map[string]Field
+	fields Schema
 
-	mu      sync.RWMutex // protects rows and all pending-write state
+	mu      sync.RWMutex // protects rows, pending writes, and refresh status
 	records map[string]recordState
 	known   map[string]struct{}
 	clock   stamp
@@ -171,7 +170,6 @@ type Table struct {
 	retry        []batch
 	pending      int
 	pendingBytes int64
-	options      Options
 	wal          *wal.Log
 	timer        *time.Timer
 	flushMu      sync.Mutex // serializes timer flushes with Sync
@@ -179,24 +177,20 @@ type Table struct {
 	uploadsDone  chan struct{}
 	refresh      sync.Mutex // prevents concurrent reads of the same S3 segments
 	checkpointMu sync.Mutex
-	statusMu     sync.RWMutex
 	lastRefresh  time.Time
 	refreshErr   error
 }
 
 type queued struct {
-	mutation  mutation
-	receipt   *Receipt
-	bytes     int64
-	accounted bool
+	mutation mutation
+	receipt  *Receipt
+	bytes    int64
 }
 
 type batch struct {
-	id    string
 	key   string
 	data  []byte
 	items []queued
-	err   error
 }
 
 type recordState struct {
@@ -206,25 +200,26 @@ type recordState struct {
 	Payload   []byte // Immutable compressed JSON; mutations replace the buffer.
 }
 
-type stampedValue struct {
-	Stamp stamp
-	Value cell
-}
+type existence uint8
+
+const (
+	existenceUnchanged existence = iota
+	existenceVisible
+	existenceDeleted
+)
 
 type mutation struct {
-	ID       string
-	Stamp    stamp
-	SetExist bool
-	Exists   bool
-	Field    string
-	Value    stampedValue
-	Values   map[string]stampedValue
+	ID        string
+	Stamp     stamp
+	Existence existence
+	Field     string
+	Value     cell
+	Values    map[string]cell
 }
 
 type segment struct {
 	ID         string
 	SchemaHash uint64
-	CreatedAt  int64
 	Mutations  []mutation
 }
 

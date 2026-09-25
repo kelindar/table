@@ -628,15 +628,15 @@ func TestSegmentAtomic(t *testing.T) {
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
 	first := mutation{
-		ID: "valid-row", Stamp: stamp{Physical: 1, Actor: "a"}, SetExist: true, Exists: true,
-		Field: "name", Value: stampedValue{Stamp: stamp{Physical: 1, Actor: "a"}, Value: cell{Type: TypeText, Text: "valid"}},
+		ID: "valid-row", Stamp: stamp{Physical: 1, Actor: "a"}, Existence: existenceVisible,
+		Field: "name", Value: cell{Type: TypeText, Text: "valid"},
 	}
 	second := mutation{
-		ID: "bad/row", Stamp: stamp{Physical: 2, Actor: "b"}, SetExist: true, Exists: true,
-		Field: "score", Value: stampedValue{Stamp: stamp{Physical: 2, Actor: "b"}, Value: cell{Type: TypeNumber, Number: 2}},
+		ID: "bad/row", Stamp: stamp{Physical: 2, Actor: "b"}, Existence: existenceVisible,
+		Field: "score", Value: cell{Type: TypeNumber, Number: 2},
 	}
 	key := "segment-atomic/tables/items/segments/atomic.bin"
-	data, err := codec.Pack(objectSegment, segment{ID: "atomic", SchemaHash: table.hash, CreatedAt: 1, Mutations: []mutation{first, second}})
+	data, err := codec.Pack(objectSegment, segment{ID: "atomic", SchemaHash: table.hash, Mutations: []mutation{first, second}})
 	require.NoError(t, err)
 	server.PutObject(key, data)
 
@@ -647,7 +647,7 @@ func TestSegmentAtomic(t *testing.T) {
 	assert.NotContains(t, table.known, "atomic.bin")
 
 	second.ID = "valid-row"
-	data, err = codec.Pack(objectSegment, segment{ID: "atomic", SchemaHash: table.hash, CreatedAt: 1, Mutations: []mutation{first, second}})
+	data, err = codec.Pack(objectSegment, segment{ID: "atomic", SchemaHash: table.hash, Mutations: []mutation{first, second}})
 	require.NoError(t, err)
 	server.PutObject(key, data)
 	require.NoError(t, table.Refresh(ctx))
@@ -666,26 +666,25 @@ func TestSegmentFields(t *testing.T) {
 	marker := stamp{Physical: 1, Actor: "actor"}
 	valid := mutation{
 		ID: "row", Stamp: marker, Field: "name",
-		Value: stampedValue{Stamp: marker, Value: cell{Type: TypeText, Text: "value"}},
+		Value: cell{Type: TypeText, Text: "value"},
 	}
 	segmentFor := func(m mutation) segment {
-		return segment{ID: "segment", SchemaHash: table.hash, CreatedAt: 1, Mutations: []mutation{m}}
+		return segment{ID: "segment", SchemaHash: table.hash, Mutations: []mutation{m}}
 	}
 	require.NoError(t, table.validateSegment(segmentFor(valid)))
 
 	cases := map[string]func(*mutation){
 		"row ID":        func(m *mutation) { m.ID = "bad/id" },
 		"field ID":      func(m *mutation) { m.Field = "missing" },
-		"value type":    func(m *mutation) { m.Value.Value.Type = TypeNumber },
-		"value payload": func(m *mutation) { m.Value.Value.Number = 3 },
-		"timestamp":     func(m *mutation) { m.Value.Stamp.Logical++ },
-		"zero clock":    func(m *mutation) { m.Stamp.Physical = 0; m.Value.Stamp.Physical = 0 },
-		"missing actor": func(m *mutation) { m.Stamp.Actor = ""; m.Value.Stamp.Actor = "" },
-		"non-finite":    func(m *mutation) { m.Field = "score"; m.Value.Value = cell{Type: TypeNumber, Number: math.NaN()} },
+		"value type":    func(m *mutation) { m.Value.Type = TypeNumber },
+		"value payload": func(m *mutation) { m.Value.Number = 3 },
+		"zero clock":    func(m *mutation) { m.Stamp.Physical = 0 },
+		"missing actor": func(m *mutation) { m.Stamp.Actor = "" },
+		"non-finite":    func(m *mutation) { m.Field = "score"; m.Value = cell{Type: TypeNumber, Number: math.NaN()} },
 		"two forms": func(m *mutation) {
-			m.Values = map[string]stampedValue{"score": {Stamp: marker, Value: cell{Type: TypeNumber, Number: 1}}}
+			m.Values = map[string]cell{"score": {Type: TypeNumber, Number: 1}}
 		},
-		"no operation": func(m *mutation) { m.SetExist = false; m.Field = ""; m.Value = stampedValue{} },
+		"no operation": func(m *mutation) { m.Existence = existenceUnchanged; m.Field = ""; m.Value = cell{} },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -749,7 +748,7 @@ func TestBatchSizeFlush(t *testing.T) {
 	require.NoError(t, err)
 	table.mu.Lock()
 	firstBytes := table.queue[0].bytes
-	table.options.MaxBatchBytes = 2*firstBytes + 128
+	table.store.options.MaxBatchBytes = 2*firstBytes + 128
 	table.mu.Unlock()
 	_, second, err := table.Write(ctx, "", func(*Row) error { return nil })
 	require.NoError(t, err)
@@ -1567,7 +1566,7 @@ func TestStorageQueue(t *testing.T) {
 	table.flush()
 	item := queued{receipt: newReceipt()}
 	table.pending = 1
-	table.requeue([]batch{{items: []queued{item}}}, errors.New("failed"))
+	table.requeue([]batch{{items: []queued{item}}})
 	assert.Equal(t, 1, table.pending)
 	table.mu.Lock()
 	assert.Len(t, table.retry, 1)
@@ -1578,8 +1577,9 @@ func TestStorageQueue(t *testing.T) {
 	assert.ErrorIs(t, item.receipt.Wait(waitCtx), context.DeadlineExceeded)
 	cancel()
 
-	b := batch{id: "retry", items: []queued{{receipt: newReceipt()}}}
-	table.requeue([]batch{b}, errors.New("retry"))
+	require.NoError(t, store.reserveWrite())
+	b := batch{key: table.key("segments/retry.bin"), items: []queued{{receipt: newReceipt()}}}
+	table.requeue([]batch{b})
 	table.mu.Lock()
 	assert.Len(t, table.retry, 1)
 	table.mu.Unlock()
@@ -1666,7 +1666,7 @@ func TestStorageDirectBranches(t *testing.T) {
 	assert.ErrorIs(t, err, ErrNotFound)
 
 	table.mu.Lock()
-	table.retry = []batch{{id: "retry", items: []queued{{receipt: newReceipt()}}}}
+	table.retry = []batch{{key: table.key("segments/retry.bin"), items: []queued{{receipt: newReceipt()}}}}
 	table.mu.Unlock()
 	assert.ErrorIs(t, table.sync(&countContext{cancelAt: 3}), context.Canceled)
 	table.mu.Lock()

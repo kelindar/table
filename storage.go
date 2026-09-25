@@ -126,8 +126,8 @@ scan:
 
 // RefreshStatus reports the last successful refresh time and most recent error.
 func (t *Table) RefreshStatus() (time.Time, error) {
-	t.statusMu.RLock()
-	defer t.statusMu.RUnlock()
+	t.mu.RLock()
+	defer t.mu.RUnlock()
 	return t.lastRefresh, t.refreshErr
 }
 
@@ -135,12 +135,12 @@ func (t *Table) recordRefresh(err error) {
 	if errors.Is(err, context.Canceled) && t.store.state.Load() != storeOpen {
 		return
 	}
-	t.statusMu.Lock()
+	t.mu.Lock()
 	t.refreshErr = err
 	if err == nil {
 		t.lastRefresh = time.Now()
 	}
-	t.statusMu.Unlock()
+	t.mu.Unlock()
 }
 
 func (t *Table) segmentKnown(name string) bool {
@@ -151,22 +151,22 @@ func (t *Table) segmentKnown(name string) bool {
 }
 
 func (t *Table) validateSegment(seg segment) error {
-	if !identity.Valid(seg.ID) || seg.CreatedAt <= 0 || len(seg.Mutations) == 0 {
+	if !identity.Valid(seg.ID) || len(seg.Mutations) == 0 {
 		return ErrInvalidSegment
 	}
 	for _, m := range seg.Mutations {
 		switch {
-		case validateID(m.ID) != nil || !validStamp(m.Stamp),
-			m.Field != "" && len(m.Values) != 0 || !m.SetExist && m.Field == "" && len(m.Values) == 0,
-			m.Field == "" && m.Value != (stampedValue{}):
+		case validateID(m.ID) != nil || !validStamp(m.Stamp) || m.Existence > existenceDeleted,
+			m.Field != "" && len(m.Values) != 0 || m.Existence == existenceUnchanged && m.Field == "" && len(m.Values) == 0,
+			m.Field == "" && m.Value != (cell{}):
 			return ErrInvalidSegment
 		case m.Field != "":
-			if err := t.validateValue(m.Field, m.Value, m.Stamp); err != nil {
+			if err := t.validateValue(m.Field, m.Value); err != nil {
 				return err
 			}
 		}
 		for field, value := range m.Values {
-			if err := t.validateValue(field, value, m.Stamp); err != nil {
+			if err := t.validateValue(field, value); err != nil {
 				return err
 			}
 		}
@@ -174,27 +174,22 @@ func (t *Table) validateSegment(seg segment) error {
 	return nil
 }
 
-func (t *Table) validateValue(id string, value stampedValue, stamp stamp) error {
+func (t *Table) validateValue(id string, value cell) error {
 	field, ok := t.fields[id]
-	if !ok || value.Stamp != stamp || !validStamp(value.Stamp) || value.Value.Type != field.Type {
+	if !ok || value.Type != field.Type {
 		return ErrInvalidSegment
 	}
-	cell := value.Value
-	switch cell.Type {
-	case TypeText:
-		if cell.Number != 0 || cell.Date != 0 || cell.Select != "" {
+	switch value.Type {
+	case TypeText, TypeSelect:
+		if value.Number != 0 || value.Date != 0 {
 			return ErrInvalidSegment
 		}
 	case TypeNumber:
-		if math.IsNaN(cell.Number) || math.IsInf(cell.Number, 0) || cell.Text != "" || cell.Date != 0 || cell.Select != "" {
+		if math.IsNaN(value.Number) || math.IsInf(value.Number, 0) || value.Text != "" || value.Date != 0 {
 			return ErrInvalidSegment
 		}
 	case TypeDate:
-		if cell.Text != "" || cell.Number != 0 || cell.Select != "" {
-			return ErrInvalidSegment
-		}
-	case TypeSelect:
-		if cell.Text != "" || cell.Number != 0 || cell.Date != 0 {
+		if value.Text != "" || value.Number != 0 {
 			return ErrInvalidSegment
 		}
 	default:
@@ -236,14 +231,14 @@ func (t *Table) sync(ctx context.Context) error {
 		}
 		for i, b := range batches {
 			if err := ctx.Err(); err != nil {
-				t.requeue(batches[i:], err)
+				t.requeue(batches[i:])
 				return err
 			}
 			work := []batch{b}
 			if b.key == "" || b.data == nil {
 				prepared, err := t.prepareMany(b.items)
 				if err != nil {
-					t.requeue(batches[i:], err)
+					t.requeue(batches[i:])
 					return err
 				}
 				work = prepared
@@ -251,7 +246,7 @@ func (t *Table) sync(ctx context.Context) error {
 			for j := range work {
 				if err := t.uploadBatch(ctx, &work[j]); err != nil {
 					remaining := append(work[j:], batches[i+1:]...)
-					t.requeue(remaining, work[j].err)
+					t.requeue(remaining)
 					return err
 				}
 				t.complete(work[j])
@@ -298,7 +293,7 @@ func (t *Table) flushLocked() {
 		batches, err := t.prepareMany(items)
 		switch {
 		case err != nil:
-			t.requeue([]batch{{items: items}}, err)
+			t.requeue([]batch{{items: items}})
 		default:
 			for _, b := range batches {
 				t.start(b)
@@ -312,7 +307,7 @@ func (t *Table) flushLocked() {
 		}
 		batches, err := t.prepareMany(retry.items)
 		if err != nil {
-			t.requeue([]batch{retry}, err)
+			t.requeue([]batch{retry})
 			continue
 		}
 		for _, b := range batches {
@@ -334,7 +329,7 @@ func (t *Table) prepare(items []queued) (batch, error) {
 	for i := range items {
 		mutations[i] = items[i].mutation
 	}
-	seg := segment{ID: id, SchemaHash: t.hash, CreatedAt: time.Now().UnixNano(), Mutations: mutations}
+	seg := segment{ID: id, SchemaHash: t.hash, Mutations: mutations}
 	encode := t.store.encodeSegment
 	if encode == nil {
 		encode = func(seg segment) ([]byte, error) { return codec.Pack(objectSegment, seg) }
@@ -346,7 +341,7 @@ func (t *Table) prepare(items []queued) (batch, error) {
 	if int64(len(data)) > t.batchLimit() {
 		return batch{}, ErrTooLarge
 	}
-	return batch{id: id, key: path.Join(t.key("segments"), id+".bin"), data: data, items: items}, nil
+	return batch{key: path.Join(t.key("segments"), id+".bin"), data: data, items: items}, nil
 }
 
 func (t *Table) prepareMany(items []queued) ([]batch, error) {
@@ -396,7 +391,7 @@ func (t *Table) start(b batch) {
 	task := async.NewTask(func(ctx context.Context) (struct{}, error) {
 		defer t.uploadDone()
 		if err := t.uploadBatch(ctx, &b); err != nil {
-			t.requeue([]batch{b}, b.err)
+			t.requeue([]batch{b})
 			return struct{}{}, nil
 		}
 		t.complete(b)
@@ -404,16 +399,16 @@ func (t *Table) start(b batch) {
 	})
 	if err := t.store.uploads.Enqueue(t.store.ctx, task); err != nil {
 		t.uploadDone()
-		t.requeue([]batch{b}, err)
+		t.requeue([]batch{b})
 	}
 }
 
 func (t *Table) uploadBatch(ctx context.Context, b *batch) error {
-	b.err = upload.Write(ctx, t.store.storage, b.key, b.data)
-	if b.err == nil {
+	err := upload.Write(ctx, t.store.storage, b.key, b.data)
+	if err == nil {
 		return nil
 	}
-	return cmp.Or(ctx.Err(), b.err)
+	return cmp.Or(ctx.Err(), err)
 }
 
 func (t *Table) uploadStart() {
@@ -434,11 +429,8 @@ func (t *Table) uploadDone() {
 	t.mu.Unlock()
 }
 
-func (t *Table) requeue(batches []batch, err error) {
+func (t *Table) requeue(batches []batch) {
 	t.mu.Lock()
-	for i := range batches {
-		batches[i].err = err
-	}
 	t.retry = append(t.retry, batches...)
 	if t.timer == nil && t.store.state.Load() != storeClosed {
 		t.timer = time.AfterFunc(upload.Delay(0), t.flush)
@@ -448,25 +440,20 @@ func (t *Table) requeue(batches []batch, err error) {
 
 func (t *Table) complete(b batch) {
 	t.mu.Lock()
-	t.known[b.id+".bin"] = struct{}{}
+	t.known[path.Base(b.key)] = struct{}{}
 	t.pending -= len(b.items)
-	var accountedWrites int
-	var accountedBytes int64
+	var bytes int64
 	for _, item := range b.items {
-		if item.accounted {
-			accountedWrites++
-			accountedBytes += item.bytes
-		}
+		bytes += item.bytes
 	}
-	t.pendingBytes -= accountedBytes
-	resetWAL := t.pending == 0 && len(t.queue) == 0 && len(t.retry) == 0
-	if resetWAL {
+	t.pendingBytes -= bytes
+	if t.pending == 0 {
 		_ = t.wal.Reset()
 	}
-	t.store.releasePending(accountedWrites, accountedBytes)
+	t.store.releasePending(len(b.items), bytes)
 	t.mu.Unlock()
 	for _, item := range b.items {
-		item.receipt.finish(nil)
+		item.receipt.finish()
 	}
 }
 
@@ -519,11 +506,11 @@ func (t *Table) key(suffix string) string {
 }
 
 func (t *Table) mutationFits(m mutation) bool {
-	seg := segment{ID: "xxxxxxxxxxxxxxxxxxxxxx", SchemaHash: t.hash, CreatedAt: time.Now().UnixNano(), Mutations: []mutation{m}}
+	seg := segment{ID: "xxxxxxxxxxxxxxxxxxxxxx", SchemaHash: t.hash, Mutations: []mutation{m}}
 	data, err := codec.Pack(objectSegment, seg)
 	return err == nil && int64(len(data)) <= t.batchLimit()
 }
 
 func (t *Table) batchLimit() int64 {
-	return min(t.options.MaxBatchBytes, t.options.MaxObjectBytes)
+	return min(t.store.options.MaxBatchBytes, t.store.options.MaxObjectBytes)
 }

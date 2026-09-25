@@ -27,8 +27,8 @@ func (t *Table) Read(ctx context.Context, id string) (Row, bool, error) {
 		return Row{}, false, nil
 	}
 	result := copyRow(id, r, t.fields)
-	result.maxValueBytes = t.options.MaxValueBytes
-	result.maxObjectBytes = t.options.MaxObjectBytes
+	result.maxValueBytes = t.store.options.MaxValueBytes
+	result.maxObjectBytes = t.store.options.MaxObjectBytes
 	t.mu.RUnlock()
 	return result, true, nil
 }

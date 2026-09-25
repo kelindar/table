@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"time"
 
-	kbinary "github.com/kelindar/binary"
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/identity"
 )
@@ -69,7 +68,7 @@ func (t *Table) Write(ctx context.Context, id string, edit func(*Row) error) (Ro
 		return Row{}, nil, ErrNotFound
 	}
 	// Stored payloads are immutable; edits stage only the changed fields.
-	row := Row{id: id, payload: state.Payload, schema: t.fields, maxValueBytes: t.options.MaxValueBytes, maxObjectBytes: t.options.MaxObjectBytes}
+	row := Row{id: id, payload: state.Payload, schema: t.fields, maxValueBytes: t.store.options.MaxValueBytes, maxObjectBytes: t.store.options.MaxObjectBytes}
 	if err := edit(&row); err != nil {
 		return Row{}, nil, err
 	}
@@ -86,21 +85,24 @@ func (t *Table) Write(ctx context.Context, id string, edit func(*Row) error) (Ro
 		}
 		if !changed {
 			result := copyRow(id, state, t.fields)
-			result.maxValueBytes = t.options.MaxValueBytes
-			result.maxObjectBytes = t.options.MaxObjectBytes
+			result.maxValueBytes = t.store.options.MaxValueBytes
+			result.maxObjectBytes = t.store.options.MaxObjectBytes
 			t.abortAdmission()
 			admitted = false
 			return result, nil, nil
 		}
 	}
 	stamp := t.nextStamp()
-	field, value, values := stampRow(row, stamp)
-	m := mutation{ID: id, Stamp: stamp, SetExist: creating, Exists: true, Field: field, Value: value, Values: values}
-	result := Row{id: id, fields: row.fields, payload: row.payload, schema: t.fields, maxValueBytes: t.options.MaxValueBytes, maxObjectBytes: t.options.MaxObjectBytes}
+	field, value, values := rowChanges(row)
+	m := mutation{ID: id, Stamp: stamp, Field: field, Value: value, Values: values}
+	if creating {
+		m.Existence = existenceVisible
+	}
+	result := Row{id: id, fields: row.fields, payload: row.payload, schema: t.fields, maxValueBytes: t.store.options.MaxValueBytes, maxObjectBytes: t.store.options.MaxObjectBytes}
 	if result.fields == nil {
 		result = copyRow(id, state, t.fields)
-		result.maxValueBytes = t.options.MaxValueBytes
-		result.maxObjectBytes = t.options.MaxObjectBytes
+		result.maxValueBytes = t.store.options.MaxValueBytes
+		result.maxObjectBytes = t.store.options.MaxObjectBytes
 	}
 	row.fields = nil
 	receipt, err := t.commitAdmission(ctx, m)
@@ -141,7 +143,10 @@ func (t *Table) exist(ctx context.Context, id string, exists bool) (*Receipt, er
 		t.abortAdmission()
 		return nil, ErrExists
 	}
-	m := mutation{ID: id, Stamp: t.nextStamp(), SetExist: true, Exists: exists}
+	m := mutation{ID: id, Stamp: t.nextStamp(), Existence: existenceDeleted}
+	if exists {
+		m.Existence = existenceVisible
+	}
 	receipt, err := t.commitAdmission(ctx, m)
 	if err != nil {
 		t.abortAdmission()
@@ -155,7 +160,7 @@ func (t *Table) beginAdmission() error {
 	t.mu.Lock()
 	var err error
 	switch {
-	case t.pending >= t.options.MaxPendingWrites:
+	case t.pending >= t.store.options.MaxPendingWrites:
 		err = ErrBackpressure
 	case t.store.state.Load() != storeOpen:
 		err = ErrClosed
@@ -177,7 +182,7 @@ func (t *Table) commitAdmission(ctx context.Context, m mutation) (*Receipt, erro
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	payload, err := kbinary.Marshal(m)
+	payload, err := codec.Pack(objectMutation, m)
 	if err != nil {
 		return nil, err
 	}
@@ -187,7 +192,7 @@ func (t *Table) commitAdmission(ctx context.Context, m mutation) (*Receipt, erro
 	switch {
 	case size+batchOverhead > t.batchLimit() && !t.mutationFits(m):
 		return nil, ErrTooLarge
-	case size > t.options.MaxPendingBytes-t.pendingBytes:
+	case size > t.store.options.MaxPendingBytes-t.pendingBytes:
 		return nil, ErrBackpressure
 	}
 	rowPayload, err := prepareMutation(t.records[m.ID], m)
@@ -209,7 +214,7 @@ func (t *Table) commitAdmission(ctx context.Context, m mutation) (*Receipt, erro
 	}
 	installMutation(t.records, m, rowPayload)
 	receipt := newReceipt()
-	t.queue = append(t.queue, queued{mutation: m, receipt: receipt, bytes: size, accounted: true})
+	t.queue = append(t.queue, queued{mutation: m, receipt: receipt, bytes: size})
 	t.queueBytes += size
 	t.pending++
 	t.pendingBytes += size
@@ -218,7 +223,7 @@ func (t *Table) commitAdmission(ctx context.Context, m mutation) (*Receipt, erro
 		if t.timer != nil {
 			t.timer.Stop()
 		}
-		delay := t.options.FlushInterval
+		delay := t.store.options.FlushInterval
 		if threshold {
 			delay = 0
 		}
@@ -241,8 +246,8 @@ func applyMutation(records map[string]recordState, m mutation) error {
 
 func prepareMutation(current recordState, m mutation) ([]byte, error) {
 	var raw []byte
-	patch := func(field string, value stampedValue) error {
-		if old, ok := current.Fields[field]; ok && !newer(value.Stamp, old) {
+	patch := func(field string, value cell) error {
+		if old, ok := current.Fields[field]; ok && !newer(m.Stamp, old) {
 			return nil
 		}
 		var err error
@@ -254,7 +259,7 @@ func prepareMutation(current recordState, m mutation) ([]byte, error) {
 				return fmt.Errorf("table: decode row payload: %w", err)
 			}
 		}
-		raw, err = patchRowJSON(raw, field, value.Value)
+		raw, err = patchRowJSON(raw, field, value)
 		if err != nil {
 			return fmt.Errorf("table: patch row field %q: %w", field, err)
 		}
@@ -278,24 +283,24 @@ func prepareMutation(current recordState, m mutation) ([]byte, error) {
 
 func installMutation(records map[string]recordState, m mutation, payload []byte) {
 	r := records[m.ID]
-	if m.SetExist && newer(m.Stamp, r.Existence) {
-		r.Exists = m.Exists
+	if m.Existence != existenceUnchanged && newer(m.Stamp, r.Existence) {
+		r.Exists = m.Existence == existenceVisible
 		r.Existence = m.Stamp
 	}
 	if m.Field != "" {
-		if old, ok := r.Fields[m.Field]; !ok || newer(m.Value.Stamp, old) {
+		if old, ok := r.Fields[m.Field]; !ok || newer(m.Stamp, old) {
 			if r.Fields == nil {
 				r.Fields = make(map[string]stamp)
 			}
-			r.Fields[m.Field] = m.Value.Stamp
+			r.Fields[m.Field] = m.Stamp
 		}
 	}
-	for field, value := range m.Values {
-		if old, ok := r.Fields[field]; !ok || newer(value.Stamp, old) {
+	for field := range m.Values {
+		if old, ok := r.Fields[field]; !ok || newer(m.Stamp, old) {
 			if r.Fields == nil {
 				r.Fields = make(map[string]stamp)
 			}
-			r.Fields[field] = value.Stamp
+			r.Fields[field] = m.Stamp
 		}
 	}
 	r.Payload = payload

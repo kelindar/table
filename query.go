@@ -19,7 +19,7 @@ type Row struct {
 	id             string
 	fields         map[string]rowField
 	payload        []byte
-	schema         map[string]Field
+	schema         Schema
 	maxValueBytes  int
 	maxObjectBytes int64
 }
@@ -137,10 +137,8 @@ func (r *Row) mutableFields() map[string]rowField {
 
 func cellBytes(value cell) int {
 	switch value.Type {
-	case TypeText:
+	case TypeText, TypeSelect:
 		return len(value.Text)
-	case TypeSelect:
-		return len(value.Select)
 	default:
 		return 0
 	}
@@ -195,10 +193,7 @@ func cellFromGJSON(value gjson.Result, kind Type) (cell, bool) {
 		if value.Type != gjson.String {
 			return cell{}, false
 		}
-		if kind == TypeText {
-			return cell{Type: kind, Text: value.String()}, true
-		}
-		return cell{Type: kind, Select: value.String()}, true
+		return cell{Type: kind, Text: value.String()}, true
 	case TypeNumber:
 		if value.Type != gjson.Number {
 			return cell{}, false
@@ -228,13 +223,9 @@ func cellFrom(input any, kind Type) (cell, bool) {
 	}
 
 	switch kind {
-	case TypeText:
+	case TypeText, TypeSelect:
 		if value, ok := input.(string); ok {
 			return cell{Type: kind, Text: value}, true
-		}
-	case TypeSelect:
-		if value, ok := input.(string); ok {
-			return cell{Type: kind, Select: value}, true
 		}
 	case TypeNumber:
 		if value, ok := numberValue(input); ok {
@@ -261,10 +252,7 @@ func cellFromJSON(raw jsontext.Value, kind Type) (cell, bool) {
 		if jsonv2.Unmarshal(raw, &value) != nil {
 			return cell{}, false
 		}
-		if kind == TypeText {
-			return cell{Type: kind, Text: value}, true
-		}
-		return cell{Type: kind, Select: value}, true
+		return cell{Type: kind, Text: value}, true
 	case TypeNumber:
 		var value float64
 		if jsonv2.Unmarshal(raw, &value) != nil || math.IsNaN(value) || math.IsInf(value, 0) {
@@ -336,10 +324,8 @@ func as[T any](value cell) (T, bool) {
 	switch any(zero).(type) {
 	case string:
 		switch value.Type {
-		case TypeText:
+		case TypeText, TypeSelect:
 			return any(value.Text).(T), true
-		case TypeSelect:
-			return any(value.Select).(T), true
 		}
 	case float64:
 		if value.Type == TypeNumber {
@@ -429,14 +415,12 @@ func unsignedNumber(value float64, bits int) (uint64, bool) {
 
 func dynamicValue(value cell) any {
 	switch value.Type {
-	case TypeText:
+	case TypeText, TypeSelect:
 		return value.Text
 	case TypeNumber:
 		return value.Number
 	case TypeDate:
 		return time.Unix(0, value.Date).UTC()
-	case TypeSelect:
-		return value.Select
 	default:
 		return nil
 	}
@@ -461,7 +445,7 @@ func (t *Table) Each(ctx context.Context) iter.Seq[Row] {
 			if !record.Exists {
 				continue
 			}
-			if !yield(Row{id: id, payload: record.Payload, schema: t.fields, maxValueBytes: t.options.MaxValueBytes, maxObjectBytes: t.options.MaxObjectBytes}) {
+			if !yield(Row{id: id, payload: record.Payload, schema: t.fields, maxValueBytes: t.store.options.MaxValueBytes, maxObjectBytes: t.store.options.MaxObjectBytes}) {
 				return
 			}
 			if err := ctx.Err(); err != nil {

@@ -42,9 +42,9 @@ func validateID(id string) error {
 	return nil
 }
 
-func stampRow(row Row, stamp stamp) (string, stampedValue, map[string]stampedValue) {
+func rowChanges(row Row) (string, cell, map[string]cell) {
 	var field string
-	var value stampedValue
+	var value cell
 	count := 0
 	for id, current := range row.fields {
 		if !current.changed {
@@ -52,31 +52,31 @@ func stampRow(row Row, stamp stamp) (string, stampedValue, map[string]stampedVal
 		}
 		if count == 0 {
 			field = id
-			value = stampedValue{Stamp: stamp, Value: current.value}
+			value = current.value
 		}
 		count++
 	}
 	switch count {
 	case 0:
-		return "", stampedValue{}, nil
+		return "", cell{}, nil
 	case 1:
 		current := row.fields[field]
 		current.changed = false
 		row.fields[field] = current
 		return field, value, nil
 	}
-	values := make(map[string]stampedValue, count)
+	values := make(map[string]cell, count)
 	for id, current := range row.fields {
 		if current.changed {
-			values[id] = stampedValue{Stamp: stamp, Value: current.value}
+			values[id] = current.value
 			current.changed = false
 			row.fields[id] = current
 		}
 	}
-	return "", stampedValue{}, values
+	return "", cell{}, values
 }
 
-func copyRow(id string, r recordState, schema map[string]Field) Row {
+func copyRow(id string, r recordState, schema Schema) Row {
 	// Payloads are immutable; sharing them keeps snapshots independent without a copy.
 	return Row{id: id, payload: r.Payload, schema: schema}
 }

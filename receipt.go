@@ -6,9 +6,8 @@ func newReceipt() *Receipt {
 	return &Receipt{done: make(chan struct{})}
 }
 
-func (r *Receipt) finish(err error) {
+func (r *Receipt) finish() {
 	r.once.Do(func() {
-		r.err = err
 		close(r.done)
 	})
 }
@@ -23,12 +22,12 @@ func (r *Receipt) Wait(ctx context.Context) error {
 	}
 	select {
 	case <-r.done:
-		return r.err
+		return nil
 	default:
 	}
 	select {
 	case <-r.done:
-		return r.err
+		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}

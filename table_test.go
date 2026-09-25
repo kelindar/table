@@ -209,7 +209,7 @@ func TestTableConcurrentReads(t *testing.T) {
 }
 
 func benchmarkReadTable() *Table {
-	table := &Table{fields: testSchema(), records: make(map[string]recordState, 1024)}
+	table := &Table{store: &Store{}, fields: testSchema(), records: make(map[string]recordState, 1024)}
 	for i := 0; i < 1024; i++ {
 		id := fmt.Sprintf("row-%04d", i)
 		marker := stamp{Physical: 1, Actor: "benchmark"}
@@ -285,8 +285,9 @@ func BenchmarkParallelApply(b *testing.B) {
 	table := benchmarkReadTable()
 	mutation := mutation{
 		ID:    "row-0512",
+		Stamp: stamp{Physical: 1},
 		Field: "score",
-		Value: stampedValue{Stamp: stamp{Physical: 1}, Value: cell{Type: TypeNumber, Number: 1}},
+		Value: cell{Type: TypeNumber, Number: 1},
 	}
 	b.ReportAllocs()
 	b.RunParallel(func(pb *testing.PB) {
@@ -312,7 +313,6 @@ func BenchmarkWriteAdmission(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	table.options = options
 	table.store.options = options
 	table.queue = make([]queued, 0, 1)
 	table.timer = time.AfterFunc(time.Hour, func() {})
@@ -343,17 +343,17 @@ func BenchmarkWriteRows(b *testing.B) {
 			options, err := (Options{}).withDefaults()
 			require.NoError(b, err)
 			table := &Table{
-				store: &Store{actor: "bench", options: options}, options: options,
+				store:  &Store{actor: "bench", options: options},
 				fields: make(map[string]Field, width), records: make(map[string]recordState),
 				queue: make([]queued, 0, 1),
 			}
-			values := make(map[string]stampedValue, width)
+			values := make(map[string]cell, width)
 			for i := 0; i < width; i++ {
 				id := fmt.Sprintf("field-%d", i)
 				table.fields[id] = Field{Type: TypeNumber}
-				values[id] = stampedValue{Value: cell{Type: TypeNumber, Number: float64(i)}}
+				values[id] = cell{Type: TypeNumber, Number: float64(i)}
 			}
-			require.NoError(b, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, SetExist: true, Exists: true, Values: values}))
+			require.NoError(b, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, Existence: existenceVisible, Values: values}))
 			table.timer = time.AfterFunc(time.Hour, func() {})
 			defer table.timer.Stop()
 			ctx := context.Background()

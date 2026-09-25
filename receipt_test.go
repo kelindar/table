@@ -2,7 +2,6 @@ package table
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -12,12 +11,11 @@ import (
 
 func TestReceiptWait(t *testing.T) {
 	receipt := newReceipt()
-	want := errors.New("upload failed")
-	receipt.finish(want)
-	receipt.finish(nil)
+	receipt.finish()
+	receipt.finish()
 
-	assert.ErrorIs(t, receipt.Wait(context.Background()), want)
-	assert.ErrorIs(t, receipt.Wait(context.Background()), want)
+	assert.NoError(t, receipt.Wait(context.Background()))
+	assert.NoError(t, receipt.Wait(context.Background()))
 }
 
 func TestReceiptNil(t *testing.T) {
@@ -36,18 +34,17 @@ func TestReceiptTimeout(t *testing.T) {
 		t.Fatal("receipt completed before upload")
 	default:
 	}
-	receipt.finish(nil)
+	receipt.finish()
 	assert.NoError(t, receipt.Wait(context.Background()))
 }
 
 func TestReceiptConcurrent(t *testing.T) {
 	receipt := newReceipt()
-	want := errors.New("upload failed")
 	var workers sync.WaitGroup
 	for range 32 {
 		workers.Go(func() {
-			receipt.finish(want)
-			assert.ErrorIs(t, receipt.Wait(context.Background()), want)
+			receipt.finish()
+			assert.NoError(t, receipt.Wait(context.Background()))
 		})
 	}
 	workers.Wait()

@@ -138,7 +138,6 @@ func (s *Store) openTable(ctx context.Context, id string, schema Schema, hash ui
 		fields:  maps.Clone(schema),
 		records: make(map[string]recordState),
 		known:   make(map[string]struct{}),
-		options: s.options,
 	}
 	var err error
 	t.wal, err = wal.Open(s.options.WALDir, s.prefix, id)
