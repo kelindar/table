@@ -1,0 +1,347 @@
+package table
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestStoreOpen(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		test func(*testing.T)
+	}{
+		{name: "existing", test: testStoreOpen},
+		{name: "branches", test: testStoreOpenBranches},
+	} {
+		t.Run(tc.name, tc.test)
+	}
+}
+
+func testStoreOpen(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx := context.Background()
+	store, err := New(bucket, "open")
+	require.NoError(t, err)
+	_, err = store.Open(ctx, "items")
+	assert.ErrorIs(t, err, ErrNotFound)
+
+	created, err := store.Create(ctx, "items", testSchema())
+	require.NoError(t, err)
+	_, err = store.Create(ctx, "items", testSchema())
+	assert.ErrorIs(t, err, ErrExists)
+	opened, err := store.Open(ctx, "items")
+	require.NoError(t, err)
+	assert.Equal(t, created.Schema(), opened.Schema())
+}
+
+func TestTableWriters(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx := context.Background()
+	first, err := New(bucket, "shared")
+	require.NoError(t, err)
+	second, err := New(bucket, "shared")
+	require.NoError(t, err)
+	t1, err := first.Create(ctx, "items", testSchema())
+	require.NoError(t, err)
+	t2, err := second.Open(ctx, "items")
+	require.NoError(t, err)
+
+	row1, r1 := writeValues(t, t1, ctx, "", map[string]any{"name": "one"})
+	row2, r2 := writeValues(t, t2, ctx, "", map[string]any{"name": "two"})
+	id1, id2 := row1.ID(), row2.ID()
+	require.NoError(t, r1.Wait(context.Background()))
+	require.NoError(t, r2.Wait(context.Background()))
+	require.NoError(t, t1.Refresh(ctx))
+	require.NoError(t, t2.Refresh(ctx))
+
+	seen := 0
+	for range t1.Each(ctx) {
+		seen++
+	}
+	assert.Equal(t, 2, seen)
+	_, ok, err := t1.Read(ctx, id2)
+	require.NoError(t, err)
+	assert.True(t, ok)
+
+	_, r1 = writeValues(t, t1, ctx, id1, map[string]any{"name": "first"})
+	_, r2 = writeValues(t, t2, ctx, id1, map[string]any{"score": 9})
+	require.NoError(t, r1.Wait(context.Background()))
+	require.NoError(t, r2.Wait(context.Background()))
+	require.NoError(t, t1.Refresh(ctx))
+	record, ok, err := t1.Read(ctx, id1)
+	require.NoError(t, err)
+	require.True(t, ok)
+	name, ok := record.Get[string]("name")
+	assert.True(t, ok)
+	assert.Equal(t, "first", name)
+	score, ok := record.Get[float64]("score")
+	assert.True(t, ok)
+	assert.Equal(t, 9.0, score)
+}
+
+func TestStoreValidation(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx := context.Background()
+	_, err := New(nil, "prefix")
+	assert.Error(t, err)
+	store, err := New(bucket, "/prefix/")
+	require.NoError(t, err)
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = store.Create(canceled, "items", testSchema())
+	assert.ErrorIs(t, err, context.Canceled)
+	_, err = store.Open(canceled, "items")
+	assert.ErrorIs(t, err, context.Canceled)
+
+	for _, id := range []string{"", ".", "..", "a/b"} {
+		_, err = store.Create(ctx, id, testSchema())
+		assert.ErrorIs(t, err, ErrInvalidID)
+	}
+	_, err = store.Create(ctx, "items", Schema{})
+	assert.ErrorIs(t, err, ErrInvalidSchema)
+	created, err := store.Create(ctx, "items", testSchema())
+	require.NoError(t, err)
+	opened, err := store.Open(ctx, "items")
+	require.NoError(t, err)
+	assert.Same(t, created, opened)
+
+	store.state.Store(storeClosing)
+	_, err = store.Create(ctx, "other", testSchema())
+	assert.ErrorIs(t, err, ErrClosed)
+	_, err = store.Open(ctx, "other")
+	assert.ErrorIs(t, err, ErrClosed)
+	store.state.Store(storeOpen)
+	require.NoError(t, store.Close(ctx))
+	_, err = store.Open(ctx, "items")
+	assert.ErrorIs(t, err, ErrClosed)
+	assert.ErrorIs(t, store.Sync(ctx), ErrClosed)
+	assert.NoError(t, store.Close(ctx))
+}
+
+func testStoreOpenBranches(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx := context.Background()
+	store, err := New(bucket, "open-branches")
+	require.NoError(t, err)
+	table, err := store.Create(ctx, "items", testSchema())
+	require.NoError(t, err)
+	otherSchema := Schema{"other": {Type: TypeText}}
+	_, err = store.openTable(ctx, "items", otherSchema, diskSchemaFor(otherSchema).Hash)
+	assert.ErrorIs(t, err, ErrInvalidSchema)
+
+	closing, err := New(bucket, "closing")
+	require.NoError(t, err)
+	closing.state.Store(storeClosing)
+	_, err = closing.openTable(ctx, "items", testSchema(), diskSchemaFor(testSchema()).Hash)
+	assert.ErrorIs(t, err, ErrClosed)
+
+	assert.NoError(t, store.Close(ctx))
+	assert.NotNil(t, table)
+}
+
+func TestStoreManyTables(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx := context.Background()
+	store, err := New(bucket, "many")
+	require.NoError(t, err)
+	const count = 24
+	for i := 0; i < count; i++ {
+		table, err := store.Create(ctx, fmt.Sprintf("items-%d", i), testSchema())
+		require.NoError(t, err)
+		_, receipt := writeValues(t, table, ctx, "", map[string]any{"score": float64(i)})
+		require.NoError(t, receipt.Wait(context.Background()))
+	}
+	require.NoError(t, store.Sync(ctx))
+	other, err := New(bucket, "many")
+	require.NoError(t, err)
+	for i := 0; i < count; i++ {
+		table, err := other.Open(ctx, fmt.Sprintf("items-%d", i))
+		require.NoError(t, err)
+		seen := 0
+		for row := range table.Each(ctx) {
+			seen++
+			score, ok := row.Get[float64]("score")
+			assert.True(t, ok)
+			assert.Equal(t, float64(i), score)
+		}
+		assert.Equal(t, 1, seen)
+	}
+	require.NoError(t, other.Close(ctx))
+	require.NoError(t, store.Close(ctx))
+}
+
+func TestConcurrent(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		test func(*testing.T)
+	}{
+		{name: "close", test: testConcurrentClose},
+		{name: "writers", test: testConcurrentWriters},
+	} {
+		t.Run(tc.name, tc.test)
+	}
+}
+
+func testConcurrentClose(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx := context.Background()
+	store, err := New(bucket, "concurrent-close")
+	require.NoError(t, err)
+	table, err := store.Create(ctx, "items", testSchema())
+	require.NoError(t, err)
+	_, receipt := writeValues(t, table, ctx, "", map[string]any{"score": float64(1)})
+
+	errs := make(chan error, 2)
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- store.Close(ctx)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		assert.NoError(t, err)
+	}
+	assert.NoError(t, receipt.Wait(context.Background()))
+	assert.ErrorIs(t, store.Sync(ctx), ErrClosed)
+}
+
+func testConcurrentWriters(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	const writerCount = 6
+	const rowsPerWriter = 24
+	base, err := New(bucket, "stress")
+	require.NoError(t, err)
+	first, err := base.Create(ctx, "items", testSchema())
+	require.NoError(t, err)
+	stores := []*Store{base}
+	tables := []*Table{first}
+	for i := 1; i < writerCount; i++ {
+		store, err := New(bucket, "stress")
+		require.NoError(t, err)
+		table, err := store.Open(ctx, "items")
+		require.NoError(t, err)
+		stores = append(stores, store)
+		tables = append(tables, table)
+	}
+
+	start := make(chan struct{})
+	errs := make(chan error, writerCount*rowsPerWriter+writerCount*20)
+	ids := make(chan string, writerCount*rowsPerWriter)
+	var wg sync.WaitGroup
+	for writer, table := range tables {
+		wg.Add(1)
+		go func(writer int, table *Table) {
+			defer wg.Done()
+			<-start
+			for n := 0; n < rowsPerWriter; n++ {
+				created, receipt, err := table.Write(ctx, "", func(row *Row) error {
+					if err := row.Set("name", fmt.Sprintf("writer-%d-row-%d", writer, n)); err != nil {
+						return err
+					}
+					return row.Set("score", float64(n))
+				})
+				if err != nil {
+					errs <- err
+					continue
+				}
+				ids <- created.ID()
+				if err := receipt.Wait(context.Background()); err != nil {
+					errs <- err
+				}
+			}
+		}(writer, table)
+	}
+	readerStore, err := New(bucket, "stress")
+	require.NoError(t, err)
+	reader, err := readerStore.Open(ctx, "items")
+	require.NoError(t, err)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for j := 0; j < 20; j++ {
+				if err := reader.Refresh(ctx); err != nil {
+					errs <- err
+					return
+				}
+				for range reader.Each(ctx) {
+				}
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		assert.NoError(t, err)
+	}
+	assert.Len(t, ids, writerCount*rowsPerWriter)
+	require.NoError(t, reader.Refresh(ctx))
+	firstID := ""
+	seen := 0
+	for row := range reader.Each(ctx) {
+		if firstID == "" {
+			firstID = row.ID()
+		}
+		seen++
+	}
+	assert.Equal(t, writerCount*rowsPerWriter, seen)
+	require.NotEmpty(t, firstID)
+
+	for _, table := range tables {
+		require.NoError(t, table.Refresh(ctx))
+	}
+	var updateWG sync.WaitGroup
+	updateErrs := make(chan error, len(tables))
+	for writer, table := range tables {
+		updateWG.Add(1)
+		go func(writer int, table *Table) {
+			defer updateWG.Done()
+			_, receipt, err := table.Write(ctx, firstID, func(row *Row) error {
+				return row.Set("score", float64(writer))
+			})
+			if err != nil {
+				updateErrs <- err
+				return
+			}
+			if err := receipt.Wait(context.Background()); err != nil {
+				updateErrs <- err
+			}
+		}(writer, table)
+	}
+	updateWG.Wait()
+	close(updateErrs)
+	for err := range updateErrs {
+		assert.NoError(t, err)
+	}
+	for _, table := range tables {
+		require.NoError(t, table.Refresh(ctx))
+	}
+	require.NoError(t, reader.Refresh(ctx))
+	final, ok, err := reader.Read(ctx, firstID)
+	require.NoError(t, err)
+	require.True(t, ok)
+	score, ok := final.Get[float64]("score")
+	require.True(t, ok)
+	assert.GreaterOrEqual(t, score, float64(0))
+	assert.Less(t, score, float64(writerCount))
+
+	require.NoError(t, readerStore.Close(ctx))
+	for _, store := range stores {
+		require.NoError(t, store.Close(ctx))
+	}
+}

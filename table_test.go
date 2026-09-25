@@ -1,0 +1,372 @@
+package table
+
+import (
+	"context"
+	"fmt"
+	"runtime"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/kelindar/s3"
+	"github.com/kelindar/s3/aws"
+	"github.com/kelindar/s3/mock"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func testBucket(t testing.TB) (*mock.Server, *s3.Bucket) {
+	t.Helper()
+	server := mock.New("table-test", "us-east-1")
+	t.Cleanup(server.Close)
+	key := aws.DeriveKey(server.URL(), "access", "secret", "us-east-1", "s3")
+	return server, s3.NewBucket(key, "table-test")
+}
+
+func testSchema() Schema {
+	return Schema{
+		"name":  {Name: "Name", Type: TypeText},
+		"score": {Name: "Score", Type: TypeNumber},
+	}
+}
+
+func writeValues(t *testing.T, table *Table, ctx context.Context, id string, values map[string]any) (Row, *Receipt) {
+	t.Helper()
+	row, receipt, err := table.Write(ctx, id, func(row *Row) error {
+		for field, value := range values {
+			if err := row.Set(field, value); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	return row, receipt
+}
+
+func TestTableCrud(t *testing.T) {
+	_, bucket := testBucket(t)
+	store, err := New(bucket, "tests")
+	require.NoError(t, err)
+	table, err := store.Create(context.Background(), "items", testSchema())
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	created, receipt := writeValues(t, table, ctx, "", map[string]any{"name": "one", "score": 1})
+	require.NoError(t, receipt.Wait(context.Background()))
+	id := created.ID()
+
+	record, ok, err := table.Read(ctx, id)
+	require.NoError(t, err)
+	require.True(t, ok)
+	name, ok := record.Get[string]("name")
+	assert.True(t, ok)
+	assert.Equal(t, "one", name)
+
+	_, receipt = writeValues(t, table, ctx, id, map[string]any{"score": 2})
+	require.NoError(t, receipt.Wait(context.Background()))
+	receipt, err = table.Delete(ctx, id)
+	require.NoError(t, err)
+	require.NoError(t, receipt.Wait(context.Background()))
+	_, ok, err = table.Read(ctx, id)
+	require.NoError(t, err)
+	assert.False(t, ok)
+
+	receipt, err = table.Restore(ctx, id)
+	require.NoError(t, err)
+	require.NoError(t, receipt.Wait(context.Background()))
+	_, ok, err = table.Read(ctx, id)
+	require.NoError(t, err)
+	assert.True(t, ok)
+	require.NoError(t, store.Close(context.Background()))
+}
+
+func TestTableValidation(t *testing.T) {
+	_, bucket := testBucket(t)
+	store, err := New(bucket, "tests")
+	require.NoError(t, err)
+	table, err := store.Create(context.Background(), "items", testSchema())
+	require.NoError(t, err)
+	_, _, err = table.Write(context.Background(), "", func(row *Row) error {
+		return row.Set("score", "wrong")
+	})
+	assert.ErrorIs(t, err, ErrInvalidValue)
+	_, _, err = table.Write(context.Background(), "", func(row *Row) error {
+		return row.Set("unknown", "wrong")
+	})
+	assert.ErrorIs(t, err, ErrInvalidValue)
+}
+
+func TestTableReads(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx := context.Background()
+	store, err := New(bucket, "reads")
+	require.NoError(t, err)
+	table, err := store.Create(ctx, "items", testSchema())
+	require.NoError(t, err)
+
+	_, ok, err := table.Read(ctx, "missing")
+	require.NoError(t, err)
+	assert.False(t, ok)
+	_, ok, err = table.Read(ctx, "bad/id")
+	assert.ErrorIs(t, err, ErrInvalidID)
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, _, err = table.Read(canceled, "missing")
+	assert.ErrorIs(t, err, context.Canceled)
+	seen := 0
+	for range table.Each(canceled) {
+		seen++
+	}
+	assert.Zero(t, seen)
+	assert.ErrorIs(t, canceled.Err(), context.Canceled)
+
+	row1, r := writeValues(t, table, ctx, "", map[string]any{"name": "one"})
+	require.NoError(t, r.Wait(context.Background()))
+	id1 := row1.ID()
+	row2, r := writeValues(t, table, ctx, "", map[string]any{"name": "two"})
+	require.NoError(t, r.Wait(context.Background()))
+	id2 := row2.ID()
+
+	record, ok, err := table.Read(ctx, id1)
+	require.NoError(t, err)
+	require.True(t, ok)
+	_, receipt := writeValues(t, table, ctx, id1, map[string]any{"name": "changed"})
+	require.NoError(t, receipt.Wait(context.Background()))
+	name, ok := record.Get[string]("name")
+	require.True(t, ok)
+	assert.Equal(t, "one", name)
+	again, ok, err := table.Read(ctx, id1)
+	require.NoError(t, err)
+	require.True(t, ok)
+	name, ok = again.Get[string]("name")
+	require.True(t, ok)
+	assert.Equal(t, "changed", name)
+
+	ids := make([]string, 0, 2)
+	for row := range table.Each(ctx) {
+		ids = append(ids, row.ID())
+	}
+	assert.Len(t, ids, 2)
+	seen = 0
+	for row := range table.Each(ctx) {
+		if row.ID() == id1 {
+			seen++
+		}
+	}
+	assert.Equal(t, 1, seen)
+
+	canceled, cancel = context.WithCancel(ctx)
+	for range table.Each(canceled) {
+		cancel()
+	}
+	cancel()
+	assert.ErrorIs(t, canceled.Err(), context.Canceled)
+
+	receipt, err = table.Delete(ctx, id2)
+	require.NoError(t, err)
+	require.NoError(t, receipt.Wait(context.Background()))
+	_, ok, err = table.Read(ctx, id2)
+	require.NoError(t, err)
+	assert.False(t, ok)
+}
+
+func TestTableConcurrentReads(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx := context.Background()
+	store, err := New(bucket, "readers")
+	require.NoError(t, err)
+	table, err := store.Create(ctx, "items", testSchema())
+	require.NoError(t, err)
+	ids := make([]string, 32)
+	for i := range ids {
+		row, receipt := writeValues(t, table, ctx, "", map[string]any{"score": float64(i)})
+		require.NoError(t, receipt.Wait(context.Background()))
+		ids[i] = row.ID()
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(offset int) {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				id := ids[(offset+j)%len(ids)]
+				_, _, err := table.Read(ctx, id)
+				assert.NoError(t, err)
+				seen := 0
+				for row := range table.Each(ctx) {
+					if row.ID() == id {
+						seen++
+					}
+				}
+				assert.Equal(t, 1, seen)
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func benchmarkReadTable() *Table {
+	table := &Table{records: make(map[string]recordState, 1024)}
+	for i := 0; i < 1024; i++ {
+		id := fmt.Sprintf("row-%04d", i)
+		table.records[id] = recordState{
+			Exists: true,
+			Fields: map[string]stampedValue{
+				"name":  {Value: cell{Type: TypeText, Text: id}},
+				"score": {Value: cell{Type: TypeNumber, Number: float64(i)}},
+			},
+		}
+	}
+	return table
+}
+
+func BenchmarkReadHot(b *testing.B) {
+	table := benchmarkReadTable()
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		row, ok, err := table.Read(ctx, "row-0512")
+		score, scoreOK := row.Get[float64]("score")
+		if err != nil || !ok || !scoreOK || score != 512 {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkEach(b *testing.B) {
+	table := benchmarkReadTable()
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var score float64
+		for row := range table.Each(ctx) {
+			value, ok := row.Get[float64]("score")
+			if ok {
+				score += value
+			}
+		}
+		runtime.KeepAlive(score)
+	}
+}
+
+func BenchmarkParallelRead(b *testing.B) {
+	table := benchmarkReadTable()
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			_, _, err := table.Read(ctx, "row-0512")
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+func BenchmarkParallelEach(b *testing.B) {
+	table := benchmarkReadTable()
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			for row := range table.Each(ctx) {
+				_, _ = row.Get[float64]("score")
+			}
+		}
+	})
+}
+
+func BenchmarkParallelApply(b *testing.B) {
+	table := benchmarkReadTable()
+	mutation := mutation{
+		ID:    "row-0512",
+		Field: "score",
+		Value: stampedValue{Stamp: stamp{Physical: 1}, Value: cell{Type: TypeNumber, Number: 1}},
+	}
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			table.mu.Lock()
+			table.apply(mutation)
+			table.mu.Unlock()
+		}
+	})
+}
+
+func BenchmarkWriteAdmission(b *testing.B) {
+	table := benchmarkReadTable()
+	table.store = &Store{actor: "bench"}
+	table.fields = map[string]Field{
+		"name":  {Type: TypeText},
+		"score": {Type: TypeNumber},
+	}
+	options, err := (Options{}).withDefaults()
+	if err != nil {
+		b.Fatal(err)
+	}
+	table.options = options
+	table.store.options = options
+	table.queue = make([]queued, 0, 1)
+	table.timer = time.AfterFunc(time.Hour, func() {})
+	defer table.timer.Stop()
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		row, _, err := table.Write(ctx, "row-0512", func(row *Row) error {
+			return row.Set("score", float64(i))
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		runtime.KeepAlive(row)
+		pendingBytes := table.pendingBytes
+		table.queue = table.queue[:0]
+		table.queueBytes = 0
+		table.pending = 0
+		table.pendingBytes = 0
+		table.store.releasePending(1, pendingBytes)
+	}
+}
+
+func BenchmarkWriteRows(b *testing.B) {
+	for _, width := range []int{2, 16, 64} {
+		b.Run(fmt.Sprintf("fields-%d", width), func(b *testing.B) {
+			options, err := (Options{}).withDefaults()
+			require.NoError(b, err)
+			table := &Table{
+				store: &Store{actor: "bench", options: options}, options: options,
+				fields: make(map[string]Field, width), records: make(map[string]recordState),
+				queue: make([]queued, 0, 1),
+			}
+			values := make(map[string]stampedValue, width)
+			for i := 0; i < width; i++ {
+				id := fmt.Sprintf("field-%d", i)
+				table.fields[id] = Field{Type: TypeNumber}
+				values[id] = stampedValue{Value: cell{Type: TypeNumber, Number: float64(i)}}
+			}
+			table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, SetExist: true, Exists: true, Values: values})
+			table.timer = time.AfterFunc(time.Hour, func() {})
+			defer table.timer.Stop()
+			ctx := context.Background()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				row, _, err := table.Write(ctx, "row", func(row *Row) error {
+					return row.Set("field-0", float64(i))
+				})
+				if err != nil {
+					b.Fatal(err)
+				}
+				runtime.KeepAlive(row)
+				table.store.releasePending(1, table.pendingBytes)
+				table.queue = table.queue[:0]
+				table.queueBytes, table.pending, table.pendingBytes = 0, 0, 0
+			}
+		})
+	}
+}
