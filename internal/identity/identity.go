@@ -66,10 +66,13 @@ func machineIDFrom(platformID, hostname func() (string, error), entropy io.Reade
 	if err != nil || value == "" {
 		value, err = hostname()
 	}
-	if err == nil && value != "" {
+	switch {
+	case err == nil && value != "":
 		binary.BigEndian.PutUint32(id[:], uint32(xxh3.HashString(value)))
-	} else if _, err := io.ReadFull(entropy, id[:]); err != nil {
-		return uint32(os.Getpid()) & 0x7fffffff
+	default:
+		if _, err := io.ReadFull(entropy, id[:]); err != nil {
+			return uint32(os.Getpid()) & 0x7fffffff
+		}
 	}
 	return binary.BigEndian.Uint32(id[:]) & 0x7fffffff
 }

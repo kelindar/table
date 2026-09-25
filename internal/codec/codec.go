@@ -10,7 +10,7 @@ import (
 )
 
 // Version identifies the persisted KTBL format.
-const Version = 6
+const Version = 7
 const hashSize = 8
 
 // Pack encodes a value into an owned, checksummed KTBL object.

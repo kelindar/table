@@ -326,7 +326,7 @@ func TestStorageSchemaObjects(t *testing.T) {
 	server, bucket := testBucket(t)
 	ctx := context.Background()
 	schema := testSchema()
-	valid, err := codec.Pack(objectSchema, diskSchemaFor(schema))
+	valid, err := codec.Pack(objectSchema, schema)
 	require.NoError(t, err)
 	server.PutObject("legacy/tables/items/schema.bin", valid)
 	store, err := New(bucket, "legacy")
@@ -335,7 +335,7 @@ func TestStorageSchemaObjects(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "items", table.ID())
 
-	bad, err := codec.Pack(objectSchema, diskSchemaFor(schema))
+	bad, err := codec.Pack(objectSchema, schema)
 	require.NoError(t, err)
 	bad[10]++
 	server.PutObject("bad/tables/items/schema.bin", bad)
@@ -489,7 +489,11 @@ func TestReceiptDurable(t *testing.T) {
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, time.Millisecond)
 	assert.ErrorIs(t, receipt.Wait(waitCtx), context.DeadlineExceeded)
-	assert.Nil(t, receipt.result.Load())
+	select {
+	case <-receipt.done:
+		t.Fatal("receipt completed before upload")
+	default:
+	}
 	cancel()
 	close(transport.release)
 	select {
@@ -632,7 +636,7 @@ func TestSegmentAtomic(t *testing.T) {
 		Field: "score", Value: stampedValue{Stamp: stamp{Physical: 2, Actor: "b"}, Value: cell{Type: TypeNumber, Number: 2}},
 	}
 	key := "segment-atomic/tables/items/segments/atomic.bin"
-	data, err := codec.Pack(objectSegment, segment{Version: formatVersion, ID: "atomic", SchemaHash: table.hash, CreatedAt: 1, Mutations: []mutation{first, second}})
+	data, err := codec.Pack(objectSegment, segment{ID: "atomic", SchemaHash: table.hash, CreatedAt: 1, Mutations: []mutation{first, second}})
 	require.NoError(t, err)
 	server.PutObject(key, data)
 
@@ -643,7 +647,7 @@ func TestSegmentAtomic(t *testing.T) {
 	assert.NotContains(t, table.known, "atomic.bin")
 
 	second.ID = "valid-row"
-	data, err = codec.Pack(objectSegment, segment{Version: formatVersion, ID: "atomic", SchemaHash: table.hash, CreatedAt: 1, Mutations: []mutation{first, second}})
+	data, err = codec.Pack(objectSegment, segment{ID: "atomic", SchemaHash: table.hash, CreatedAt: 1, Mutations: []mutation{first, second}})
 	require.NoError(t, err)
 	server.PutObject(key, data)
 	require.NoError(t, table.Refresh(ctx))
@@ -665,7 +669,7 @@ func TestSegmentFields(t *testing.T) {
 		Value: stampedValue{Stamp: marker, Value: cell{Type: TypeText, Text: "value"}},
 	}
 	segmentFor := func(m mutation) segment {
-		return segment{Version: formatVersion, ID: "segment", SchemaHash: table.hash, CreatedAt: 1, Mutations: []mutation{m}}
+		return segment{ID: "segment", SchemaHash: table.hash, CreatedAt: 1, Mutations: []mutation{m}}
 	}
 	require.NoError(t, table.validateSegment(segmentFor(valid)))
 
@@ -918,7 +922,7 @@ func TestCheckpointReplay(t *testing.T) {
 	require.NoError(t, err)
 	restored, err := restoredStore.Open(ctx, "items")
 	require.NoError(t, err)
-	assert.Equal(t, control.records, restored.records)
+	assertRecordSnapshots(t, control.records, restored.records, testSchema())
 	assert.Equal(t, control.clock.Physical, restored.clock.Physical)
 	assert.Equal(t, control.clock.Logical, restored.clock.Logical)
 	assert.Len(t, restored.known, len(server.ListObjects("checkpoint/tables/items/segments/")))
@@ -1517,21 +1521,22 @@ func TestStorageRefreshErrors(t *testing.T) {
 	server.PutObject("refresh-errors/tables/items/segments/nested/file.bin", []byte("ignore"))
 	assert.NoError(t, table.Refresh(ctx))
 
-	wrong := segment{Version: formatVersion + 1, ID: "wrong", SchemaHash: table.hash}
+	wrong := segment{ID: "wrong", SchemaHash: table.hash}
 	data, err := codec.Pack(objectSegment, wrong)
 	require.NoError(t, err)
+	data[4]++
 	server.PutObject("refresh-errors/tables/items/segments/wrong.bin", data)
 	assert.Error(t, table.Refresh(ctx))
 	server.DeleteObject("refresh-errors/tables/items/segments/wrong.bin")
 
-	wrong = segment{Version: formatVersion, ID: "wrong", SchemaHash: table.hash + 1}
+	wrong = segment{ID: "wrong", SchemaHash: table.hash + 1}
 	data, err = codec.Pack(objectSegment, wrong)
 	require.NoError(t, err)
 	server.PutObject("refresh-errors/tables/items/segments/wrong.bin", data)
 	assert.Error(t, table.Refresh(ctx))
 	server.DeleteObject("refresh-errors/tables/items/segments/wrong.bin")
 
-	wrong = segment{Version: formatVersion, ID: "other", SchemaHash: table.hash}
+	wrong = segment{ID: "other", SchemaHash: table.hash}
 	data, err = codec.Pack(objectSegment, wrong)
 	require.NoError(t, err)
 	server.PutObject("refresh-errors/tables/items/segments/wrong.bin", data)
@@ -1610,13 +1615,6 @@ func TestStorageFailureBranches(t *testing.T) {
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
 
-	zeroHashSchema := diskSchemaFor(testSchema())
-	zeroHashSchema.Hash = 0
-	zeroHash, err := codec.Pack(objectSchema, zeroHashSchema)
-	require.NoError(t, err)
-	_, err = decodeSchemaObject(zeroHash)
-	assert.ErrorIs(t, err, ErrInvalidSchema)
-
 	server.EnableErrorSimulation(mock.ErrorSimulation{InternalErrors: true})
 	assert.Error(t, table.loadSchema(ctx))
 	server.DisableErrorSimulation()
@@ -1656,13 +1654,7 @@ func TestStorageDirectBranches(t *testing.T) {
 	assert.ErrorIs(t, err, context.Canceled)
 
 	otherSchema := Schema{"other": {Type: TypeText}}
-	otherData, err := codec.Pack(objectSchema, diskSchemaFor(otherSchema))
-	require.NoError(t, err)
-	server.PutObject("direct/tables/items/schema.bin", otherData)
-	assert.ErrorIs(t, table.loadSchema(ctx), ErrInvalidSchema)
-	zeroHashOther := diskSchemaFor(otherSchema)
-	zeroHashOther.Hash = 0
-	otherData, err = codec.Pack(objectSchema, zeroHashOther)
+	otherData, err := codec.Pack(objectSchema, otherSchema)
 	require.NoError(t, err)
 	server.PutObject("direct/tables/items/schema.bin", otherData)
 	assert.ErrorIs(t, table.loadSchema(ctx), ErrInvalidSchema)
@@ -1755,10 +1747,9 @@ func TestStorageTransportFailures(t *testing.T) {
 	_, err = badList.Open(ctx, "items")
 	assert.Error(t, err)
 
-	versionedSchema := diskSchemaFor(testSchema())
-	versionedSchema.Version++
-	versioned, err := codec.Pack(objectSchema, versionedSchema)
+	versioned, err := codec.Pack(objectSchema, testSchema())
 	require.NoError(t, err)
+	versioned[4]++
 	_, err = decodeSchemaObject(versioned)
 	assert.Error(t, err)
 	_, err = decodeSchemaObject([]byte("bad"))
@@ -1773,7 +1764,7 @@ func TestStorageTransportFailures(t *testing.T) {
 
 func mustPackSchema(t *testing.T, schema Schema) []byte {
 	t.Helper()
-	data, err := codec.Pack(objectSchema, diskSchemaFor(schema))
+	data, err := codec.Pack(objectSchema, schema)
 	require.NoError(t, err)
 	return data
 }
@@ -1816,7 +1807,7 @@ func TestStorageSchemaPath(t *testing.T) {
 	server, bucket := testBucket(t)
 	ctx := context.Background()
 	schema := testSchema()
-	data, err := codec.Pack(objectSchema, diskSchemaFor(schema))
+	data, err := codec.Pack(objectSchema, schema)
 	require.NoError(t, err)
 	server.PutObject("listing/tables/items/schemas/schema.bin", data)
 	server.PutObject("listing/tables/items/schemas/nested/file.bin", data)

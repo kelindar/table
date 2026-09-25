@@ -2,6 +2,7 @@ package table
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -11,6 +12,8 @@ import (
 
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/identity"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 // Checkpoint writes a replay snapshot built from durable objects only. Original
@@ -38,37 +41,37 @@ func (t *Table) Checkpoint(ctx context.Context) error {
 			return err
 		}
 		data, err := codec.Pack(objectCheckpoint, checkpoint)
-		if err != nil {
+		switch {
+		case err != nil:
 			return fmt.Errorf("table: encode checkpoint: %w", err)
-		}
-		if int64(len(data)) > t.options.MaxObjectBytes {
+		case int64(len(data)) > t.options.MaxObjectBytes:
 			return ErrTooLarge
 		}
 		checkpointKey := t.key(path.Join("checkpoints", id+".bin"))
 		_, created, err := t.store.storage.create(ctx, checkpointKey, data)
-		if err != nil {
+		switch {
+		case err != nil:
 			return fmt.Errorf("table: publish checkpoint object: %w", err)
-		}
-		if !created {
+		case !created:
 			continue
 		}
-		pointerData, err := codec.Pack(objectCheckpointPointer, diskCheckpointPointer{Version: formatVersion, ID: id})
+		pointerData, err := codec.Pack(objectCheckpointPointer, id)
 		if err != nil {
 			return fmt.Errorf("table: encode checkpoint pointer: %w", err)
 		}
 		var advanced bool
-		if found {
+		switch {
+		case found:
 			_, advanced, err = t.store.storage.replace(ctx, t.key("checkpoint.bin"), etag, pointerData)
-		} else {
+		default:
 			_, advanced, err = t.store.storage.create(ctx, t.key("checkpoint.bin"), pointerData)
 		}
-		if err != nil {
+		switch {
+		case err != nil:
 			return fmt.Errorf("table: advance checkpoint pointer: %w", err)
-		}
-		if advanced {
+		case advanced:
 			return nil
-		}
-		if !waitRetry(ctx, retryDelay(attempt)) {
+		case !waitRetry(ctx, retryDelay(attempt)):
 			return ctx.Err()
 		}
 	}
@@ -81,8 +84,9 @@ func (t *Table) buildCheckpoint(ctx context.Context, checkpoint diskCheckpoint, 
 	var maxClock stamp
 	if found {
 		maxClock = checkpoint.MaxClock
-		for id, record := range checkpoint.Records {
-			records[id] = cloneRecord(record)
+		// This checkpoint was freshly decoded for this attempt; take ownership.
+		if checkpoint.Records != nil {
+			records = checkpoint.Records
 		}
 		for _, name := range checkpoint.Coverage {
 			previousCoverage[name] = struct{}{}
@@ -104,25 +108,28 @@ func (t *Table) buildCheckpoint(ctx context.Context, checkpoint diskCheckpoint, 
 		}
 		name := entry.Name()
 		coverage[name] = struct{}{}
-		if _, ok := previousCoverage[name]; !ok {
-			data, err := t.store.storage.read(ctx, t.key(path.Join("segments", name)))
-			if err != nil {
-				return diskCheckpoint{}, fmt.Errorf("table: read segment %q for checkpoint: %w", name, err)
+		if _, ok := previousCoverage[name]; ok {
+			continue
+		}
+		data, err := t.store.storage.read(ctx, t.key(path.Join("segments", name)))
+		if err != nil {
+			return diskCheckpoint{}, fmt.Errorf("table: read segment %q for checkpoint: %w", name, err)
+		}
+		var seg segment
+		switch err := codec.Unpack(objectSegment, data, &seg); {
+		case err != nil:
+			return diskCheckpoint{}, fmt.Errorf("table: decode segment %q for checkpoint: %w", name, err)
+		case seg.ID != strings.TrimSuffix(name, ".bin") || (seg.SchemaHash != t.hash):
+			return diskCheckpoint{}, fmt.Errorf("table: invalid segment %q for checkpoint", name)
+		}
+		if err := t.validateSegment(seg); err != nil {
+			return diskCheckpoint{}, fmt.Errorf("table: validate segment %q for checkpoint: %w", name, err)
+		}
+		for _, mutation := range seg.Mutations {
+			if err := applyMutation(records, mutation); err != nil {
+				return diskCheckpoint{}, fmt.Errorf("table: apply segment %q for checkpoint: %w", name, err)
 			}
-			var seg segment
-			if err := codec.Unpack(objectSegment, data, &seg); err != nil {
-				return diskCheckpoint{}, fmt.Errorf("table: decode segment %q for checkpoint: %w", name, err)
-			}
-			if seg.Version != formatVersion || seg.ID != strings.TrimSuffix(name, ".bin") || (seg.SchemaHash != 0 && seg.SchemaHash != t.hash) {
-				return diskCheckpoint{}, fmt.Errorf("table: invalid segment %q for checkpoint", name)
-			}
-			if err := t.validateSegment(seg); err != nil {
-				return diskCheckpoint{}, fmt.Errorf("table: validate segment %q for checkpoint: %w", name, err)
-			}
-			for _, mutation := range seg.Mutations {
-				applyMutation(records, mutation)
-				maxClock = maxStamp(maxClock, mutation.Stamp)
-			}
+			maxClock = maxStamp(maxClock, mutation.Stamp)
 		}
 	}
 
@@ -131,7 +138,7 @@ func (t *Table) buildCheckpoint(ctx context.Context, checkpoint diskCheckpoint, 
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	checkpoint = diskCheckpoint{Version: formatVersion, SchemaHash: t.hash, Coverage: names, MaxClock: maxClock, Records: records}
+	checkpoint = diskCheckpoint{SchemaHash: t.hash, Coverage: names, MaxClock: maxClock, Records: records}
 	if err := t.validateCheckpoint(checkpoint); err != nil {
 		return diskCheckpoint{}, err
 	}
@@ -145,35 +152,25 @@ func (t *Table) readCheckpoint(ctx context.Context) (diskCheckpoint, bool, error
 
 func (t *Table) readCheckpointVersion(ctx context.Context) (diskCheckpoint, bool, string, error) {
 	data, etag, err := t.store.storage.readVersion(ctx, t.key("checkpoint.bin"))
-	if errors.Is(err, fs.ErrNotExist) {
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
 		return diskCheckpoint{}, false, "", nil
-	}
-	if err != nil {
+	case err != nil:
 		return diskCheckpoint{}, false, "", fmt.Errorf("table: read checkpoint: %w", err)
+	case len(data) < 6 || string(data[:4]) != "KTBL":
+		return diskCheckpoint{}, false, "", ErrInvalidSegment
+	}
+	var id string
+	if err := codec.Unpack(objectCheckpointPointer, data, &id); err != nil || validateID(id) != nil {
+		return diskCheckpoint{}, false, "", ErrInvalidSegment
+	}
+	checkpointData, err := t.store.storage.read(ctx, t.key(path.Join("checkpoints", id+".bin")))
+	if err != nil {
+		return diskCheckpoint{}, false, "", fmt.Errorf("table: read checkpoint object: %w", err)
 	}
 	var checkpoint diskCheckpoint
-	if len(data) < 6 || string(data[:4]) != "KTBL" {
-		return diskCheckpoint{}, false, "", ErrInvalidSegment
-	}
-	switch data[5] {
-	case objectCheckpoint:
-		if err := codec.Unpack(objectCheckpoint, data, &checkpoint); err != nil {
-			return diskCheckpoint{}, false, "", fmt.Errorf("table: decode checkpoint: %w", err)
-		}
-	case objectCheckpointPointer:
-		var pointer diskCheckpointPointer
-		if err := codec.Unpack(objectCheckpointPointer, data, &pointer); err != nil || pointer.Version != formatVersion || validateID(pointer.ID) != nil {
-			return diskCheckpoint{}, false, "", ErrInvalidSegment
-		}
-		checkpointData, err := t.store.storage.read(ctx, t.key(path.Join("checkpoints", pointer.ID+".bin")))
-		if err != nil {
-			return diskCheckpoint{}, false, "", fmt.Errorf("table: read checkpoint object: %w", err)
-		}
-		if err := codec.Unpack(objectCheckpoint, checkpointData, &checkpoint); err != nil {
-			return diskCheckpoint{}, false, "", fmt.Errorf("table: decode checkpoint object: %w", err)
-		}
-	default:
-		return diskCheckpoint{}, false, "", ErrInvalidSegment
+	if err := codec.Unpack(objectCheckpoint, checkpointData, &checkpoint); err != nil {
+		return diskCheckpoint{}, false, "", fmt.Errorf("table: decode checkpoint object: %w", err)
 	}
 	if err := t.validateCheckpoint(checkpoint); err != nil {
 		return diskCheckpoint{}, false, "", err
@@ -187,20 +184,18 @@ func (t *Table) loadCheckpoint(ctx context.Context) error {
 		return err
 	}
 	t.mu.Lock()
+	defer t.mu.Unlock()
 	for id, record := range checkpoint.Records {
-		t.records[id] = mergeRecordState(t.records[id], record)
-		if payload, err := encodeRowPayload(t.records[id].Fields); err == nil {
-			if t.payloads == nil {
-				t.payloads = make(map[string][]byte)
-			}
-			t.payloads[id] = payload
+		merged, err := mergeRecordState(t.records[id], record)
+		if err != nil {
+			return err
 		}
+		t.records[id] = merged
 	}
 	for _, name := range checkpoint.Coverage {
 		t.known[name] = struct{}{}
 	}
 	t.observe(checkpoint.MaxClock)
-	t.mu.Unlock()
 	return nil
 }
 
@@ -215,10 +210,10 @@ func (t *Table) Prune(ctx context.Context) error {
 		return err
 	}
 	entries, err := t.store.storage.list(ctx, t.key("segments"))
-	if errors.Is(err, fs.ErrNotExist) {
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
 		return nil
-	}
-	if err != nil {
+	case err != nil:
 		return fmt.Errorf("table: list segments for cleanup: %w", err)
 	}
 	covered := make(map[string]struct{}, len(checkpoint.Coverage))
@@ -243,7 +238,7 @@ func (t *Table) Prune(ctx context.Context) error {
 }
 
 func (t *Table) validateCheckpoint(checkpoint diskCheckpoint) error {
-	if checkpoint.Version != formatVersion || checkpoint.SchemaHash != t.hash {
+	if checkpoint.SchemaHash != t.hash {
 		return ErrInvalidSegment
 	}
 	coverage := make(map[string]struct{}, len(checkpoint.Coverage))
@@ -257,51 +252,99 @@ func (t *Table) validateCheckpoint(checkpoint diskCheckpoint) error {
 		}
 		coverage[name] = struct{}{}
 	}
-	if checkpoint.MaxClock.Physical == 0 {
+	switch {
+	case checkpoint.MaxClock.Physical == 0:
 		if checkpoint.MaxClock != (stamp{}) || len(checkpoint.Records) != 0 {
 			return ErrInvalidSegment
 		}
-	} else if !validStamp(checkpoint.MaxClock) {
+	case !validStamp(checkpoint.MaxClock):
 		return ErrInvalidSegment
 	}
 	for id, record := range checkpoint.Records {
 		if validateID(id) != nil || !validStamp(record.Existence) || newer(record.Existence, checkpoint.MaxClock) {
 			return ErrInvalidSegment
 		}
-		for field, value := range record.Fields {
-			if err := t.validateValue(field, value, value.Stamp); err != nil || newer(value.Stamp, checkpoint.MaxClock) {
+		if len(record.Payload) == 0 {
+			if len(record.Fields) != 0 {
 				return ErrInvalidSegment
 			}
+			continue
+		}
+		raw, err := decompressRowPayload(record.Payload, t.options.MaxObjectBytes)
+		if err != nil || !jsontext.Value(raw).IsValid() {
+			return ErrInvalidSegment
+		}
+		valid, count := true, 0
+		gjson.ParseBytes(raw).ForEach(func(key, input gjson.Result) bool {
+			field := key.String()
+			marker, exists := record.Fields[field]
+			definition, defined := t.fields[field]
+			value, ok := cellFromGJSON(input, definition.Type)
+			if !exists || !defined || !ok || newer(marker, checkpoint.MaxClock) || t.validateValue(field, stampedValue{Stamp: marker, Value: value}, marker) != nil {
+				valid = false
+				return false
+			}
+			count++
+			return true
+		})
+		if !valid || count != len(record.Fields) {
+			return ErrInvalidSegment
 		}
 	}
 	return nil
 }
 
-func cloneRecord(record recordState) recordState {
-	copy := recordState{Exists: record.Exists, Existence: record.Existence}
-	if len(record.Fields) > 0 {
-		copy.Fields = make(map[string]stampedValue, len(record.Fields))
-		for field, value := range record.Fields {
-			copy.Fields[field] = value
+// mergeRecordState patches JSON only for winning fields. Incoming payloads are
+// immutable; current field stamps change only after the replacement is prepared.
+func mergeRecordState(current, incoming recordState) (recordState, error) {
+	var raw, source []byte
+	for field, marker := range incoming.Fields {
+		if old, ok := current.Fields[field]; ok && !newer(marker, old) {
+			continue
+		}
+		if source == nil {
+			var err error
+			source, err = decompressRowPayload(incoming.Payload, 0)
+			if err != nil {
+				return recordState{}, err
+			}
+		}
+		if raw == nil {
+			if len(current.Payload) == 0 {
+				raw = []byte("{}")
+			} else {
+				var err error
+				raw, err = decompressRowPayload(current.Payload, 0)
+				if err != nil {
+					return recordState{}, err
+				}
+			}
+		}
+		value := gjson.GetBytes(source, jsonPath(field))
+		if !value.Exists() {
+			return recordState{}, ErrInvalidSegment
+		}
+		var err error
+		raw, err = sjson.SetRawBytesOptions(raw, jsonPath(field), []byte(value.Raw), &sjson.Options{Optimistic: true, ReplaceInPlace: true})
+		if err != nil {
+			return recordState{}, err
 		}
 	}
-	return copy
-}
-
-func mergeRecordState(current, incoming recordState) recordState {
+	if raw != nil {
+		current.Payload = codec.Compress(raw)
+	}
 	if newer(incoming.Existence, current.Existence) {
-		current.Exists = incoming.Exists
-		current.Existence = incoming.Existence
+		current.Exists, current.Existence = incoming.Exists, incoming.Existence
 	}
-	for field, value := range incoming.Fields {
-		if current.Fields == nil {
-			current.Fields = make(map[string]stampedValue)
-		}
-		if old, ok := current.Fields[field]; !ok || newer(value.Stamp, old.Stamp) {
-			current.Fields[field] = value
+	for field, marker := range incoming.Fields {
+		if old, ok := current.Fields[field]; !ok || newer(marker, old) {
+			if current.Fields == nil {
+				current.Fields = make(map[string]stamp)
+			}
+			current.Fields[field] = marker
 		}
 	}
-	return current
+	return current, nil
 }
 
 func maxStamp(a, b stamp) stamp {

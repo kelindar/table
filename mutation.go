@@ -2,18 +2,19 @@ package table
 
 import (
 	"context"
+	"fmt"
 	"time"
 
+	kbinary "github.com/kelindar/binary"
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/identity"
-	"github.com/tidwall/sjson"
 )
 
 func (t *Table) nextStamp() stamp {
-	now := time.Now().UnixNano()
-	if now > t.clock.Physical {
+	switch now := time.Now().UnixNano(); {
+	case now > t.clock.Physical:
 		t.clock.Physical, t.clock.Logical = now, 0
-	} else {
+	default:
 		t.clock.Logical++
 	}
 	t.clock.Actor = t.store.actor
@@ -36,20 +37,21 @@ func (t *Table) observe(s stamp) {
 // returned row owns a snapshot of the committed values. The callback runs
 // under the table lock: keep it short and do not call other Table methods from it.
 func (t *Table) Write(ctx context.Context, id string, edit func(*Row) error) (Row, *Receipt, error) {
-	if err := ctx.Err(); err != nil {
+	switch err := ctx.Err(); {
+	case err != nil:
 		return Row{}, nil, err
-	}
-	if edit == nil {
+	case edit == nil:
 		return Row{}, nil, ErrInvalidValue
 	}
 	creating := id == ""
-	if creating {
-		var err error
+	var err error
+	switch {
+	case creating:
 		id, err = identity.New()
-		if err != nil {
-			return Row{}, nil, err
-		}
-	} else if err := validateID(id); err != nil {
+	default:
+		err = validateID(id)
+	}
+	if err != nil {
 		return Row{}, nil, err
 	}
 	if err := t.beginAdmission(); err != nil {
@@ -67,8 +69,7 @@ func (t *Table) Write(ctx context.Context, id string, edit func(*Row) error) (Ro
 		return Row{}, nil, ErrNotFound
 	}
 	// Stored payloads are immutable; edits stage only the changed fields.
-	row := Row{id: id, state: state, payload: t.payloads[id], schema: t.fields, maxValueBytes: t.options.MaxValueBytes, maxObjectBytes: t.options.MaxObjectBytes}
-	// ponytail: The table-wide lock keeps edits serializable; add per-row locks only if callback latency makes this a measured bottleneck.
+	row := Row{id: id, payload: state.Payload, schema: t.fields, maxValueBytes: t.options.MaxValueBytes, maxObjectBytes: t.options.MaxObjectBytes}
 	if err := edit(&row); err != nil {
 		return Row{}, nil, err
 	}
@@ -84,7 +85,7 @@ func (t *Table) Write(ctx context.Context, id string, edit func(*Row) error) (Ro
 			}
 		}
 		if !changed {
-			result := copyRow(id, state, t.payloads[id], t.fields)
+			result := copyRow(id, state, t.fields)
 			result.maxValueBytes = t.options.MaxValueBytes
 			result.maxObjectBytes = t.options.MaxObjectBytes
 			t.abortAdmission()
@@ -97,12 +98,11 @@ func (t *Table) Write(ctx context.Context, id string, edit func(*Row) error) (Ro
 	m := mutation{ID: id, Stamp: stamp, SetExist: creating, Exists: true, Field: field, Value: value, Values: values}
 	result := Row{id: id, fields: row.fields, payload: row.payload, schema: t.fields, maxValueBytes: t.options.MaxValueBytes, maxObjectBytes: t.options.MaxObjectBytes}
 	if result.fields == nil {
-		result = copyRow(id, state, t.payloads[id], t.fields)
+		result = copyRow(id, state, t.fields)
 		result.maxValueBytes = t.options.MaxValueBytes
 		result.maxObjectBytes = t.options.MaxObjectBytes
 	}
 	row.fields = nil
-	row.state = recordState{}
 	receipt, err := t.commitAdmission(ctx, m)
 	if err != nil {
 		return Row{}, nil, err
@@ -153,19 +153,19 @@ func (t *Table) exist(ctx context.Context, id string, exists bool) (*Receipt, er
 // beginAdmission locks row and queue state together so Close cannot miss a write.
 func (t *Table) beginAdmission() error {
 	t.mu.Lock()
-	if t.pending >= t.options.MaxPendingWrites {
-		t.mu.Unlock()
-		return ErrBackpressure
+	var err error
+	switch {
+	case t.pending >= t.options.MaxPendingWrites:
+		err = ErrBackpressure
+	case t.store.state.Load() != storeOpen:
+		err = ErrClosed
+	default:
+		err = t.store.reserveWrite()
 	}
-	if t.store.state.Load() != storeOpen {
+	if err != nil {
 		t.mu.Unlock()
-		return ErrClosed
 	}
-	if err := t.store.reserveWrite(); err != nil {
-		t.mu.Unlock()
-		return err
-	}
-	return nil
+	return err
 }
 
 func (t *Table) abortAdmission() {
@@ -177,24 +177,37 @@ func (t *Table) commitAdmission(ctx context.Context, m mutation) (*Receipt, erro
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	size, err := mutationSize(m)
+	payload, err := kbinary.Marshal(m)
 	if err != nil {
 		return nil, err
 	}
-	if !t.mutationFits(m) {
+	size := int64(len(payload))
+	// The conservative batch allowance avoids re-encoding ordinary writes.
+	// Near the limit, check the exact segment size so small batches still fit.
+	switch {
+	case size+batchOverhead > t.batchLimit() && !t.mutationFits(m):
 		return nil, ErrTooLarge
-	}
-	if size > t.options.MaxPendingBytes-t.pendingBytes {
+	case size > t.options.MaxPendingBytes-t.pendingBytes:
 		return nil, ErrBackpressure
+	}
+	rowPayload, err := prepareMutation(t.records[m.ID], m)
+	if err != nil {
+		return nil, err
 	}
 	if err := t.store.reserveBytes(size); err != nil {
 		return nil, err
 	}
-	if err := t.appendWAL(m); err != nil {
+	switch {
+	case t.wal != nil && len(payload) > defaultMaxObjectBytes:
+		err = ErrTooLarge
+	default:
+		err = t.wal.Append(payload)
+	}
+	if err != nil {
 		t.store.releasePending(0, size)
 		return nil, err
 	}
-	t.apply(m)
+	installMutation(t.records, m, rowPayload)
 	receipt := newReceipt()
 	t.queue = append(t.queue, queued{mutation: m, receipt: receipt, bytes: size, accounted: true})
 	t.queueBytes += size
@@ -215,67 +228,79 @@ func (t *Table) commitAdmission(ctx context.Context, m mutation) (*Receipt, erro
 	return receipt, nil
 }
 
-func (t *Table) apply(m mutation) {
-	changed := applyMutation(t.records, m)
-	if t.fields == nil {
-		return
+func (t *Table) apply(m mutation) error { return applyMutation(t.records, m) }
+
+func applyMutation(records map[string]recordState, m mutation) error {
+	payload, err := prepareMutation(records[m.ID], m)
+	if err != nil {
+		return err
 	}
-	record := t.records[m.ID]
-	previous := t.payloads[m.ID]
-	if len(previous) > 0 && !changed {
-		return
-	}
-	var payload []byte
-	var err error
-	if len(previous) > 0 {
-		var raw []byte
-		raw, err = decompressRowPayload(previous, 0)
-		patch := func(field string, value stampedValue) {
-			if err == nil && record.Fields[field] == value {
-				raw, err = sjson.SetBytesOptions(raw, jsonPath(field), dynamicValue(value.Value), &sjson.Options{Optimistic: true, ReplaceInPlace: true})
-			}
-		}
-		if m.Field != "" {
-			patch(m.Field, m.Value)
-		}
-		for field, value := range m.Values {
-			patch(field, value)
-		}
-		if err == nil {
-			payload = codec.Compress(raw)
-		}
-	} else {
-		payload, err = encodeRowPayload(record.Fields)
-	}
-	if err == nil {
-		if t.payloads == nil {
-			t.payloads = make(map[string][]byte)
-		}
-		t.payloads[m.ID] = payload
-	}
+	installMutation(records, m, payload)
+	return nil
 }
 
-func applyMutation(records map[string]recordState, m mutation) (changed bool) {
-	r := records[m.ID]
-	if r.Fields == nil {
-		r.Fields = make(map[string]stampedValue)
+func prepareMutation(current recordState, m mutation) ([]byte, error) {
+	var raw []byte
+	patch := func(field string, value stampedValue) error {
+		if old, ok := current.Fields[field]; ok && !newer(value.Stamp, old) {
+			return nil
+		}
+		if raw == nil {
+			if len(current.Payload) == 0 {
+				raw = []byte("{}")
+			} else {
+				var err error
+				raw, err = decompressRowPayload(current.Payload, 0)
+				if err != nil {
+					return fmt.Errorf("table: decode row payload: %w", err)
+				}
+			}
+		}
+		var err error
+		raw, err = patchRowJSON(raw, field, value.Value)
+		if err != nil {
+			return fmt.Errorf("table: patch row field %q: %w", field, err)
+		}
+		return nil
 	}
+	if m.Field != "" {
+		if err := patch(m.Field, m.Value); err != nil {
+			return nil, err
+		}
+	}
+	for field, value := range m.Values {
+		if err := patch(field, value); err != nil {
+			return nil, err
+		}
+	}
+	if raw == nil {
+		return current.Payload, nil
+	}
+	return codec.Compress(raw), nil
+}
+
+func installMutation(records map[string]recordState, m mutation, payload []byte) {
+	r := records[m.ID]
 	if m.SetExist && newer(m.Stamp, r.Existence) {
 		r.Exists = m.Exists
 		r.Existence = m.Stamp
 	}
 	if m.Field != "" {
-		if old, ok := r.Fields[m.Field]; !ok || newer(m.Value.Stamp, old.Stamp) {
-			r.Fields[m.Field] = m.Value
-			changed = true
+		if old, ok := r.Fields[m.Field]; !ok || newer(m.Value.Stamp, old) {
+			if r.Fields == nil {
+				r.Fields = make(map[string]stamp)
+			}
+			r.Fields[m.Field] = m.Value.Stamp
 		}
 	}
 	for field, value := range m.Values {
-		if old, ok := r.Fields[field]; !ok || newer(value.Stamp, old.Stamp) {
-			r.Fields[field] = value
-			changed = true
+		if old, ok := r.Fields[field]; !ok || newer(value.Stamp, old) {
+			if r.Fields == nil {
+				r.Fields = make(map[string]stamp)
+			}
+			r.Fields[field] = value.Stamp
 		}
 	}
+	r.Payload = payload
 	records[m.ID] = r
-	return changed
 }

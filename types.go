@@ -13,12 +13,10 @@ import (
 
 	"github.com/kelindar/async"
 	"github.com/kelindar/s3"
-	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/wal"
 )
 
 const (
-	formatVersion           = codec.Version
 	objectSchema            = 1
 	objectSegment           = 2
 	objectCheckpoint        = 3
@@ -31,26 +29,30 @@ const (
 	storageAttemptTimeout   = 5 * time.Second
 )
 
-// Options bounds buffering and object sizes. Zero fields use defaults.
+// Options bounds buffering and object sizes. Zero fields use the defaults
+// listed on each field; negative values make New fail.
 type Options struct {
 	// FlushInterval sets the maximum time queued writes wait before upload.
+	// Default 10ms.
 	FlushInterval time.Duration
 	// WALDir enables a local write-ahead log when non-empty. The directory must
-	// be stable across restarts that need local recovery.
+	// be stable across restarts that need local recovery. Default disabled.
 	WALDir string
-	// MaxBatchBytes caps each encoded segment.
+	// MaxBatchBytes caps each encoded segment. Default 1 MiB.
 	MaxBatchBytes int64
 	// MaxPendingWrites and MaxPendingBytes bound one table's unresolved writes.
+	// Defaults 4096 writes and 64 MiB.
 	MaxPendingWrites int
 	MaxPendingBytes  int64
 	// MaxStorePendingWrites and MaxStorePendingBytes bound the whole store.
+	// Defaults 16384 writes and 256 MiB.
 	MaxStorePendingWrites int
 	MaxStorePendingBytes  int64
-	// MaxValueBytes caps each text or select value.
+	// MaxValueBytes caps each text or select value. Default 1 MiB.
 	MaxValueBytes int
-	// MaxObjectBytes caps encoded objects and reads.
+	// MaxObjectBytes caps encoded objects and reads. Default 64 MiB.
 	MaxObjectBytes int64
-	// RefreshInterval enables periodic refresh when positive.
+	// RefreshInterval enables periodic refresh when positive. Default disabled.
 	RefreshInterval time.Duration
 }
 
@@ -77,7 +79,8 @@ var (
 	ErrBackpressure = errors.New("table: pending writes full")
 	// ErrTooLarge reports a value, mutation, or stored object above its configured limit.
 	ErrTooLarge = errors.New("table: value too large")
-	// ErrInvalidSegment reports a segment that violates the table schema or timestamp format.
+	// ErrInvalidSegment reports a stored segment or checkpoint that violates
+	// the table schema or timestamp format.
 	ErrInvalidSegment = errors.New("table: invalid segment")
 	// ErrCheckpointConflict reports repeated concurrent checkpoint pointer updates.
 	ErrCheckpointConflict = errors.New("table: checkpoint pointer changed repeatedly")
@@ -106,7 +109,7 @@ type Field struct {
 // Schema maps stable field IDs to their definitions.
 type Schema map[string]Field
 
-// cell is the compact typed value stored in a record.
+// cell is the typed value carried by a staged edit or mutation.
 type cell struct {
 	Type   Type    // The active value type.
 	Text   string  // Set when TypeText.
@@ -118,17 +121,15 @@ type cell struct {
 // Receipt waits for one mutation to reach S3. The mutation is already visible
 // in the local table when the receipt is returned.
 type Receipt struct {
-	done   chan struct{}
-	result atomic.Pointer[receiptResult]
-}
-
-type receiptResult struct {
-	err error
+	done chan struct{}
+	once sync.Once
+	err  error
 }
 
 // Store owns local table caches and S3 persistence. Writes are visible locally
 // immediately; Receipt.Wait makes them durable in S3. With Options.WALDir,
-// Write also syncs the local log before returning.
+// Write also syncs the local log before returning. A Store is safe for
+// concurrent use.
 type Store struct {
 	bucket  *s3.Bucket
 	storage objectStore
@@ -155,18 +156,18 @@ type Store struct {
 }
 
 // Table is a local view of one S3-backed table. Refresh merges segments written
-// by other stores; reads do not refresh automatically.
+// by other stores; reads do not refresh automatically. A Table is safe for
+// concurrent use; a Row is not.
 type Table struct {
 	store  *Store
 	id     string
 	hash   uint64
 	fields map[string]Field
 
-	mu       sync.RWMutex // protects rows and all pending-write state
-	records  map[string]recordState
-	payloads map[string][]byte
-	known    map[string]struct{}
-	clock    stamp
+	mu      sync.RWMutex // protects rows and all pending-write state
+	records map[string]recordState
+	known   map[string]struct{}
+	clock   stamp
 
 	queue        []queued
 	queueBytes   int64
@@ -204,7 +205,8 @@ type batch struct {
 type recordState struct {
 	Exists    bool
 	Existence stamp
-	Fields    map[string]stampedValue
+	Fields    map[string]stamp
+	Payload   []byte // Immutable compressed JSON; mutations replace the buffer.
 }
 
 type stampedValue struct {
@@ -223,30 +225,17 @@ type mutation struct {
 }
 
 type segment struct {
-	Version    uint16
 	ID         string
 	SchemaHash uint64
 	CreatedAt  int64
 	Mutations  []mutation
 }
 
-type diskSchema struct {
-	Version uint16
-	Hash    uint64
-	Schema  Schema
-}
-
 type diskCheckpoint struct {
-	Version    uint16
 	SchemaHash uint64
 	Coverage   []string // Segment names safe to delete after this checkpoint is published.
 	MaxClock   stamp
 	Records    map[string]recordState
-}
-
-type diskCheckpointPointer struct {
-	Version uint16
-	ID      string
 }
 
 // stamp orders concurrent values deterministically. Actor breaks equal clocks.
