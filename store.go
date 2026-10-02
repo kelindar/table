@@ -6,9 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math/rand"
 	"strings"
-	"time"
 
 	"github.com/kelindar/async"
 	"github.com/kelindar/s3"
@@ -16,7 +14,6 @@ import (
 	"github.com/kelindar/table/internal/identity"
 	"github.com/kelindar/table/internal/store"
 	"github.com/kelindar/table/internal/upload"
-	"github.com/kelindar/table/internal/wal"
 )
 
 // New creates a local store over an S3 bucket. Memory is a rebuildable cache;
@@ -143,51 +140,24 @@ func (s *Store) unlockLifecycle() { <-s.lifecycle }
 func (s *Store) openTableLocked(ctx context.Context, id string, schema Schema) (_ *Table, err error) {
 	t := s.tables[id]
 	if t != nil {
-		if !maps.Equal(t.fields, schema) {
+		if !maps.Equal(t.schema, schema) {
 			return nil, ErrInvalidSchema
 		}
 		return t, nil
 	}
 
-	t = &Table{
-		store:   s,
-		id:      id,
-		hash:    schemaHash(schema),
-		fields:  maps.Clone(schema),
-		records: make(map[string]recordState),
-		known:   make(map[string]struct{}),
-	}
-	t.wal, err = wal.Open(s.options.WALDir, s.prefix, id)
+	t = &Table{store: s, id: id, hash: schemaHash(schema), schema: maps.Clone(schema)}
+	candidate, err := t.load(ctx)
 	if err != nil {
 		return nil, err
 	}
-	registered := false
-	defer func() {
-		if registered {
-			return
-		}
-		s.releasePending(t.pending, t.pendingBytes)
-		_ = t.wal.Close()
-	}()
+	t.install(candidate)
+	t.coordinator.start(t)
 
-	// The candidate is private until registration, so replay needs no table lock.
-	if err := t.wal.Replay(ctx, recovery{table: t}); err != nil {
-		return nil, err
-	}
-	if err := t.Refresh(ctx); err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	s.tables[id] = t
-	s.startRefreshLocked(t)
-	registered = true
-	t.mu.Lock()
-	if t.pending > 0 {
-		t.timer = time.AfterFunc(0, t.flush)
+	if s.maintenance == nil {
+		s.maintenance = async.Repeat(s.refreshCtx, s.options.RefreshInterval, s.maintain)
 	}
-	t.mu.Unlock()
 	return t, nil
 }
 
@@ -234,70 +204,88 @@ func (s *Store) Close(ctx context.Context) error {
 	if s.state.Load() == storeClosed {
 		return nil
 	}
+	if err := s.waitRefresh(ctx); err != nil {
+		return err
+	}
 	if err := s.sync(ctx); err != nil {
 		return err
 	}
-	if err := s.waitRefresh(ctx); err != nil {
-		return err
+	if err := s.finalize(ctx); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		// Immutable segments remain durable when a final checkpoint cannot be
+		// published. The next open can retry checkpointing them.
 	}
 	err := s.stopUploads()
 	s.state.Store(storeClosed)
 	return err
 }
 
-func (s *Store) startRefreshLocked(t *Table) {
-	if s.options.RefreshInterval <= 0 || s.state.Load() != storeOpen {
+func (s *Store) maintain(ctx context.Context) {
+	if s.state.Load() != storeOpen {
 		return
 	}
-	s.refreshWG.Add(1)
-	go func() {
-		defer s.refreshWG.Done()
-		interval := s.options.RefreshInterval
-		for {
-			jitter := interval / 10
-			delay := interval - jitter
-			if jitter > 0 {
-				delay += time.Duration(rand.Int63n(int64(2*jitter) + 1))
-			}
-			timer := time.NewTimer(delay)
-			select {
-			case <-s.refreshCtx.Done():
-				timer.Stop()
-				return
-			case <-timer.C:
-			}
-			if s.state.Load() != storeOpen {
-				return
-			}
-			ctx, cancel := context.WithTimeout(s.refreshCtx, storageAttemptTimeout)
-			_ = t.Refresh(ctx)
-			cancel()
+	if err := s.lockLifecycle(ctx); err != nil {
+		return
+	}
+	tables := make([]*Table, 0, len(s.tables))
+	for _, table := range s.tables {
+		tables = append(tables, table)
+	}
+	s.unlockLifecycle()
+	for _, table := range tables {
+		if s.state.Load() != storeOpen {
+			return
 		}
-	}()
+		attempt, cancel := context.WithTimeout(ctx, storageAttemptTimeout)
+		table.maintain(attempt)
+		cancel()
+	}
 }
 
 func (s *Store) waitRefresh(ctx context.Context) error {
-	done := make(chan struct{})
-	go func() {
-		s.refreshWG.Wait()
-		close(done)
-	}()
+	if s.maintenance == nil {
+		return nil
+	}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-done:
-		return nil
+	case <-async.Done(s.maintenance):
+		err := s.maintenance.Wait()
+		if errors.Is(err, context.Canceled) {
+			return nil
+		}
+		return err
 	}
 }
 
 // stopUploads closes the shared queue after all table work has drained.
 func (s *Store) stopUploads() error {
 	err := s.uploads.Stop()
+	for _, table := range s.tables {
+		err = cmp.Or(err, table.call(context.Background(), func() error {
+			table.timer.Stop()
+			return table.wal.Close()
+		}))
+	}
 	s.cancel()
 	for _, table := range s.tables {
-		err = cmp.Or(err, table.wal.Close())
+		if stopped := table.storageLoop.Wait(); stopped != nil && !errors.Is(stopped, context.Canceled) {
+			err = cmp.Or(err, stopped)
+		}
 	}
 	return err
+}
+
+func (s *Store) finalize(ctx context.Context) error {
+	var first error
+	for _, table := range s.tables {
+		if err := table.finalize(ctx); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
 }
 
 func (o Options) withDefaults() (Options, error) {
@@ -312,32 +300,24 @@ func (o Options) withDefaults() (Options, error) {
 	o.MaxStorePendingBytes = cmp.Or(o.MaxStorePendingBytes, 256<<20)
 	o.MaxValueBytes = cmp.Or(o.MaxValueBytes, 1<<20)
 	o.MaxObjectBytes = cmp.Or(o.MaxObjectBytes, defaultMaxObjectBytes)
+	o.RefreshInterval = cmp.Or(o.RefreshInterval, defaultRefreshInterval)
 	return o, nil
 }
 
-func (s *Store) reserveWrite() error {
+func (s *Store) reservePending(writes int, bytes int64) error {
 	s.budgetMu.Lock()
 	defer s.budgetMu.Unlock()
-	if s.pendingWrites >= s.options.MaxStorePendingWrites {
+	if writes > s.options.MaxStorePendingWrites-s.pending || bytes > s.options.MaxStorePendingBytes-s.pendingBytes {
 		return ErrBackpressure
 	}
-	s.pendingWrites++
-	return nil
-}
-
-func (s *Store) reserveBytes(n int64) error {
-	s.budgetMu.Lock()
-	defer s.budgetMu.Unlock()
-	if n > s.options.MaxStorePendingBytes-s.pendingBytes {
-		return ErrBackpressure
-	}
-	s.pendingBytes += n
+	s.pending += writes
+	s.pendingBytes += bytes
 	return nil
 }
 
 func (s *Store) releasePending(writes int, bytes int64) {
 	s.budgetMu.Lock()
-	s.pendingWrites -= writes
+	s.pending -= writes
 	s.pendingBytes -= bytes
 	s.budgetMu.Unlock()
 }

@@ -2,6 +2,7 @@ package table
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -9,6 +10,80 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type checkpointReads struct {
+	objectStore
+	reads int
+}
+
+func (s *checkpointReads) Read(ctx context.Context, key string) ([]byte, error) {
+	if strings.Contains(key, "/checkpoints/") {
+		s.reads++
+	}
+	return s.objectStore.Read(ctx, key)
+}
+
+func TestRefreshCheckpoint(t *testing.T) {
+	server, bucket := testBucket(t)
+	ctx := context.Background()
+	options := Options{FlushInterval: time.Hour, RefreshInterval: time.Hour}
+	writerStore, err := New(bucket, "refresh-checkpoint", options)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, writerStore.Close(ctx)) })
+	writer, err := writerStore.Create(ctx, "items", testSchema())
+	require.NoError(t, err)
+	row, _ := writeValues(t, writer, ctx, "", map[string]any{"name": "before"})
+	require.NoError(t, writerStore.Sync(ctx))
+	require.NoError(t, writer.Checkpoint(ctx))
+	require.NoError(t, writer.Prune(ctx))
+	readerStore, err := New(bucket, "refresh-checkpoint", options)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, readerStore.Close(ctx)) })
+	reads := &checkpointReads{objectStore: readerStore.storage}
+	readerStore.storage = reads
+	reader, err := readerStore.Open(ctx, "items")
+	require.NoError(t, err)
+	require.Equal(t, 1, reads.reads)
+	require.NoError(t, reader.Refresh(ctx))
+	assert.Equal(t, 1, reads.reads, "an unchanged checkpoint should not be loaded again")
+
+	_, _ = writeValues(t, writer, ctx, row.ID(), map[string]any{"name": "after"})
+	require.NoError(t, writerStore.Sync(ctx))
+	require.NoError(t, writer.Checkpoint(ctx))
+	require.NoError(t, writer.Prune(ctx))
+	id, found, _, err := writer.readCheckpointPointer(ctx)
+	require.NoError(t, err)
+	require.True(t, found)
+	key := writer.key("checkpoints/" + id + ".bin")
+	object, found := server.GetObject(key)
+	require.True(t, found)
+	server.PutObject(key, []byte("invalid"))
+	before := reads.reads
+	assert.Error(t, reader.Refresh(ctx))
+	server.PutObject(key, object.Content)
+	require.NoError(t, reader.Refresh(ctx))
+	assert.Equal(t, before+2, reads.reads, "a failed checkpoint load must be retried")
+	loaded, found, err := reader.Read(ctx, row.ID())
+	require.NoError(t, err)
+	require.True(t, found)
+	name, ok := loaded.Get[string]("name")
+	assert.True(t, ok)
+	assert.Equal(t, "after", name)
+
+	reader.mu.Lock()
+	reader.lastUsed = time.Now().Add(-24 * time.Hour)
+	reader.mu.Unlock()
+	reader.maintain(ctx)
+	require.False(t, reader.isActive())
+	before = reads.reads
+	loaded, found, err = reader.Read(ctx, row.ID())
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, before+1, reads.reads, "reactivation must reload the unchanged checkpoint")
+	name, ok = loaded.Get[string]("name")
+	assert.True(t, ok)
+	assert.Equal(t, "after", name)
+}
 
 func TestConcurrentMaintenance(t *testing.T) {
 	_, bucket := testBucket(t)
@@ -80,7 +155,7 @@ func TestRowFieldNames(t *testing.T) {
 	for _, field := range []string{"plain", "a.b", "a\\b", ":name", "@this", "a|b", "#", "*", "?", "[name]"} {
 		t.Run(field, func(t *testing.T) {
 			fields := Schema{field: {Type: TypeText}}
-			table := &Table{fields: fields, records: make(map[string]recordState)}
+			table := &Table{schema: fields, records: make(map[string]recordState)}
 			require.NoError(t, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, Field: field, Value: cell{Type: TypeText, Text: "original"}}))
 			row := copyRow("row", table.records["row"], fields)
 			value, ok := row.Get[string](field)
@@ -97,7 +172,7 @@ func TestRowFieldNames(t *testing.T) {
 
 func TestCheckpointPayload(t *testing.T) {
 	marker := stamp{Physical: 1, Actor: "actor"}
-	table := &Table{store: &Store{}, fields: testSchema(), hash: 1}
+	table := &Table{store: &Store{}, schema: testSchema(), hash: 1}
 	for _, tc := range []struct {
 		name string
 		json string

@@ -163,6 +163,10 @@ func TestMutationErrors(t *testing.T) {
 		_, _, _ = table.Write(ctx, "", func(*Row) error { panic("callback panic") })
 	}()
 	assert.Empty(t, table.records)
+	store.budgetMu.Lock()
+	assert.Zero(t, store.pending)
+	assert.Zero(t, store.pendingBytes)
+	store.budgetMu.Unlock()
 
 	row, receipt := writeValues(t, table, ctx, "", nil)
 	require.NoError(t, receipt.Wait(context.Background()))
@@ -179,6 +183,10 @@ func TestMutationErrors(t *testing.T) {
 	require.NoError(t, receipt.Wait(context.Background()))
 	_, err = table.Restore(ctx, id)
 	assert.ErrorIs(t, err, ErrExists)
+	store.budgetMu.Lock()
+	assert.Zero(t, store.pending)
+	assert.Zero(t, store.pendingBytes)
+	store.budgetMu.Unlock()
 
 	store.state.Store(storeClosing)
 	_, _, err = table.Write(ctx, "", func(*Row) error { return nil })
@@ -270,7 +278,7 @@ func TestWriteSnapshot(t *testing.T) {
 
 func TestCompressedRowPatch(t *testing.T) {
 	fields := map[string]Field{"name": {Type: TypeText}, "score": {Type: TypeNumber}}
-	table := &Table{fields: fields, records: make(map[string]recordState)}
+	table := &Table{schema: fields, records: make(map[string]recordState)}
 	require.NoError(t, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 3}, Field: "name", Value: cell{Type: TypeText, Text: "original"}}))
 	require.NoError(t, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, Field: "score", Value: cell{Type: TypeNumber, Number: 1}}))
 	snapshot := copyRow("row", table.records["row"], fields)
@@ -290,14 +298,14 @@ func TestCompressedRowPatch(t *testing.T) {
 	require.NoError(t, table.apply(update))
 	assert.Same(t, &payload[0], &table.records["row"].Payload[0])
 	require.NoError(t, row.Set("score", 4))
-	assert.Len(t, row.fields, 1)
+	assert.Len(t, row.edits, 1)
 	assert.ErrorIs(t, row.UnmarshalJSON([]byte(`{"score":5,"score":6}`)), ErrInvalidValue)
 	assert.Error(t, row.UnmarshalJSON([]byte(`{"name":42}`)))
 	raw, err = row.MarshalJSON()
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"name":"original","score":4}`, string(raw))
 	require.NoError(t, row.UnmarshalJSON([]byte(`{"name":"original"}`)))
-	assert.NotContains(t, row.fields, "name")
+	assert.NotContains(t, row.edits, "name")
 }
 
 func TestMutationPayloadError(t *testing.T) {

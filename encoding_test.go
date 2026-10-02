@@ -47,12 +47,12 @@ func TestEncodingHelpers(t *testing.T) {
 	assert.Empty(t, one)
 	assert.Nil(t, many)
 
-	field, one, many = rowChanges(Row{fields: map[string]cell{"name": {Type: TypeText, Text: "one"}}})
+	field, one, many = rowChanges(Row{edits: map[string]cell{"name": {Type: TypeText, Text: "one"}}})
 	assert.Equal(t, "name", field)
 	assert.Equal(t, cell{Type: TypeText, Text: "one"}, one)
 	assert.Nil(t, many)
 
-	_, _, many = rowChanges(Row{fields: map[string]cell{
+	_, _, many = rowChanges(Row{edits: map[string]cell{
 		"name":  {Type: TypeText, Text: "one"},
 		"score": {Type: TypeNumber, Number: 2},
 	}})
@@ -132,7 +132,7 @@ func FuzzSegmentValidate(f *testing.F) {
 		if codec.Unpack(objectSegment, data, &decoded) != nil {
 			return
 		}
-		table := &Table{fields: map[string]Field{"name": {Type: TypeText}}}
+		table := &Table{schema: map[string]Field{"name": {Type: TypeText}}}
 		_ = table.validateSegment(decoded)
 	})
 }

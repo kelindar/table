@@ -52,15 +52,10 @@ func (w *Log) Append(payload []byte) error {
 	return nil
 }
 
-// Replayer applies a record. The bytes are owned by the receiver.
-// Replay must not call methods on the log being replayed.
-type Replayer interface {
-	Replay([]byte) error
-}
-
 // Replay delivers records in append order. It stops
 // at the first error or cancellation; already delivered records are not undone.
-func (w *Log) Replay(ctx context.Context, target Replayer) error {
+// The callback owns the bytes and must not call methods on this log.
+func (w *Log) Replay(ctx context.Context, apply func([]byte) error) error {
 	switch err := ctx.Err(); {
 	case err != nil:
 		return err
@@ -86,7 +81,7 @@ func (w *Log) Replay(ctx context.Context, target Replayer) error {
 		if err != nil {
 			return fmt.Errorf("table: read WAL record: %w", err)
 		}
-		if err := target.Replay(payload); err != nil {
+		if err := apply(payload); err != nil {
 			return err
 		}
 	}

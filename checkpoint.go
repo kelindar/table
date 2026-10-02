@@ -19,12 +19,13 @@ import (
 
 // Checkpoint writes a replay snapshot built from durable objects only. Original
 // segments remain available; the checkpoint reduces decoding, not listing cost.
+// It returns ErrCheckpointConflict when concurrent checkpoints keep replacing
+// the published pointer; the call is safe to retry.
 func (t *Table) Checkpoint(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	t.maintenance.Lock()
-	defer t.maintenance.Unlock()
+	return t.runActive(ctx, t.checkpointObjects)
+}
+
+func (t *Table) checkpointObjects(ctx context.Context) error {
 	if err := t.loadSchema(ctx); err != nil {
 		return err
 	}
@@ -33,7 +34,7 @@ func (t *Table) Checkpoint(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		checkpoint, err := t.buildCheckpoint(ctx, previous, found)
+		checkpoint, err := t.buildCheckpoint(ctx, previous)
 		if err != nil {
 			return err
 		}
@@ -79,20 +80,17 @@ func (t *Table) Checkpoint(ctx context.Context) error {
 	return ErrCheckpointConflict
 }
 
-func (t *Table) buildCheckpoint(ctx context.Context, checkpoint diskCheckpoint, found bool) (diskCheckpoint, error) {
-	records := make(map[string]recordState)
-	previousCoverage := make(map[string]struct{})
-	var maxClock stamp
-	if found {
-		maxClock = checkpoint.MaxClock
-		// This checkpoint was freshly decoded for this attempt; take ownership.
-		if checkpoint.Records != nil {
-			records = checkpoint.Records
-		}
-		for _, name := range checkpoint.Coverage {
-			previousCoverage[name] = struct{}{}
-		}
+func (t *Table) buildCheckpoint(ctx context.Context, checkpoint diskCheckpoint) (diskCheckpoint, error) {
+	// This checkpoint was freshly decoded for this attempt; take ownership.
+	records := checkpoint.Records
+	if records == nil {
+		records = make(map[string]recordState)
 	}
+	previousCoverage := make(map[string]struct{})
+	for _, name := range checkpoint.Coverage {
+		previousCoverage[name] = struct{}{}
+	}
+	maxClock := checkpoint.MaxClock
 
 	entries, err := t.store.storage.List(ctx, t.key("segments"))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -185,10 +183,7 @@ func (t *Table) readCheckpointObject(ctx context.Context, id string) (diskCheckp
 	return checkpoint, nil
 }
 
-func (t *Table) mergeCheckpoint(checkpoint diskCheckpoint, found bool) error {
-	if !found {
-		return nil
-	}
+func (t *Table) mergeCheckpoint(checkpoint diskCheckpoint) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for id, record := range checkpoint.Records {
@@ -208,11 +203,10 @@ func (t *Table) mergeCheckpoint(checkpoint diskCheckpoint, found bool) error {
 // Prune removes only segments named in the currently published checkpoint.
 // It is safe to retry after partial deletion; checkpoint objects remain intact.
 func (t *Table) Prune(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	t.maintenance.Lock()
-	defer t.maintenance.Unlock()
+	return t.runActive(ctx, t.pruneObjects)
+}
+
+func (t *Table) pruneObjects(ctx context.Context) error {
 	checkpoint, found, _, err := t.readCheckpointVersion(ctx)
 	if err != nil || !found {
 		return err
@@ -228,6 +222,7 @@ func (t *Table) Prune(ctx context.Context) error {
 	for _, name := range checkpoint.Coverage {
 		covered[name] = struct{}{}
 	}
+	deleted := make([]string, 0, len(covered))
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -241,8 +236,16 @@ func (t *Table) Prune(ctx context.Context) error {
 		if err := t.store.storage.Delete(ctx, t.key(path.Join("segments", entry.Name()))); err != nil {
 			return fmt.Errorf("table: delete covered segment %q: %w", entry.Name(), err)
 		}
+		deleted = append(deleted, entry.Name())
 	}
-	return nil
+	return t.merge(ctx, func() error {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		for _, name := range deleted {
+			delete(t.known, name)
+		}
+		return nil
+	})
 }
 
 func (t *Table) validateCheckpoint(checkpoint diskCheckpoint) error {
@@ -286,7 +289,7 @@ func (t *Table) validateCheckpoint(checkpoint diskCheckpoint) error {
 		gjson.ParseBytes(raw).ForEach(func(key, input gjson.Result) bool {
 			field := key.String()
 			marker, exists := record.Fields[field]
-			definition, defined := t.fields[field]
+			definition, defined := t.schema[field]
 			value, ok := cellFromGJSON(input, definition.Type)
 			if !exists || !defined || !ok || !validStamp(marker) || newer(marker, checkpoint.MaxClock) || t.validateValue(field, value) != nil {
 				valid = false

@@ -27,7 +27,12 @@ var rowDecoder = func() *zstd.Decoder {
 }()
 
 // Compress returns owned compressed bytes with a version prefix. Safe for concurrent use.
-func Compress(raw []byte) []byte { return rowEncoder.EncodeAll(raw, []byte{rowPayloadVersion}) }
+func Compress(raw []byte) []byte {
+	// Keep large, compressible rows compact while avoiding growth for small rows.
+	dst := make([]byte, 1, min(64, rowEncoder.MaxEncodedSize(len(raw))+1))
+	dst[0] = rowPayloadVersion
+	return rowEncoder.EncodeAll(raw, dst)
+}
 
 // Decompress returns owned bytes. Safe for concurrent use.
 func Decompress(payload []byte) ([]byte, error) {

@@ -1,7 +1,7 @@
 // Package table provides a multi-writer table backed by an S3 bucket.
 //
 // A Store keeps a local cache, while uploaded immutable segments are the
-// durable source of truth. Call Refresh to merge segments written by peers.
+// durable source of truth. Background maintenance refreshes active tables.
 package table
 
 import (
@@ -11,9 +11,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/kelindar/async"
 	"github.com/kelindar/table/internal/store"
 	"github.com/kelindar/table/internal/upload"
-	"github.com/kelindar/table/internal/wal"
 )
 
 const (
@@ -28,6 +28,9 @@ const (
 	batchOverhead           = 128
 	defaultMaxObjectBytes   = 64 << 20
 	storageAttemptTimeout   = 5 * time.Second
+	defaultRefreshInterval  = 5 * time.Second
+	checkpointSegmentLimit  = 64
+	idleIntervals           = 12
 )
 
 // Options bounds buffering and object sizes. Zero fields use the defaults
@@ -53,7 +56,8 @@ type Options struct {
 	MaxValueBytes int
 	// MaxObjectBytes caps encoded objects and reads. Default 64 MiB.
 	MaxObjectBytes int64
-	// RefreshInterval enables periodic refresh when positive. Default disabled.
+	// RefreshInterval controls background refresh and idle hibernation. Zero uses
+	// the default.
 	RefreshInterval time.Duration
 }
 
@@ -136,7 +140,7 @@ type Store struct {
 	tables        map[string]*Table
 	options       Options
 	budgetMu      sync.Mutex
-	pendingWrites int
+	pending       int
 	pendingBytes  int64
 	uploads       *upload.Pool
 	state         atomic.Uint32
@@ -146,48 +150,42 @@ type Store struct {
 	cancel        context.CancelFunc
 	refreshCtx    context.Context
 	cancelRefresh context.CancelFunc
-	refreshWG     sync.WaitGroup
+	maintenance   async.Awaiter
 }
 
 // Table is a local view of one S3-backed table. Refresh merges segments written
-// by other stores; reads do not refresh automatically. A Table is safe for
-// concurrent use; a Row is not.
+// by other stores; background maintenance does this for active tables. A Table
+// is safe for concurrent use; a Row is not.
 type Table struct {
+	coordinator
+
 	store  *Store
 	id     string
 	hash   uint64
-	fields Schema
+	schema Schema
 
-	mu      sync.RWMutex // protects rows, pending writes, and refresh status
-	records map[string]recordState
-	known   map[string]struct{}
-	clock   stamp
-
-	queue        []queued
-	queueBytes   int64
-	retry        []batch
-	pending      int
-	pendingBytes int64
-	wal          *wal.Log
-	timer        *time.Timer
-	flushMu      sync.Mutex // serializes timer flushes with Sync
-	uploads      int
-	uploadsDone  chan struct{}
-	maintenance  sync.Mutex
-	lastRefresh  time.Time
-	refreshErr   error
+	mu          sync.RWMutex // protects the row view, activity, and refresh status
+	records     map[string]recordState
+	known       map[string]struct{}
+	clock       stamp
+	lastUsed    time.Time
+	checkpoint  string
+	lastRefresh time.Time
+	refreshErr  error
 }
 
 type queued struct {
 	mutation mutation
 	receipt  *Receipt
-	bytes    int64
+	size     int64
 }
 
 type batch struct {
-	key   string
-	data  []byte
-	items []queued
+	key     string
+	data    []byte
+	items   []queued
+	index   int
+	running bool
 }
 
 type recordState struct {

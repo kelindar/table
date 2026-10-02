@@ -15,6 +15,25 @@ const Version = 8
 const hashSize = 8
 const headerSize = 4 + 1 + 1 + 4 + hashSize
 
+type counter uint64
+
+func (c *counter) Write(data []byte) (int, error) {
+	*c += counter(len(data))
+	return len(data), nil
+}
+
+// Size measures the framed object without retaining its encoded bytes.
+func Size(value any) (int64, error) {
+	var size counter
+	if err := kbinary.MarshalTo(value, &size); err != nil {
+		return 0, err
+	}
+	if uint64(size) > uint64(^uint32(0)) {
+		return 0, errors.New("table: object too large to encode")
+	}
+	return int64(size) + headerSize, nil
+}
+
 // Pack encodes a value into an owned, checksummed KTBL object.
 func Pack(kind byte, value any) ([]byte, error) {
 	var buffer bytes.Buffer

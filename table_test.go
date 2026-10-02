@@ -209,7 +209,7 @@ func TestTableConcurrentReads(t *testing.T) {
 }
 
 func benchmarkReadTable() *Table {
-	table := &Table{store: &Store{}, fields: testSchema(), records: make(map[string]recordState, 1024)}
+	table := &Table{store: &Store{}, schema: testSchema(), records: make(map[string]recordState, 1024)}
 	for i := 0; i < 1024; i++ {
 		id := fmt.Sprintf("row-%04d", i)
 		marker := stamp{Physical: 1, Actor: "benchmark"}
@@ -304,8 +304,10 @@ func BenchmarkParallelApply(b *testing.B) {
 
 func BenchmarkWriteAdmission(b *testing.B) {
 	table := benchmarkReadTable()
-	table.store = &Store{actor: "bench"}
-	table.fields = map[string]Field{
+	ctx, cancel := context.WithCancel(context.Background())
+	table.store = &Store{actor: "bench", ctx: ctx}
+	defer cancel()
+	table.schema = map[string]Field{
 		"name":  {Type: TypeText},
 		"score": {Type: TypeNumber},
 	}
@@ -313,11 +315,11 @@ func BenchmarkWriteAdmission(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
+	options.FlushInterval = time.Hour
 	table.store.options = options
 	table.queue = make([]queued, 0, 1)
-	table.timer = time.AfterFunc(time.Hour, func() {})
-	defer table.timer.Stop()
-	ctx := context.Background()
+	table.coordinator.start(table)
+	defer func() { cancel(); assert.ErrorIs(b, table.storageLoop.Wait(), context.Canceled) }()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -328,12 +330,10 @@ func BenchmarkWriteAdmission(b *testing.B) {
 			b.Fatal(err)
 		}
 		runtime.KeepAlive(row)
-		pendingBytes := table.pendingBytes
+		// This fixture has no uploads and its flush timer is an hour away.
+		table.store.releasePending(1, table.pendingBytes)
 		table.queue = table.queue[:0]
-		table.queueBytes = 0
-		table.pending = 0
-		table.pendingBytes = 0
-		table.store.releasePending(1, pendingBytes)
+		table.queueBytes, table.pending, table.pendingBytes = 0, 0, 0
 	}
 }
 
@@ -342,21 +342,22 @@ func BenchmarkWriteRows(b *testing.B) {
 		b.Run(fmt.Sprintf("fields-%d", width), func(b *testing.B) {
 			options, err := (Options{}).withDefaults()
 			require.NoError(b, err)
+			ctx, cancel := context.WithCancel(context.Background())
+			options.FlushInterval = time.Hour
 			table := &Table{
-				store:  &Store{actor: "bench", options: options},
-				fields: make(map[string]Field, width), records: make(map[string]recordState),
+				store:  &Store{actor: "bench", options: options, ctx: ctx},
+				schema: make(map[string]Field, width), records: make(map[string]recordState),
 				queue: make([]queued, 0, 1),
 			}
 			values := make(map[string]cell, width)
 			for i := 0; i < width; i++ {
 				id := fmt.Sprintf("field-%d", i)
-				table.fields[id] = Field{Type: TypeNumber}
+				table.schema[id] = Field{Type: TypeNumber}
 				values[id] = cell{Type: TypeNumber, Number: float64(i)}
 			}
 			require.NoError(b, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, Existence: existenceVisible, Values: values}))
-			table.timer = time.AfterFunc(time.Hour, func() {})
-			defer table.timer.Stop()
-			ctx := context.Background()
+			table.coordinator.start(table)
+			defer func() { cancel(); assert.ErrorIs(b, table.storageLoop.Wait(), context.Canceled) }()
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {

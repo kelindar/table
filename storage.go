@@ -5,16 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-
 	"io/fs"
 	"maps"
 	"math"
-
 	"path"
 	"strings"
 	"time"
-
-	"github.com/kelindar/async"
 
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/identity"
@@ -31,25 +27,43 @@ type objectStore interface {
 	Delete(context.Context, string) error
 }
 
-// Refresh merges every new immutable segment currently visible in S3.
-func (t *Table) Refresh(ctx context.Context) (err error) {
-	defer func() { t.recordRefresh(err) }()
-	if err := ctx.Err(); err != nil {
+// Refresh merges every new immutable segment currently visible in S3 and
+// records the outcome for RefreshStatus.
+func (t *Table) Refresh(ctx context.Context) error {
+	return t.runActive(ctx, func(ctx context.Context) error {
+		err := t.refresh(ctx)
+		t.recordRefresh(err)
 		return err
-	}
-	t.maintenance.Lock()
-	defer t.maintenance.Unlock()
-	if err := t.loadSchema(ctx); err != nil {
-		return err
-	}
+	})
+}
+
+func (t *Table) refresh(ctx context.Context) error {
+	// The schema is immutable and was loaded when this table was opened.
 scan:
 	for {
-		checkpoint, found, startETag, err := t.readCheckpointVersion(ctx)
+		id, found, startETag, err := t.readCheckpointPointer(ctx)
 		if err != nil {
 			return err
 		}
-		if err := t.mergeCheckpoint(checkpoint, found); err != nil {
-			return err
+		t.mu.RLock()
+		merged := t.checkpoint
+		t.mu.RUnlock()
+		if found && id != merged {
+			checkpoint, err := t.readCheckpointObject(ctx, id)
+			if err != nil {
+				return err
+			}
+			if err := t.merge(ctx, func() error {
+				if err := t.mergeCheckpoint(checkpoint); err != nil {
+					return err
+				}
+				t.mu.Lock()
+				t.checkpoint = id
+				t.mu.Unlock()
+				return nil
+			}); err != nil {
+				return err
+			}
 		}
 		entries, err := t.store.storage.List(ctx, t.key("segments"))
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -99,27 +113,32 @@ scan:
 			if err := t.validateSegment(seg); err != nil {
 				return fmt.Errorf("table: validate segment %q: %w", name, err)
 			}
-			t.mu.Lock()
-			for _, m := range seg.Mutations {
-				if err := t.apply(m); err != nil {
-					t.mu.Unlock()
-					return fmt.Errorf("table: apply segment %q: %w", name, err)
+			if err := t.merge(ctx, func() error {
+				t.mu.Lock()
+				defer t.mu.Unlock()
+				for _, m := range seg.Mutations {
+					if err := t.apply(m); err != nil {
+						return fmt.Errorf("table: apply segment %q: %w", name, err)
+					}
+					t.observe(m.Stamp)
 				}
-				t.observe(m.Stamp)
+				t.known[name] = struct{}{}
+				return nil
+			}); err != nil {
+				return err
 			}
-			t.known[name] = struct{}{}
-			t.mu.Unlock()
 		}
 		_, _, endETag, err := t.readCheckpointPointer(ctx)
 		if err != nil {
 			return err
 		}
 		if startETag == endETag {
-			t.mu.Lock()
-			// Retain only listed objects so pruned segment IDs do not accumulate locally.
-			t.known = known
-			t.mu.Unlock()
-			return nil
+			return t.merge(ctx, func() error {
+				t.mu.Lock()
+				t.known = known
+				t.mu.Unlock()
+				return nil
+			})
 		}
 	}
 }
@@ -175,7 +194,7 @@ func (t *Table) validateSegment(seg segment) error {
 }
 
 func (t *Table) validateValue(id string, value cell) error {
-	field, ok := t.fields[id]
+	field, ok := t.schema[id]
 	if !ok || value.Type != field.Type {
 		return ErrInvalidSegment
 	}
@@ -200,105 +219,6 @@ func (t *Table) validateValue(id string, value cell) error {
 
 func validStamp(s stamp) bool {
 	return s.Physical > 0 && identity.Valid(s.Actor)
-}
-
-func (t *Table) sync(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	t.flushMu.Lock()
-	defer t.flushMu.Unlock()
-	t.mu.Lock()
-	if t.timer != nil {
-		t.timer.Stop()
-		t.timer = nil
-	}
-	t.mu.Unlock()
-	if err := t.flushLocked(); err != nil {
-		return err
-	}
-	if err := t.waitUploads(ctx); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	// Uploads have drained and flushMu excludes new retry producers.
-	t.mu.Lock()
-	batches := t.retry
-	t.retry = nil
-	t.mu.Unlock()
-	for i, b := range batches {
-		if err := ctx.Err(); err != nil {
-			t.requeue(batches[i:])
-			return err
-		}
-		if err := t.uploadBatch(ctx, b); err != nil {
-			t.requeue(batches[i:])
-			return err
-		}
-		t.complete(b)
-	}
-	return ctx.Err()
-}
-
-func (t *Table) waitUploads(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	t.mu.RLock()
-	done := t.uploadsDone
-	count := t.uploads
-	t.mu.RUnlock()
-	if count == 0 {
-		return nil
-	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-done:
-		return nil
-	}
-}
-
-func (t *Table) flush() {
-	t.flushMu.Lock()
-	_ = t.flushLocked()
-	t.flushMu.Unlock()
-}
-
-func (t *Table) flushLocked() error {
-	t.mu.Lock()
-	items := t.queue
-	t.queue = nil
-	t.queueBytes = 0
-	t.timer = nil
-	retries := t.retry
-	t.retry = nil
-	t.mu.Unlock()
-
-	batches, err := t.prepareMany(items)
-	switch {
-	case err != nil:
-		t.mu.Lock()
-		t.queue = append(items, t.queue...)
-		for _, item := range items {
-			t.queueBytes += item.bytes
-		}
-		if t.timer == nil && t.store.state.Load() != storeClosed {
-			t.timer = time.AfterFunc(upload.Delay(0), t.flush)
-		}
-		t.mu.Unlock()
-	default:
-		for _, b := range batches {
-			t.start(b)
-		}
-	}
-	for _, retry := range retries {
-		t.start(retry)
-	}
-	return err
 }
 
 func (t *Table) prepare(items []queued) (batch, error) {
@@ -334,7 +254,7 @@ func (t *Table) prepareMany(items []queued) ([]batch, error) {
 	var batches []batch
 	start, size := 0, int64(0)
 	for end, item := range items {
-		if end > start && size+item.bytes+batchOverhead > limit {
+		if end > start && size+item.size+batchOverhead > limit {
 			var err error
 			batches, err = t.appendBatches(batches, items[start:end:end])
 			if err != nil {
@@ -342,7 +262,7 @@ func (t *Table) prepareMany(items []queued) ([]batch, error) {
 			}
 			start, size = end, 0
 		}
-		size += item.bytes
+		size += item.size
 	}
 	if start < len(items) {
 		var err error
@@ -370,23 +290,6 @@ func (t *Table) appendBatches(batches []batch, items []queued) ([]batch, error) 
 	return t.appendBatches(batches, items[mid:])
 }
 
-func (t *Table) start(b batch) {
-	t.uploadStart()
-	task := async.NewTask(func(ctx context.Context) (struct{}, error) {
-		defer t.uploadDone()
-		if err := t.uploadBatch(ctx, b); err != nil {
-			t.requeue([]batch{b})
-			return struct{}{}, nil
-		}
-		t.complete(b)
-		return struct{}{}, nil
-	})
-	if err := t.store.uploads.Enqueue(t.store.ctx, task); err != nil {
-		t.uploadDone()
-		t.requeue([]batch{b})
-	}
-}
-
 func (t *Table) uploadBatch(ctx context.Context, b batch) error {
 	err := upload.Write(ctx, t.store.storage, b.key, b.data)
 	if err == nil {
@@ -395,59 +298,12 @@ func (t *Table) uploadBatch(ctx context.Context, b batch) error {
 	return cmp.Or(ctx.Err(), err)
 }
 
-func (t *Table) uploadStart() {
-	t.mu.Lock()
-	if t.uploads == 0 {
-		t.uploadsDone = make(chan struct{})
-	}
-	t.uploads++
-	t.mu.Unlock()
-}
-
-func (t *Table) uploadDone() {
-	t.mu.Lock()
-	t.uploads--
-	if t.uploads == 0 {
-		close(t.uploadsDone)
-	}
-	t.mu.Unlock()
-}
-
-func (t *Table) requeue(batches []batch) {
-	t.mu.Lock()
-	t.retry = append(t.retry, batches...)
-	if t.timer == nil && t.store.state.Load() != storeClosed {
-		t.timer = time.AfterFunc(upload.Delay(0), t.flush)
-	}
-	t.mu.Unlock()
-}
-
-func (t *Table) complete(b batch) {
-	t.mu.Lock()
-	t.known[path.Base(b.key)] = struct{}{}
-	t.pending -= len(b.items)
-	var bytes int64
-	for _, item := range b.items {
-		bytes += item.bytes
-	}
-	t.pendingBytes -= bytes
-	if t.pending == 0 {
-		_ = t.wal.Reset()
-	}
-	t.store.releasePending(len(b.items), bytes)
-	t.mu.Unlock()
-	for _, item := range b.items {
-		item.receipt.finish()
-	}
-	clear(b.items)
-}
-
 func (t *Table) loadSchema(ctx context.Context) error {
 	schema, err := t.store.readSchema(ctx, t.id)
 	if err != nil {
 		return err
 	}
-	if !maps.Equal(t.fields, schema) {
+	if !maps.Equal(t.schema, schema) {
 		return ErrInvalidSchema
 	}
 	return nil

@@ -2,12 +2,17 @@ package table
 
 import (
 	"encoding/json/jsontext"
+	"strconv"
 
 	"github.com/kelindar/table/internal/codec"
 	"github.com/tidwall/sjson"
 )
 
 func patchRowJSON(raw []byte, field string, value cell) ([]byte, error) {
+	if value.Type == TypeNumber {
+		number := strconv.AppendFloat(nil, value.Number, 'f', -1, 64)
+		return sjson.SetRawBytesOptions(raw, jsonPath(field), number, &sjson.Options{Optimistic: true, ReplaceInPlace: true})
+	}
 	return sjson.SetBytesOptions(raw, jsonPath(field), dynamicValue(value), &sjson.Options{Optimistic: true, ReplaceInPlace: true})
 }
 

@@ -17,7 +17,7 @@ import (
 // passed by Each are borrowed and valid only during the range body.
 type Row struct {
 	id             string
-	fields         map[string]cell // Staged edits; unchanged values stay in payload.
+	edits          map[string]cell // Staged edits; unchanged values stay in payload.
 	payload        []byte
 	schema         Schema
 	maxValueBytes  int
@@ -38,7 +38,7 @@ func (r Row) MarshalJSON() ([]byte, error) {
 			return nil, err
 		}
 	}
-	for field, value := range r.fields {
+	for field, value := range r.edits {
 		raw, err = patchRowJSON(raw, field, value)
 		if err != nil {
 			return nil, fmt.Errorf("table: patch row JSON: %w", err)
@@ -49,6 +49,8 @@ func (r Row) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON stages schema-validated JSON field values on the row. It is
 // intended for use inside Write; the table still owns the eventual commit.
+// Unlike Set, it skips values equal to the stored row unless the field is
+// already staged. On error the row is unchanged.
 func (r *Row) UnmarshalJSON(data []byte) error {
 	if len(r.schema) == 0 {
 		return ErrInvalidSchema
@@ -57,9 +59,9 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 	if !raw.IsValid() || raw.Kind() != '{' {
 		return ErrInvalidValue
 	}
-	fields := make(map[string]cell, len(r.fields))
-	for field, value := range r.fields {
-		fields[field] = value
+	edits := make(map[string]cell, len(r.edits))
+	for field, value := range r.edits {
+		edits[field] = value
 	}
 	var err error
 	var previous []byte
@@ -79,7 +81,7 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 			err = ErrTooLarge
 			return false
 		}
-		if _, staged := fields[field]; !staged && len(r.payload) > 0 {
+		if _, staged := edits[field]; !staged && len(r.payload) > 0 {
 			if previous == nil {
 				previous, err = decompressRowPayload(r.payload, r.maxObjectBytes)
 				if err != nil {
@@ -91,13 +93,13 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 				return true
 			}
 		}
-		fields[field] = value
+		edits[field] = value
 		return true
 	})
 	if err != nil {
 		return err
 	}
-	r.fields = fields
+	r.edits = edits
 	return nil
 }
 
@@ -117,10 +119,10 @@ func (r *Row) Set[T any](field string, input T) error {
 	if r.maxValueBytes > 0 && cellBytes(value) > r.maxValueBytes {
 		return ErrTooLarge
 	}
-	if r.fields == nil {
-		r.fields = make(map[string]cell)
+	if r.edits == nil {
+		r.edits = make(map[string]cell)
 	}
-	r.fields[field] = value
+	r.edits[field] = value
 	return nil
 }
 
@@ -146,7 +148,7 @@ func (r Row) Get[T any](field string) (T, bool) {
 }
 
 func (r Row) field(field string) (cell, bool) {
-	if value, ok := r.fields[field]; ok {
+	if value, ok := r.edits[field]; ok {
 		return value, true
 	}
 	if len(r.payload) > 0 {
@@ -428,13 +430,22 @@ func (t *Table) Each(ctx context.Context) iter.Seq[Row] {
 		if err := ctx.Err(); err != nil {
 			return
 		}
-		t.mu.RLock()
+		for {
+			if err := t.ensureActive(ctx); err != nil {
+				return
+			}
+			t.mu.RLock()
+			if t.records != nil {
+				break
+			}
+			t.mu.RUnlock()
+		}
 		defer t.mu.RUnlock()
 		for id, record := range t.records {
 			if !record.Exists {
 				continue
 			}
-			if !yield(Row{id: id, payload: record.Payload, schema: t.fields, maxValueBytes: t.store.options.MaxValueBytes, maxObjectBytes: t.store.options.MaxObjectBytes}) {
+			if !yield(Row{id: id, payload: record.Payload, schema: t.schema, maxValueBytes: t.store.options.MaxValueBytes, maxObjectBytes: t.store.options.MaxObjectBytes}) {
 				return
 			}
 			if err := ctx.Err(); err != nil {

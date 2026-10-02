@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log"
 	"sync"
-	"time"
 
 	"github.com/kelindar/bench"
 	"github.com/kelindar/s3"
@@ -224,7 +223,7 @@ func main() {
 			wg.Wait()
 		})
 		drainMulti()
-	}, bench.WithSamples(5), bench.WithDuration(20*time.Millisecond))
+	}, bench.WithConfidence(95))
 }
 
 func benchmarkSchema() table.Schema {

@@ -11,6 +11,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestPendingBudget(t *testing.T) {
+	store := &Store{options: Options{MaxStorePendingWrites: 2, MaxStorePendingBytes: 4}}
+	require.NoError(t, store.reservePending(1, 3))
+	assert.ErrorIs(t, store.reservePending(1, 2), ErrBackpressure)
+	assert.Equal(t, 1, store.pending)
+	assert.Equal(t, int64(3), store.pendingBytes)
+	require.NoError(t, store.reservePending(1, 0))
+	require.NoError(t, store.reservePending(0, 1))
+	assert.ErrorIs(t, store.reservePending(1, 0), ErrBackpressure)
+	assert.Equal(t, 2, store.pending)
+	assert.Equal(t, int64(4), store.pendingBytes)
+	store.releasePending(1, 3)
+	require.NoError(t, store.reservePending(1, 3))
+}
+
 func TestStoreOpen(t *testing.T) {
 	for _, tc := range []struct {
 		name string

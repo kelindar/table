@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"math"
 	"testing"
 	"time"
 
+	"github.com/kelindar/table/internal/codec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -148,6 +150,26 @@ func TestRowSetNumbers(t *testing.T) {
 	assert.False(t, ok)
 	_, ok = numberAs[complex64](1)
 	assert.False(t, ok)
+}
+
+func TestRowNumberJSON(t *testing.T) {
+	for _, number := range []float64{0, math.Copysign(0, -1), 1.25, -17, math.MaxFloat64, math.SmallestNonzeroFloat64} {
+		row := Row{
+			schema:  Schema{"name": {Type: TypeText}, "number": {Type: TypeNumber}},
+			payload: codec.Compress([]byte(`{"name":"kept","number":1}`)),
+		}
+		require.NoError(t, row.Set("number", number))
+		raw, err := row.MarshalJSON()
+		require.NoError(t, err)
+		var decoded struct {
+			Name   string  `json:"name"`
+			Number float64 `json:"number"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &decoded))
+		assert.Equal(t, "kept", decoded.Name)
+		assert.Equal(t, number, decoded.Number)
+		assert.Equal(t, math.Signbit(number), math.Signbit(decoded.Number))
+	}
 }
 
 func TestNumberGet(t *testing.T) {

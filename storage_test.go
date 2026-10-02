@@ -7,14 +7,17 @@ import (
 	"io/fs"
 	"math"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/kelindar/s3"
+	"github.com/kelindar/s3/aws"
 	"github.com/kelindar/s3/mock"
 	"github.com/kelindar/table/internal/codec"
 	"github.com/stretchr/testify/assert"
@@ -137,13 +140,18 @@ func TestRetryDrain(t *testing.T) {
 
 	var flush sync.WaitGroup
 	flush.Add(tableCount)
+	flushErrs := make(chan error, tableCount)
 	for _, table := range tables {
-		go func() {
+		go func(table *Table) {
 			defer flush.Done()
-			table.flush()
-		}()
+			flushErrs <- table.call(ctx, func() error { return table.flushQueued() })
+		}(table)
 	}
 	flush.Wait()
+	close(flushErrs)
+	for err := range flushErrs {
+		require.NoError(t, err)
+	}
 
 	waitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -356,9 +364,8 @@ func TestCreateAtomic(t *testing.T) {
 		{name: "conflicting", schema: Schema{"other": {Type: TypeText}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, bucket := testBucket(t)
-			transport := &createBarrier{base: http.DefaultTransport, arrived: make(chan struct{}), release: make(chan struct{})}
-			bucket.Client = &http.Client{Transport: transport}
+			barrier := &createBarrier{arrived: make(chan struct{}), release: make(chan struct{})}
+			_, bucket := testFaultBucket(t, barrier.handle)
 			stores := make([]*Store, 2)
 			for i := range stores {
 				var err error
@@ -383,12 +390,12 @@ func TestCreateAtomic(t *testing.T) {
 
 			for range 2 {
 				select {
-				case <-transport.arrived:
+				case <-barrier.arrived:
 				case <-time.After(5 * time.Second):
 					t.Fatal("both creators did not reach conditional write")
 				}
 			}
-			close(transport.release)
+			close(barrier.release)
 
 			var created, exists int
 			for range 2 {
@@ -414,21 +421,29 @@ func TestCreateAtomic(t *testing.T) {
 func TestAcceptedRetry(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New(bucket, "accepted-retry")
+	store, err := New(bucket, "accepted-retry", Options{FlushInterval: time.Hour})
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
+	flushNow := func() (int, error) {
+		var pending int
+		err := table.call(ctx, func() error {
+			err := table.flushQueued()
+			table.timer.Stop()
+			table.flushAt = time.Time{}
+			pending = table.pending
+			return err
+		})
+		return pending, err
+	}
 
 	store.newSegmentID = func() (string, error) {
 		return "", errors.New("temporary ID failure")
 	}
 	first, receipt := writeValues(t, table, ctx, "", nil)
-	table.mu.Lock()
-	table.timer.Stop()
-	table.timer = nil
-	table.mu.Unlock()
-	table.flush()
-	assert.Equal(t, 1, table.pending)
+	pending, err := flushNow()
+	require.Error(t, err)
+	assert.Equal(t, 1, pending)
 
 	var id uint32
 	store.newSegmentID = func() (string, error) {
@@ -443,12 +458,9 @@ func TestAcceptedRetry(t *testing.T) {
 		return nil, errors.New("temporary encoding failure")
 	}
 	third, receipt := writeValues(t, table, ctx, "", nil)
-	table.mu.Lock()
-	table.timer.Stop()
-	table.timer = nil
-	table.mu.Unlock()
-	table.flush()
-	assert.Equal(t, 1, table.pending)
+	pending, err = flushNow()
+	require.Error(t, err)
+	assert.Equal(t, 1, pending)
 	store.encodeSegment = nil
 	require.NoError(t, store.Sync(ctx))
 	require.NoError(t, receipt.Wait(context.Background()))
@@ -467,23 +479,20 @@ func TestAcceptedRetry(t *testing.T) {
 }
 
 func TestReceiptDurable(t *testing.T) {
-	server, bucket := testBucket(t)
+	lostResponse := &lostResponse{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		lost:    make(chan struct{}),
+	}
+	server, bucket := testFaultBucket(t, lostResponse.handle)
 	ctx := context.Background()
 	store, err := New(bucket, "response-loss")
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
-	transport := &responseLossTransport{
-		base:    http.DefaultTransport,
-		entered: make(chan struct{}),
-		release: make(chan struct{}),
-		lost:    make(chan struct{}),
-	}
-	bucket.Client = &http.Client{Transport: transport}
-
 	row, receipt := writeValues(t, table, ctx, "", nil)
 	select {
-	case <-transport.entered:
+	case <-lostResponse.entered:
 	case <-time.After(5 * time.Second):
 		t.Fatal("upload did not start")
 	}
@@ -495,9 +504,9 @@ func TestReceiptDurable(t *testing.T) {
 	default:
 	}
 	cancel()
-	close(transport.release)
+	close(lostResponse.release)
 	select {
-	case <-transport.lost:
+	case <-lostResponse.lost:
 	case <-time.After(5 * time.Second):
 		t.Fatal("mock S3 response was not lost")
 	}
@@ -505,6 +514,13 @@ func TestReceiptDurable(t *testing.T) {
 
 	waitCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
 	require.NoError(t, receipt.Wait(waitCtx))
+	segmentWrites := 0
+	for _, request := range server.GetRequestLog() {
+		if request.Method == http.MethodPut && strings.Contains(request.Path, "/segments/") {
+			segmentWrites++
+		}
+	}
+	assert.Equal(t, 2, segmentWrites)
 	require.NoError(t, store.Sync(waitCtx))
 	cancel()
 	readerStore, err := New(bucket, "response-loss")
@@ -521,7 +537,7 @@ func TestReceiptDurable(t *testing.T) {
 func TestQueueDeadline(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New(bucket, "queue-deadline")
+	store, err := New(bucket, "queue-deadline", Options{FlushInterval: time.Hour})
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
@@ -531,27 +547,28 @@ func TestQueueDeadline(t *testing.T) {
 		release:     make(chan struct{}),
 	}
 	store.storage = objects
+	flushNow := func() error {
+		return table.call(ctx, func() error {
+			err := table.flushQueued()
+			table.timer.Stop()
+			table.flushAt = time.Time{}
+			return err
+		})
+	}
 	receipts := make([]*Receipt, 0, maxUploads*2+1)
-	flushDone := make(chan struct{})
+	flushDone := make(chan error, 1)
 	for i := 0; i < maxUploads*2+1; i++ {
 		_, receipt, err := table.Write(ctx, "", func(row *Row) error {
 			return row.Set("name", fmt.Sprintf("row-%d", i))
 		})
 		require.NoError(t, err)
 		receipts = append(receipts, receipt)
-		table.mu.Lock()
-		if table.timer != nil {
-			table.timer.Stop()
-			table.timer = nil
-		}
-		table.mu.Unlock()
 		if i == maxUploads*2 {
 			go func() {
-				table.flush()
-				close(flushDone)
+				flushDone <- flushNow()
 			}()
 		} else {
-			table.flush()
+			require.NoError(t, flushNow())
 		}
 	}
 
@@ -563,9 +580,10 @@ func TestQueueDeadline(t *testing.T) {
 		}
 	}
 	select {
-	case <-flushDone:
+	case err := <-flushDone:
+		require.NoError(t, err)
 	case <-time.After(100 * time.Millisecond):
-		t.Fatal("full upload queue blocked flush")
+		t.Fatal("full upload queue blocked coordinator flush")
 	}
 
 	deadline, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
@@ -573,28 +591,33 @@ func TestQueueDeadline(t *testing.T) {
 	assert.ErrorIs(t, store.Close(deadline), context.DeadlineExceeded)
 	cancel()
 	close(objects.release)
-	require.NoError(t, store.Close(ctx))
 	for _, receipt := range receipts {
 		require.NoError(t, receipt.Wait(ctx))
 	}
-	assert.Zero(t, table.pending)
+	var pending int
+	require.NoError(t, table.call(ctx, func() error {
+		pending = table.pending
+		return nil
+	}))
+	assert.Zero(t, pending)
+	require.NoError(t, store.Close(ctx))
 }
 
 func TestStorageContext(t *testing.T) {
-	_, bucket := testBucket(t)
+	stall := &stalledRequest{entered: make(chan struct{}, 1)}
+	_, bucket := testFaultBucket(t, stall.handle)
 	ctx := context.Background()
 	store, err := New(bucket, "storage-context")
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
-	transport := &stalledTransport{entered: make(chan struct{}, 1)}
-	bucket.Client = &http.Client{Transport: transport}
+	stall.active.Store(true)
 
 	readCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
 	_, err = bucket.OpenContext(readCtx, "storage-context/tables/items/schema.bin")
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
-	assert.Len(t, transport.entered, 1)
-	<-transport.entered
+	assert.Len(t, stall.entered, 1)
+	<-stall.entered
 	cancel()
 
 	listCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
@@ -605,10 +628,10 @@ func TestStorageContext(t *testing.T) {
 		count++
 	}
 	assert.Equal(t, 1, count)
-	assert.Len(t, transport.entered, 1)
-	<-transport.entered
+	assert.Len(t, stall.entered, 1)
+	<-stall.entered
 	cancel()
-	bucket.Client = nil
+	stall.active.Store(false)
 
 	writeCtx, cancel := context.WithCancel(ctx)
 	_, receipt, err := table.Write(writeCtx, "", func(*Row) error { return nil })
@@ -659,7 +682,7 @@ func TestSegmentAtomic(t *testing.T) {
 }
 
 func TestSegmentFields(t *testing.T) {
-	table := &Table{hash: 1, fields: map[string]Field{
+	table := &Table{hash: 1, schema: map[string]Field{
 		"name":  {Type: TypeText},
 		"score": {Type: TypeNumber},
 	}}
@@ -747,7 +770,7 @@ func TestBatchSizeFlush(t *testing.T) {
 	_, first, err := table.Write(ctx, "", func(*Row) error { return nil })
 	require.NoError(t, err)
 	table.mu.Lock()
-	firstBytes := table.queue[0].bytes
+	firstBytes := table.queue[0].size
 	table.store.options.MaxBatchBytes = 2*firstBytes + 128
 	table.mu.Unlock()
 	_, second, err := table.Write(ctx, "", func(*Row) error { return nil })
@@ -836,7 +859,7 @@ func TestPendingBytes(t *testing.T) {
 	_, _, err = table.Write(ctx, "", func(*Row) error { return nil })
 	assert.ErrorIs(t, err, ErrBackpressure)
 	assert.Empty(t, table.records)
-	assert.Zero(t, store.pendingWrites)
+	assert.Zero(t, store.pending)
 	assert.Zero(t, store.pendingBytes)
 	require.NoError(t, store.Close(ctx))
 }
@@ -1437,23 +1460,59 @@ func TestPeriodicRefreshStatus(t *testing.T) {
 	require.NoError(t, writerStore.Close(ctx))
 }
 
-type stalledTransport struct {
+func testFaultBucket(t testing.TB, hook func(*mock.Server, http.ResponseWriter, *http.Request) bool) (*mock.Server, *s3.Bucket) {
+	t.Helper()
+	server := mock.New("table-test", "us-east-1")
+	t.Cleanup(server.Close)
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if hook != nil && hook(server, w, req) {
+			return
+		}
+		server.ServeHTTP(w, req)
+	}))
+	t.Cleanup(endpoint.Close)
+	key := aws.DeriveKey(endpoint.URL, "access", "secret", "us-east-1", "s3")
+	return server, s3.NewBucket(key, "table-test")
+}
+
+type stalledRequest struct {
+	active  atomic.Bool
 	entered chan struct{}
 }
 
-func (s *stalledTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+func (s *stalledRequest) handle(_ *mock.Server, _ http.ResponseWriter, req *http.Request) bool {
+	if !s.active.Load() {
+		return false
+	}
 	select {
 	case s.entered <- struct{}{}:
 	default:
 	}
 	<-req.Context().Done()
-	return nil, req.Context().Err()
+	return true
+}
+
+func closeRequest(w http.ResponseWriter) {
+	conn, _, err := w.(http.Hijacker).Hijack()
+	if err == nil {
+		_ = conn.Close()
+	}
 }
 
 type stalledObjects struct {
 	objectStore
 	entered chan struct{}
 	release chan struct{}
+}
+
+type cancelingList struct {
+	objectStore
+	cancel context.CancelFunc
+}
+
+func (s cancelingList) List(ctx context.Context, _ string) ([]fs.DirEntry, error) {
+	s.cancel()
+	return nil, ctx.Err()
 }
 
 func (s *stalledObjects) Write(ctx context.Context, key string, data []byte) error {
@@ -1471,15 +1530,14 @@ func (s *stalledObjects) Write(ctx context.Context, key string, data []byte) err
 	return s.objectStore.Write(ctx, key, data)
 }
 
-type responseLossTransport struct {
-	base    http.RoundTripper
+type lostResponse struct {
 	once    sync.Once
 	entered chan struct{}
 	release chan struct{}
 	lost    chan struct{}
 }
 
-func (r *responseLossTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+func (r *lostResponse) handle(server *mock.Server, w http.ResponseWriter, req *http.Request) bool {
 	if req.Method == http.MethodPut && strings.Contains(req.URL.Path, "/segments/") {
 		first := false
 		r.once.Do(func() {
@@ -1490,29 +1548,25 @@ func (r *responseLossTransport) RoundTrip(req *http.Request) (*http.Response, er
 			select {
 			case <-r.release:
 			case <-req.Context().Done():
-				return nil, req.Context().Err()
+				return true
 			}
-			res, err := r.base.RoundTrip(req)
-			if err == nil {
-				res.Body.Close()
-				close(r.lost)
-				return nil, errors.New("simulated lost response")
-			}
-			return res, err
+			server.ServeHTTP(httptest.NewRecorder(), req)
+			closeRequest(w)
+			close(r.lost)
+			return true
 		}
 	}
-	return r.base.RoundTrip(req)
+	return false
 }
 
 type createBarrier struct {
-	base    http.RoundTripper
 	mu      sync.Mutex
 	count   int
 	arrived chan struct{}
 	release chan struct{}
 }
 
-func (b *createBarrier) RoundTrip(req *http.Request) (*http.Response, error) {
+func (b *createBarrier) handle(_ *mock.Server, _ http.ResponseWriter, req *http.Request) bool {
 	if req.Method == http.MethodPut && strings.Contains(req.URL.Path, "/schema") {
 		b.mu.Lock()
 		b.count++
@@ -1523,11 +1577,11 @@ func (b *createBarrier) RoundTrip(req *http.Request) (*http.Response, error) {
 			select {
 			case <-b.release:
 			case <-req.Context().Done():
-				return nil, req.Context().Err()
+				return true
 			}
 		}
 	}
-	return b.base.RoundTrip(req)
+	return false
 }
 
 func TestStorageRefreshErrors(t *testing.T) {
@@ -1586,50 +1640,19 @@ func TestStorageQueue(t *testing.T) {
 	cancel()
 	assert.ErrorIs(t, table.sync(canceled), context.Canceled)
 
-	table.flush()
-
-	// Keep timer callbacks out while inspecting and completing the queued batch.
-	table.flushMu.Lock()
-	item := queued{receipt: newReceipt()}
-	table.pending = 1
-	b, err := table.prepare([]queued{item})
-	require.NoError(t, err)
-	table.requeue([]batch{b})
-	assert.Equal(t, 1, table.pending)
-	table.mu.Lock()
-	assert.Len(t, table.retry, 1)
-	table.retry = nil
-	table.pending = 0
-	table.mu.Unlock()
-	waitCtx, cancel := context.WithTimeout(ctx, time.Millisecond)
-	assert.ErrorIs(t, item.receipt.Wait(waitCtx), context.DeadlineExceeded)
-	cancel()
-
-	require.NoError(t, store.reserveWrite())
-	table.requeue([]batch{b})
-	table.mu.Lock()
-	assert.Len(t, table.retry, 1)
-	table.mu.Unlock()
-	table.pending = 1
-	receipt := b.items[0].receipt
-	table.complete(b)
-	assert.NoError(t, receipt.Wait(context.Background()))
-	table.mu.Lock()
-	table.retry = nil
-	table.mu.Unlock()
-	table.flushMu.Unlock()
-
-	table.uploadStart()
-	done := make(chan struct{})
-	go func() {
-		<-done
-		table.uploadDone()
-	}()
-	canceled, cancel = context.WithCancel(ctx)
-	cancel()
-	assert.ErrorIs(t, table.waitUploads(canceled), context.Canceled)
-	close(done)
-	require.NoError(t, table.waitUploads(ctx))
+	require.NoError(t, store.reservePending(1, 0))
+	receipt := newReceipt()
+	b := &batch{key: table.key("segments/finished.bin"), items: []queued{{receipt: receipt}}}
+	var pending int
+	require.NoError(t, table.call(ctx, func() error {
+		table.pending = 1
+		table.batches = append(table.batches, b)
+		table.finish(b, nil)
+		pending = table.pending
+		return nil
+	}))
+	assert.Zero(t, pending)
+	assert.NoError(t, receipt.Wait(ctx))
 
 	assert.NoError(t, table.loadSchema(ctx))
 	assert.NoError(t, store.Sync(ctx))
@@ -1648,6 +1671,27 @@ func TestStorageFailureBranches(t *testing.T) {
 	assert.Error(t, table.loadSchema(ctx))
 	server.DisableErrorSimulation()
 
+	objects := &stalledObjects{
+		objectStore: store.storage,
+		entered:     make(chan struct{}, 1),
+		release:     make(chan struct{}),
+	}
+	store.storage = objects
+	_, receipt, err := table.Write(ctx, "", func(*Row) error { return nil })
+	require.NoError(t, err)
+	require.NoError(t, table.call(ctx, func() error { return table.flushQueued() }))
+	select {
+	case <-objects.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upload did not stall")
+	}
+	deadline, cancel := context.WithTimeout(ctx, time.Millisecond)
+	assert.ErrorIs(t, table.sync(deadline), context.DeadlineExceeded)
+	cancel()
+	close(objects.release)
+	require.NoError(t, table.sync(ctx))
+	require.NoError(t, receipt.Wait(ctx))
+
 	emptyStore, err := New(bucket, "missing-list")
 	require.NoError(t, err)
 	server.EnableErrorSimulation(mock.ErrorSimulation{InternalErrors: true})
@@ -1655,17 +1699,6 @@ func TestStorageFailureBranches(t *testing.T) {
 	assert.Error(t, err)
 	server.DisableErrorSimulation()
 
-	table.uploadStart()
-	done := make(chan struct{})
-	go func() {
-		<-done
-		table.uploadDone()
-	}()
-	deadline, cancel := context.WithTimeout(ctx, time.Millisecond)
-	defer cancel()
-	assert.ErrorIs(t, table.sync(deadline), context.DeadlineExceeded)
-	close(done)
-	require.NoError(t, table.waitUploads(ctx))
 	assert.NoError(t, store.Close(ctx))
 }
 
@@ -1694,13 +1727,7 @@ func TestStorageDirectBranches(t *testing.T) {
 	_, err = emptyStore.Open(ctx, "items")
 	assert.ErrorIs(t, err, ErrNotFound)
 
-	table.mu.Lock()
-	table.retry = []batch{{key: table.key("segments/retry.bin"), items: []queued{{receipt: newReceipt()}}}}
-	table.mu.Unlock()
 	assert.ErrorIs(t, table.sync(&countContext{cancelAt: 3}), context.Canceled)
-	table.mu.Lock()
-	table.retry = nil
-	table.mu.Unlock()
 
 	server.EnableErrorSimulation(mock.ErrorSimulation{InternalErrors: true})
 	_, err = store.Create(ctx, "other", testSchema())
@@ -1710,65 +1737,77 @@ func TestStorageDirectBranches(t *testing.T) {
 }
 
 func TestStorageTransportFailures(t *testing.T) {
-	server, bucket := testBucket(t)
-	originalClient := s3.DefaultClient
-	defer func() { s3.DefaultClient = originalClient }()
-	baseTransport := originalClient.Transport
-	if baseTransport == nil {
-		baseTransport = http.DefaultTransport
-	}
+	var faultMu sync.RWMutex
+	var failure *failRequest
+	server, bucket := testFaultBucket(t, func(_ *mock.Server, w http.ResponseWriter, req *http.Request) bool {
+		faultMu.RLock()
+		current := failure
+		faultMu.RUnlock()
+		if current == nil || !current.matches(req) {
+			return false
+		}
+		http.Error(w, "injected request failure", http.StatusInternalServerError)
+		return true
+	})
 	ctx := context.Background()
 	store, err := New(bucket, "transport")
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
-	readerStore, err := New(bucket, "transport")
+	readerStore, err := New(bucket, "transport", Options{RefreshInterval: time.Hour})
 	require.NoError(t, err)
 	reader, err := readerStore.Open(ctx, "items")
 	require.NoError(t, err)
 	_, receipt := writeValues(t, table, ctx, "", nil)
 	require.NoError(t, receipt.Wait(context.Background()))
 
-	setTransport := func(transport http.RoundTripper) {
-		bucket.Client = &http.Client{Transport: transport}
-		s3.DefaultClient.Transport = transport
+	setFailure := func(method, path string, query int) {
+		faultMu.Lock()
+		failure = &failRequest{method: method, path: path, query: query}
+		faultMu.Unlock()
 	}
-	clearTransport := func() {
-		bucket.Client = nil
-		s3.DefaultClient = originalClient
+	clearFailure := func() {
+		faultMu.Lock()
+		failure = nil
+		faultMu.Unlock()
 	}
-	setTransport(failTransport{base: baseTransport, path: "/segments/", query: -1})
+	setFailure("", "/segments/", -1)
 	err = reader.Refresh(ctx)
 	assert.Error(t, err)
-	setTransport(failTransport{base: baseTransport, path: "/segments/", query: 1})
+	setFailure("", "/segments/", 1)
 	assert.Error(t, reader.Refresh(ctx))
-	clearTransport()
+	clearFailure()
 
 	_, receipt = writeValues(t, table, ctx, "", nil)
 	require.NoError(t, receipt.Wait(context.Background()))
-	cancelAfterRead := &countContext{cancelAt: 5}
-	assert.ErrorIs(t, reader.Refresh(cancelAfterRead), context.Canceled)
+	cancelCtx, cancelRefresh := context.WithCancel(ctx)
+	storage := readerStore.storage
+	readerStore.storage = cancelingList{objectStore: storage, cancel: cancelRefresh}
+	err = reader.Refresh(cancelCtx)
+	cancelRefresh()
+	readerStore.storage = storage
+	assert.ErrorIs(t, err, context.Canceled)
 
-	setTransport(failTransport{base: baseTransport, path: "/schema.bin", query: -1})
+	setFailure("", "/schema.bin", -1)
 	assert.Error(t, table.loadSchema(ctx))
-	setTransport(failTransport{base: baseTransport, path: "/schema.bin", query: -1})
+	setFailure("", "/schema.bin", -1)
 	assert.Error(t, table.loadSchema(ctx))
-	clearTransport()
+	clearFailure()
 
 	writeStore, err := New(bucket, "write-fail")
 	require.NoError(t, err)
-	setTransport(failTransport{base: baseTransport, method: http.MethodPut, path: "write-fail/"})
+	setFailure(http.MethodPut, "write-fail/", 0)
 	_, err = writeStore.Create(ctx, "items", testSchema())
 	assert.Error(t, err)
-	clearTransport()
+	clearFailure()
 
 	server.PutObject("read-fail/tables/items/schema.bin", mustPackSchema(t, testSchema()))
 	readStore, err := New(bucket, "read-fail")
 	require.NoError(t, err)
-	setTransport(failTransport{base: baseTransport, path: "/schema.bin", query: -1})
+	setFailure("", "/schema.bin", -1)
 	_, err = readStore.Open(ctx, "items")
 	assert.Error(t, err)
-	clearTransport()
+	clearFailure()
 
 	server.PutObject("bad-list/tables/items/schema.bin", []byte("bad"))
 	badList, err := New(bucket, "bad-list")
@@ -1798,22 +1837,18 @@ func mustPackSchema(t *testing.T, schema Schema) []byte {
 	return data
 }
 
-type failTransport struct {
-	base   http.RoundTripper
+type failRequest struct {
 	method string
 	path   string
 	query  int
 }
 
-func (t failTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+func (f failRequest) matches(req *http.Request) bool {
 	target, _ := url.QueryUnescape(req.URL.Path + "?" + req.URL.RawQuery)
-	if (t.method == "" || req.Method == t.method) && strings.Contains(target, t.path) {
-		matchesQuery := t.query == 0 || (t.query > 0 && req.URL.RawQuery != "") || (t.query < 0 && req.URL.RawQuery == "")
-		if matchesQuery {
-			return nil, errors.New("transport failure")
-		}
+	if (f.method != "" && req.Method != f.method) || !strings.Contains(target, f.path) {
+		return false
 	}
-	return t.base.RoundTrip(req)
+	return f.query == 0 || (f.query > 0 && req.URL.RawQuery != "") || (f.query < 0 && req.URL.RawQuery == "")
 }
 
 type countContext struct {

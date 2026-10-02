@@ -6,22 +6,14 @@ import (
 	"github.com/kelindar/table/internal/codec"
 )
 
-// recovery exposes mutation replay internally without adding a public Table method.
-type recovery struct{ table *Table }
-
-// Replay applies one persisted mutation before the table is registered.
-func (r recovery) Replay(payload []byte) error {
-	t := r.table
+// replay applies one persisted mutation before the table is registered.
+func (t *Table) replay(payload []byte) error {
 	var m mutation
 	if err := codec.Unpack(objectMutation, payload, &m); err != nil {
 		return fmt.Errorf("table: decode WAL record: %w", err)
 	}
 	size := int64(len(payload))
-	if err := t.store.reserveWrite(); err != nil {
-		return err
-	}
-	if err := t.store.reserveBytes(size); err != nil {
-		t.store.releasePending(1, 0)
+	if err := t.store.reservePending(1, size); err != nil {
 		return err
 	}
 	if err := t.apply(m); err != nil {
@@ -29,7 +21,7 @@ func (r recovery) Replay(payload []byte) error {
 		return err
 	}
 	t.observe(m.Stamp)
-	t.queue = append(t.queue, queued{mutation: m, receipt: newReceipt(), bytes: size})
+	t.queue = append(t.queue, queued{mutation: m, receipt: newReceipt(), size: size})
 	t.queueBytes += size
 	t.pending++
 	t.pendingBytes += size

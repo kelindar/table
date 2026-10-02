@@ -44,16 +44,16 @@ func validateID(id string) error {
 }
 
 func rowChanges(row Row) (string, cell, map[string]cell) {
-	switch len(row.fields) {
+	switch len(row.edits) {
 	case 0:
 		return "", cell{}, nil
 	case 1:
-		for field, value := range row.fields {
+		for field, value := range row.edits {
 			return field, value, nil
 		}
 	}
 	// The queued mutation must not share the returned row's mutable edits.
-	return "", cell{}, maps.Clone(row.fields)
+	return "", cell{}, maps.Clone(row.edits)
 }
 
 func copyRow(id string, r recordState, schema Schema) Row {
