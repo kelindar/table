@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/kelindar/table/internal/codec"
@@ -86,10 +86,7 @@ func (t *Table) buildCheckpoint(ctx context.Context, checkpoint diskCheckpoint) 
 	if records == nil {
 		records = make(map[string]recordState)
 	}
-	previousCoverage := make(map[string]struct{})
-	for _, name := range checkpoint.Coverage {
-		previousCoverage[name] = struct{}{}
-	}
+	slices.Sort(checkpoint.Coverage)
 	maxClock := checkpoint.MaxClock
 
 	entries, err := t.store.storage.List(ctx, t.key("segments"))
@@ -97,7 +94,7 @@ func (t *Table) buildCheckpoint(ctx context.Context, checkpoint diskCheckpoint) 
 		return diskCheckpoint{}, fmt.Errorf("table: list segments for checkpoint: %w", err)
 	}
 	// Records carry history forward; refresh coverage from the current segment listing.
-	coverage := make(map[string]struct{}, len(entries))
+	names := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return diskCheckpoint{}, err
@@ -106,8 +103,8 @@ func (t *Table) buildCheckpoint(ctx context.Context, checkpoint diskCheckpoint) 
 			continue
 		}
 		name := entry.Name()
-		coverage[name] = struct{}{}
-		if _, ok := previousCoverage[name]; ok {
+		names = append(names, name)
+		if _, covered := slices.BinarySearch(checkpoint.Coverage, name); covered {
 			continue
 		}
 		data, err := t.store.storage.Read(ctx, t.key(path.Join("segments", name)))
@@ -132,12 +129,8 @@ func (t *Table) buildCheckpoint(ctx context.Context, checkpoint diskCheckpoint) 
 		}
 	}
 
-	names := make([]string, 0, len(coverage))
-	for name := range coverage {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	checkpoint = diskCheckpoint{SchemaHash: t.hash, Coverage: names, MaxClock: maxClock, Records: records}
+	slices.Sort(names)
+	checkpoint = diskCheckpoint{SchemaHash: t.hash, Coverage: slices.Compact(names), MaxClock: maxClock, Records: records}
 	if err := t.validateCheckpoint(checkpoint); err != nil {
 		return diskCheckpoint{}, err
 	}

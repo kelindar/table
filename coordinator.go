@@ -61,9 +61,9 @@ func (c *coordinator) call(ctx context.Context, action func() error) error {
 }
 
 // post isolates background callback panics, including those from timer goroutines.
-func (c *coordinator) post(action func()) bool {
+func (c *coordinator) post(action func()) {
 	defer func() { _ = recover() }()
-	return c.call(context.Background(), func() error { action(); return nil }) == nil
+	_ = c.call(context.Background(), func() error { action(); return nil })
 }
 
 // run uses a separate serial consumer so storage never blocks table commands.
@@ -104,11 +104,10 @@ func (c *coordinator) sync(ctx context.Context) error {
 		if err := c.flushQueued(); err != nil {
 			return err
 		}
-		receipts = make([]*Receipt, 0, c.pending)
-		for _, b := range c.batches {
-			for _, item := range b.items {
-				receipts = append(receipts, item.receipt)
-			}
+		receipts = make([]*Receipt, len(c.batches))
+		for i, b := range c.batches {
+			// The last receipt completes after every earlier receipt in the batch.
+			receipts[i] = b.items[len(b.items)-1].receipt
 		}
 		return nil
 	}); err != nil {
@@ -146,9 +145,8 @@ func (c *coordinator) flushQueued() error {
 }
 
 func (c *coordinator) submit(b *batch) {
-	input := *b
 	task := async.NewTask(func(ctx context.Context) (struct{}, error) {
-		err := c.table.uploadBatch(ctx, input)
+		err := upload.Write(ctx, c.table.store.storage, b.key, b.data)
 		c.post(func() { c.finish(b, err) })
 		return struct{}{}, nil
 	})

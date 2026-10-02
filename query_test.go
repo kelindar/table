@@ -107,7 +107,14 @@ func TestRowSetJSON(t *testing.T) {
 		{"number", rawJSON(`null`)},
 		{"number", rawJSON(`{}`)},
 		{"number", rawJSON(`[]`)},
+		{"number", rawJSON(`1e9999`)},
+		{"number", rawJSON(`-1e9999`)},
+		{"number", rawJSON(`"NaN"`)},
+		{"number", rawJSON(`"Infinity"`)},
+		{"number", rawJSON(`"-Infinity"`)},
 		{"date", rawJSON(`"not-a-date"`)},
+		{"date", rawJSON(`"1000-01-01T00:00:00Z"`)},
+		{"date", rawJSON(`"9999-01-01T00:00:00Z"`)},
 		{"select", rawJSON(`null`)},
 	} {
 		assert.ErrorIs(t, row.Set(tc.field, tc.value), ErrInvalidValue, tc.field)
@@ -117,6 +124,27 @@ func TestRowSetJSON(t *testing.T) {
 	raw, ok := row.Get[jsontext.Value]("text")
 	assert.True(t, ok)
 	assert.True(t, bytes.Equal(raw, jsontext.Value(`"from-json"`)))
+}
+
+func BenchmarkSetJSON(b *testing.B) {
+	for _, tc := range []struct {
+		name  string
+		kind  Type
+		value jsontext.Value
+	}{
+		{"number", TypeNumber, rawJSON(`12.5`)},
+		{"date", TypeDate, rawJSON(`"2024-01-02T03:04:05.000000006Z"`)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			row := Row{schema: Schema{"value": {Type: tc.kind}}, edits: make(map[string]cell)}
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := row.Set("value", tc.value); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
 
 func TestRowSetNumbers(t *testing.T) {

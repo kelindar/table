@@ -281,13 +281,13 @@ func TestCompressedRowPatch(t *testing.T) {
 	table := &Table{schema: fields, records: make(map[string]recordState)}
 	require.NoError(t, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 3}, Field: "name", Value: cell{Type: TypeText, Text: "original"}}))
 	require.NoError(t, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, Field: "score", Value: cell{Type: TypeNumber, Number: 1}}))
-	snapshot := copyRow("row", table.records["row"], fields)
+	snapshot := Row{id: "row", payload: table.records["row"].Payload, schema: fields}
 	update := mutation{ID: "row", Stamp: stamp{Physical: 2}, Values: map[string]cell{
 		"name":  {Type: TypeText, Text: "loser"},
 		"score": {Type: TypeNumber, Number: 2},
 	}}
 	require.NoError(t, table.apply(update))
-	row := copyRow("row", table.records["row"], fields)
+	row := Row{id: "row", payload: table.records["row"].Payload, schema: fields}
 	raw, err := row.MarshalJSON()
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"name":"original","score":2}`, string(raw))

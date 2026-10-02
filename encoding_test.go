@@ -2,13 +2,46 @@ package table
 
 import (
 	"errors"
+	"fmt"
 	"maps"
+	"strings"
 	"testing"
 
 	"github.com/kelindar/table/internal/codec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestSchemaHash(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		schema Schema
+		hash   uint64
+	}{
+		{name: "empty", hash: 0xc44bdff4074eecdb},
+		{name: "scalar", schema: Schema{"a": {Name: "Alpha", Type: TypeText}}, hash: 0xd8ffdadec7a8e028},
+		{name: "mixed", schema: Schema{"z": {Name: "Z", Type: TypeNumber}, "a": {Name: "A", Type: TypeDate}}, hash: 0x83f0ab0f4cc38ec9},
+		{name: "long", schema: Schema{"long": {Name: strings.Repeat("field", 512), Type: TypeSelect}}, hash: 0xea0dcc0268893ed2},
+	} {
+		t.Run(tc.name, func(t *testing.T) { assert.Equal(t, tc.hash, schemaHash(tc.schema)) })
+	}
+}
+
+func BenchmarkSchemaHash(b *testing.B) {
+	for _, width := range []int{2, 16, 64} {
+		b.Run(fmt.Sprintf("fields-%d", width), func(b *testing.B) {
+			schema := make(Schema, width)
+			for i := range width {
+				id := fmt.Sprintf("field-%d", i)
+				schema[id] = Field{Name: id, Type: TypeText}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				schemaHash(schema)
+			}
+		})
+	}
+}
 
 func TestEncodingValidation(t *testing.T) {
 	for _, tc := range []struct {

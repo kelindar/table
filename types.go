@@ -181,7 +181,7 @@ type queued struct {
 }
 
 type batch struct {
-	key     string
+	key     string // key and data are immutable after preparation.
 	data    []byte
 	items   []queued
 	index   int

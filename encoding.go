@@ -1,6 +1,7 @@
 package table
 
 import (
+	"bytes"
 	"fmt"
 	"maps"
 	"sort"
@@ -16,12 +17,12 @@ func schemaHash(schema Schema) uint64 {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
-	payload, _ := kbinary.Marshal(ids)
+	var payload bytes.Buffer
+	_ = kbinary.MarshalTo(ids, &payload)
 	for _, id := range ids {
-		field, _ := kbinary.Marshal(schema[id])
-		payload = append(payload, field...)
+		_ = kbinary.MarshalTo(schema[id], &payload)
 	}
-	return xxh3.Hash(payload)
+	return xxh3.Hash(payload.Bytes())
 }
 
 func (s Schema) validate() error {
@@ -54,11 +55,6 @@ func rowChanges(row Row) (string, cell, map[string]cell) {
 	}
 	// The queued mutation must not share the returned row's mutable edits.
 	return "", cell{}, maps.Clone(row.edits)
-}
-
-func copyRow(id string, r recordState, schema Schema) Row {
-	// Payloads are immutable; sharing them keeps snapshots independent without a copy.
-	return Row{id: id, payload: r.Payload, schema: schema}
 }
 
 func newer(a, b stamp) bool {

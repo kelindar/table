@@ -1,6 +1,8 @@
 package codec
 
 import (
+	"encoding/binary"
+	"encoding/hex"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -11,11 +13,37 @@ func TestObjectEncoding(t *testing.T) {
 	original := "record"
 	data, err := Pack(byte(2), original)
 	require.NoError(t, err)
+	assert.Equal(t, "4b54424c080200000007414ea23b1bd16f1a067265636f7264", hex.EncodeToString(data))
 	var decoded string
 	require.NoError(t, Unpack(byte(2), data, &decoded))
 	assert.Equal(t, original, decoded)
+	for _, size := range []uint32{0, 6, 8, ^uint32(0)} {
+		invalid := append([]byte(nil), data...)
+		binary.BigEndian.PutUint32(invalid[6:], size)
+		assert.Error(t, Unpack(2, invalid, &decoded))
+	}
 	data[len(data)-1] ^= 1
 	assert.Error(t, Unpack(byte(2), data, &decoded))
+}
+
+func BenchmarkPack(b *testing.B) {
+	for _, tc := range []struct {
+		name  string
+		value any
+	}{
+		{"scalar", "record"},
+		{"small", make([]byte, 256)},
+		{"large", make([]byte, 8192)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := Pack(2, tc.value); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
 
 func TestObjectSize(t *testing.T) {

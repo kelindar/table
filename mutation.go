@@ -128,9 +128,7 @@ func (t *Table) write(ctx context.Context, id string, creating bool, edit func(*
 	}
 	result := Row{id: id, edits: row.edits, payload: row.payload, schema: t.schema, maxValueBytes: t.store.options.MaxValueBytes, maxObjectBytes: t.store.options.MaxObjectBytes}
 	if result.edits == nil {
-		result = copyRow(id, state, t.schema)
-		result.maxValueBytes = t.store.options.MaxValueBytes
-		result.maxObjectBytes = t.store.options.MaxObjectBytes
+		result.payload = state.Payload
 	}
 	row.edits = nil
 	receipt, err := t.commit(ctx, m)
@@ -287,19 +285,16 @@ func installMutation(records map[string]recordState, m mutation, payload []byte)
 		r.Exists = m.Existence == existenceVisible
 		r.Existence = m.Stamp
 	}
+	if r.Fields == nil && (m.Field != "" || len(m.Values) > 0) {
+		r.Fields = make(map[string]stamp)
+	}
 	if m.Field != "" {
 		if old, ok := r.Fields[m.Field]; !ok || newer(m.Stamp, old) {
-			if r.Fields == nil {
-				r.Fields = make(map[string]stamp)
-			}
 			r.Fields[m.Field] = m.Stamp
 		}
 	}
 	for field := range m.Values {
 		if old, ok := r.Fields[field]; !ok || newer(m.Stamp, old) {
-			if r.Fields == nil {
-				r.Fields = make(map[string]stamp)
-			}
 			r.Fields[field] = m.Stamp
 		}
 	}

@@ -36,11 +36,8 @@ func Size(value any) (int64, error) {
 
 // Pack encodes a value into an owned, checksummed KTBL object.
 func Pack(kind byte, value any) ([]byte, error) {
-	var buffer bytes.Buffer
-	buffer.Grow(64)
-	var header [headerSize]byte
-	buffer.Write(header[:])
-	if err := kbinary.MarshalTo(value, &buffer); err != nil {
+	buffer := bytes.NewBuffer(make([]byte, headerSize, 64))
+	if err := kbinary.MarshalTo(value, buffer); err != nil {
 		return nil, err
 	}
 	result := buffer.Bytes()
@@ -58,15 +55,15 @@ func Pack(kind byte, value any) ([]byte, error) {
 
 // Unpack validates the framing and checksum before decoding into dst.
 func Unpack(kind byte, data []byte, dst any) error {
-	if len(data) < 10+hashSize || string(data[:4]) != "KTBL" || data[4] != Version || data[5] != kind {
+	if len(data) < headerSize || string(data[:4]) != "KTBL" || data[4] != Version || data[5] != kind {
 		return errors.New("table: invalid object header")
 	}
 	n := int(binary.BigEndian.Uint32(data[6:10]))
-	if n < 0 || n != len(data)-(10+hashSize) {
+	if n != len(data)-headerSize {
 		return errors.New("table: invalid object length")
 	}
-	payload := data[10+hashSize:]
-	if xxh3.Hash(payload) != binary.BigEndian.Uint64(data[10:10+hashSize]) {
+	payload := data[headerSize:]
+	if xxh3.Hash(payload) != binary.BigEndian.Uint64(data[10:headerSize]) {
 		return errors.New("table: object checksum mismatch")
 	}
 	return kbinary.Unmarshal(payload, dst)

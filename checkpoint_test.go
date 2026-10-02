@@ -2,8 +2,12 @@ package table
 
 import (
 	"context"
+	"fmt"
+	"io/fs"
+	"slices"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/kelindar/table/internal/codec"
@@ -21,6 +25,52 @@ func (s *checkpointReads) Read(ctx context.Context, key string) ([]byte, error) 
 		s.reads++
 	}
 	return s.objectStore.Read(ctx, key)
+}
+
+type checkpointListing struct {
+	objectStore
+	entries []fs.DirEntry
+}
+
+func (s checkpointListing) List(context.Context, string) ([]fs.DirEntry, error) {
+	return s.entries, nil
+}
+
+func TestBuildCoverage(t *testing.T) {
+	files := fstest.MapFS{"a.bin": {}, "z.bin": {}, "ignored.txt": {}, "directory/file": {}}
+	entries, err := files.ReadDir(".")
+	require.NoError(t, err)
+	entries = append(entries, entries[0])
+	slices.Reverse(entries)
+	table := &Table{hash: 1, store: &Store{storage: checkpointListing{entries: entries}}}
+	checkpoint, err := table.buildCheckpoint(context.Background(), diskCheckpoint{Coverage: []string{"z.bin", "a.bin", "old.bin"}})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a.bin", "z.bin"}, checkpoint.Coverage)
+	assert.Empty(t, checkpoint.Records)
+}
+
+func BenchmarkBuildCheckpoint(b *testing.B) {
+	for _, count := range []int{100, 1000, 10000} {
+		b.Run(fmt.Sprintf("segments-%d", count), func(b *testing.B) {
+			files := make(fstest.MapFS, count)
+			coverage := make([]string, 0, count)
+			for i := range count {
+				name := fmt.Sprintf("s%06d.bin", i)
+				files[name] = &fstest.MapFile{}
+				coverage = append(coverage, name)
+			}
+			entries, err := files.ReadDir(".")
+			require.NoError(b, err)
+			table := &Table{hash: 1, store: &Store{storage: checkpointListing{entries: entries}}}
+			previous := diskCheckpoint{Coverage: coverage}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := table.buildCheckpoint(context.Background(), previous); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
 
 func TestRefreshCheckpoint(t *testing.T) {
@@ -157,13 +207,13 @@ func TestRowFieldNames(t *testing.T) {
 			fields := Schema{field: {Type: TypeText}}
 			table := &Table{schema: fields, records: make(map[string]recordState)}
 			require.NoError(t, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, Field: field, Value: cell{Type: TypeText, Text: "original"}}))
-			row := copyRow("row", table.records["row"], fields)
+			row := Row{id: "row", payload: table.records["row"].Payload, schema: fields}
 			value, ok := row.Get[string](field)
 			require.True(t, ok)
 			assert.Equal(t, "original", value)
 			merged, err := mergeRecordState(recordState{}, table.records["row"])
 			require.NoError(t, err)
-			value, ok = copyRow("row", merged, fields).Get[string](field)
+			value, ok = (Row{id: "row", payload: merged.Payload, schema: fields}).Get[string](field)
 			assert.True(t, ok)
 			assert.Equal(t, "original", value)
 		})

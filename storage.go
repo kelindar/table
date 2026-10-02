@@ -1,7 +1,6 @@
 package table
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -14,7 +13,6 @@ import (
 
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/identity"
-	"github.com/kelindar/table/internal/upload"
 )
 
 type objectStore interface {
@@ -288,14 +286,6 @@ func (t *Table) appendBatches(batches []batch, items []queued) ([]batch, error) 
 		return nil, err
 	}
 	return t.appendBatches(batches, items[mid:])
-}
-
-func (t *Table) uploadBatch(ctx context.Context, b batch) error {
-	err := upload.Write(ctx, t.store.storage, b.key, b.data)
-	if err == nil {
-		return nil
-	}
-	return cmp.Or(ctx.Err(), err)
 }
 
 func (t *Table) loadSchema(ctx context.Context) error {

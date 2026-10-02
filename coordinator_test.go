@@ -8,9 +8,45 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kelindar/table/internal/upload"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type discardedUploads struct{ objectStore }
+
+func (discardedUploads) Write(context.Context, string, []byte) error { return nil }
+
+func BenchmarkUpload(b *testing.B) {
+	options, err := (Options{}).withDefaults()
+	require.NoError(b, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	store := &Store{ctx: ctx, options: options, storage: discardedUploads{}, uploads: upload.New(ctx, 1)}
+	table := &Table{store: store, known: make(map[string]struct{})}
+	table.coordinator.start(table)
+	defer func() {
+		assert.NoError(b, store.uploads.Stop())
+		table.timer.Stop()
+		cancel()
+		assert.ErrorIs(b, table.storageLoop.Wait(), context.Canceled)
+	}()
+	data := []byte("encoded batch")
+	b.ReportAllocs()
+	for b.Loop() {
+		receipt := newReceipt()
+		batch := &batch{key: "segments/batch.bin", data: data, items: []queued{{receipt: receipt}}}
+		require.NoError(b, table.call(ctx, func() error {
+			if err := store.reservePending(1, 0); err != nil {
+				return err
+			}
+			table.pending++
+			table.batches = append(table.batches, batch)
+			table.submit(batch)
+			return nil
+		}))
+		require.NoError(b, receipt.Wait(ctx))
+	}
+}
 
 type blockedList struct {
 	objectStore
@@ -126,7 +162,7 @@ func TestCoordinatorOps(t *testing.T) {
 	cancel()
 	assert.ErrorIs(t, table.storageLoop.Wait(), context.Canceled)
 	assert.ErrorIs(t, table.call(context.Background(), func() error { t.Fatal("command after shutdown"); return nil }), ErrClosed)
-	assert.False(t, table.post(func() { t.Fatal("operation after shutdown") }))
+	table.post(func() { t.Fatal("operation after shutdown") })
 }
 
 type blockedBatches struct {
@@ -142,6 +178,45 @@ func (s *blockedBatches) Write(ctx context.Context, key string, data []byte) err
 		return s.objectStore.Write(ctx, key, data)
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+func TestSyncBatch(t *testing.T) {
+	first, last := newReceipt(), newReceipt()
+	first.finish()
+	table := &Table{store: &Store{ctx: context.Background()}}
+	table.coordinator = coordinator{table: table, timer: time.NewTimer(time.Hour), pending: 2, batches: []*batch{
+		{running: true, items: []queued{{receipt: first}, {receipt: last}}},
+	}}
+	defer table.timer.Stop()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	assert.ErrorIs(t, table.sync(ctx), context.DeadlineExceeded)
+	last.finish()
+	assert.NoError(t, table.sync(context.Background()))
+}
+
+// Completed receipts isolate snapshot and wait overhead from storage latency.
+func BenchmarkSyncSnapshot(b *testing.B) {
+	for _, count := range []int{1, 100, 1000} {
+		b.Run(fmt.Sprintf("writes-%d", count), func(b *testing.B) {
+			items := make([]queued, count)
+			for i := range items {
+				items[i].receipt = newReceipt()
+				items[i].receipt.finish()
+			}
+			table := &Table{store: &Store{ctx: context.Background()}}
+			table.coordinator = coordinator{table: table, timer: time.NewTimer(time.Hour), pending: count, batches: []*batch{
+				{running: true, items: items},
+			}}
+			defer table.timer.Stop()
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := table.sync(context.Background()); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
 

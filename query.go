@@ -240,29 +240,21 @@ func cellFromJSON(raw jsontext.Value, kind Type) (cell, bool) {
 	switch kind {
 	case TypeText, TypeSelect:
 		var value string
-		if jsonv2.Unmarshal(raw, &value) != nil {
-			return cell{}, false
+		if jsonv2.Unmarshal(raw, &value) == nil {
+			return cell{Type: kind, Text: value}, true
 		}
-		return cell{Type: kind, Text: value}, true
 	case TypeNumber:
 		var value float64
-		if jsonv2.Unmarshal(raw, &value) != nil || math.IsNaN(value) || math.IsInf(value, 0) {
-			return cell{}, false
+		if jsonv2.Unmarshal(raw, &value) == nil {
+			return cell{Type: kind, Number: value}, true
 		}
-		return cell{Type: kind, Number: value}, true
 	case TypeDate:
 		var value time.Time
-		if jsonv2.Unmarshal(raw, &value) != nil {
-			return cell{}, false
+		if jsonv2.Unmarshal(raw, &value) == nil {
+			return cellFrom(value, kind)
 		}
-		nanos := value.UnixNano()
-		if !time.Unix(0, nanos).Equal(value) {
-			return cell{}, false
-		}
-		return cell{Type: kind, Date: nanos}, true
-	default:
-		return cell{}, false
 	}
+	return cell{}, false
 }
 
 func numberValue(input any) (float64, bool) {

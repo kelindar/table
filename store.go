@@ -281,9 +281,7 @@ func (s *Store) stopUploads() error {
 func (s *Store) finalize(ctx context.Context) error {
 	var first error
 	for _, table := range s.tables {
-		if err := table.finalize(ctx); err != nil && first == nil {
-			first = err
-		}
+		first = cmp.Or(first, table.finalize(ctx))
 	}
 	return first
 }
