@@ -22,10 +22,11 @@ if err != nil {
 }
 ```
 
-Create a table once, then use `store.Open(ctx, "items")` on later runs:
+Open or create a table with its schema. This call works on the first run and on
+later runs; an existing table opens only when its field IDs and types match:
 
 ```go
-items, err := store.Create(ctx, "items", table.Schema{
+items, err := store.Open(ctx, "items", table.Schema{
     "name": table.TypeText,
 })
 if err != nil {
@@ -33,17 +34,21 @@ if err != nil {
 }
 ```
 
+To open an existing table without supplying its schema, pass `nil`. It returns
+`ErrNotFound` if the table does not exist:
+
+```go
+items, err := store.Open(ctx, "items", nil)
+```
+
 Insert a row with a generated ID. The callback validates and commits its edits
 as one mutation:
 
 ```go
-created, receipt, err := items.Insert(ctx, func(row *table.Row) error {
+created, receipt := items.Insert(ctx, func(row *table.Row) error {
     return row.Set("name", "notebook")
 })
-if err != nil {
-    return err
-}
-if err := receipt.Wait(ctx); err != nil {
+if err := receipt.Wait(); err != nil {
     return err
 }
 ```
@@ -51,13 +56,26 @@ if err := receipt.Wait(ctx); err != nil {
 Read it by ID:
 
 ```go
-row, found, err := items.Read(ctx, created.ID())
+row, err := items.Read(ctx, created.ID())
 if err != nil {
     return err
 }
-if found {
+name, _ := row.Get[string]("name")
+fmt.Println(name)
+```
+
+For an optional lookup, handle absence separately and return other errors:
+
+```go
+row, err := items.Read(ctx, id)
+switch {
+case err == nil:
     name, _ := row.Get[string]("name")
     fmt.Println(name)
+case table.IsNotFound(err):
+    // The row is missing or deleted.
+default:
+    return err
 }
 ```
 
@@ -72,11 +90,12 @@ if err := store.Close(ctx); err != nil {
 The [runnable example](doc_test.go) covers this flow with a mock bucket. Run it
 with `go test -run Example .`.
 
-A table's schema is immutable. Fields support text, numbers, dates, and select
-values. `Create` returns `ErrExists` for an existing table. An error from the
-write callback rejects its edits. The callback's row is borrowed; keep the
-returned row for committed values. Do not call table or store operations inside
-the callback.
+A table's schema is immutable. A non-nil schema creates a missing table or must
+match the field IDs and types of an existing table. An empty schema is invalid.
+Fields support text, numbers, dates, and select values. An error from the write
+callback rejects its edits. The callback's row is borrowed; keep the returned
+row for committed values. Do not call table or store operations inside the
+callback.
 
 ## Connection
 
@@ -86,28 +105,47 @@ Use `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_REGION`, or your AWS
 profile. Temporary credentials can include `AWS_SESSION_TOKEN`. Set
 `S3_ENDPOINT` for a compatible service such as MinIO.
 
-For an already configured bucket, pass `Bucket`:
+For an already configured bucket, pass `WithBucket`:
 
 ```go
-store, err := table.New("s3://my-bucket/inventory", table.Bucket(bucket))
+store, err := table.New("s3://my-bucket/inventory", table.WithBucket(bucket))
 ```
 
-`Bucket` supplies the client and bucket directly; the URI still supplies the
+`WithBucket` supplies the client and bucket directly; the URI still supplies the
 object prefix. The store borrows this bucket and does not reconfigure it.
 
 ## Visibility and durability
 
-An accepted write is immediately visible in its own store. `Receipt.Wait(ctx)`
-waits for that mutation to reach S3. `Store.Sync(ctx)` waits for pending writes
-across the store. A canceled wait does not undo or cancel an accepted mutation;
-its upload continues in the background. A write that changes nothing returns a
-nil receipt, whose `Wait` succeeds immediately.
+Insert and Write return a row snapshot and a receipt. An admission error,
+including a callback error or a full queue, is reported immediately by
+`receipt.Wait()`. On admission failure, the returned row is zero. An admitted
+write is immediately visible in its own store, and `Wait()` waits for it to
+reach S3 using the context passed to the mutation. Delete and Restore also
+report errors through their receipts. Ignoring a receipt skips error reporting.
 
-Pass `WALDir(dir)` to sync accepted writes to a local write-ahead log before
+Cancellation before admission rejects the write. Cancellation afterward stops
+waiting and leaves durability uncertain; the accepted upload continues in the
+background. `Store.Sync(ctx)` drains pending writes with its own context, so
+use a fresh context after a canceled wait. Waiting on a completed receipt or
+a write that changes nothing succeeds immediately. Receipts are copyable
+values, and their zero value succeeds immediately.
+
+Pass `WithWAL(dir)` to sync accepted writes to a local write-ahead log before
 returning. Reuse that directory after a restart to recover writes that had not
 reached S3. Give each writer its own directory, scoped to one bucket and prefix.
-The library rejects concurrent owners of a table's local log. With WAL disabled,
-an abrupt process exit can lose writes whose receipts have not completed.
+The library rejects concurrent owners of a table's local log. `WithoutWAL()`
+disables a WAL enabled by an earlier option. With WAL disabled, an abrupt process
+exit can lose writes whose receipts have not completed.
+
+Set both table and store backpressure limits with paired options:
+
+```go
+store, err := table.New("s3://my-bucket/inventory",
+    table.WithWAL("/var/lib/myapp/table-wal"),
+    table.WithPending(2048, 32<<20),
+    table.WithStorePending(8192, 128<<20),
+)
+```
 
 Active tables refresh every five seconds by default. `Table.Refresh(ctx)` merges
 remote changes immediately; `Table.RefreshStatus()` reports the last refresh
@@ -118,14 +156,16 @@ no cross-row transactions.
 
 `Store.Close(ctx)` drains accepted writes and releases local resources. If its
 context expires, call it again to finish closing. Once closing starts, writes,
-maintenance, `Create`, `Open`, and `Sync` return `ErrClosed`. `Read` and `Each`
-can still use loaded tables; sleeping tables cannot reload. Table IDs, schemas,
+maintenance, `Open`, and `Sync` report `ErrClosed`. Mutation receipts report
+this error through `Wait()`. `Read` and `Each` can still use loaded tables; sleeping tables cannot reload. Table IDs, schemas,
 refresh status, and owned row snapshots remain usable.
 
 ## Rows and scans
 
 `Read` returns a row snapshot that can be retained after later writes or closing
-the store. A missing or deleted row returns `found == false` without an error.
+the store. A missing or deleted row returns `ErrNotFound` and a zero row.
+`table.IsNotFound(err)` recognizes wrapped `ErrNotFound` errors and returns false
+for nil, so callers can handle absence separately from other read failures.
 `Row.Set` stages edits on that row value; it does not persist them outside an
 `Insert` or `Write` callback.
 
@@ -152,24 +192,27 @@ An early `break` ends the scan normally.
 
 ## Limits and maintenance
 
-Pass options to `New` to change these defaults. Later options override earlier
-ones; numeric zero values use the defaults:
+Pass options to `New` to change these defaults:
 
 | Option | Default |
 | --- | --- |
-| `Bucket` | Construct from the URI and AWS credentials |
-| `FlushInterval` | 10 ms |
-| `RefreshInterval` | 5 s |
-| `WALDir` | Disabled |
-| `MaxBatchBytes` | 1 MiB |
-| `MaxPendingWrites` / `MaxPendingBytes` | 4,096 writes / 64 MiB per table |
-| `MaxStorePendingWrites` / `MaxStorePendingBytes` | 16,384 writes / 256 MiB per store |
-| `MaxValueBytes` | 1 MiB per text or select value |
-| `MaxObjectBytes` | 64 MiB per encoded object |
+| `WithBucket(bucket)` | Construct from the URI and AWS credentials |
+| `WithFlushInterval(interval)` | 10 ms |
+| `WithRefreshInterval(interval)` | 5 s |
+| `WithWAL(dir)` / `WithoutWAL()` | Disabled; an empty path disables it |
+| `WithMaxBatchBytes(bytes)` | 1 MiB |
+| `WithPending(writes, bytes)` | 4,096 writes / 64 MiB per table |
+| `WithStorePending(writes, bytes)` | 16,384 writes / 256 MiB per store |
+| `WithMaxValueBytes(bytes)` | 1 MiB per text or select value |
+| `WithMaxObjectBytes(bytes)` | 64 MiB per encoded object |
 
-Full pending queues return `ErrBackpressure`; oversized values or objects return
-`ErrTooLarge`. Decoded row sizes are bounded by the schema and value limit.
-Negative option values are invalid.
+Full pending queues report `ErrBackpressure` through the receipt; oversized
+mutations report `ErrTooLarge`. Row.Set and operations that decode stored
+objects report size errors directly. Decoded row sizes are bounded by the
+schema and value limit.
+Later options override earlier ones. Each paired pending option sets both
+limits; zero values select their defaults independently. Negative option
+values are invalid.
 
 Background maintenance checkpoints tables after 64 known segments and prunes
 segments covered by a published checkpoint. Idle tables hibernate after 12

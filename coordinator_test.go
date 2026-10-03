@@ -34,7 +34,7 @@ func BenchmarkUpload(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		receipt := newReceipt()
-		batch := &batch{key: "segments/batch.bin", data: data, items: []queued{{receipt: receipt}}}
+		batch := &batch{key: "segments/batch.bin", data: data, items: []queued{{done: receipt.done}}}
 		require.NoError(b, table.call(ctx, func() error {
 			if err := store.reservePending(1, 0); err != nil {
 				return err
@@ -44,7 +44,7 @@ func BenchmarkUpload(b *testing.B) {
 			table.submit(batch)
 			return nil
 		}))
-		require.NoError(b, receipt.Wait(ctx))
+		require.NoError(b, receipt.Wait())
 	}
 }
 
@@ -68,9 +68,9 @@ func TestCoordinatorWork(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	store, err := New("s3://table-test/coordinator-work", Bucket(bucket), RefreshInterval(time.Hour))
+	store, err := New("s3://table-test/coordinator-work", WithBucket(bucket), WithRefreshInterval(time.Hour))
 	require.NoError(t, err)
-	table, err := store.Create(ctx, "items", testSchema())
+	table, err := store.Open(ctx, "items", testSchema())
 	require.NoError(t, err)
 	original := store.storage
 	blocked := &blockedList{objectStore: original, entered: make(chan struct{}), release: make(chan struct{})}
@@ -84,13 +84,11 @@ func TestCoordinatorWork(t *testing.T) {
 		t.Fatal("refresh did not start")
 	}
 
-	row, receipt, err := table.Write(ctx, "", func(row *Row) error { return row.Set("name", "admitted") })
-	require.NoError(t, err)
-	require.NoError(t, receipt.Wait(ctx))
+	row, receipt := table.Write(ctx, "", func(row *Row) error { return row.Set("name", "admitted") })
+	require.NoError(t, receipt.Wait())
 	require.NoError(t, store.Sync(ctx))
-	_, found, err := table.Read(ctx, row.ID())
+	_, err = table.Read(ctx, row.ID())
 	require.NoError(t, err)
-	assert.True(t, found)
 	cancelRefresh()
 	assert.ErrorIs(t, <-refreshed, context.Canceled)
 	store.storage = original
@@ -101,30 +99,30 @@ func TestCoordinatorCancel(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	store, err := New("s3://table-test/coordinator-cancel", Bucket(bucket), RefreshInterval(time.Hour))
+	store, err := New("s3://table-test/coordinator-cancel", WithBucket(bucket), WithRefreshInterval(time.Hour))
 	require.NoError(t, err)
-	table, err := store.Create(ctx, "items", testSchema())
+	table, err := store.Open(ctx, "items", testSchema())
 	require.NoError(t, err)
 	entered, release := make(chan struct{}), make(chan struct{})
 	first := make(chan error, 1)
 	go func() {
-		_, _, err := table.Write(ctx, "", func(*Row) error {
+		_, receipt := table.Write(ctx, "", func(*Row) error {
 			close(entered)
 			<-release
 			return nil
 		})
-		first <- err
+		first <- receipt.err
 	}()
 	<-entered
 	request, cancelRequest := context.WithCancel(ctx)
 	second := make(chan error, 1)
 	called := make(chan struct{}, 1)
 	go func() {
-		_, _, err := table.Write(request, "", func(*Row) error {
+		_, receipt := table.Write(request, "", func(*Row) error {
 			called <- struct{}{}
 			return nil
 		})
-		second <- err
+		second <- receipt.err
 	}()
 	// The second writer may be waiting for the view or command lock.
 	cancelRequest()
@@ -183,15 +181,15 @@ func (s *blockedBatches) Write(ctx context.Context, key string, data []byte) err
 
 func TestSyncBatch(t *testing.T) {
 	first, last := newReceipt(), newReceipt()
-	first.finish()
+	close(first.done)
 	table := &Table{store: &Store{ctx: context.Background()}, timer: time.NewTimer(time.Hour), pending: 2,
-		batches: []*batch{{running: true, items: []queued{{receipt: first}, {receipt: last}}}},
+		batches: []*batch{{running: true, items: []queued{{done: first.done}, {done: last.done}}}},
 	}
 	defer table.timer.Stop()
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	assert.ErrorIs(t, table.sync(ctx), context.DeadlineExceeded)
-	last.finish()
+	close(last.done)
 	assert.NoError(t, table.sync(context.Background()))
 }
 
@@ -201,8 +199,8 @@ func BenchmarkSyncSnapshot(b *testing.B) {
 		b.Run(fmt.Sprintf("writes-%d", count), func(b *testing.B) {
 			items := make([]queued, count)
 			for i := range items {
-				items[i].receipt = newReceipt()
-				items[i].receipt.finish()
+				items[i].done = newReceipt().done
+				close(items[i].done)
 			}
 			table := &Table{store: &Store{ctx: context.Background()}, timer: time.NewTimer(time.Hour), pending: count,
 				batches: []*batch{{running: true, items: items}},
@@ -224,9 +222,9 @@ func TestSyncSnapshot(t *testing.T) {
 			_, bucket := testBucket(t)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			store, err := New("s3://table-test/sync-snapshot", Bucket(bucket), FlushInterval(time.Hour), RefreshInterval(time.Hour))
+			store, err := New("s3://table-test/sync-snapshot", WithBucket(bucket), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
 			require.NoError(t, err)
-			table, err := store.Create(ctx, "items", testSchema())
+			table, err := store.Open(ctx, "items", testSchema())
 			require.NoError(t, err)
 			firstKey, secondKey := table.key("segments/1.bin"), table.key("segments/2.bin")
 			blocked := &blockedBatches{objectStore: store.storage, started: make(chan string, 2), release: map[string]chan struct{}{
@@ -235,8 +233,7 @@ func TestSyncSnapshot(t *testing.T) {
 			store.storage = blocked
 			var id int
 			store.newSegmentID = func() (string, error) { id++; return fmt.Sprint(id), nil }
-			_, first, err := table.Write(ctx, "", func(*Row) error { return nil })
-			require.NoError(t, err)
+			_, first := table.Write(ctx, "", func(*Row) error { return nil })
 			synced := make(chan error, 1)
 			go func() { synced <- store.Sync(ctx) }()
 			select {
@@ -245,8 +242,7 @@ func TestSyncSnapshot(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("first batch did not start")
 			}
-			_, second, err := table.Write(ctx, "", func(*Row) error { return nil })
-			require.NoError(t, err)
+			_, second := table.Write(ctx, "", func(*Row) error { return nil })
 			require.NoError(t, table.call(ctx, table.flushQueued))
 			select {
 			case key := <-blocked.started:
@@ -258,7 +254,7 @@ func TestSyncSnapshot(t *testing.T) {
 			case "snapshot":
 				close(blocked.release[firstKey])
 				require.NoError(t, <-synced)
-				require.NoError(t, first.Wait(ctx))
+				require.NoError(t, first.Wait())
 				select {
 				case <-second.done:
 					t.Fatal("later batch completed before release")
@@ -267,7 +263,7 @@ func TestSyncSnapshot(t *testing.T) {
 				close(blocked.release[secondKey])
 			case "out-of-order":
 				close(blocked.release[secondKey])
-				require.NoError(t, second.Wait(ctx))
+				require.NoError(t, second.Wait())
 				select {
 				case err := <-synced:
 					t.Fatalf("Sync missed the earlier batch: %v", err)

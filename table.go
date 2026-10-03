@@ -12,19 +12,20 @@ func (t *Table) ID() string { return t.id }
 func (t *Table) Schema() Schema { return maps.Clone(t.schema) }
 
 // Read returns an owned copy of a visible row from the local view. It returns
-// false without an error when the row is missing or deleted.
+// ErrNotFound and a zero row when the row is missing or deleted. Use IsNotFound
+// to distinguish absence from cancellation and other read failures.
 // After Store.Close starts, loaded tables remain readable; sleeping tables
 // return ErrClosed because they cannot reload.
-func (t *Table) Read(ctx context.Context, id string) (Row, bool, error) {
+func (t *Table) Read(ctx context.Context, id string) (Row, error) {
 	if err := ctx.Err(); err != nil {
-		return Row{}, false, err
+		return Row{}, err
 	}
 	if err := validateID(id); err != nil {
-		return Row{}, false, err
+		return Row{}, err
 	}
 	for {
 		if err := t.ensureActive(ctx); err != nil {
-			return Row{}, false, err
+			return Row{}, err
 		}
 		t.mu.RLock()
 		if t.records == nil {
@@ -34,10 +35,10 @@ func (t *Table) Read(ctx context.Context, id string) (Row, bool, error) {
 		r, ok := t.records[id]
 		if !ok || !r.Exists {
 			t.mu.RUnlock()
-			return Row{}, false, nil
+			return Row{}, ErrNotFound
 		}
 		result := Row{id: id, payload: r.Payload, schema: t.schema, maxValueBytes: t.store.options.MaxValueBytes, maxRowBytes: t.maxRowBytes}
 		t.mu.RUnlock()
-		return result, true, nil
+		return result, nil
 	}
 }

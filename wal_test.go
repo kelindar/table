@@ -32,25 +32,24 @@ func TestRowJSON(t *testing.T) {
 func TestTableWALRecovery(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	options := []Option{Bucket(bucket), WALDir(t.TempDir()), FlushInterval(time.Hour)}
+	options := []Option{WithBucket(bucket), WithWAL(t.TempDir()), WithFlushInterval(time.Hour)}
 	writerStore, err := New("s3://table-test/wal-recovery", options...)
 	require.NoError(t, err)
-	writer, err := writerStore.Create(ctx, "items", testSchema())
+	writer, err := writerStore.Open(ctx, "items", testSchema())
 	require.NoError(t, err)
-	row, receipt, err := writer.Write(ctx, "", func(row *Row) error {
+	row, receipt := writer.Write(ctx, "", func(row *Row) error {
 		return row.Set("name", "recovered")
 	})
-	require.NoError(t, err)
-	require.NotNil(t, receipt)
+	require.NoError(t, receipt.err)
+	require.NotNil(t, receipt.done)
 	require.NoError(t, writer.wal.Close())
 
 	readerStore, err := New("s3://table-test/wal-recovery", options...)
 	require.NoError(t, err)
-	reader, err := readerStore.Open(ctx, "items")
+	reader, err := readerStore.Open(ctx, "items", nil)
 	require.NoError(t, err)
-	recovered, found, err := reader.Read(ctx, row.ID())
+	recovered, err := reader.Read(ctx, row.ID())
 	require.NoError(t, err)
-	require.True(t, found)
 	name, ok := recovered.Get[string]("name")
 	assert.True(t, ok)
 	assert.Equal(t, "recovered", name)
@@ -62,26 +61,25 @@ func TestTableWALRecovery(t *testing.T) {
 func TestWALRollback(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New("s3://table-test/wal-rollback", Bucket(bucket), WALDir(t.TempDir()), FlushInterval(time.Hour))
+	store, err := New("s3://table-test/wal-rollback", WithBucket(bucket), WithWAL(t.TempDir()), WithFlushInterval(time.Hour))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, store.Close(ctx)) })
-	table, err := store.Create(ctx, "items", testSchema())
+	table, err := store.Open(ctx, "items", testSchema())
 	require.NoError(t, err)
-	row, _, err := table.Write(ctx, "", func(row *Row) error {
+	row, receipt := table.Write(ctx, "", func(row *Row) error {
 		return row.Set("name", "original")
 	})
-	require.NoError(t, err)
+	require.NoError(t, receipt.err)
 	require.NoError(t, table.wal.Close())
 	pending := table.pending
-	_, receipt, err := table.Write(ctx, row.ID(), func(row *Row) error {
+	_, receipt = table.Write(ctx, row.ID(), func(row *Row) error {
 		return row.Set("name", "rejected")
 	})
-	require.Error(t, err)
-	assert.Nil(t, receipt)
+	require.Error(t, receipt.err)
+	assert.Nil(t, receipt.done)
 	assert.Equal(t, pending, table.pending)
-	current, found, err := table.Read(ctx, row.ID())
+	current, err := table.Read(ctx, row.ID())
 	require.NoError(t, err)
-	require.True(t, found)
 	name, ok := current.Get[string]("name")
 	assert.True(t, ok)
 	assert.Equal(t, "original", name)

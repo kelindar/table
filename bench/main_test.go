@@ -29,27 +29,23 @@ func BenchmarkDurable(b *testing.B) {
 			server := mock.New("table-durable-bench", "us-east-1")
 			defer server.Close()
 			bucket := s3.NewBucket(aws.DeriveKey(server.URL(), "access", "secret", "us-east-1", "s3"), "table-durable-bench")
-			store, err := table.New("s3://table-durable-bench/durable-bench", table.Bucket(bucket), table.RefreshInterval(time.Hour))
+			store, err := table.New("s3://table-durable-bench/durable-bench", table.WithBucket(bucket), table.WithRefreshInterval(time.Hour))
 			require.NoError(b, err)
 			defer func() { require.NoError(b, store.Close(ctx)) }()
-			tbl, err := store.Create(ctx, "items", benchmarkSchema())
+			tbl, err := store.Open(ctx, "items", benchmarkSchema())
 			require.NoError(b, err)
-			row, receipt, err := tbl.Write(ctx, "", func(row *table.Row) error { return row.Set("score", 0) })
-			require.NoError(b, err)
-			require.NoError(b, receipt.Wait(ctx))
+			row, receipt := tbl.Write(ctx, "", func(row *table.Row) error { return row.Set("score", 0) })
+			require.NoError(b, receipt.Wait())
 			b.ReportAllocs()
-			receipts := make([]*table.Receipt, size)
+			receipts := make([]table.Receipt, size)
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				for j := range receipts {
-					_, receipt, err := tbl.Write(ctx, row.ID(), func(row *table.Row) error { return row.Set("score", float64(i*size+j)) })
-					if err != nil {
-						b.Fatal(err)
-					}
+					_, receipt := tbl.Write(ctx, row.ID(), func(row *table.Row) error { return row.Set("score", float64(i*size+j)) })
 					receipts[j] = receipt
 				}
 				for _, receipt := range receipts {
-					if err := receipt.Wait(ctx); err != nil {
+					if err := receipt.Wait(); err != nil {
 						b.Fatal(err)
 					}
 				}
@@ -66,7 +62,7 @@ func BenchmarkRefresh(b *testing.B) {
 	server := mock.New("table-refresh-bench", "us-east-1")
 	defer server.Close()
 	bucket := s3.NewBucket(aws.DeriveKey(server.URL(), "access", "secret", "us-east-1", "s3"), "table-refresh-bench")
-	options := []table.Option{table.Bucket(bucket), table.FlushInterval(time.Nanosecond), table.RefreshInterval(time.Hour)}
+	options := []table.Option{table.WithBucket(bucket), table.WithFlushInterval(time.Nanosecond), table.WithRefreshInterval(time.Hour)}
 
 	writerStore, err := table.New("s3://table-refresh-bench/refresh-bench", options...)
 	if err != nil {
@@ -77,20 +73,17 @@ func BenchmarkRefresh(b *testing.B) {
 			b.Error(err)
 		}
 	}()
-	writer, err := writerStore.Create(ctx, "items", benchmarkSchema())
+	writer, err := writerStore.Open(ctx, "items", benchmarkSchema())
 	if err != nil {
 		b.Fatal(err)
 	}
 
 	const history = 32
 	for i := 0; i < history; i++ {
-		_, receipt, err := writer.Write(ctx, "", func(row *table.Row) error {
+		_, receipt := writer.Write(ctx, "", func(row *table.Row) error {
 			return row.Set("score", float64(i))
 		})
-		if err != nil {
-			b.Fatal(err)
-		}
-		if err := receipt.Wait(ctx); err != nil {
+		if err := receipt.Wait(); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -104,7 +97,7 @@ func BenchmarkRefresh(b *testing.B) {
 			b.Error(err)
 		}
 	}()
-	reader, err := readerStore.Open(ctx, "items")
+	reader, err := readerStore.Open(ctx, "items", nil)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -118,19 +111,15 @@ func BenchmarkRefresh(b *testing.B) {
 			}
 		}
 	})
-
 	b.Run("catchup-one-segment", func(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			b.StopTimer()
-			_, receipt, err := writer.Write(ctx, "", func(row *table.Row) error {
+			_, receipt := writer.Write(ctx, "", func(row *table.Row) error {
 				return row.Set("score", float64(history+i))
 			})
-			if err != nil {
-				b.Fatal(err)
-			}
-			if err := receipt.Wait(ctx); err != nil {
+			if err := receipt.Wait(); err != nil {
 				b.Fatal(err)
 			}
 			b.StartTimer()
@@ -139,7 +128,6 @@ func BenchmarkRefresh(b *testing.B) {
 			}
 		}
 	})
-
 	b.Run("steady-pruned", func(b *testing.B) {
 		b.StopTimer()
 		require.NoError(b, writer.Checkpoint(ctx))
@@ -164,20 +152,22 @@ func BenchmarkCheckpointRefresh(b *testing.B) {
 	server := mock.New("table-checkpoint-bench", "us-east-1")
 	defer server.Close()
 	bucket := s3.NewBucket(aws.DeriveKey(server.URL(), "access", "secret", "us-east-1", "s3"), "table-checkpoint-bench")
-	options := []table.Option{table.Bucket(bucket), table.FlushInterval(time.Hour), table.RefreshInterval(time.Hour)}
+	options := []table.Option{table.WithBucket(bucket), table.WithFlushInterval(time.Hour), table.WithRefreshInterval(time.Hour)}
 	writerStore, err := table.New("s3://table-checkpoint-bench/checkpoint-bench", options...)
 	require.NoError(b, err)
 	defer func() { require.NoError(b, writerStore.Close(ctx)) }()
-	writer, err := writerStore.Create(ctx, "items", benchmarkSchema())
+	writer, err := writerStore.Open(ctx, "items", benchmarkSchema())
 	require.NoError(b, err)
 	for i := 0; i < 1000; i++ {
-		_, _, err := writer.Write(ctx, "", func(row *table.Row) error {
+		admitted, receipt := writer.Write(ctx, "", func(row *table.Row) error {
 			if err := row.Set("name", "row"); err != nil {
 				return err
 			}
 			return row.Set("score", float64(i))
 		})
-		require.NoError(b, err)
+		if admitted.ID() == "" {
+			b.Fatal(receipt.Wait())
+		}
 	}
 	require.NoError(b, writerStore.Sync(ctx))
 	require.NoError(b, writer.Checkpoint(ctx))
@@ -185,7 +175,7 @@ func BenchmarkCheckpointRefresh(b *testing.B) {
 	readerStore, err := table.New("s3://table-checkpoint-bench/checkpoint-bench", options...)
 	require.NoError(b, err)
 	defer func() { require.NoError(b, readerStore.Close(ctx)) }()
-	reader, err := readerStore.Open(ctx, "items")
+	reader, err := readerStore.Open(ctx, "items", nil)
 	require.NoError(b, err)
 	b.ReportAllocs()
 	b.ResetTimer()

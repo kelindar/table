@@ -31,9 +31,9 @@ func testSchema() Schema {
 	}
 }
 
-func writeValues(t *testing.T, table *Table, ctx context.Context, id string, values map[string]any) (Row, *Receipt) {
+func writeValues(t *testing.T, table *Table, ctx context.Context, id string, values map[string]any) (Row, Receipt) {
 	t.Helper()
-	row, receipt, err := table.Write(ctx, id, func(row *Row) error {
+	row, receipt := table.Write(ctx, id, func(row *Row) error {
 		for field, value := range values {
 			if err := row.Set(field, value); err != nil {
 				return err
@@ -41,80 +41,78 @@ func writeValues(t *testing.T, table *Table, ctx context.Context, id string, val
 		}
 		return nil
 	})
-	require.NoError(t, err)
+	require.NoError(t, receipt.err)
 	return row, receipt
 }
 
 func TestTableCrud(t *testing.T) {
 	_, bucket := testBucket(t)
-	store, err := New("s3://table-test/tests", Bucket(bucket))
+	store, err := New("s3://table-test/tests", WithBucket(bucket))
 	require.NoError(t, err)
-	table, err := store.Create(context.Background(), "items", testSchema())
+	table, err := store.Open(context.Background(), "items", testSchema())
 	require.NoError(t, err)
 
 	ctx := context.Background()
 	created, receipt := writeValues(t, table, ctx, "", map[string]any{"name": "one", "score": 1})
-	require.NoError(t, receipt.Wait(context.Background()))
+	require.NoError(t, receipt.Wait())
 	id := created.ID()
 
-	record, ok, err := table.Read(ctx, id)
+	record, err := table.Read(ctx, id)
 	require.NoError(t, err)
-	require.True(t, ok)
 	name, ok := record.Get[string]("name")
 	assert.True(t, ok)
 	assert.Equal(t, "one", name)
 
 	_, receipt = writeValues(t, table, ctx, id, map[string]any{"score": 2})
-	require.NoError(t, receipt.Wait(context.Background()))
-	receipt, err = table.Delete(ctx, id)
-	require.NoError(t, err)
-	require.NoError(t, receipt.Wait(context.Background()))
-	_, ok, err = table.Read(ctx, id)
-	require.NoError(t, err)
-	assert.False(t, ok)
+	require.NoError(t, receipt.Wait())
+	receipt = table.Delete(ctx, id)
+	require.NoError(t, receipt.Wait())
+	_, err = table.Read(ctx, id)
+	assert.ErrorIs(t, err, ErrNotFound)
 
-	receipt, err = table.Restore(ctx, id)
+	receipt = table.Restore(ctx, id)
+	require.NoError(t, receipt.Wait())
+	_, err = table.Read(ctx, id)
 	require.NoError(t, err)
-	require.NoError(t, receipt.Wait(context.Background()))
-	_, ok, err = table.Read(ctx, id)
-	require.NoError(t, err)
-	assert.True(t, ok)
 	require.NoError(t, store.Close(context.Background()))
 }
 
 func TestTableValidation(t *testing.T) {
 	_, bucket := testBucket(t)
-	store, err := New("s3://table-test/tests", Bucket(bucket))
+	store, err := New("s3://table-test/tests", WithBucket(bucket))
 	require.NoError(t, err)
-	table, err := store.Create(context.Background(), "items", testSchema())
+	table, err := store.Open(context.Background(), "items", testSchema())
 	require.NoError(t, err)
-	_, _, err = table.Write(context.Background(), "", func(row *Row) error {
+	_, receipt := table.Write(context.Background(), "", func(row *Row) error {
 		return row.Set("score", "wrong")
 	})
-	assert.ErrorIs(t, err, ErrInvalidValue)
-	_, _, err = table.Write(context.Background(), "", func(row *Row) error {
+	assert.ErrorIs(t, receipt.err, ErrInvalidValue)
+	_, receipt = table.Write(context.Background(), "", func(row *Row) error {
 		return row.Set("unknown", "wrong")
 	})
-	assert.ErrorIs(t, err, ErrInvalidValue)
+	assert.ErrorIs(t, receipt.err, ErrInvalidValue)
 }
 
 func TestTableReads(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New("s3://table-test/reads", Bucket(bucket))
+	store, err := New("s3://table-test/reads", WithBucket(bucket))
 	require.NoError(t, err)
-	table, err := store.Create(ctx, "items", testSchema())
+	table, err := store.Open(ctx, "items", testSchema())
 	require.NoError(t, err)
 
-	_, ok, err := table.Read(ctx, "missing")
-	require.NoError(t, err)
-	assert.False(t, ok)
-	_, ok, err = table.Read(ctx, "bad/id")
+	missing, err := table.Read(ctx, "missing")
+	assert.ErrorIs(t, err, ErrNotFound)
+	assert.True(t, IsNotFound(err))
+	assert.Empty(t, missing.ID())
+	_, err = table.Read(ctx, "bad/id")
 	assert.ErrorIs(t, err, ErrInvalidID)
+	assert.False(t, IsNotFound(err))
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	_, _, err = table.Read(canceled, "missing")
+	_, err = table.Read(canceled, "missing")
 	assert.ErrorIs(t, err, context.Canceled)
+	assert.False(t, IsNotFound(err))
 	seen := 0
 	for row, err := range table.Each(canceled) {
 		assert.Empty(t, row.ID())
@@ -125,23 +123,21 @@ func TestTableReads(t *testing.T) {
 	assert.ErrorIs(t, canceled.Err(), context.Canceled)
 
 	row1, r := writeValues(t, table, ctx, "", map[string]any{"name": "one"})
-	require.NoError(t, r.Wait(context.Background()))
+	require.NoError(t, r.Wait())
 	id1 := row1.ID()
 	row2, r := writeValues(t, table, ctx, "", map[string]any{"name": "two"})
-	require.NoError(t, r.Wait(context.Background()))
+	require.NoError(t, r.Wait())
 	id2 := row2.ID()
 
-	record, ok, err := table.Read(ctx, id1)
+	record, err := table.Read(ctx, id1)
 	require.NoError(t, err)
-	require.True(t, ok)
 	_, receipt := writeValues(t, table, ctx, id1, map[string]any{"name": "changed"})
-	require.NoError(t, receipt.Wait(context.Background()))
+	require.NoError(t, receipt.Wait())
 	name, ok := record.Get[string]("name")
 	require.True(t, ok)
 	assert.Equal(t, "one", name)
-	again, ok, err := table.Read(ctx, id1)
+	again, err := table.Read(ctx, id1)
 	require.NoError(t, err)
-	require.True(t, ok)
 	name, ok = again.Get[string]("name")
 	require.True(t, ok)
 	assert.Equal(t, "changed", name)
@@ -172,25 +168,25 @@ func TestTableReads(t *testing.T) {
 	cancel()
 	assert.ErrorIs(t, canceled.Err(), context.Canceled)
 
-	receipt, err = table.Delete(ctx, id2)
-	require.NoError(t, err)
-	require.NoError(t, receipt.Wait(context.Background()))
-	_, ok, err = table.Read(ctx, id2)
-	require.NoError(t, err)
-	assert.False(t, ok)
+	receipt = table.Delete(ctx, id2)
+	require.NoError(t, receipt.Wait())
+	deleted, err := table.Read(ctx, id2)
+	assert.ErrorIs(t, err, ErrNotFound)
+	assert.True(t, IsNotFound(err))
+	assert.Empty(t, deleted.ID())
 }
 
 func TestTableConcurrentReads(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New("s3://table-test/readers", Bucket(bucket))
+	store, err := New("s3://table-test/readers", WithBucket(bucket))
 	require.NoError(t, err)
-	table, err := store.Create(ctx, "items", testSchema())
+	table, err := store.Open(ctx, "items", testSchema())
 	require.NoError(t, err)
 	ids := make([]string, 32)
 	for i := range ids {
 		row, receipt := writeValues(t, table, ctx, "", map[string]any{"score": float64(i)})
-		require.NoError(t, receipt.Wait(context.Background()))
+		require.NoError(t, receipt.Wait())
 		ids[i] = row.ID()
 	}
 
@@ -201,7 +197,7 @@ func TestTableConcurrentReads(t *testing.T) {
 			defer wg.Done()
 			for j := 0; j < 100; j++ {
 				id := ids[(offset+j)%len(ids)]
-				_, _, err := table.Read(ctx, id)
+				_, err := table.Read(ctx, id)
 				assert.NoError(t, err)
 				seen := 0
 				for row, err := range table.Each(ctx) {
@@ -240,9 +236,9 @@ func BenchmarkReadHot(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		row, ok, err := table.Read(ctx, "row-0512")
+		row, err := table.Read(ctx, "row-0512")
 		score, scoreOK := row.Get[float64]("score")
-		if err != nil || !ok || !scoreOK || score != 512 {
+		if err != nil || !scoreOK || score != 512 {
 			b.Fatal(err)
 		}
 	}
@@ -274,7 +270,7 @@ func BenchmarkParallelRead(b *testing.B) {
 	b.ReportAllocs()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			_, _, err := table.Read(ctx, "row-0512")
+			_, err := table.Read(ctx, "row-0512")
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -302,8 +298,8 @@ func BenchmarkParallelEach(b *testing.B) {
 func BenchmarkParallelGet(b *testing.B) {
 	table := benchmarkReadTable()
 	ctx := context.Background()
-	snapshot, ok, err := table.Read(ctx, "row-0512")
-	if err != nil || !ok {
+	snapshot, err := table.Read(ctx, "row-0512")
+	if err != nil {
 		b.Fatal(err)
 	}
 	for _, fields := range []string{"field", "two"} {
@@ -372,11 +368,11 @@ func BenchmarkWriteAdmission(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		row, _, err := table.Write(ctx, "row-0512", func(row *Row) error {
+		row, receipt := table.Write(ctx, "row-0512", func(row *Row) error {
 			return row.Set("score", float64(i))
 		})
-		if err != nil {
-			b.Fatal(err)
+		if receipt.err != nil {
+			b.Fatal(receipt.err)
 		}
 		runtime.KeepAlive(row)
 		// This fixture has no uploads and its flush timer is an hour away.
@@ -410,11 +406,11 @@ func BenchmarkWriteRows(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				row, _, err := table.Write(ctx, "row", func(row *Row) error {
+				row, receipt := table.Write(ctx, "row", func(row *Row) error {
 					return row.Set("field-0", float64(i))
 				})
-				if err != nil {
-					b.Fatal(err)
+				if receipt.err != nil {
+					b.Fatal(receipt.err)
 				}
 				runtime.KeepAlive(row)
 				table.store.releasePending(1, table.pendingBytes)

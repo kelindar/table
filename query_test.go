@@ -41,27 +41,25 @@ func TestRowClone(t *testing.T) {
 	t.Run("scan", func(t *testing.T) {
 		_, bucket := testBucket(t)
 		ctx := context.Background()
-		store, err := New("s3://table-test/clone", Bucket(bucket))
+		store, err := New("s3://table-test/clone", WithBucket(bucket))
 		require.NoError(t, err)
 		t.Cleanup(func() { assert.NoError(t, store.Close(ctx)) })
-		table, err := store.Create(ctx, "items", testSchema())
+		table, err := store.Open(ctx, "items", testSchema())
 		require.NoError(t, err)
-		created, receipt, err := table.Insert(ctx, func(row *Row) error {
+		created, receipt := table.Insert(ctx, func(row *Row) error {
 			return row.Set("name", "before")
 		})
-		require.NoError(t, err)
-		require.NoError(t, receipt.Wait(ctx))
+		require.NoError(t, receipt.Wait())
 		var snapshot Row
 		for row, err := range table.Each(ctx) {
 			require.NoError(t, err)
 			snapshot = row.Clone()
 		}
 		require.Equal(t, created.ID(), snapshot.ID())
-		_, receipt, err = table.Write(ctx, created.ID(), func(row *Row) error {
+		_, receipt = table.Write(ctx, created.ID(), func(row *Row) error {
 			return row.Set("name", "after")
 		})
-		require.NoError(t, err)
-		require.NoError(t, receipt.Wait(ctx))
+		require.NoError(t, receipt.Wait())
 		require.NoError(t, store.Close(ctx))
 		name, ok := snapshot.Get[string]("name")
 		assert.True(t, ok)
@@ -317,30 +315,28 @@ func TestRowUnmarshal(t *testing.T) {
 func TestJSONWrite(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New("s3://table-test/json-staging", Bucket(bucket), FlushInterval(time.Hour))
+	store, err := New("s3://table-test/json-staging", WithBucket(bucket), WithFlushInterval(time.Hour))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, store.Close(ctx)) })
-	tbl, err := store.Create(ctx, "items", testSchema())
+	tbl, err := store.Open(ctx, "items", testSchema())
 	require.NoError(t, err)
-	row, receipt, err := tbl.Write(ctx, "", func(row *Row) error {
+	row, receipt := tbl.Write(ctx, "", func(row *Row) error {
 		return row.UnmarshalJSON([]byte(`{"score":1}`))
 	})
-	require.NoError(t, err)
-	require.NotNil(t, receipt)
+	require.NotNil(t, receipt.done)
 	require.NoError(t, row.Set("score", 99))
 	require.NoError(t, store.Sync(ctx))
-	require.NoError(t, receipt.Wait(ctx))
-	stored, found, err := tbl.Read(ctx, row.ID())
+	require.NoError(t, receipt.Wait())
+	stored, err := tbl.Read(ctx, row.ID())
 	require.NoError(t, err)
-	require.True(t, found)
 	score, ok := stored.Get[int]("score")
 	assert.True(t, ok)
 	assert.Equal(t, 1, score)
-	_, receipt, err = tbl.Write(ctx, row.ID(), func(row *Row) error {
+	_, receipt = tbl.Write(ctx, row.ID(), func(row *Row) error {
 		return row.UnmarshalJSON([]byte(`{"score":1}`))
 	})
-	require.NoError(t, err)
-	assert.Nil(t, receipt)
+	assert.NoError(t, receipt.err)
+	assert.Nil(t, receipt.done)
 }
 
 func BenchmarkUnmarshalJSON(b *testing.B) {
@@ -471,15 +467,15 @@ func TestNumberGet(t *testing.T) {
 func TestTableEach(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New("s3://table-test/query", Bucket(bucket))
+	store, err := New("s3://table-test/query", WithBucket(bucket))
 	require.NoError(t, err)
-	table, err := store.Create(ctx, "items", Schema{
+	table, err := store.Open(ctx, "items", Schema{
 		"name":  TypeText,
 		"score": TypeNumber,
 	})
 	require.NoError(t, err)
 	created, receipt := writeValues(t, table, ctx, "", map[string]any{"name": "one", "score": 3.5})
-	require.NoError(t, receipt.Wait(context.Background()))
+	require.NoError(t, receipt.Wait())
 	id := created.ID()
 
 	var seen int
@@ -497,9 +493,8 @@ func TestTableEach(t *testing.T) {
 	}
 	assert.Equal(t, 1, seen)
 
-	unchanged, found, err := table.Read(ctx, id)
+	unchanged, err := table.Read(ctx, id)
 	require.NoError(t, err)
-	require.True(t, found)
 	name, ok := unchanged.Get[string]("name")
 	assert.True(t, ok)
 	assert.Equal(t, "one", name)
@@ -526,9 +521,8 @@ func TestTableEach(t *testing.T) {
 	cancel()
 	assert.ErrorIs(t, canceled.Err(), context.Canceled)
 
-	receipt, err = table.Delete(ctx, id)
-	require.NoError(t, err)
-	require.NoError(t, receipt.Wait(context.Background()))
+	receipt = table.Delete(ctx, id)
+	require.NoError(t, receipt.Wait())
 	seen = 0
 	for _, err := range table.Each(ctx) {
 		require.NoError(t, err)
@@ -551,17 +545,17 @@ func TestEachErrors(t *testing.T) {
 	t.Run("wake", func(t *testing.T) {
 		_, bucket := testBucket(t)
 		ctx := context.Background()
-		store, err := New("s3://table-test/scan-errors", Bucket(bucket), RefreshInterval(time.Hour))
+		store, err := New("s3://table-test/scan-errors", WithBucket(bucket), WithRefreshInterval(time.Hour))
 		require.NoError(t, err)
 		original := store.storage
 		t.Cleanup(func() {
 			store.storage = original
 			assert.NoError(t, store.Close(ctx))
 		})
-		table, err := store.Create(ctx, "items", testSchema())
+		table, err := store.Open(ctx, "items", testSchema())
 		require.NoError(t, err)
 		_, receipt := writeValues(t, table, ctx, "", map[string]any{"name": "present"})
-		require.NoError(t, receipt.Wait(ctx))
+		require.NoError(t, receipt.Wait())
 		table.mu.Lock()
 		table.lastUsed = time.Now().Add(-24 * time.Hour)
 		table.mu.Unlock()
@@ -620,8 +614,7 @@ func TestEachErrors(t *testing.T) {
 			break
 		}
 		assert.Equal(t, 1, seen)
-		_, found, err := table.Read(context.Background(), "row-0000")
+		_, err := table.Read(context.Background(), "row-0000")
 		assert.NoError(t, err)
-		assert.True(t, found)
 	})
 }

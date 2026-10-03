@@ -15,21 +15,21 @@ import (
 func TestRowLimits(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	opts := []Option{Bucket(bucket), MaxObjectBytes(512), MaxValueBytes(100), FlushInterval(time.Hour)}
+	opts := []Option{WithBucket(bucket), WithMaxObjectBytes(512), WithMaxValueBytes(100), WithFlushInterval(time.Hour)}
 	schema := Schema{}
 	for _, field := range []string{"a", "b", "c", "d", "e", "f"} {
 		schema[field] = TypeText
 	}
 	writer, err := New("s3://table-test/row-limits", opts...)
 	require.NoError(t, err)
-	table, err := writer.Create(ctx, "items", schema)
+	table, err := writer.Open(ctx, "items", schema)
 	require.NoError(t, err)
-	created, _, err := table.Write(ctx, "", func(row *Row) error { return nil })
-	require.NoError(t, err)
+	created, receipt := table.Write(ctx, "", func(row *Row) error { return nil })
+	require.NoError(t, receipt.err)
 	require.NoError(t, writer.Sync(ctx))
 	other, err := New("s3://table-test/row-limits", opts...)
 	require.NoError(t, err)
-	concurrent, err := other.Open(ctx, "items")
+	concurrent, err := other.Open(ctx, "items", nil)
 	require.NoError(t, err)
 
 	// Each writer starts from the same row and adds disjoint, individually valid fields.
@@ -39,16 +39,15 @@ func TestRowLimits(t *testing.T) {
 		if i >= 3 {
 			target = concurrent
 		}
-		_, _, err := target.Write(ctx, created.ID(), func(row *Row) error { return row.Set(field, value) })
-		require.NoError(t, err)
+		_, receipt := target.Write(ctx, created.ID(), func(row *Row) error { return row.Set(field, value) })
+		require.NoError(t, receipt.err)
 	}
 	require.NoError(t, writer.Sync(ctx))
 	require.NoError(t, other.Sync(ctx))
 	for _, target := range []*Table{table, concurrent} {
 		require.NoError(t, target.Refresh(ctx))
-		row, ok, err := target.Read(ctx, created.ID())
+		row, err := target.Read(ctx, created.ID())
 		require.NoError(t, err)
-		require.True(t, ok)
 		for field := range schema {
 			actual, ok := row.Get[string](field)
 			assert.True(t, ok, field)
@@ -64,11 +63,10 @@ func TestRowLimits(t *testing.T) {
 	require.NoError(t, other.Close(ctx))
 	reopened, err := New("s3://table-test/row-limits", opts...)
 	require.NoError(t, err)
-	loaded, err := reopened.Open(ctx, "items")
+	loaded, err := reopened.Open(ctx, "items", nil)
 	require.NoError(t, err)
-	row, ok, err := loaded.Read(ctx, created.ID())
+	row, err := loaded.Read(ctx, created.ID())
 	require.NoError(t, err)
-	require.True(t, ok)
 	actual, ok := row.Get[string]("f")
 	assert.True(t, ok)
 	assert.Equal(t, value, actual)
@@ -87,14 +85,13 @@ func TestRowExpansion(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, bucket := testBucket(t)
 			ctx := context.Background()
-			store, err := New("s3://table-test/expansion", Bucket(bucket), MaxObjectBytes(256), MaxValueBytes(100))
+			store, err := New("s3://table-test/expansion", WithBucket(bucket), WithMaxObjectBytes(256), WithMaxValueBytes(100))
 			require.NoError(t, err)
-			table, err := store.Create(ctx, "items", Schema{"value": tc.kind})
+			table, err := store.Open(ctx, "items", Schema{"value": tc.kind})
 			require.NoError(t, err)
 			created, _ := writeValues(t, table, ctx, "", map[string]any{"value": tc.value})
-			row, ok, err := table.Read(ctx, created.ID())
+			row, err := table.Read(ctx, created.ID())
 			require.NoError(t, err)
-			require.True(t, ok)
 			actual, ok := row.Get[any]("value")
 			assert.True(t, ok)
 			assert.Equal(t, tc.value, actual)

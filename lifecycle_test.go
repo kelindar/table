@@ -20,16 +20,15 @@ func TestClosedReads(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			_, bucket := testBucket(t)
 			ctx := context.Background()
-			store, err := New("s3://table-test/closed-reads", Bucket(bucket), RefreshInterval(time.Hour))
+			store, err := New("s3://table-test/closed-reads", WithBucket(bucket), WithRefreshInterval(time.Hour))
 			require.NoError(t, err)
 			t.Cleanup(func() { assert.NoError(t, store.Close(ctx)) })
-			table, err := store.Create(ctx, "items", testSchema())
+			table, err := store.Open(ctx, "items", testSchema())
 			require.NoError(t, err)
-			created, receipt, err := table.Insert(ctx, func(row *Row) error {
+			created, receipt := table.Insert(ctx, func(row *Row) error {
 				return row.Set("name", "retained")
 			})
-			require.NoError(t, err)
-			require.NoError(t, receipt.Wait(ctx))
+			require.NoError(t, receipt.Wait())
 			if sleeping {
 				table.mu.Lock()
 				table.lastUsed = time.Now().Add(-24 * time.Hour)
@@ -42,13 +41,12 @@ func TestClosedReads(t *testing.T) {
 			cancel()
 			assert.ErrorIs(t, store.Close(canceled), context.Canceled)
 			for attempt := range 2 {
-				row, found, err := table.Read(ctx, created.ID())
+				row, err := table.Read(ctx, created.ID())
 				if sleeping {
-					assert.False(t, found)
+					assert.Empty(t, row.ID())
 					assert.ErrorIs(t, err, ErrClosed)
 				} else {
 					require.NoError(t, err)
-					require.True(t, found)
 					value, ok := row.Get[string]("name")
 					assert.True(t, ok)
 					assert.Equal(t, "retained", value)
@@ -80,12 +78,12 @@ func TestClosedReads(t *testing.T) {
 func TestIdleReload(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New("s3://table-test/idle-reload", Bucket(bucket), RefreshInterval(time.Hour))
+	store, err := New("s3://table-test/idle-reload", WithBucket(bucket), WithRefreshInterval(time.Hour))
 	require.NoError(t, err)
-	table, err := store.Create(ctx, "items", testSchema())
+	table, err := store.Open(ctx, "items", testSchema())
 	require.NoError(t, err)
 	row, receipt := writeValues(t, table, ctx, "", map[string]any{"name": "saved"})
-	require.NoError(t, receipt.Wait(ctx))
+	require.NoError(t, receipt.Wait())
 	require.NoError(t, store.Sync(ctx))
 
 	table.mu.Lock()
@@ -95,9 +93,8 @@ func TestIdleReload(t *testing.T) {
 	assert.False(t, table.isActive())
 	assert.Nil(t, table.records)
 
-	reloaded, found, err := table.Read(ctx, row.ID())
+	reloaded, err := table.Read(ctx, row.ID())
 	require.NoError(t, err)
-	require.True(t, found)
 	name, ok := reloaded.Get[string]("name")
 	assert.True(t, ok)
 	assert.Equal(t, "saved", name)
@@ -108,9 +105,9 @@ func TestIdleReload(t *testing.T) {
 func TestIdleClosed(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New("s3://table-test/idle-closed", Bucket(bucket), RefreshInterval(time.Hour))
+	store, err := New("s3://table-test/idle-closed", WithBucket(bucket), WithRefreshInterval(time.Hour))
 	require.NoError(t, err)
-	table, err := store.Create(ctx, "items", testSchema())
+	table, err := store.Open(ctx, "items", testSchema())
 	require.NoError(t, err)
 	table.mu.Lock()
 	table.lastUsed = time.Now().Add(-24 * time.Hour)
@@ -118,12 +115,12 @@ func TestIdleClosed(t *testing.T) {
 	table.maintain(ctx)
 	require.False(t, table.isActive())
 	require.NoError(t, store.Close(ctx))
-	_, _, err = table.Read(ctx, "row")
+	_, err = table.Read(ctx, "row")
 	assert.ErrorIs(t, err, ErrClosed)
-	_, _, err = table.Write(ctx, "", func(*Row) error { t.Fatal("callback after close"); return nil })
-	assert.ErrorIs(t, err, ErrClosed)
-	_, err = table.Delete(ctx, "row")
-	assert.ErrorIs(t, err, ErrClosed)
+	_, receipt := table.Write(ctx, "", func(*Row) error { t.Fatal("callback after close"); return nil })
+	assert.ErrorIs(t, receipt.err, ErrClosed)
+	receipt = table.Delete(ctx, "row")
+	assert.ErrorIs(t, receipt.err, ErrClosed)
 	assert.ErrorIs(t, table.Refresh(ctx), ErrClosed)
 	assert.ErrorIs(t, table.Checkpoint(ctx), ErrClosed)
 	assert.ErrorIs(t, table.Prune(ctx), ErrClosed)
@@ -133,10 +130,10 @@ func TestWakeClosing(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	options := []Option{Bucket(bucket), WALDir(t.TempDir()), RefreshInterval(time.Hour)}
+	options := []Option{WithBucket(bucket), WithWAL(t.TempDir()), WithRefreshInterval(time.Hour)}
 	store, err := New("s3://table-test/wake-closing", options...)
 	require.NoError(t, err)
-	table, err := store.Create(ctx, "items", testSchema())
+	table, err := store.Open(ctx, "items", testSchema())
 	require.NoError(t, err)
 	table.mu.Lock()
 	table.lastUsed = time.Now().Add(-24 * time.Hour)
@@ -154,7 +151,7 @@ func TestWakeClosing(t *testing.T) {
 	blocked := &blockedList{objectStore: store.storage, entered: make(chan struct{}), release: make(chan struct{})}
 	store.storage = blocked
 	read := make(chan error, 1)
-	go func() { _, _, err := table.Read(ctx, "recovered"); read <- err }()
+	go func() { _, err := table.Read(ctx, "recovered"); read <- err }()
 	select {
 	case <-blocked.entered:
 	case <-ctx.Done():
@@ -172,10 +169,9 @@ func TestWakeClosing(t *testing.T) {
 
 	reopened, err := New("s3://table-test/wake-closing", options...)
 	require.NoError(t, err)
-	recovered, err := reopened.Open(ctx, "items")
+	recovered, err := reopened.Open(ctx, "items", nil)
 	require.NoError(t, err)
-	_, found, err := recovered.Read(ctx, "recovered")
+	_, err = recovered.Read(ctx, "recovered")
 	require.NoError(t, err)
-	assert.True(t, found)
 	require.NoError(t, reopened.Close(ctx))
 }

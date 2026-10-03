@@ -100,9 +100,9 @@ func testMergeReplay(t *testing.T) {
 
 	server, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New("s3://table-test/merge-replay", Bucket(bucket))
+	store, err := New("s3://table-test/merge-replay", WithBucket(bucket))
 	require.NoError(t, err)
-	table, err := store.Create(ctx, "items", testSchema())
+	table, err := store.Open(ctx, "items", testSchema())
 	require.NoError(t, err)
 	data, err := codec.Pack(objectSegment, segment{
 		ID: "replay", SchemaHash: table.hash, Mutations: mutations,
@@ -113,9 +113,9 @@ func testMergeReplay(t *testing.T) {
 	assertRecordSnapshots(t, want.records, table.records, testSchema())
 	assert.Equal(t, want.clock, table.clock)
 
-	readerStore, err := New("s3://table-test/merge-replay", Bucket(bucket))
+	readerStore, err := New("s3://table-test/merge-replay", WithBucket(bucket))
 	require.NoError(t, err)
-	reader, err := readerStore.Open(ctx, "items")
+	reader, err := readerStore.Open(ctx, "items", nil)
 	require.NoError(t, err)
 	assertRecordSnapshots(t, want.records, reader.records, testSchema())
 	assert.Equal(t, want.clock, reader.clock)
@@ -126,44 +126,44 @@ func testMergeReplay(t *testing.T) {
 func TestMutationErrors(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New("s3://table-test/mutation-errors", Bucket(bucket))
+	store, err := New("s3://table-test/mutation-errors", WithBucket(bucket))
 	require.NoError(t, err)
-	table, err := store.Create(ctx, "items", testSchema())
+	table, err := store.Open(ctx, "items", testSchema())
 	require.NoError(t, err)
 
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	_, _, err = table.Write(canceled, "", nil)
-	assert.ErrorIs(t, err, context.Canceled)
-	_, _, err = table.Write(ctx, "", nil)
-	assert.ErrorIs(t, err, ErrInvalidValue)
-	_, err = table.Delete(canceled, "row")
-	assert.ErrorIs(t, err, context.Canceled)
+	_, receipt := table.Write(canceled, "", nil)
+	assert.ErrorIs(t, receipt.err, context.Canceled)
+	_, receipt = table.Write(ctx, "", nil)
+	assert.ErrorIs(t, receipt.err, ErrInvalidValue)
+	receipt = table.Delete(canceled, "row")
+	assert.ErrorIs(t, receipt.err, context.Canceled)
 
-	_, _, err = table.Write(ctx, "bad/id", func(*Row) error { return nil })
-	assert.ErrorIs(t, err, ErrInvalidID)
-	_, _, err = table.Write(ctx, "", func(row *Row) error { return row.Set("missing", "x") })
-	assert.ErrorIs(t, err, ErrInvalidValue)
-	_, _, err = table.Write(ctx, "row", func(*Row) error { return nil })
-	assert.ErrorIs(t, err, ErrNotFound)
-	_, err = table.Delete(ctx, "row")
-	assert.ErrorIs(t, err, ErrNotFound)
+	_, receipt = table.Write(ctx, "bad/id", func(*Row) error { return nil })
+	assert.ErrorIs(t, receipt.err, ErrInvalidID)
+	_, receipt = table.Write(ctx, "", func(row *Row) error { return row.Set("missing", "x") })
+	assert.ErrorIs(t, receipt.err, ErrInvalidValue)
+	_, receipt = table.Write(ctx, "row", func(*Row) error { return nil })
+	assert.ErrorIs(t, receipt.err, ErrNotFound)
+	receipt = table.Delete(ctx, "row")
+	assert.ErrorIs(t, receipt.err, ErrNotFound)
 
 	abort := errors.New("abort")
-	_, _, err = table.Write(ctx, "", func(*Row) error { return abort })
-	assert.ErrorIs(t, err, abort)
+	_, receipt = table.Write(ctx, "", func(*Row) error { return abort })
+	assert.ErrorIs(t, receipt.err, abort)
 	assert.Empty(t, table.records)
 	cancelAfterEdit, cancelEdit := context.WithCancel(ctx)
-	_, _, err = table.Write(cancelAfterEdit, "", func(*Row) error {
+	_, receipt = table.Write(cancelAfterEdit, "", func(*Row) error {
 		cancelEdit()
 		return nil
 	})
-	assert.ErrorIs(t, err, context.Canceled)
+	assert.ErrorIs(t, receipt.err, context.Canceled)
 	assert.Empty(t, table.records)
 
 	func() {
 		defer func() { assert.Equal(t, "callback panic", recover()) }()
-		_, _, _ = table.Write(ctx, "", func(*Row) error { panic("callback panic") })
+		_, _ = table.Write(ctx, "", func(*Row) error { panic("callback panic") })
 	}()
 	assert.Empty(t, table.records)
 	store.budgetMu.Lock()
@@ -172,28 +172,26 @@ func TestMutationErrors(t *testing.T) {
 	store.budgetMu.Unlock()
 
 	row, receipt := writeValues(t, table, ctx, "", nil)
-	require.NoError(t, receipt.Wait(context.Background()))
+	require.NoError(t, receipt.Wait())
 	id := row.ID()
-	receipt, err = table.Delete(ctx, id)
-	require.NoError(t, err)
-	require.NoError(t, receipt.Wait(context.Background()))
-	_, _, err = table.Write(ctx, id, func(row *Row) error { return row.Set("name", "updated") })
-	assert.ErrorIs(t, err, ErrNotFound)
-	_, err = table.Delete(ctx, id)
-	assert.ErrorIs(t, err, ErrNotFound)
-	receipt, err = table.Restore(ctx, id)
-	require.NoError(t, err)
-	require.NoError(t, receipt.Wait(context.Background()))
-	_, err = table.Restore(ctx, id)
-	assert.ErrorIs(t, err, ErrExists)
+	receipt = table.Delete(ctx, id)
+	require.NoError(t, receipt.Wait())
+	_, receipt = table.Write(ctx, id, func(row *Row) error { return row.Set("name", "updated") })
+	assert.ErrorIs(t, receipt.err, ErrNotFound)
+	receipt = table.Delete(ctx, id)
+	assert.ErrorIs(t, receipt.err, ErrNotFound)
+	receipt = table.Restore(ctx, id)
+	require.NoError(t, receipt.Wait())
+	receipt = table.Restore(ctx, id)
+	assert.ErrorIs(t, receipt.err, ErrExists)
 	store.budgetMu.Lock()
 	assert.Zero(t, store.pending)
 	assert.Zero(t, store.pendingBytes)
 	store.budgetMu.Unlock()
 
 	store.state.Store(storeClosing)
-	_, _, err = table.Write(ctx, "", func(*Row) error { return nil })
-	assert.ErrorIs(t, err, ErrClosed)
+	_, receipt = table.Write(ctx, "", func(*Row) error { return nil })
+	assert.ErrorIs(t, receipt.err, ErrClosed)
 	store.state.Store(storeOpen)
 
 	require.NoError(t, store.Close(ctx))
@@ -202,12 +200,12 @@ func TestMutationErrors(t *testing.T) {
 func TestWriteAtomic(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New("s3://table-test/serial-writes", Bucket(bucket))
+	store, err := New("s3://table-test/serial-writes", WithBucket(bucket))
 	require.NoError(t, err)
-	table, err := store.Create(ctx, "items", Schema{"count": TypeNumber})
+	table, err := store.Open(ctx, "items", Schema{"count": TypeNumber})
 	require.NoError(t, err)
 	created, receipt := writeValues(t, table, ctx, "", map[string]any{"count": 0})
-	require.NoError(t, receipt.Wait(context.Background()))
+	require.NoError(t, receipt.Wait())
 
 	const writers, increments = 8, 50
 	var wg sync.WaitGroup
@@ -216,22 +214,21 @@ func TestWriteAtomic(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range increments {
-				_, _, err := table.Write(ctx, created.ID(), func(row *Row) error {
+				_, receipt := table.Write(ctx, created.ID(), func(row *Row) error {
 					count, ok := row.Get[float64]("count")
 					if !ok {
 						return ErrInvalidValue
 					}
 					return row.Set("count", count+1)
 				})
-				assert.NoError(t, err)
+				assert.NoError(t, receipt.err)
 			}
 		}()
 	}
 	wg.Wait()
 	require.NoError(t, store.Sync(ctx))
-	final, found, err := table.Read(ctx, created.ID())
+	final, err := table.Read(ctx, created.ID())
 	require.NoError(t, err)
-	require.True(t, found)
 	count, ok := final.Get[float64]("count")
 	assert.True(t, ok)
 	assert.Equal(t, float64(writers*increments), count)
@@ -241,43 +238,41 @@ func TestWriteAtomic(t *testing.T) {
 func TestWriteSnapshot(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New("s3://table-test/owned-row", Bucket(bucket))
+	store, err := New("s3://table-test/owned-row", WithBucket(bucket))
 	require.NoError(t, err)
-	table, err := store.Create(ctx, "items", testSchema())
+	table, err := store.Open(ctx, "items", testSchema())
 	require.NoError(t, err)
 	var retained *Row
-	created, receipt, err := table.Write(ctx, "", func(row *Row) error {
+	created, receipt := table.Write(ctx, "", func(row *Row) error {
 		retained = row
 		if err := row.Set("name", "original"); err != nil {
 			return err
 		}
 		return row.Set("score", 1)
 	})
-	require.NoError(t, err)
+	require.NoError(t, receipt.err)
 	require.NoError(t, created.Set("name", "outside"))
-	require.NoError(t, receipt.Wait(context.Background()))
-	readerStore, err := New("s3://table-test/owned-row", Bucket(bucket))
+	require.NoError(t, receipt.Wait())
+	readerStore, err := New("s3://table-test/owned-row", WithBucket(bucket))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, readerStore.Close(ctx)) })
-	reader, err := readerStore.Open(ctx, "items")
+	reader, err := readerStore.Open(ctx, "items", nil)
 	require.NoError(t, err)
-	stored, ok, err := reader.Read(ctx, created.ID())
+	stored, err := reader.Read(ctx, created.ID())
 	require.NoError(t, err)
-	require.True(t, ok)
 	raw, err := stored.MarshalJSON()
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"name":"original","score":1}`, string(raw))
 	require.NoError(t, created.Set("name", "original"))
 
-	updated, receipt, err := table.Write(ctx, created.ID(), func(row *Row) error {
+	updated, receipt := table.Write(ctx, created.ID(), func(row *Row) error {
 		name, ok := row.Get[string]("name")
 		if !ok || name != "original" {
 			return ErrInvalidValue
 		}
 		return row.Set("score", 4)
 	})
-	require.NoError(t, err)
-	require.NoError(t, receipt.Wait(context.Background()))
+	require.NoError(t, receipt.Wait())
 	name, ok := updated.Get[string]("name")
 	assert.True(t, ok)
 	assert.Equal(t, "original", name)
@@ -360,16 +355,16 @@ func assertRecordSnapshots(t *testing.T, want, got map[string]recordState, schem
 }
 
 func TestClockWrites(t *testing.T) {
-	update := func(table *Table, ctx context.Context, id string) (*Receipt, error) {
-		_, receipt, err := table.Write(ctx, id, func(row *Row) error { return row.Set("name", "after") })
-		return receipt, err
+	update := func(table *Table, ctx context.Context, id string) Receipt {
+		_, receipt := table.Write(ctx, id, func(row *Row) error { return row.Set("name", "after") })
+		return receipt
 	}
-	insert := func(table *Table, ctx context.Context, _ string) (*Receipt, error) {
-		_, receipt, err := table.Insert(ctx, func(row *Row) error { return row.Set("name", "new") })
-		return receipt, err
+	insert := func(table *Table, ctx context.Context, _ string) Receipt {
+		_, receipt := table.Insert(ctx, func(row *Row) error { return row.Set("name", "new") })
+		return receipt
 	}
 	for name, tc := range map[string]struct {
-		mutate    func(*Table, context.Context, string) (*Receipt, error)
+		mutate    func(*Table, context.Context, string) Receipt
 		deleted   bool
 		exhausted bool
 		wantName  string
@@ -384,14 +379,13 @@ func TestClockWrites(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			_, bucket := testBucket(t)
 			ctx := context.Background()
-			store, err := New("s3://table-test/clock-writes", Bucket(bucket), RefreshInterval(time.Hour))
+			store, err := New("s3://table-test/clock-writes", WithBucket(bucket), WithRefreshInterval(time.Hour))
 			require.NoError(t, err)
 			t.Cleanup(func() { assert.NoError(t, store.Close(ctx)) })
-			table, err := store.Create(ctx, "items", testSchema())
+			table, err := store.Open(ctx, "items", testSchema())
 			require.NoError(t, err)
-			created, receipt, err := table.Insert(ctx, func(row *Row) error { return row.Set("name", "before") })
-			require.NoError(t, err)
-			require.NoError(t, receipt.Wait(ctx))
+			created, receipt := table.Insert(ctx, func(row *Row) error { return row.Set("name", "before") })
+			require.NoError(t, receipt.Wait())
 
 			remote := mutation{
 				ID: created.ID(), Field: "name", Value: cell{Type: TypeText, Text: "remote"},
@@ -411,19 +405,21 @@ func TestClockWrites(t *testing.T) {
 			require.NoError(t, table.Refresh(ctx))
 			clock := table.clock
 
-			receipt, err = tc.mutate(table, ctx, created.ID())
+			receipt = tc.mutate(table, ctx, created.ID())
 			if tc.exhausted {
-				require.ErrorContains(t, err, "mutation clock exhausted")
-				assert.Nil(t, receipt)
+				require.ErrorContains(t, receipt.err, "mutation clock exhausted")
+				assert.Nil(t, receipt.done)
 				assert.Equal(t, clock, table.clock)
 				assert.Zero(t, store.pending)
 				assert.Zero(t, store.pendingBytes)
 				assert.Zero(t, table.pending)
 				assert.Empty(t, table.queue)
-				row, found, err := table.Read(ctx, created.ID())
-				require.NoError(t, err)
-				assert.Equal(t, !tc.deleted, found)
-				if found {
+				row, err := table.Read(ctx, created.ID())
+				if tc.deleted {
+					assert.ErrorIs(t, err, ErrNotFound)
+					assert.Empty(t, row.ID())
+				} else {
+					require.NoError(t, err)
 					value, ok := row.Get[string]("name")
 					assert.True(t, ok)
 					assert.Equal(t, "remote", value)
@@ -440,13 +436,11 @@ func TestClockWrites(t *testing.T) {
 				assert.Equal(t, expected, seen)
 				return
 			}
-			require.NoError(t, err)
-			require.NoError(t, receipt.Wait(ctx))
+			require.NoError(t, receipt.Wait())
 			assert.Equal(t, remote.Stamp.Physical+1, table.clock.Physical)
 			assert.Zero(t, table.clock.Logical)
-			row, found, err := table.Read(ctx, created.ID())
+			row, err := table.Read(ctx, created.ID())
 			require.NoError(t, err)
-			require.True(t, found)
 			value, ok := row.Get[string]("name")
 			assert.True(t, ok)
 			assert.Equal(t, tc.wantName, value)

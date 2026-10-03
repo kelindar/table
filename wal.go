@@ -24,7 +24,7 @@ func (t *Table) replay(payload []byte) error {
 		return err
 	}
 	t.observe(m.Stamp)
-	t.queue = append(t.queue, queued{mutation: m, receipt: newReceipt(), size: size})
+	t.queue = append(t.queue, queued{mutation: m, done: newReceipt().done, size: size})
 	t.queueBytes += size
 	t.pending++
 	t.pendingBytes += size

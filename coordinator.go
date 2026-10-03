@@ -78,22 +78,23 @@ func (t *Table) schedule(delay time.Duration) {
 }
 
 func (t *Table) sync(ctx context.Context) error {
-	var receipts []*Receipt
+	var receipts []chan struct{}
 	if err := t.call(ctx, func() error {
 		if err := t.flushQueued(); err != nil {
 			return err
 		}
-		receipts = make([]*Receipt, len(t.batches))
+		receipts = make([]chan struct{}, len(t.batches))
 		for i, b := range t.batches {
 			// The last receipt completes after every earlier receipt in the batch.
-			receipts[i] = b.items[len(b.items)-1].receipt
+			receipts[i] = b.items[len(b.items)-1].done
 		}
 		return nil
 	}); err != nil {
 		return err
 	}
-	for _, receipt := range receipts {
-		if err := receipt.Wait(ctx); err != nil {
+	for _, done := range receipts {
+		receipt := Receipt{done: done}
+		if err := receipt.wait(ctx); err != nil {
 			return err
 		}
 	}
@@ -162,7 +163,7 @@ func (t *Table) finish(b *batch, err error) {
 	t.batches[len(t.batches)-1] = nil
 	t.batches = t.batches[:len(t.batches)-1]
 	for _, item := range b.items {
-		item.receipt.finish()
+		close(item.done)
 	}
 	clear(b.items)
 }

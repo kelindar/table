@@ -20,7 +20,7 @@ func main() {
 	key := aws.DeriveKey(server.URL(), "access", "secret", "us-east-1", "s3")
 	bucket := s3.NewBucket(key, "table-bench")
 	ctx := context.Background()
-	store, err := table.New("s3://table-bench/bench", table.Bucket(bucket))
+	store, err := table.New("s3://table-bench/bench", table.WithBucket(bucket))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -29,11 +29,11 @@ func main() {
 			log.Print(err)
 		}
 	}()
-	insertTable, err := store.Create(ctx, "inserts", benchmarkSchema())
+	insertTable, err := store.Open(ctx, "inserts", benchmarkSchema())
 	if err != nil {
 		log.Fatal(err)
 	}
-	multiStore, err := table.New("s3://table-bench/bench-multi", table.Bucket(bucket))
+	multiStore, err := table.New("s3://table-bench/bench-multi", table.WithBucket(bucket))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -45,24 +45,24 @@ func main() {
 	const tableCount = 24
 	multiTables := make([]*table.Table, tableCount)
 	for i := range multiTables {
-		multiTables[i], err = multiStore.Create(ctx, fmt.Sprintf("items-%02d", i), benchmarkSchema())
+		multiTables[i], err = multiStore.Open(ctx, fmt.Sprintf("items-%02d", i), benchmarkSchema())
 		if err != nil {
 			log.Fatal(err)
 		}
 	}
-	t, err := store.Create(ctx, "items", benchmarkSchema())
+	t, err := store.Open(ctx, "items", benchmarkSchema())
 	if err != nil {
 		log.Fatal(err)
 	}
 	for i := 0; i < 1000; i++ {
-		_, _, err := t.Write(ctx, "", func(row *table.Row) error {
+		admitted, receipt := t.Write(ctx, "", func(row *table.Row) error {
 			if err := row.Set("name", fmt.Sprintf("row-%d", i)); err != nil {
 				return err
 			}
 			return row.Set("score", float64(i))
 		})
-		if err != nil {
-			log.Fatal(err)
+		if admitted.ID() == "" {
+			log.Fatal(receipt.Wait())
 		}
 	}
 	if err := store.Sync(ctx); err != nil {
@@ -79,8 +79,8 @@ func main() {
 	if id == "" {
 		log.Fatal("seed table: no rows")
 	}
-	jsonRow, found, err := t.Read(ctx, id)
-	if err != nil || !found {
+	jsonRow, err := t.Read(ctx, id)
+	if err != nil {
 		log.Fatal("seed JSON row: ", err)
 	}
 	jsonName, nameOK := jsonRow.Get[string]("name")
@@ -90,11 +90,11 @@ func main() {
 	}
 	jsonNumber := jsontext.Value(`12.5`)
 	jsonValue := []byte(`{"score":12.5}`)
-	otherStore, err := table.New("s3://table-bench/bench", table.Bucket(bucket))
+	otherStore, err := table.New("s3://table-bench/bench", table.WithBucket(bucket))
 	if err != nil {
 		log.Fatal(err)
 	}
-	other, err := otherStore.Open(ctx, "items")
+	other, err := otherStore.Open(ctx, "items", nil)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -117,7 +117,7 @@ func main() {
 	bench.Run(func(b *bench.B) {
 		drain()
 		b.Run("read/hot", func(int) {
-			if _, ok, err := t.Read(ctx, id); err != nil || !ok {
+			if _, err := t.Read(ctx, id); err != nil {
 				panic(err)
 			}
 		})
@@ -179,12 +179,13 @@ func main() {
 			}
 		})
 		drain()
+		// A zero row reports rejection without waiting for an admitted upload.
 		b.Run("insert/admit", func(i int) {
-			_, _, err := insertTable.Write(ctx, "", func(row *table.Row) error {
+			admitted, receipt := insertTable.Write(ctx, "", func(row *table.Row) error {
 				return row.Set("score", float64(i))
 			})
-			if err != nil {
-				panic(err)
+			if admitted.ID() == "" {
+				panic(receipt.Wait())
 			}
 			if (i+1)%128 == 0 {
 				drain()
@@ -192,11 +193,11 @@ func main() {
 		})
 		drain()
 		b.Run("update/admit", func(i int) {
-			_, _, err := t.Write(ctx, id, func(row *table.Row) error {
+			admitted, receipt := t.Write(ctx, id, func(row *table.Row) error {
 				return row.Set("score", float64(i))
 			})
-			if err != nil {
-				panic(err)
+			if admitted.ID() == "" {
+				panic(receipt.Wait())
 			}
 			if (i+1)%128 == 0 {
 				drain()
@@ -204,25 +205,19 @@ func main() {
 		})
 		drain()
 		b.Run("update/durable", func(i int) {
-			_, receipt, err := t.Write(ctx, id, func(row *table.Row) error {
+			_, receipt := t.Write(ctx, id, func(row *table.Row) error {
 				return row.Set("score", float64(i))
 			})
-			if err != nil {
-				panic(err)
-			}
-			if err := receipt.Wait(context.Background()); err != nil {
+			if err := receipt.Wait(); err != nil {
 				panic(err)
 			}
 		})
 		drain()
 		b.Run("writers/refresh", func(i int) {
-			_, receipt, err := t.Write(ctx, id, func(row *table.Row) error {
+			_, receipt := t.Write(ctx, id, func(row *table.Row) error {
 				return row.Set("score", float64(i))
 			})
-			if err != nil {
-				panic(err)
-			}
-			if err := receipt.Wait(context.Background()); err != nil {
+			if err := receipt.Wait(); err != nil {
 				panic(err)
 			}
 			if err := other.Refresh(ctx); err != nil {
@@ -236,7 +231,7 @@ func main() {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					if _, _, err := t.Read(ctx, id); err != nil {
+					if _, err := t.Read(ctx, id); err != nil {
 						panic(err)
 					}
 				}()
@@ -249,7 +244,7 @@ func main() {
 			for range workers {
 				wg.Go(func() {
 					for range reads {
-						if _, _, err := t.Read(ctx, id); err != nil {
+						if _, err := t.Read(ctx, id); err != nil {
 							panic(err)
 						}
 					}
@@ -265,13 +260,10 @@ func main() {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					_, receipt, err := t.Write(ctx, id, func(row *table.Row) error {
+					_, receipt := t.Write(ctx, id, func(row *table.Row) error {
 						return row.Set("score", float64(i))
 					})
-					if err != nil {
-						panic(err)
-					}
-					if err := receipt.Wait(context.Background()); err != nil {
+					if err := receipt.Wait(); err != nil {
 						panic(err)
 					}
 				}()
@@ -286,13 +278,10 @@ func main() {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					_, receipt, err := tbl.Write(ctx, "", func(row *table.Row) error {
+					_, receipt := tbl.Write(ctx, "", func(row *table.Row) error {
 						return row.Set("score", float64(i))
 					})
-					if err != nil {
-						panic(err)
-					}
-					if err := receipt.Wait(context.Background()); err != nil {
+					if err := receipt.Wait(); err != nil {
 						panic(err)
 					}
 				}()

@@ -14,10 +14,10 @@ import (
 )
 
 // New creates a store at s3://bucket or s3://bucket/prefix. It resolves AWS
-// credentials and S3_ENDPOINT unless Bucket supplies an existing bucket.
+// credentials and S3_ENDPOINT unless WithBucket supplies an existing bucket.
 // The bucket must already exist. Memory is a rebuildable cache; Receipt.Wait
-// waits for S3 durability. WALDir also enables local recovery.
-// Credential discovery is synchronous and may contact AWS services. Bucket
+// waits for S3 durability. WithWAL also enables local recovery.
+// Credential discovery is synchronous and may contact AWS services. WithBucket
 // supplies an already configured connection instead.
 //
 // Options are applied in order and validated before connecting. Nil options
@@ -59,19 +59,25 @@ func New(location string, opts ...Option) (*Store, error) {
 	}, nil
 }
 
-// Create creates a table with an immutable schema. It returns ErrExists when
-// the table already exists; use Open to access an existing table.
-// Create borrows schema for this call and keeps a copy. Do not mutate schema
-// until the call returns; later changes do not affect the table.
-func (s *Store) Create(ctx context.Context, id string, schema Schema) (*Table, error) {
+// Open opens a table with an immutable schema. A nil schema only opens an
+// existing table and returns ErrNotFound if absent. A non-nil schema creates
+// the table if absent, or returns ErrInvalidSchema if its field IDs or types
+// differ from the existing schema. An empty non-nil schema is invalid.
+// Concurrent creation uses the persisted schema without replacing it.
+// A later load failure can leave the table created; retry Open to load it.
+// Open borrows schema for this call and keeps a copy when creating. Do not
+// mutate schema until the call returns; later changes do not affect the table.
+func (s *Store) Open(ctx context.Context, id string, schema Schema) (*Table, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if err := validateID(id); err != nil {
 		return nil, err
 	}
-	if err := schema.validate(); err != nil {
-		return nil, err
+	if schema != nil {
+		if err := schema.validate(); err != nil {
+			return nil, err
+		}
 	}
 	if err := s.lockLifecycle(ctx); err != nil {
 		return nil, err
@@ -80,51 +86,34 @@ func (s *Store) Create(ctx context.Context, id string, schema Schema) (*Table, e
 	if s.state.Load() != storeOpen {
 		return nil, ErrClosed
 	}
-	switch _, err := s.readSchema(ctx, id); {
-	case err == nil:
-		return nil, ErrExists
-	case !errors.Is(err, ErrNotFound):
+	stored, err := s.readSchema(ctx, id)
+	switch {
+	case errors.Is(err, ErrNotFound) && schema != nil:
+		stored = schema.stored()
+		data, err := codec.Pack(objectSchema, stored)
+		switch {
+		case err != nil:
+			return nil, fmt.Errorf("table: encode schema: %w", err)
+		case int64(len(data)) > s.options.MaxObjectBytes:
+			return nil, ErrTooLarge
+		}
+		_, created, err := s.storage.Create(ctx, s.key(id, "schema.bin"), data)
+		switch {
+		case err != nil:
+			return nil, fmt.Errorf("table: create schema: %w", err)
+		case !created:
+			stored, err = s.readSchema(ctx, id)
+			if err != nil {
+				return nil, err
+			}
+		}
+	case err != nil:
 		return nil, err
 	}
-	stored := schema.stored()
-	data, err := codec.Pack(objectSchema, stored)
-	switch {
-	case err != nil:
-		return nil, fmt.Errorf("table: encode schema: %w", err)
-	case int64(len(data)) > s.options.MaxObjectBytes:
-		return nil, ErrTooLarge
-	}
-	_, created, err := s.storage.Create(ctx, s.key(id, "schema.bin"), data)
-	switch {
-	case err != nil:
-		return nil, fmt.Errorf("table: create schema: %w", err)
-	case !created:
-		return nil, ErrExists
+	if schema != nil && !stored.matches(schema) {
+		return nil, ErrInvalidSchema
 	}
 	return s.openTableLocked(ctx, id, stored)
-}
-
-// Open loads an existing table and its immutable schema. It returns ErrNotFound
-// when the table has not been created.
-func (s *Store) Open(ctx context.Context, id string) (*Table, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := validateID(id); err != nil {
-		return nil, err
-	}
-	if err := s.lockLifecycle(ctx); err != nil {
-		return nil, err
-	}
-	defer s.unlockLifecycle()
-	if s.state.Load() != storeOpen {
-		return nil, ErrClosed
-	}
-	schema, err := s.readSchema(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	return s.openTableLocked(ctx, id, schema)
 }
 
 func (s *Store) lockLifecycle(ctx context.Context) error {
@@ -193,7 +182,7 @@ func (s *Store) sync(ctx context.Context) error {
 }
 
 // Close drains accepted mutations and releases local resources. It is safe to
-// retry after a timeout. Once closing starts, writes, maintenance, Create, Open,
+// retry after a timeout. Once closing starts, writes, maintenance, Open,
 // and Sync return ErrClosed. Read and Each can still use loaded tables, but
 // sleeping tables cannot reload. ID, Schema, RefreshStatus, and owned Row values
 // remain usable.

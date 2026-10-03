@@ -24,7 +24,7 @@ func Example() {
 }
 
 func writeItem(ctx context.Context, bucket *s3.Bucket) (err error) {
-	store, err := table.New("s3://example/inventory", table.Bucket(bucket))
+	store, err := table.New("s3://example/inventory", table.WithBucket(bucket))
 	if err != nil {
 		return err
 	}
@@ -33,27 +33,21 @@ func writeItem(ctx context.Context, bucket *s3.Bucket) (err error) {
 			err = closeErr
 		}
 	}()
-	items, err := store.Create(ctx, "items", table.Schema{
+	items, err := store.Open(ctx, "items", table.Schema{
 		"name": table.TypeText,
 	})
 	if err != nil {
 		return err
 	}
-	created, receipt, err := items.Insert(ctx, func(row *table.Row) error {
+	created, receipt := items.Insert(ctx, func(row *table.Row) error {
 		return row.Set("name", "notebook")
 	})
+	if err := receipt.Wait(); err != nil {
+		return err
+	}
+	row, err := items.Read(ctx, created.ID())
 	if err != nil {
 		return err
-	}
-	if err := receipt.Wait(ctx); err != nil {
-		return err
-	}
-	row, found, err := items.Read(ctx, created.ID())
-	if err != nil {
-		return err
-	}
-	if !found {
-		return table.ErrNotFound
 	}
 	name, _ := row.Get[string]("name")
 	fmt.Println(name)

@@ -37,14 +37,16 @@ func (t *Table) observe(s stamp) {
 }
 
 // Insert creates a row with a generated ID and returns its owned snapshot and
-// durability receipt. It is equivalent to Write with an empty ID.
-func (t *Table) Insert(ctx context.Context, edit func(*Row) error) (Row, *Receipt, error) {
+// receipt. Wait reports admission errors and waits for durability using ctx.
+// It is equivalent to Write with an empty ID.
+func (t *Table) Insert(ctx context.Context, edit func(*Row) error) (Row, Receipt) {
 	return t.Write(ctx, "", edit)
 }
 
 // Write creates a row when id is empty, or atomically edits a visible row in
-// this table's local view when id is set. Returning an error aborts the write.
-// An existing-row callback that stages no Set returns its row and a nil receipt.
+// this table's local view when id is set. A callback error aborts the write and
+// is reported by Receipt.Wait. An existing-row callback that stages no Set
+// returns its row and a receipt that succeeds immediately.
 // Explicit Set calls are mutations even when the value is unchanged. The
 // returned row owns a snapshot of the committed values. The callback runs
 // under the table lock: keep it short and do not call table or store operations.
@@ -52,13 +54,15 @@ func (t *Table) Insert(ctx context.Context, edit func(*Row) error) (Row, *Receip
 // shallow copies; keep the returned snapshot or use Clone for independent values.
 // Cancellation cannot interrupt the callback; it prevents commit when observed
 // before admission. After admission, canceling ctx does not undo the write.
-// An accepted write is locally visible; Receipt.Wait waits for S3 durability.
-func (t *Table) Write(ctx context.Context, id string, edit func(*Row) error) (Row, *Receipt, error) {
+// An admitted write is locally visible; Receipt.Wait waits for S3 durability
+// using ctx. On admission failure, the returned row is zero and Wait returns
+// the error immediately. The receipt retains ctx for later waits.
+func (t *Table) Write(ctx context.Context, id string, edit func(*Row) error) (Row, Receipt) {
 	switch err := ctx.Err(); {
 	case err != nil:
-		return Row{}, nil, err
+		return Row{}, Receipt{err: err}
 	case edit == nil:
-		return Row{}, nil, ErrInvalidValue
+		return Row{}, Receipt{err: ErrInvalidValue}
 	}
 	creating := id == ""
 	var err error
@@ -69,26 +73,27 @@ func (t *Table) Write(ctx context.Context, id string, edit func(*Row) error) (Ro
 		err = validateID(id)
 	}
 	if err != nil {
-		return Row{}, nil, err
+		return Row{}, Receipt{err: err}
 	}
 	var result Row
-	receipt, err := t.edit(ctx, func() (*Receipt, error) {
-		var receipt *Receipt
+	receipt, err := t.edit(ctx, func() (Receipt, error) {
+		var receipt Receipt
 		var err error
 		result, receipt, err = t.write(ctx, id, creating, edit)
 		return receipt, err
 	})
-	return result, receipt, err
+	receipt.ctx, receipt.err = ctx, err
+	return result, receipt
 }
 
 // edit serializes mutations and preserves callback atomicity with reads.
-func (t *Table) edit(ctx context.Context, action func() (*Receipt, error)) (*Receipt, error) {
+func (t *Table) edit(ctx context.Context, action func() (Receipt, error)) (Receipt, error) {
 	for {
 		if err := t.ensureActive(ctx); err != nil {
-			return nil, err
+			return Receipt{}, err
 		}
 		var sleeping bool
-		var receipt *Receipt
+		var receipt Receipt
 		err := t.call(ctx, func() error {
 			t.mu.Lock()
 			defer t.mu.Unlock()
@@ -107,7 +112,7 @@ func (t *Table) edit(ctx context.Context, action func() (*Receipt, error)) (*Rec
 				return err
 			}
 			defer func() {
-				if receipt == nil {
+				if receipt.done == nil {
 					t.store.releasePending(1, 0)
 				}
 			}()
@@ -121,26 +126,26 @@ func (t *Table) edit(ctx context.Context, action func() (*Receipt, error)) (*Rec
 	}
 }
 
-func (t *Table) write(ctx context.Context, id string, creating bool, edit func(*Row) error) (Row, *Receipt, error) {
+func (t *Table) write(ctx context.Context, id string, creating bool, edit func(*Row) error) (Row, Receipt, error) {
 	state, exists := t.records[id]
 	if !creating && (!exists || !state.Exists) {
-		return Row{}, nil, ErrNotFound
+		return Row{}, Receipt{}, ErrNotFound
 	}
 	// Stored payloads are immutable; edits stage only the changed fields.
 	row := Row{id: id, payload: state.Payload, schema: t.schema, maxValueBytes: t.store.options.MaxValueBytes, maxRowBytes: t.maxRowBytes}
 	if err := edit(&row); err != nil {
-		return Row{}, nil, err
+		return Row{}, Receipt{}, err
 	}
 	switch err := ctx.Err(); {
 	case err != nil:
-		return Row{}, nil, err
+		return Row{}, Receipt{}, err
 	case !creating && len(row.edits) == 0 && row.editField == "":
 		row.edits = nil
-		return row, nil, nil
+		return row, Receipt{}, nil
 	}
 	stamp, err := t.nextStamp()
 	if err != nil {
-		return Row{}, nil, err
+		return Row{}, Receipt{}, err
 	}
 	field, value, values := rowChanges(row)
 	m := mutation{ID: id, Stamp: stamp, Field: field, Value: value, Values: values}
@@ -153,42 +158,47 @@ func (t *Table) write(ctx context.Context, id string, creating bool, edit func(*
 	row.editValue = cell{}
 	receipt, err := t.commit(ctx, m)
 	if err != nil {
-		return Row{}, nil, err
+		return Row{}, Receipt{}, err
 	}
 	return result, receipt, nil
 }
 
 // Delete hides a row and returns a durability receipt. A later ordinary update
-// cannot make it visible again. It returns ErrNotFound when the row is missing
-// or already deleted.
-func (t *Table) Delete(ctx context.Context, id string) (*Receipt, error) {
-	return t.exist(ctx, id, false)
+// cannot make it visible again. Receipt.Wait reports ErrNotFound when the row
+// is missing or already deleted, or waits for durability using ctx.
+func (t *Table) Delete(ctx context.Context, id string) Receipt {
+	receipt, err := t.exist(ctx, id, false)
+	receipt.ctx, receipt.err = ctx, err
+	return receipt
 }
 
 // Restore explicitly makes a deleted row visible again and returns a receipt.
-// It returns ErrNotFound when the row is missing and ErrExists when it is visible.
-func (t *Table) Restore(ctx context.Context, id string) (*Receipt, error) {
-	return t.exist(ctx, id, true)
+// Receipt.Wait reports ErrNotFound when the row is missing and ErrExists when
+// it is visible, or waits for durability using ctx.
+func (t *Table) Restore(ctx context.Context, id string) Receipt {
+	receipt, err := t.exist(ctx, id, true)
+	receipt.ctx, receipt.err = ctx, err
+	return receipt
 }
 
-func (t *Table) exist(ctx context.Context, id string, exists bool) (*Receipt, error) {
+func (t *Table) exist(ctx context.Context, id string, exists bool) (Receipt, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return Receipt{}, err
 	}
 	if err := validateID(id); err != nil {
-		return nil, err
+		return Receipt{}, err
 	}
-	return t.edit(ctx, func() (*Receipt, error) {
+	return t.edit(ctx, func() (Receipt, error) {
 		r, ok := t.records[id]
 		switch {
 		case !ok, !exists && !r.Exists:
-			return nil, ErrNotFound
+			return Receipt{}, ErrNotFound
 		case exists && r.Exists:
-			return nil, ErrExists
+			return Receipt{}, ErrExists
 		}
 		stamp, err := t.nextStamp()
 		if err != nil {
-			return nil, err
+			return Receipt{}, err
 		}
 		m := mutation{ID: id, Stamp: stamp, Existence: existenceDeleted}
 		if exists {
@@ -198,9 +208,9 @@ func (t *Table) exist(ctx context.Context, id string, exists bool) (*Receipt, er
 	})
 }
 
-func (t *Table) commit(ctx context.Context, m mutation) (*Receipt, error) {
+func (t *Table) commit(ctx context.Context, m mutation) (Receipt, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return Receipt{}, err
 	}
 	var payload []byte
 	var size int64
@@ -213,22 +223,22 @@ func (t *Table) commit(ctx context.Context, m mutation) (*Receipt, error) {
 		size = int64(len(payload))
 	}
 	if err != nil {
-		return nil, err
+		return Receipt{}, err
 	}
 	// The conservative batch allowance avoids re-encoding ordinary writes.
 	// Near the limit, check the exact segment size so small batches still fit.
 	switch {
 	case size+batchOverhead > t.batchLimit() && !t.mutationFits(m):
-		return nil, ErrTooLarge
+		return Receipt{}, ErrTooLarge
 	case size > t.store.options.MaxPendingBytes-t.pendingBytes:
-		return nil, ErrBackpressure
+		return Receipt{}, ErrBackpressure
 	}
 	rowPayload, err := prepareMutation(t.records[m.ID], m)
 	if err != nil {
-		return nil, err
+		return Receipt{}, err
 	}
 	if err := t.store.reservePending(0, size); err != nil {
-		return nil, err
+		return Receipt{}, err
 	}
 	switch {
 	case t.wal != nil && len(payload) > defaultMaxObjectBytes:
@@ -238,11 +248,11 @@ func (t *Table) commit(ctx context.Context, m mutation) (*Receipt, error) {
 	}
 	if err != nil {
 		t.store.releasePending(0, size)
-		return nil, err
+		return Receipt{}, err
 	}
 	installMutation(t.records, m, rowPayload)
 	receipt := newReceipt()
-	t.queue = append(t.queue, queued{mutation: m, receipt: receipt, size: size})
+	t.queue = append(t.queue, queued{mutation: m, done: receipt.done, size: size})
 	t.queueBytes += size
 	t.pending++
 	t.pendingBytes += size

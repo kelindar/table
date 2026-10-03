@@ -27,65 +27,66 @@ type options struct {
 	RefreshInterval       time.Duration
 }
 
-// Bucket supplies an existing client and bucket, borrowed by the Store.
+// WithBucket supplies an existing client and bucket, borrowed by the Store.
 // A nil bucket uses New's location and AWS credentials instead.
-func Bucket(bucket *s3.Bucket) Option {
+func WithBucket(bucket *s3.Bucket) Option {
 	return func(o *options) { o.Bucket = bucket }
 }
 
-// FlushInterval sets the maximum time queued writes wait before upload.
+// WithFlushInterval sets the maximum time queued writes wait before upload.
 // Default 10ms.
-func FlushInterval(interval time.Duration) Option {
+func WithFlushInterval(interval time.Duration) Option {
 	return func(o *options) { o.FlushInterval = interval }
 }
 
-// WALDir enables a local write-ahead log in dir. Reuse the directory across
+// WithWAL enables a local write-ahead log in dir. Reuse the directory across
 // restarts for local recovery. An empty path disables the log. Default disabled.
-func WALDir(dir string) Option {
+func WithWAL(dir string) Option {
 	return func(o *options) { o.WALDir = dir }
 }
 
-// MaxBatchBytes caps each encoded segment. Default 1 MiB.
-func MaxBatchBytes(bytes int64) Option {
+// WithoutWAL disables the local write-ahead log, including a prior WithWAL option.
+func WithoutWAL() Option {
+	return WithWAL("")
+}
+
+// WithMaxBatchBytes caps each encoded segment. Default 1 MiB.
+func WithMaxBatchBytes(bytes int64) Option {
 	return func(o *options) { o.MaxBatchBytes = bytes }
 }
 
-// MaxPendingWrites caps one table's unresolved writes. Default 4096.
-func MaxPendingWrites(writes int) Option {
-	return func(o *options) { o.MaxPendingWrites = writes }
+// WithPending caps one table's unresolved writes and bytes.
+// Defaults 4096 writes and 64 MiB. Each zero selects its default.
+// A later WithPending replaces both limits.
+func WithPending(writes int, bytes int64) Option {
+	return func(o *options) {
+		o.MaxPendingWrites, o.MaxPendingBytes = writes, bytes
+	}
 }
 
-// MaxPendingBytes caps one table's unresolved bytes. Default 64 MiB.
-func MaxPendingBytes(bytes int64) Option {
-	return func(o *options) { o.MaxPendingBytes = bytes }
+// WithStorePending caps unresolved writes and bytes across the store.
+// Defaults 16384 writes and 256 MiB. Each zero selects its default.
+// A later WithStorePending replaces both limits.
+func WithStorePending(writes int, bytes int64) Option {
+	return func(o *options) {
+		o.MaxStorePendingWrites, o.MaxStorePendingBytes = writes, bytes
+	}
 }
 
-// MaxStorePendingWrites caps unresolved writes across the store.
-// Default 16384.
-func MaxStorePendingWrites(writes int) Option {
-	return func(o *options) { o.MaxStorePendingWrites = writes }
-}
-
-// MaxStorePendingBytes caps unresolved bytes across the store.
-// Default 256 MiB.
-func MaxStorePendingBytes(bytes int64) Option {
-	return func(o *options) { o.MaxStorePendingBytes = bytes }
-}
-
-// MaxValueBytes caps each text or select value. Default 1 MiB.
-func MaxValueBytes(bytes int) Option {
+// WithMaxValueBytes caps each text or select value. Default 1 MiB.
+func WithMaxValueBytes(bytes int) Option {
 	return func(o *options) { o.MaxValueBytes = bytes }
 }
 
-// MaxObjectBytes caps encoded objects and reads. Default 64 MiB.
-// Decoded rows are bounded by the schema and MaxValueBytes instead.
-func MaxObjectBytes(bytes int64) Option {
+// WithMaxObjectBytes caps encoded objects and reads. Default 64 MiB.
+// Decoded rows are bounded by the schema and WithMaxValueBytes instead.
+func WithMaxObjectBytes(bytes int64) Option {
 	return func(o *options) { o.MaxObjectBytes = bytes }
 }
 
-// RefreshInterval controls background refresh and idle hibernation.
+// WithRefreshInterval controls background refresh and idle hibernation.
 // Default 5s.
-func RefreshInterval(interval time.Duration) Option {
+func WithRefreshInterval(interval time.Duration) Option {
 	return func(o *options) { o.RefreshInterval = interval }
 }
 

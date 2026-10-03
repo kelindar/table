@@ -46,7 +46,7 @@ var (
 	ErrInvalidValue = errors.New("table: invalid value")
 	// ErrNotFound reports a missing table or row.
 	ErrNotFound = errors.New("table: record not found")
-	// ErrExists reports an attempt to create an existing table or restore a visible row.
+	// ErrExists reports an attempt to restore a visible row.
 	ErrExists = errors.New("table: record already exists")
 	// ErrClosed reports an operation after the store has started closing.
 	ErrClosed = errors.New("table: store is closed")
@@ -60,6 +60,10 @@ var (
 	// ErrCheckpointConflict reports repeated concurrent checkpoint pointer updates.
 	ErrCheckpointConflict = errors.New("table: checkpoint pointer changed repeatedly")
 )
+
+// IsNotFound reports whether err is ErrNotFound or wraps it. It returns false
+// for nil and errors unrelated to a missing table or row.
+func IsNotFound(err error) bool { return errors.Is(err, ErrNotFound) }
 
 // Type identifies the type accepted by a field.
 type Type uint8
@@ -94,14 +98,17 @@ type cell struct {
 	Date   int64   // Unix nanoseconds when TypeDate.
 }
 
-// Receipt waits for one mutation to reach S3. The mutation is already visible
-// in the local table when the receipt is returned.
+// Receipt reports a mutation's admission error or waits for its S3 durability.
+// An admitted mutation is already visible locally. A Receipt can be copied and
+// waited on concurrently. The zero value succeeds immediately.
 type Receipt struct {
 	done chan struct{}
+	ctx  context.Context // the caller's context bounds Wait, not background uploads
+	err  error
 }
 
 // Store owns local table caches and S3 persistence. Writes are visible locally
-// immediately; Receipt.Wait makes them durable in S3. WALDir makes Write
+// immediately; Receipt.Wait makes them durable in S3. WithWAL makes Write
 // sync the local log before returning. A Store is safe for concurrent use.
 type Store struct {
 	storage       objectStore
@@ -160,7 +167,7 @@ type Table struct {
 
 type queued struct {
 	mutation mutation
-	receipt  *Receipt
+	done     chan struct{}
 	size     int64
 }
 
