@@ -682,7 +682,7 @@ func TestSegmentAtomic(t *testing.T) {
 }
 
 func TestSegmentFields(t *testing.T) {
-	table := &Table{hash: 1, schema: map[string]Field{
+	table := &Table{store: &Store{options: Options{MaxValueBytes: 5}}, hash: 1, schema: map[string]Field{
 		"name":  {Type: TypeText},
 		"score": {Type: TypeNumber},
 	}}
@@ -701,6 +701,7 @@ func TestSegmentFields(t *testing.T) {
 		"field ID":      func(m *mutation) { m.Field = "missing" },
 		"value type":    func(m *mutation) { m.Value.Type = TypeNumber },
 		"value payload": func(m *mutation) { m.Value.Number = 3 },
+		"value length":  func(m *mutation) { m.Value.Text = "longer" },
 		"zero clock":    func(m *mutation) { m.Stamp.Physical = 0 },
 		"missing actor": func(m *mutation) { m.Stamp.Actor = "" },
 		"non-finite":    func(m *mutation) { m.Field = "score"; m.Value = cell{Type: TypeNumber, Number: math.NaN()} },

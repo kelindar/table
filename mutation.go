@@ -109,7 +109,7 @@ func (t *Table) write(ctx context.Context, id string, creating bool, edit func(*
 		return Row{}, nil, ErrNotFound
 	}
 	// Stored payloads are immutable; edits stage only the changed fields.
-	row := Row{id: id, payload: state.Payload, schema: t.schema, maxValueBytes: t.store.options.MaxValueBytes, maxObjectBytes: t.store.options.MaxObjectBytes}
+	row := Row{id: id, payload: state.Payload, schema: t.schema, maxValueBytes: t.store.options.MaxValueBytes, maxRowBytes: t.maxRowBytes}
 	if err := edit(&row); err != nil {
 		return Row{}, nil, err
 	}

@@ -172,20 +172,27 @@ func (t *Table) validateSegment(seg segment) error {
 		return ErrInvalidSegment
 	}
 	for _, m := range seg.Mutations {
-		switch {
-		case validateID(m.ID) != nil || !validStamp(m.Stamp) || m.Existence > existenceDeleted,
-			m.Field != "" && len(m.Values) != 0 || m.Existence == existenceUnchanged && m.Field == "" && len(m.Values) == 0,
-			m.Field == "" && m.Value != (cell{}):
-			return ErrInvalidSegment
-		case m.Field != "":
-			if err := t.validateValue(m.Field, m.Value); err != nil {
-				return err
-			}
+		if err := t.validateMutation(m); err != nil {
+			return err
 		}
-		for field, value := range m.Values {
-			if err := t.validateValue(field, value); err != nil {
-				return err
-			}
+	}
+	return nil
+}
+
+func (t *Table) validateMutation(m mutation) error {
+	switch {
+	case validateID(m.ID) != nil || !validStamp(m.Stamp) || m.Existence > existenceDeleted,
+		m.Field != "" && len(m.Values) != 0 || m.Existence == existenceUnchanged && m.Field == "" && len(m.Values) == 0,
+		m.Field == "" && m.Value != (cell{}):
+		return ErrInvalidSegment
+	case m.Field != "":
+		if err := t.validateValue(m.Field, m.Value); err != nil {
+			return err
+		}
+	}
+	for field, value := range m.Values {
+		if err := t.validateValue(field, value); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -199,6 +206,9 @@ func (t *Table) validateValue(id string, value cell) error {
 	switch value.Type {
 	case TypeText, TypeSelect:
 		if value.Number != 0 || value.Date != 0 {
+			return ErrInvalidSegment
+		}
+		if t.store != nil && t.store.options.MaxValueBytes > 0 && len(value.Text) > t.store.options.MaxValueBytes {
 			return ErrInvalidSegment
 		}
 	case TypeNumber:

@@ -23,7 +23,7 @@ const (
 	objectSegment           = 2
 	objectCheckpoint        = 3
 	objectCheckpointPointer = 4
-	objectMutation          = 5
+	objectMutation          = codec.MutationKind
 	batchWindow             = 10 * time.Millisecond
 	maxPending              = 4096
 	maxUploads              = 4
@@ -57,6 +57,7 @@ type Options struct {
 	// MaxValueBytes caps each text or select value. Default 1 MiB.
 	MaxValueBytes int
 	// MaxObjectBytes caps encoded objects and reads. Default 64 MiB.
+	// Decoded rows are bounded by the schema and MaxValueBytes instead.
 	MaxObjectBytes int64
 	// RefreshInterval controls background refresh and idle hibernation. Zero uses
 	// the default.
@@ -159,10 +160,11 @@ type Store struct {
 // by other stores; background maintenance does this for active tables. A Table
 // is safe for concurrent use; a Row is not.
 type Table struct {
-	store  *Store
-	id     string
-	hash   uint64
-	schema Schema
+	store       *Store
+	id          string
+	hash        uint64
+	schema      Schema
+	maxRowBytes int64
 
 	mu          sync.RWMutex // protects the row view, activity, and refresh status
 	records     map[string]recordState

@@ -1,6 +1,7 @@
 package codec
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 
@@ -31,20 +32,51 @@ func TestCompression(t *testing.T) {
 	t.Run("round trip", func(t *testing.T) {
 		original := []byte(`{"name":"agent","score":3.5}`)
 		payload := Compress(original)
-		decoded, err := Decompress(payload)
+		decoded, err := Decompress(payload, int64(len(original)))
 		require.NoError(t, err)
 		assert.Equal(t, original, decoded)
 
 		decoded[0] = 'x'
-		again, err := Decompress(payload)
+		again, err := Decompress(payload, int64(len(original)))
 		require.NoError(t, err)
 		assert.Equal(t, original, again)
 	})
 
 	t.Run("invalid payload", func(t *testing.T) {
 		for _, payload := range [][]byte{nil, {rowPayloadVersion}, {0, 0}, {rowPayloadVersion, 0}} {
-			_, err := Decompress(payload)
+			_, err := Decompress(payload, 1024)
 			assert.Error(t, err)
+		}
+	})
+	t.Run("bounded decode", func(t *testing.T) {
+		for _, size := range []int{25, 255, 256, 4096} {
+			raw := []byte(strings.Repeat("x", size))
+			payload := Compress(raw)
+			decoded, err := Decompress(payload, int64(size))
+			require.NoError(t, err)
+			assert.Equal(t, raw, decoded)
+			_, err = Decompress(payload, int64(size-1))
+			assert.ErrorIs(t, err, ErrTooLarge)
+		}
+	})
+	t.Run("additional frame", func(t *testing.T) {
+		payload := Compress([]byte(strings.Repeat("x", 512)))
+		payload = append(payload, payload[1:]...)
+		_, err := Decompress(payload, 512)
+		assert.ErrorIs(t, err, ErrTooLarge)
+	})
+	t.Run("small frames", func(t *testing.T) {
+		// Exercise size-less frames with raw, repeated, and less compressible blocks.
+		for size := 1; size <= 256; size++ {
+			sequence := make([]byte, size)
+			for i := range sequence {
+				sequence[i] = byte(i)
+			}
+			for _, raw := range [][]byte{sequence, bytes.Repeat([]byte("x"), size)} {
+				decoded, err := Decompress(Compress(raw), int64(len(raw)))
+				require.NoError(t, err, "size %d", size)
+				assert.Equal(t, raw, decoded)
+			}
 		}
 	})
 }

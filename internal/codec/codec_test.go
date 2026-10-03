@@ -26,6 +26,22 @@ func TestObjectEncoding(t *testing.T) {
 	assert.Error(t, Unpack(byte(2), data, &decoded))
 }
 
+func TestIncomplete(t *testing.T) {
+	data, err := Pack(MutationKind, "record")
+	require.NoError(t, err)
+	for size := range len(data) {
+		assert.True(t, Incomplete(MutationKind, data[:size], uint64(len(data))), "prefix %d", size)
+	}
+	assert.False(t, Incomplete(MutationKind, data, uint64(len(data))))
+	assert.False(t, Incomplete(MutationKind, data[:10], uint64(len(data)+1)))
+	assert.False(t, Incomplete(MutationKind, nil, headerSize-1))
+	for _, offset := range []int{0, 4, 5, 9} {
+		invalid := append([]byte(nil), data...)
+		invalid[offset] ^= 1
+		assert.False(t, Incomplete(MutationKind, invalid[:len(invalid)-1], uint64(len(data))))
+	}
+}
+
 func BenchmarkPack(b *testing.B) {
 	for _, tc := range []struct {
 		name  string

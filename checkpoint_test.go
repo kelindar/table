@@ -222,7 +222,7 @@ func TestRowFieldNames(t *testing.T) {
 
 func TestCheckpointPayload(t *testing.T) {
 	marker := stamp{Physical: 1, Actor: "actor"}
-	table := &Table{store: &Store{}, schema: testSchema(), hash: 1}
+	table := &Table{store: &Store{options: Options{MaxValueBytes: 5}}, schema: testSchema(), hash: 1, maxRowBytes: rowSizeLimit(testSchema(), 5)}
 	for _, tc := range []struct {
 		name string
 		json string
@@ -232,6 +232,7 @@ func TestCheckpointPayload(t *testing.T) {
 		{"missing field", `{}`, false},
 		{"extra field", `{"name":"value","score":1}`, false},
 		{"wrong type", `{"name":1}`, false},
+		{"value length", `{"name":"longer"}`, false},
 		{"duplicate field", `{"name":"one","name":"two"}`, false},
 		{"malformed", `{"name":}`, false},
 	} {
@@ -261,7 +262,7 @@ func TestCheckpointPayload(t *testing.T) {
 		_, err := mergeRecordState(current, incoming)
 		require.Error(t, err)
 		assert.Equal(t, marker, current.Fields["name"])
-		raw, err := codec.Decompress(current.Payload)
+		raw, err := codec.Decompress(current.Payload, 0)
 		require.NoError(t, err)
 		assert.JSONEq(t, `{"name":"old"}`, string(raw))
 	})

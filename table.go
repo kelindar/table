@@ -34,7 +34,7 @@ func (t *Table) Read(ctx context.Context, id string) (Row, bool, error) {
 			t.mu.RUnlock()
 			return Row{}, false, nil
 		}
-		result := Row{id: id, payload: r.Payload, schema: t.schema, maxValueBytes: t.store.options.MaxValueBytes, maxObjectBytes: t.store.options.MaxObjectBytes}
+		result := Row{id: id, payload: r.Payload, schema: t.schema, maxValueBytes: t.store.options.MaxValueBytes, maxRowBytes: t.maxRowBytes}
 		t.mu.RUnlock()
 		return result, true, nil
 	}

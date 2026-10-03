@@ -2,6 +2,8 @@ github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/kelindar/async v1.6.0 h1:IUeWbA4m+qaJkGmxXvE7UmD3Bn+rkjoeMO6aZ4GYmiE=
 github.com/kelindar/async v1.6.0/go.mod h1:feZUj+zlpl9QoQIiebWgw85mmJpTB5dJCqwVtWvWdHQ=
+github.com/kelindar/binary v1.2.3 h1:mgTKgZjQxbxwOKBBog+Re4WJ8glVX4ZNjyjiAyr4iNg=
+github.com/kelindar/binary v1.2.3/go.mod h1:WeRDW1ZGXDsyx270wTg5OwBelrArAz7RUNqkldmu+HQ=
 github.com/kelindar/s3 v0.4.0 h1:PYHcGLECRzYkBY5bL6SKgdE1iHo9A47BqsY+hGfkNvE=
 github.com/kelindar/s3 v0.4.0/go.mod h1:TAEdBueE40MsmluJ9HTzfAqXP+Hju59XkYDlJ258as4=
 github.com/klauspost/compress v1.20.0 h1:a3C1ke2ohxFymNlb2HWAHjDeKCI90scRskErZkR0ezA=

@@ -12,6 +12,10 @@ import (
 
 // Version identifies the persisted KTBL format.
 const Version = 8
+
+// MutationKind identifies a local WAL mutation in the KTBL format.
+const MutationKind byte = 5
+
 const hashSize = 8
 const headerSize = 4 + 1 + 1 + 4 + hashSize
 
@@ -67,4 +71,17 @@ func Unpack(kind byte, data []byte, dst any) error {
 		return errors.New("table: object checksum mismatch")
 	}
 	return kbinary.Unmarshal(payload, dst)
+}
+
+// Incomplete reports whether data is a valid prefix of an unfinished KTBL frame.
+// frameSize comes from the WAL entry and must agree with the inner length.
+func Incomplete(kind byte, data []byte, frameSize uint64) bool {
+	if frameSize < headerSize || uint64(len(data)) >= frameSize {
+		return false
+	}
+	header := [6]byte{'K', 'T', 'B', 'L', Version, kind}
+	if !bytes.Equal(data[:min(len(data), len(header))], header[:min(len(data), len(header))]) {
+		return false
+	}
+	return len(data) < 10 || uint64(headerSize)+uint64(binary.BigEndian.Uint32(data[6:10])) == frameSize
 }

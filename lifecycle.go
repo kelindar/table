@@ -49,7 +49,8 @@ func (t *Table) runActive(ctx context.Context, action func(context.Context) erro
 func (t *Table) load(ctx context.Context) (_ *Table, err error) {
 	candidate := &Table{
 		store: t.store, id: t.id, hash: t.hash, schema: t.schema,
-		records: make(map[string]recordState), known: make(map[string]struct{}),
+		maxRowBytes: t.maxRowBytes,
+		records:     make(map[string]recordState), known: make(map[string]struct{}),
 	}
 	candidate.wal, err = wal.Open(t.store.options.WALDir, t.store.prefix, t.id)
 	if err != nil {

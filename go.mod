@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/kelindar/async v1.6.0
-	github.com/kelindar/binary v0.0.0
+	github.com/kelindar/binary v1.2.3
 	github.com/kelindar/s3 v0.4.0
 	github.com/klauspost/compress v1.20.0
 	github.com/stretchr/testify v1.10.0
@@ -27,5 +27,3 @@ require (
 	golang.org/x/sync v0.15.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
-
-replace github.com/kelindar/binary => ../binary

@@ -274,7 +274,7 @@ func (t *Table) validateCheckpoint(checkpoint diskCheckpoint) error {
 			}
 			continue
 		}
-		raw, err := decompressRowPayload(record.Payload, t.store.options.MaxObjectBytes)
+		raw, err := decompressRowPayload(record.Payload, t.maxRowBytes)
 		if err != nil || !jsontext.Value(raw).IsValid() {
 			return ErrInvalidSegment
 		}

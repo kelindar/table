@@ -2,6 +2,8 @@ package table
 
 import (
 	"encoding/json/jsontext"
+	"errors"
+	"math"
 	"strconv"
 
 	"github.com/kelindar/table/internal/codec"
@@ -17,14 +19,45 @@ func patchRowJSON(raw []byte, field string, value cell) ([]byte, error) {
 }
 
 func decompressRowPayload(payload []byte, maxBytes int64) ([]byte, error) {
-	raw, err := codec.Decompress(payload)
+	raw, err := codec.Decompress(payload, maxBytes)
 	switch {
+	case errors.Is(err, codec.ErrTooLarge):
+		return nil, ErrTooLarge
 	case err != nil:
 		return nil, err
-	case maxBytes > 0 && int64(len(raw)) > maxBytes:
-		return nil, ErrTooLarge
 	case len(raw) == 0 || jsontext.Value(raw).Kind() != '{':
 		return nil, ErrInvalidValue
 	}
 	return raw, nil
+}
+
+// rowSizeLimit bounds a merged row using its immutable schema and per-value cap.
+// JSON escaping can expand each key or text byte sixfold; fixed-point float64
+// formatting needs up to 327 bytes, and dates need up to 32 including quotes.
+func rowSizeLimit(schema Schema, maxValueBytes int) int64 {
+	if maxValueBytes <= 0 {
+		return 0
+	}
+	if int64(maxValueBytes) > (math.MaxInt64-2)/6 {
+		return math.MaxInt64
+	}
+	size := int64(2)
+	for id, field := range schema {
+		valueSize := int64(327)
+		switch field.Type {
+		case TypeText, TypeSelect:
+			valueSize = 2 + 6*int64(maxValueBytes)
+		case TypeDate:
+			valueSize = 32
+		}
+		if int64(len(id)) > (math.MaxInt64-4-valueSize)/6 {
+			return math.MaxInt64
+		}
+		fieldSize := 6*int64(len(id)) + 4 + valueSize
+		if fieldSize > math.MaxInt64-size {
+			return math.MaxInt64
+		}
+		size += fieldSize
+	}
+	return size
 }

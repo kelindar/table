@@ -19,13 +19,13 @@ import (
 type Row struct {
 	id string
 	// A single staged field stays inline until another field is set.
-	editField      string
-	editValue      cell
-	edits          map[string]cell // Staged edits; unchanged values stay in payload.
-	payload        []byte
-	schema         Schema
-	maxValueBytes  int
-	maxObjectBytes int64
+	editField     string
+	editValue     cell
+	edits         map[string]cell // Staged edits; unchanged values stay in payload.
+	payload       []byte
+	schema        Schema
+	maxValueBytes int
+	maxRowBytes   int64
 }
 
 // ID returns the stable row ID.
@@ -37,7 +37,7 @@ func (r Row) MarshalJSON() ([]byte, error) {
 	raw := []byte("{}")
 	var err error
 	if len(r.payload) > 0 {
-		raw, err = decompressRowPayload(r.payload, r.maxObjectBytes)
+		raw, err = decompressRowPayload(r.payload, r.maxRowBytes)
 		if err != nil {
 			return nil, err
 		}
@@ -93,7 +93,7 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 		staged = staged || next.editField != "" && next.editField == field
 		if !staged && len(r.payload) > 0 {
 			if previous == nil {
-				previous, err = decompressRowPayload(r.payload, r.maxObjectBytes)
+				previous, err = decompressRowPayload(r.payload, r.maxRowBytes)
 				if err != nil {
 					return false
 				}
@@ -180,7 +180,7 @@ func (r Row) field(field string) (cell, bool) {
 		if !ok {
 			return cell{}, false
 		}
-		raw, err := decompressRowPayload(r.payload, r.maxObjectBytes)
+		raw, err := decompressRowPayload(r.payload, r.maxRowBytes)
 		if err != nil {
 			return cell{}, false
 		}
@@ -453,7 +453,7 @@ func (t *Table) Each(ctx context.Context) iter.Seq[Row] {
 			if !record.Exists {
 				continue
 			}
-			if !yield(Row{id: id, payload: record.Payload, schema: t.schema, maxValueBytes: t.store.options.MaxValueBytes, maxObjectBytes: t.store.options.MaxObjectBytes}) {
+			if !yield(Row{id: id, payload: record.Payload, schema: t.schema, maxValueBytes: t.store.options.MaxValueBytes, maxRowBytes: t.maxRowBytes}) {
 				return
 			}
 			if err := ctx.Err(); err != nil {

@@ -146,7 +146,7 @@ func (s *Store) openTableLocked(ctx context.Context, id string, schema Schema) (
 		return t, nil
 	}
 
-	t = &Table{store: s, id: id, hash: schemaHash(schema), schema: maps.Clone(schema)}
+	t = &Table{store: s, id: id, hash: schemaHash(schema), schema: maps.Clone(schema), maxRowBytes: rowSizeLimit(schema, s.options.MaxValueBytes)}
 	candidate, err := t.load(ctx)
 	if err != nil {
 		return nil, err

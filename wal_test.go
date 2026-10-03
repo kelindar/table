@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kelindar/table/internal/codec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -84,4 +85,36 @@ func TestWALRollback(t *testing.T) {
 	name, ok := current.Get[string]("name")
 	assert.True(t, ok)
 	assert.Equal(t, "original", name)
+}
+
+func TestWALValidation(t *testing.T) {
+	valid := mutation{ID: "row", Stamp: stamp{Physical: 1, Actor: "actor"}, Existence: existenceVisible,
+		Field: "name", Value: cell{Type: TypeText, Text: "value"}}
+	for _, tc := range []struct {
+		name string
+		edit func(*mutation)
+	}{
+		{"row ID", func(m *mutation) { m.ID = "bad/id" }},
+		{"clock", func(m *mutation) { m.Stamp.Physical = 0 }},
+		{"actor", func(m *mutation) { m.Stamp.Actor = "" }},
+		{"field", func(m *mutation) { m.Field = "missing" }},
+		{"value", func(m *mutation) { m.Value.Type = TypeNumber }},
+		{"length", func(m *mutation) { m.Value.Text = "longer" }},
+		{"existence", func(m *mutation) { m.Existence = existenceDeleted + 1 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := valid
+			tc.edit(&m)
+			payload, err := codec.Pack(objectMutation, m)
+			require.NoError(t, err)
+			table := &Table{schema: testSchema(), records: make(map[string]recordState),
+				store: &Store{options: Options{MaxValueBytes: 5, MaxStorePendingWrites: 4, MaxStorePendingBytes: 1024}}}
+			assert.ErrorIs(t, table.replay(payload), ErrInvalidSegment)
+			assert.Empty(t, table.records)
+			assert.Empty(t, table.queue)
+			assert.Zero(t, table.store.pending)
+			assert.Zero(t, table.store.pendingBytes)
+			assert.Zero(t, table.clock)
+		})
+	}
 }
