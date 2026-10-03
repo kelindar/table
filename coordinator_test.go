@@ -23,7 +23,7 @@ func BenchmarkUpload(b *testing.B) {
 	ctx, cancel := context.WithCancel(context.Background())
 	store := &Store{ctx: ctx, options: options, storage: discardedUploads{}, uploads: upload.New(ctx, 1)}
 	table := &Table{store: store, known: make(map[string]struct{})}
-	table.coordinator.start(table)
+	table.start()
 	defer func() {
 		assert.NoError(b, store.uploads.Stop())
 		table.timer.Stop()
@@ -126,7 +126,7 @@ func TestCoordinatorCancel(t *testing.T) {
 		})
 		second <- err
 	}()
-	// The second writer may be waiting for the view or coordinator lock.
+	// The second writer may be waiting for the view or command lock.
 	cancelRequest()
 	close(release)
 	require.NoError(t, <-first)
@@ -142,7 +142,7 @@ func TestCoordinatorCancel(t *testing.T) {
 func TestCoordinatorOps(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	table := &Table{store: &Store{ctx: ctx}}
-	table.coordinator.start(table)
+	table.start()
 	var posted sync.WaitGroup
 	var count int
 	for range 8 {
@@ -184,10 +184,9 @@ func (s *blockedBatches) Write(ctx context.Context, key string, data []byte) err
 func TestSyncBatch(t *testing.T) {
 	first, last := newReceipt(), newReceipt()
 	first.finish()
-	table := &Table{store: &Store{ctx: context.Background()}}
-	table.coordinator = coordinator{table: table, timer: time.NewTimer(time.Hour), pending: 2, batches: []*batch{
-		{running: true, items: []queued{{receipt: first}, {receipt: last}}},
-	}}
+	table := &Table{store: &Store{ctx: context.Background()}, timer: time.NewTimer(time.Hour), pending: 2,
+		batches: []*batch{{running: true, items: []queued{{receipt: first}, {receipt: last}}}},
+	}
 	defer table.timer.Stop()
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
@@ -205,10 +204,9 @@ func BenchmarkSyncSnapshot(b *testing.B) {
 				items[i].receipt = newReceipt()
 				items[i].receipt.finish()
 			}
-			table := &Table{store: &Store{ctx: context.Background()}}
-			table.coordinator = coordinator{table: table, timer: time.NewTimer(time.Hour), pending: count, batches: []*batch{
-				{running: true, items: items},
-			}}
+			table := &Table{store: &Store{ctx: context.Background()}, timer: time.NewTimer(time.Hour), pending: count,
+				batches: []*batch{{running: true, items: items}},
+			}
 			defer table.timer.Stop()
 			b.ReportAllocs()
 			for b.Loop() {

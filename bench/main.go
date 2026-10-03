@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	"fmt"
 	"log"
 	"sync"
@@ -75,6 +76,17 @@ func main() {
 	if id == "" {
 		log.Fatal("seed table: no rows")
 	}
+	jsonRow, found, err := t.Read(ctx, id)
+	if err != nil || !found {
+		log.Fatal("seed JSON row: ", err)
+	}
+	jsonName, nameOK := jsonRow.Get[string]("name")
+	jsonScore, scoreOK := jsonRow.Get[float64]("score")
+	if !nameOK || !scoreOK {
+		log.Fatal("seed JSON row: missing fields")
+	}
+	jsonNumber := jsontext.Value(`12.5`)
+	jsonValue := []byte(`{"score":12.5}`)
 	otherStore, err := table.New(bucket, "bench")
 	if err != nil {
 		log.Fatal(err)
@@ -106,6 +118,19 @@ func main() {
 				panic(err)
 			}
 		})
+		b.Run("read/field", func(int) {
+			score, ok := jsonRow.Get[float64]("score")
+			if !ok || score != jsonScore {
+				panic(score)
+			}
+		})
+		b.Run("read/two", func(int) {
+			name, nameOK := jsonRow.Get[string]("name")
+			score, scoreOK := jsonRow.Get[float64]("score")
+			if !nameOK || !scoreOK || name != jsonName || score != jsonScore {
+				panic("row fields changed")
+			}
+		})
 		drain()
 		b.Run("each/1000", func(int) {
 			count := 0
@@ -114,6 +139,34 @@ func main() {
 			}
 			if count != 1000 {
 				panic(count)
+			}
+		})
+		b.Run("each/values", func(int) {
+			count := 0
+			var total float64
+			for row := range t.Each(ctx) {
+				name, nameOK := row.Get[string]("name")
+				score, scoreOK := row.Get[float64]("score")
+				if !nameOK || !scoreOK || name == "" || score < 0 || score >= 1000 {
+					panic("invalid row fields")
+				}
+				count++
+				total += score
+			}
+			if count != 1000 || total != 499500 {
+				panic("row values changed")
+			}
+		})
+		b.Run("json/number", func(int) {
+			row := jsonRow
+			if err := row.Set("score", jsonNumber); err != nil {
+				panic(err)
+			}
+		})
+		b.Run("json/unmarshal", func(int) {
+			row := jsonRow
+			if err := row.UnmarshalJSON(jsonValue); err != nil {
+				panic(err)
 			}
 		})
 		drain()
@@ -181,6 +234,21 @@ func main() {
 			}
 			wg.Wait()
 		})
+		b.RunN("parallel/read-batch", func(int) int {
+			const workers, reads = 8, 256
+			var wg sync.WaitGroup
+			for range workers {
+				wg.Go(func() {
+					for range reads {
+						if _, _, err := t.Read(ctx, id); err != nil {
+							panic(err)
+						}
+					}
+				})
+			}
+			wg.Wait()
+			return workers * reads
+		})
 		drain()
 		b.Run("parallel/writers", func(i int) {
 			var wg sync.WaitGroup
@@ -223,6 +291,14 @@ func main() {
 			wg.Wait()
 		})
 		drainMulti()
+		drain()
+
+		// This measures the full checkpoint operation, including S3 I/O.
+		b.Run("checkpoint/1000", func(int) {
+			if err := t.Checkpoint(ctx); err != nil {
+				panic(err)
+			}
+		})
 	}, bench.WithConfidence(95))
 }
 

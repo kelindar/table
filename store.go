@@ -139,10 +139,10 @@ func (s *Store) unlockLifecycle() { <-s.lifecycle }
 
 func (s *Store) openTableLocked(ctx context.Context, id string, schema Schema) (_ *Table, err error) {
 	t := s.tables[id]
-	if t != nil {
-		if !maps.Equal(t.schema, schema) {
-			return nil, ErrInvalidSchema
-		}
+	switch {
+	case t != nil && !maps.Equal(t.schema, schema):
+		return nil, ErrInvalidSchema
+	case t != nil:
 		return t, nil
 	}
 
@@ -152,7 +152,7 @@ func (s *Store) openTableLocked(ctx context.Context, id string, schema Schema) (
 		return nil, err
 	}
 	t.install(candidate)
-	t.coordinator.start(t)
+	t.start()
 
 	s.tables[id] = t
 	if s.maintenance == nil {
@@ -210,12 +210,10 @@ func (s *Store) Close(ctx context.Context) error {
 	if err := s.sync(ctx); err != nil {
 		return err
 	}
-	if err := s.finalize(ctx); err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return err
-		}
-		// Immutable segments remain durable when a final checkpoint cannot be
-		// published. The next open can retry checkpointing them.
+	// Immutable segments remain durable when a final checkpoint cannot be
+	// published. The next open can retry checkpointing them.
+	if err := s.finalize(ctx); err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		return err
 	}
 	err := s.stopUploads()
 	s.state.Store(storeClosed)

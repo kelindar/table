@@ -51,7 +51,7 @@ scan:
 			if err != nil {
 				return err
 			}
-			if err := t.merge(ctx, func() error {
+			if err := t.call(ctx, func() error {
 				if err := t.mergeCheckpoint(checkpoint); err != nil {
 					return err
 				}
@@ -69,10 +69,10 @@ scan:
 		}
 		known := make(map[string]struct{}, len(entries))
 		for _, entry := range entries {
-			if err := ctx.Err(); err != nil {
+			switch err := ctx.Err(); {
+			case err != nil:
 				return err
-			}
-			if entry.IsDir() {
+			case entry.IsDir():
 				continue
 			}
 			name := entry.Name()
@@ -111,7 +111,7 @@ scan:
 			if err := t.validateSegment(seg); err != nil {
 				return fmt.Errorf("table: validate segment %q: %w", name, err)
 			}
-			if err := t.merge(ctx, func() error {
+			if err := t.call(ctx, func() error {
 				t.mu.Lock()
 				defer t.mu.Unlock()
 				for _, m := range seg.Mutations {
@@ -127,11 +127,11 @@ scan:
 			}
 		}
 		_, _, endETag, err := t.readCheckpointPointer(ctx)
-		if err != nil {
+		switch {
+		case err != nil:
 			return err
-		}
-		if startETag == endETag {
-			return t.merge(ctx, func() error {
+		case startETag == endETag:
+			return t.call(ctx, func() error {
 				t.mu.Lock()
 				t.known = known
 				t.mu.Unlock()
@@ -290,10 +290,10 @@ func (t *Table) appendBatches(batches []batch, items []queued) ([]batch, error) 
 
 func (t *Table) loadSchema(ctx context.Context) error {
 	schema, err := t.store.readSchema(ctx, t.id)
-	if err != nil {
+	switch {
+	case err != nil:
 		return err
-	}
-	if !maps.Equal(t.schema, schema) {
+	case !maps.Equal(t.schema, schema):
 		return ErrInvalidSchema
 	}
 	return nil

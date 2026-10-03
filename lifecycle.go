@@ -20,10 +20,10 @@ func (t *Table) touch() {
 }
 
 func (t *Table) ensureActive(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
+	switch err := ctx.Err(); {
+	case err != nil:
 		return err
-	}
-	if t.isActive() {
+	case t.isActive():
 		t.touch()
 		return nil
 	}
@@ -31,10 +31,10 @@ func (t *Table) ensureActive(ctx context.Context) error {
 }
 
 func (t *Table) runActive(ctx context.Context, action func(context.Context) error) error {
-	if err := ctx.Err(); err != nil {
+	switch err := ctx.Err(); {
+	case err != nil:
 		return err
-	}
-	if t.store.state.Load() != storeOpen {
+	case t.store.state.Load() != storeOpen:
 		return ErrClosed
 	}
 	return t.run(ctx, func(ctx context.Context) error {
@@ -44,15 +44,6 @@ func (t *Table) runActive(ctx context.Context, action func(context.Context) erro
 		t.touch()
 		return action(ctx)
 	})
-}
-
-// merge applies storage results on the coordinator. An unpublished candidate
-// has no coordinator and owns its state exclusively during loading.
-func (t *Table) merge(ctx context.Context, action func() error) error {
-	if t.coordinator.table == nil {
-		return action()
-	}
-	return t.call(ctx, action)
 }
 
 func (t *Table) load(ctx context.Context) (_ *Table, err error) {
@@ -84,10 +75,10 @@ func (t *Table) load(ctx context.Context) (_ *Table, err error) {
 }
 
 func (t *Table) activate(ctx context.Context) error {
-	if t.isActive() {
+	switch {
+	case t.isActive():
 		return nil
-	}
-	if t.store.state.Load() != storeOpen {
+	case t.store.state.Load() != storeOpen:
 		return ErrClosed
 	}
 	candidate, err := t.load(ctx)
@@ -112,7 +103,7 @@ func (t *Table) activate(ctx context.Context) error {
 	return nil
 }
 
-// install transfers ownership of an unpublished candidate to the coordinator.
+// install transfers ownership of an unpublished candidate to the table.
 func (t *Table) install(candidate *Table) {
 	t.mu.Lock()
 	t.records, t.known = candidate.records, candidate.known

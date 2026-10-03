@@ -55,10 +55,10 @@ func Write(ctx context.Context, writer Writer, key string, data []byte) error {
 		attemptCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		err := writer.Write(attemptCtx, key, data)
 		cancel()
-		if err == nil {
+		switch {
+		case err == nil:
 			return nil
-		}
-		if ctx.Err() != nil || !Wait(ctx, Delay(attempt)) {
+		case ctx.Err() != nil || !Wait(ctx, Delay(attempt)):
 			return err
 		}
 	}

@@ -1,0 +1,118 @@
+package codec
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"strings"
+	"testing"
+
+	kbinary "github.com/kelindar/binary"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// The alias uses the original reflective codec for wire compatibility checks.
+type checkpointWire Checkpoint
+
+func TestCheckpointCodec(t *testing.T) {
+	marker := Stamp{Physical: 123, Logical: 2, Actor: "writer"}
+	for _, tc := range []struct {
+		name    string
+		records map[string]Record
+	}{
+		{"empty", map[string]Record{}},
+		{"row", map[string]Record{
+			"row": {Exists: true, Existence: marker, Fields: map[string]Stamp{"name": marker}, Payload: []byte{1, 2, 3}},
+		}},
+		{"deleted", map[string]Record{"row": {Existence: marker, Fields: map[string]Stamp{}}}},
+		{"multiple", map[string]Record{
+			"row":     {Exists: true, Existence: marker, Fields: map[string]Stamp{"name": marker, "score": {Physical: -1, Logical: ^uint32(0), Actor: "other"}}, Payload: []byte{1, 2, 3}},
+			"deleted": {Existence: marker, Fields: map[string]Stamp{}},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkpoint := Checkpoint{SchemaHash: 42, Coverage: []string{"segment.bin"}, MaxClock: marker, Records: tc.records}
+			original, err := kbinary.Marshal(checkpointWire(checkpoint))
+			require.NoError(t, err)
+			encoded, err := kbinary.Marshal(checkpoint)
+			require.NoError(t, err)
+			if tc.name != "multiple" {
+				assert.Equal(t, original, encoded)
+			}
+
+			var current Checkpoint
+			require.NoError(t, kbinary.Unmarshal(original, &current))
+			assert.Equal(t, checkpoint, current)
+			var previous checkpointWire
+			require.NoError(t, kbinary.Unmarshal(encoded, &previous))
+			assert.Equal(t, checkpointWire(checkpoint), previous)
+
+			for i := range encoded {
+				assert.Error(t, kbinary.Unmarshal(encoded[:i], &Checkpoint{}), "prefix %d", i)
+			}
+
+			var streamed Checkpoint
+			require.NoError(t, kbinary.NewDecoder(bytes.NewBuffer(encoded)).Decode(&streamed))
+			assert.Equal(t, checkpoint, streamed)
+			clear(original)
+			clear(encoded)
+			assert.Equal(t, checkpoint, current)
+			assert.Equal(t, checkpoint, streamed)
+		})
+	}
+
+	t.Run("key limit", func(t *testing.T) {
+		_, err := kbinary.Marshal(Checkpoint{Records: map[string]Record{strings.Repeat("x", 1<<16): {}}})
+		assert.Error(t, err)
+	})
+	t.Run("count limit", func(t *testing.T) {
+		header, err := kbinary.Marshal(checkpointWire{})
+		require.NoError(t, err)
+		for _, count := range []uint64{2, uint64(^uint(0) >> 1), ^uint64(0)} {
+			data := binary.AppendUvarint(bytes.Clone(header[:len(header)-1]), count)
+			assert.Error(t, kbinary.Unmarshal(data, &Checkpoint{}))
+			assert.Error(t, kbinary.NewDecoder(bytes.NewBuffer(data)).Decode(&Checkpoint{}))
+		}
+	})
+}
+
+func FuzzCheckpointCodec(f *testing.F) {
+	data, err := kbinary.Marshal(checkpointWire{Records: map[string]Record{"row": {Exists: true, Fields: map[string]Stamp{"name": {Physical: 1, Actor: "writer"}}, Payload: []byte{1, 2}}}})
+	require.NoError(f, err)
+	f.Add(data)
+	f.Add([]byte{})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var checkpoint Checkpoint
+		_ = kbinary.Unmarshal(data, &checkpoint)
+	})
+}
+
+func BenchmarkCheckpointCodec(b *testing.B) {
+	marker := Stamp{Physical: 123, Logical: 2, Actor: "writer"}
+	checkpoint := Checkpoint{SchemaHash: 42, Coverage: []string{"segment.bin"}, MaxClock: marker, Records: make(map[string]Record, 1000)}
+	for i := range 1000 {
+		checkpoint.Records[fmt.Sprintf("row-%d", i)] = Record{
+			Exists: true, Existence: marker, Fields: map[string]Stamp{"name": marker, "score": marker},
+			Payload: Compress(fmt.Appendf(nil, `{"name":"row-%d","score":%d}`, i, i)),
+		}
+	}
+	encoded, err := Pack(3, checkpoint)
+	require.NoError(b, err)
+	b.Run("encode/1000", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := Pack(3, checkpoint); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("decode/1000", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := Unpack(3, encoded, &Checkpoint{}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

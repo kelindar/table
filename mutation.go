@@ -63,7 +63,7 @@ func (t *Table) Write(ctx context.Context, id string, edit func(*Row) error) (Ro
 	return result, receipt, err
 }
 
-// edit runs mutations on the coordinator and preserves callback atomicity with reads.
+// edit serializes mutations and preserves callback atomicity with reads.
 func (t *Table) edit(ctx context.Context, action func() (*Receipt, error)) (*Receipt, error) {
 	for {
 		if err := t.ensureActive(ctx); err != nil {
@@ -113,10 +113,10 @@ func (t *Table) write(ctx context.Context, id string, creating bool, edit func(*
 	if err := edit(&row); err != nil {
 		return Row{}, nil, err
 	}
-	if err := ctx.Err(); err != nil {
+	switch err := ctx.Err(); {
+	case err != nil:
 		return Row{}, nil, err
-	}
-	if !creating && len(row.edits) == 0 {
+	case !creating && len(row.edits) == 0 && row.editField == "":
 		row.edits = nil
 		return row, nil, nil
 	}
@@ -126,11 +126,10 @@ func (t *Table) write(ctx context.Context, id string, creating bool, edit func(*
 	if creating {
 		m.Existence = existenceVisible
 	}
-	result := Row{id: id, edits: row.edits, payload: row.payload, schema: t.schema, maxValueBytes: t.store.options.MaxValueBytes, maxObjectBytes: t.store.options.MaxObjectBytes}
-	if result.edits == nil {
-		result.payload = state.Payload
-	}
+	result := row
 	row.edits = nil
+	row.editField = ""
+	row.editValue = cell{}
 	receipt, err := t.commit(ctx, m)
 	if err != nil {
 		return Row{}, nil, err

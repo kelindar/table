@@ -199,10 +199,10 @@ func TestConcurrentLifecycle(t *testing.T) {
 					}
 					return row.Set("score", value+1)
 				})
-				if errors.Is(err, ErrClosed) {
+				switch {
+				case errors.Is(err, ErrClosed):
 					return
-				}
-				if err != nil {
+				case err != nil:
 					refreshErrs <- err
 					return
 				}
@@ -260,10 +260,10 @@ func TestConcurrentLifecycle(t *testing.T) {
 		close(syncStarted)
 		for {
 			err := writerStore.Sync(ctx)
-			if errors.Is(err, ErrClosed) {
+			switch {
+			case errors.Is(err, ErrClosed):
 				return
-			}
-			if err != nil {
+			case err != nil:
 				select {
 				case refreshErrs <- err:
 				default:
@@ -1166,11 +1166,11 @@ type failCheckpointDelete struct {
 }
 
 func (s *failCheckpointDelete) Delete(ctx context.Context, key string) error {
-	if s.fail && s.deleteBeforeFailure == 0 {
+	switch {
+	case s.fail && s.deleteBeforeFailure == 0:
 		s.fail = false
 		return errInjectedCheckpointCrash
-	}
-	if s.fail {
+	case s.fail:
 		s.deleteBeforeFailure--
 	}
 	return s.objectStore.Delete(ctx, key)

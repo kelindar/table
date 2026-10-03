@@ -88,6 +88,7 @@ func (t *Table) buildCheckpoint(ctx context.Context, checkpoint diskCheckpoint) 
 	}
 	slices.Sort(checkpoint.Coverage)
 	maxClock := checkpoint.MaxClock
+	changed := false
 
 	entries, err := t.store.storage.List(ctx, t.key("segments"))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -96,10 +97,10 @@ func (t *Table) buildCheckpoint(ctx context.Context, checkpoint diskCheckpoint) 
 	// Records carry history forward; refresh coverage from the current segment listing.
 	names := make([]string, 0, len(entries))
 	for _, entry := range entries {
-		if err := ctx.Err(); err != nil {
+		switch err := ctx.Err(); {
+		case err != nil:
 			return diskCheckpoint{}, err
-		}
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".bin") {
+		case entry.IsDir() || !strings.HasSuffix(entry.Name(), ".bin"):
 			continue
 		}
 		name := entry.Name()
@@ -107,6 +108,7 @@ func (t *Table) buildCheckpoint(ctx context.Context, checkpoint diskCheckpoint) 
 		if _, covered := slices.BinarySearch(checkpoint.Coverage, name); covered {
 			continue
 		}
+		changed = true
 		data, err := t.store.storage.Read(ctx, t.key(path.Join("segments", name)))
 		if err != nil {
 			return diskCheckpoint{}, fmt.Errorf("table: read segment %q for checkpoint: %w", name, err)
@@ -131,8 +133,12 @@ func (t *Table) buildCheckpoint(ctx context.Context, checkpoint diskCheckpoint) 
 
 	slices.Sort(names)
 	checkpoint = diskCheckpoint{SchemaHash: t.hash, Coverage: slices.Compact(names), MaxClock: maxClock, Records: records}
-	if err := t.validateCheckpoint(checkpoint); err != nil {
-		return diskCheckpoint{}, err
+
+	// Unchanged rows and coverage were validated when the previous object was read.
+	if changed {
+		if err := t.validateCheckpoint(checkpoint); err != nil {
+			return diskCheckpoint{}, err
+		}
 	}
 	return checkpoint, nil
 }
@@ -211,19 +217,15 @@ func (t *Table) pruneObjects(ctx context.Context) error {
 	case err != nil:
 		return fmt.Errorf("table: list segments for cleanup: %w", err)
 	}
-	covered := make(map[string]struct{}, len(checkpoint.Coverage))
-	for _, name := range checkpoint.Coverage {
-		covered[name] = struct{}{}
-	}
-	deleted := make([]string, 0, len(covered))
+	deleted := make([]string, 0, len(checkpoint.Coverage))
 	for _, entry := range entries {
-		if err := ctx.Err(); err != nil {
+		switch err := ctx.Err(); {
+		case err != nil:
 			return err
-		}
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".bin") {
+		case entry.IsDir() || !strings.HasSuffix(entry.Name(), ".bin"):
 			continue
 		}
-		if _, ok := covered[entry.Name()]; !ok {
+		if _, covered := slices.BinarySearch(checkpoint.Coverage, entry.Name()); !covered {
 			continue
 		}
 		if err := t.store.storage.Delete(ctx, t.key(path.Join("segments", entry.Name()))); err != nil {
@@ -231,7 +233,7 @@ func (t *Table) pruneObjects(ctx context.Context) error {
 		}
 		deleted = append(deleted, entry.Name())
 	}
-	return t.merge(ctx, func() error {
+	return t.call(ctx, func() error {
 		t.mu.Lock()
 		defer t.mu.Unlock()
 		for _, name := range deleted {
@@ -245,16 +247,14 @@ func (t *Table) validateCheckpoint(checkpoint diskCheckpoint) error {
 	if checkpoint.SchemaHash != t.hash {
 		return ErrInvalidSegment
 	}
-	coverage := make(map[string]struct{}, len(checkpoint.Coverage))
-	for _, name := range checkpoint.Coverage {
+
+	// Coverage is owned by this decoded or newly built checkpoint.
+	slices.Sort(checkpoint.Coverage)
+	for i, name := range checkpoint.Coverage {
 		id := strings.TrimSuffix(name, ".bin")
-		if !strings.HasSuffix(name, ".bin") || validateID(id) != nil {
+		if !strings.HasSuffix(name, ".bin") || validateID(id) != nil || i > 0 && checkpoint.Coverage[i-1] == name {
 			return ErrInvalidSegment
 		}
-		if _, exists := coverage[name]; exists {
-			return ErrInvalidSegment
-		}
-		coverage[name] = struct{}{}
 	}
 	switch {
 	case checkpoint.MaxClock.Physical == 0:
@@ -265,10 +265,10 @@ func (t *Table) validateCheckpoint(checkpoint diskCheckpoint) error {
 		return ErrInvalidSegment
 	}
 	for id, record := range checkpoint.Records {
-		if validateID(id) != nil || !validStamp(record.Existence) || newer(record.Existence, checkpoint.MaxClock) {
+		switch {
+		case validateID(id) != nil || !validStamp(record.Existence) || newer(record.Existence, checkpoint.MaxClock):
 			return ErrInvalidSegment
-		}
-		if len(record.Payload) == 0 {
+		case len(record.Payload) == 0:
 			if len(record.Fields) != 0 {
 				return ErrInvalidSegment
 			}

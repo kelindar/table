@@ -45,10 +45,12 @@ func validateID(id string) error {
 }
 
 func rowChanges(row Row) (string, cell, map[string]cell) {
-	switch len(row.edits) {
-	case 0:
+	switch {
+	case row.edits == nil && row.editField != "":
+		return row.editField, row.editValue, nil
+	case len(row.edits) == 0:
 		return "", cell{}, nil
-	case 1:
+	case len(row.edits) == 1:
 		for field, value := range row.edits {
 			return field, value, nil
 		}

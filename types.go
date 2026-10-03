@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"github.com/kelindar/async"
+	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/store"
 	"github.com/kelindar/table/internal/upload"
+	"github.com/kelindar/table/internal/wal"
 )
 
 const (
@@ -157,8 +159,6 @@ type Store struct {
 // by other stores; background maintenance does this for active tables. A Table
 // is safe for concurrent use; a Row is not.
 type Table struct {
-	coordinator
-
 	store  *Store
 	id     string
 	hash   uint64
@@ -172,6 +172,20 @@ type Table struct {
 	checkpoint  string
 	lastRefresh time.Time
 	refreshErr  error
+
+	commandMu    sync.Mutex // serializes write buffering separately from storage I/O
+	storageTasks chan async.Task[struct{}]
+	storageLoop  async.Awaiter
+
+	// commandMu protects this mutable state.
+	queue        []queued
+	queueBytes   int64
+	batches      []*batch
+	pending      int
+	pendingBytes int64
+	wal          *wal.Log
+	timer        *time.Timer
+	flushAt      time.Time
 }
 
 type queued struct {
@@ -188,12 +202,7 @@ type batch struct {
 	running bool
 }
 
-type recordState struct {
-	Exists    bool
-	Existence stamp
-	Fields    map[string]stamp
-	Payload   []byte // Immutable compressed JSON; mutations replace the buffer.
-}
+type recordState = codec.Record
 
 type existence uint8
 
@@ -218,16 +227,6 @@ type segment struct {
 	Mutations  []mutation
 }
 
-type diskCheckpoint struct {
-	SchemaHash uint64
-	Coverage   []string // Segment names safe to delete after this checkpoint is published.
-	MaxClock   stamp
-	Records    map[string]recordState
-}
+type diskCheckpoint = codec.Checkpoint
 
-// stamp orders concurrent values deterministically. Actor breaks equal clocks.
-type stamp struct {
-	Physical int64
-	Logical  uint32
-	Actor    string
-}
+type stamp = codec.Stamp

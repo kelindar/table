@@ -6,6 +6,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"fmt"
 	"iter"
+	"maps"
 	"math"
 	"strconv"
 	"time"
@@ -16,7 +17,10 @@ import (
 // Row is a table row. Rows returned by Read and Write own their values. Rows
 // passed by Each are borrowed and valid only during the range body.
 type Row struct {
-	id             string
+	id string
+	// A single staged field stays inline until another field is set.
+	editField      string
+	editValue      cell
 	edits          map[string]cell // Staged edits; unchanged values stay in payload.
 	payload        []byte
 	schema         Schema
@@ -44,6 +48,12 @@ func (r Row) MarshalJSON() ([]byte, error) {
 			return nil, fmt.Errorf("table: patch row JSON: %w", err)
 		}
 	}
+	if r.editField != "" {
+		raw, err = patchRowJSON(raw, r.editField, r.editValue)
+		if err != nil {
+			return nil, fmt.Errorf("table: patch row JSON: %w", err)
+		}
+	}
 	return raw, nil
 }
 
@@ -59,10 +69,8 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 	if !raw.IsValid() || raw.Kind() != '{' {
 		return ErrInvalidValue
 	}
-	edits := make(map[string]cell, len(r.edits))
-	for field, value := range r.edits {
-		edits[field] = value
-	}
+	next := *r
+	next.edits = maps.Clone(next.edits)
 	var err error
 	var previous []byte
 	gjson.ParseBytes(data).ForEach(func(key, input gjson.Result) bool {
@@ -73,15 +81,17 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 			return false
 		}
 		value, ok := cellFromGJSON(input, definition.Type)
-		if !ok {
+		switch {
+		case !ok:
 			err = invalidField(field)
 			return false
-		}
-		if r.maxValueBytes > 0 && cellBytes(value) > r.maxValueBytes {
+		case r.maxValueBytes > 0 && cellBytes(value) > r.maxValueBytes:
 			err = ErrTooLarge
 			return false
 		}
-		if _, staged := edits[field]; !staged && len(r.payload) > 0 {
+		_, staged := next.edits[field]
+		staged = staged || next.editField != "" && next.editField == field
+		if !staged && len(r.payload) > 0 {
 			if previous == nil {
 				previous, err = decompressRowPayload(r.payload, r.maxObjectBytes)
 				if err != nil {
@@ -93,13 +103,13 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 				return true
 			}
 		}
-		edits[field] = value
+		next.stage(field, &value)
 		return true
 	})
 	if err != nil {
 		return err
 	}
-	r.edits = edits
+	*r = next
 	return nil
 }
 
@@ -113,17 +123,29 @@ func (r *Row) Set[T any](field string, input T) error {
 		return invalidField(field)
 	}
 	value, ok := cellFrom(any(input), definition.Type)
-	if !ok {
+	switch {
+	case !ok:
 		return invalidField(field)
-	}
-	if r.maxValueBytes > 0 && cellBytes(value) > r.maxValueBytes {
+	case r.maxValueBytes > 0 && cellBytes(value) > r.maxValueBytes:
 		return ErrTooLarge
 	}
-	if r.edits == nil {
-		r.edits = make(map[string]cell)
-	}
-	r.edits[field] = value
+	r.stage(field, &value)
 	return nil
+}
+
+// stage borrows value until return; staged cells belong to the row.
+func (r *Row) stage(field string, value *cell) {
+	switch {
+	case r.edits != nil:
+		r.edits[field] = *value
+	case r.editField == "" || r.editField == field:
+		r.editField = field
+		r.editValue = *value
+	default:
+		r.edits = map[string]cell{r.editField: r.editValue, field: *value}
+		r.editField = ""
+		r.editValue = cell{}
+	}
 }
 
 func cellBytes(value cell) int {
@@ -148,10 +170,12 @@ func (r Row) Get[T any](field string) (T, bool) {
 }
 
 func (r Row) field(field string) (cell, bool) {
-	if value, ok := r.edits[field]; ok {
+	switch value, ok := r.edits[field]; {
+	case ok:
 		return value, true
-	}
-	if len(r.payload) > 0 {
+	case r.editField != "" && r.editField == field:
+		return r.editValue, true
+	case len(r.payload) > 0:
 		definition, ok := r.schema[field]
 		if !ok {
 			return cell{}, false
@@ -234,25 +258,17 @@ func cellFrom(input any, kind Type) (cell, bool) {
 }
 
 func cellFromJSON(raw jsontext.Value, kind Type) (cell, bool) {
-	if !raw.IsValid() || raw.Kind() == 'n' {
+	switch {
+	case !raw.IsValid() || raw.Kind() == 'n':
 		return cell{}, false
+	case kind != TypeDate:
+		return cellFromGJSON(gjson.ParseBytes(raw), kind)
 	}
-	switch kind {
-	case TypeText, TypeSelect:
-		var value string
-		if jsonv2.Unmarshal(raw, &value) == nil {
-			return cell{Type: kind, Text: value}, true
-		}
-	case TypeNumber:
-		var value float64
-		if jsonv2.Unmarshal(raw, &value) == nil {
-			return cell{Type: kind, Number: value}, true
-		}
-	case TypeDate:
-		var value time.Time
-		if jsonv2.Unmarshal(raw, &value) == nil {
-			return cellFrom(value, kind)
-		}
+
+	// JSON date decoding rejects timestamps accepted by time.Parse.
+	var value time.Time
+	if jsonv2.Unmarshal(raw, &value) == nil {
+		return cellFrom(value, kind)
 	}
 	return cell{}, false
 }

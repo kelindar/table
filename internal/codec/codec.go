@@ -25,10 +25,10 @@ func (c *counter) Write(data []byte) (int, error) {
 // Size measures the framed object without retaining its encoded bytes.
 func Size(value any) (int64, error) {
 	var size counter
-	if err := kbinary.MarshalTo(value, &size); err != nil {
+	switch err := kbinary.MarshalTo(value, &size); {
+	case err != nil:
 		return 0, err
-	}
-	if uint64(size) > uint64(^uint32(0)) {
+	case uint64(size) > uint64(^uint32(0)):
 		return 0, errors.New("table: object too large to encode")
 	}
 	return int64(size) + headerSize, nil

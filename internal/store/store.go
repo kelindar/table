@@ -39,17 +39,17 @@ func (s Store) ReadVersion(ctx context.Context, key string) ([]byte, string, err
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil {
+	switch {
+	case err != nil:
 		return nil, "", err
-	}
-	if info.Size() > s.maxObjectBytes {
+	case info.Size() > s.maxObjectBytes:
 		return nil, "", ErrTooLarge
 	}
 	data, err := io.ReadAll(io.LimitReader(f, s.maxObjectBytes+1))
-	if err != nil {
+	switch {
+	case err != nil:
 		return nil, "", err
-	}
-	if int64(len(data)) > s.maxObjectBytes {
+	case int64(len(data)) > s.maxObjectBytes:
 		return nil, "", ErrTooLarge
 	}
 	file, ok := f.(*s3.File)

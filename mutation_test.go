@@ -245,10 +245,26 @@ func TestWriteSnapshot(t *testing.T) {
 	var retained *Row
 	created, receipt, err := table.Write(ctx, "", func(row *Row) error {
 		retained = row
-		return row.Set("name", "original")
+		if err := row.Set("name", "original"); err != nil {
+			return err
+		}
+		return row.Set("score", 1)
 	})
 	require.NoError(t, err)
+	require.NoError(t, created.Set("name", "outside"))
 	require.NoError(t, receipt.Wait(context.Background()))
+	readerStore, err := New(bucket, "owned-row")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, readerStore.Close(ctx)) })
+	reader, err := readerStore.Open(ctx, "items")
+	require.NoError(t, err)
+	stored, ok, err := reader.Read(ctx, created.ID())
+	require.NoError(t, err)
+	require.True(t, ok)
+	raw, err := stored.MarshalJSON()
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"name":"original","score":1}`, string(raw))
+	require.NoError(t, created.Set("name", "original"))
 
 	updated, receipt, err := table.Write(ctx, created.ID(), func(row *Row) error {
 		name, ok := row.Get[string]("name")
@@ -265,7 +281,7 @@ func TestWriteSnapshot(t *testing.T) {
 	score, ok := updated.Get[int]("score")
 	assert.True(t, ok)
 	assert.Equal(t, 4, score)
-	raw, err := updated.MarshalJSON()
+	raw, err = updated.MarshalJSON()
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"name":"original","score":4}`, string(raw))
 
@@ -298,7 +314,9 @@ func TestCompressedRowPatch(t *testing.T) {
 	require.NoError(t, table.apply(update))
 	assert.Same(t, &payload[0], &table.records["row"].Payload[0])
 	require.NoError(t, row.Set("score", 4))
-	assert.Len(t, row.edits, 1)
+	score, ok := row.Get[float64]("score")
+	assert.True(t, ok)
+	assert.Equal(t, 4.0, score)
 	assert.ErrorIs(t, row.UnmarshalJSON([]byte(`{"score":5,"score":6}`)), ErrInvalidValue)
 	assert.Error(t, row.UnmarshalJSON([]byte(`{"name":42}`)))
 	raw, err = row.MarshalJSON()

@@ -281,6 +281,37 @@ func BenchmarkParallelEach(b *testing.B) {
 	})
 }
 
+func BenchmarkParallelGet(b *testing.B) {
+	table := benchmarkReadTable()
+	ctx := context.Background()
+	snapshot, ok, err := table.Read(ctx, "row-0512")
+	if err != nil || !ok {
+		b.Fatal(err)
+	}
+	for _, fields := range []string{"field", "two"} {
+		b.Run(fields, func(b *testing.B) {
+			b.ReportAllocs()
+			b.RunParallel(func(pb *testing.PB) {
+				row := snapshot
+				for pb.Next() {
+					score, scoreOK := row.Get[float64]("score")
+					if !scoreOK || score != 512 {
+						b.Error("score changed")
+						return
+					}
+					if fields == "two" {
+						name, nameOK := row.Get[string]("name")
+						if !nameOK || name != "row-0512" {
+							b.Error("name changed")
+							return
+						}
+					}
+				}
+			})
+		})
+	}
+}
+
 func BenchmarkParallelApply(b *testing.B) {
 	table := benchmarkReadTable()
 	mutation := mutation{
@@ -318,7 +349,7 @@ func BenchmarkWriteAdmission(b *testing.B) {
 	options.FlushInterval = time.Hour
 	table.store.options = options
 	table.queue = make([]queued, 0, 1)
-	table.coordinator.start(table)
+	table.start()
 	defer func() { cancel(); assert.ErrorIs(b, table.storageLoop.Wait(), context.Canceled) }()
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -356,7 +387,7 @@ func BenchmarkWriteRows(b *testing.B) {
 				values[id] = cell{Type: TypeNumber, Number: float64(i)}
 			}
 			require.NoError(b, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, Existence: existenceVisible, Values: values}))
-			table.coordinator.start(table)
+			table.start()
 			defer func() { cancel(); assert.ErrorIs(b, table.storageLoop.Wait(), context.Canceled) }()
 			b.ReportAllocs()
 			b.ResetTimer()

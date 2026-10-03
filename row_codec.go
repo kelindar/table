@@ -18,13 +18,12 @@ func patchRowJSON(raw []byte, field string, value cell) ([]byte, error) {
 
 func decompressRowPayload(payload []byte, maxBytes int64) ([]byte, error) {
 	raw, err := codec.Decompress(payload)
-	if err != nil {
+	switch {
+	case err != nil:
 		return nil, err
-	}
-	if maxBytes > 0 && int64(len(raw)) > maxBytes {
+	case maxBytes > 0 && int64(len(raw)) > maxBytes:
 		return nil, ErrTooLarge
-	}
-	if len(raw) == 0 || jsontext.Value(raw).Kind() != '{' {
+	case len(raw) == 0 || jsontext.Value(raw).Kind() != '{':
 		return nil, ErrInvalidValue
 	}
 	return raw, nil

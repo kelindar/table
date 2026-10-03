@@ -266,3 +266,28 @@ func TestCheckpointPayload(t *testing.T) {
 		assert.JSONEq(t, `{"name":"old"}`, string(raw))
 	})
 }
+
+func TestCheckpointCoverageOrder(t *testing.T) {
+	table := &Table{hash: 1}
+	for _, tc := range []struct {
+		name     string
+		coverage []string
+		valid    bool
+	}{
+		{"unsorted", []string{"z.bin", "a.bin", "m.bin"}, true},
+		{"duplicate", []string{"z.bin", "a.bin", "z.bin"}, false},
+		{"path", []string{"nested/a.bin"}, false},
+		{"suffix", []string{"a.txt"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkpoint := diskCheckpoint{SchemaHash: table.hash, Coverage: tc.coverage}
+			err := table.validateCheckpoint(checkpoint)
+			if !tc.valid {
+				assert.ErrorIs(t, err, ErrInvalidSegment)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, []string{"a.bin", "m.bin", "z.bin"}, checkpoint.Coverage)
+		})
+	}
+}
