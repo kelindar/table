@@ -18,7 +18,7 @@ type discardedUploads struct{ objectStore }
 func (discardedUploads) Write(context.Context, string, []byte) error { return nil }
 
 func BenchmarkUpload(b *testing.B) {
-	options, err := (Options{}).withDefaults()
+	options, err := (options{}).withDefaults()
 	require.NoError(b, err)
 	ctx, cancel := context.WithCancel(context.Background())
 	store := &Store{ctx: ctx, options: options, storage: discardedUploads{}, uploads: upload.New(ctx, 1)}
@@ -68,7 +68,7 @@ func TestCoordinatorWork(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	store, err := New(bucket, "coordinator-work", Options{RefreshInterval: time.Hour})
+	store, err := New("s3://table-test/coordinator-work", Bucket(bucket), RefreshInterval(time.Hour))
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
@@ -101,7 +101,7 @@ func TestCoordinatorCancel(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	store, err := New(bucket, "coordinator-cancel", Options{RefreshInterval: time.Hour})
+	store, err := New("s3://table-test/coordinator-cancel", Bucket(bucket), RefreshInterval(time.Hour))
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
@@ -224,7 +224,7 @@ func TestSyncSnapshot(t *testing.T) {
 			_, bucket := testBucket(t)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			store, err := New(bucket, "sync-snapshot", Options{FlushInterval: time.Hour, RefreshInterval: time.Hour})
+			store, err := New("s3://table-test/sync-snapshot", Bucket(bucket), FlushInterval(time.Hour), RefreshInterval(time.Hour))
 			require.NoError(t, err)
 			table, err := store.Create(ctx, "items", testSchema())
 			require.NoError(t, err)

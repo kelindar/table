@@ -12,9 +12,9 @@ import (
 )
 
 func TestRowJSON(t *testing.T) {
-	row := Row{schema: map[string]Field{
-		"name":  {Type: TypeText},
-		"score": {Type: TypeNumber},
+	row := Row{schema: map[string]Type{
+		"name":  TypeText,
+		"score": TypeNumber,
 	}}
 	require.NoError(t, json.Unmarshal([]byte(`{"name":"agent","score":3.5}`), &row))
 	data, err := json.Marshal(row)
@@ -32,8 +32,8 @@ func TestRowJSON(t *testing.T) {
 func TestTableWALRecovery(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	options := Options{WALDir: t.TempDir(), FlushInterval: time.Hour}
-	writerStore, err := New(bucket, "wal-recovery", options)
+	options := []Option{Bucket(bucket), WALDir(t.TempDir()), FlushInterval(time.Hour)}
+	writerStore, err := New("s3://table-test/wal-recovery", options...)
 	require.NoError(t, err)
 	writer, err := writerStore.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
@@ -44,7 +44,7 @@ func TestTableWALRecovery(t *testing.T) {
 	require.NotNil(t, receipt)
 	require.NoError(t, writer.wal.Close())
 
-	readerStore, err := New(bucket, "wal-recovery", options)
+	readerStore, err := New("s3://table-test/wal-recovery", options...)
 	require.NoError(t, err)
 	reader, err := readerStore.Open(ctx, "items")
 	require.NoError(t, err)
@@ -62,7 +62,7 @@ func TestTableWALRecovery(t *testing.T) {
 func TestWALRollback(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New(bucket, "wal-rollback", Options{WALDir: t.TempDir(), FlushInterval: time.Hour})
+	store, err := New("s3://table-test/wal-rollback", Bucket(bucket), WALDir(t.TempDir()), FlushInterval(time.Hour))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, store.Close(ctx)) })
 	table, err := store.Create(ctx, "items", testSchema())
@@ -108,7 +108,7 @@ func TestWALValidation(t *testing.T) {
 			payload, err := codec.Pack(objectMutation, m)
 			require.NoError(t, err)
 			table := &Table{schema: testSchema(), records: make(map[string]recordState),
-				store: &Store{options: Options{MaxValueBytes: 5, MaxStorePendingWrites: 4, MaxStorePendingBytes: 1024}}}
+				store: &Store{options: options{MaxValueBytes: 5, MaxStorePendingWrites: 4, MaxStorePendingBytes: 1024}}}
 			assert.ErrorIs(t, table.replay(payload), ErrInvalidSegment)
 			assert.Empty(t, table.records)
 			assert.Empty(t, table.queue)

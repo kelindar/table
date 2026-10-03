@@ -67,10 +67,10 @@ func Open(root, prefix, tableID string) (*Log, error) {
 
 // Append synchronously persists payload. It does not retain the caller's slice.
 func (w *Log) Append(payload []byte) error {
-	if w == nil {
+	switch {
+	case w == nil:
 		return nil
-	}
-	if w.closed {
+	case w.closed:
 		return tidwallwal.ErrClosed
 	}
 	last, err := w.log.LastIndex()
@@ -123,10 +123,10 @@ func (w *Log) Replay(ctx context.Context, apply func([]byte) error) error {
 
 // Reset removes all records. Call only after remote durability is confirmed.
 func (w *Log) Reset() error {
-	if w == nil {
+	switch {
+	case w == nil:
 		return nil
-	}
-	if w.closed {
+	case w.closed:
 		return tidwallwal.ErrClosed
 	}
 	last, err := w.log.LastIndex()
@@ -141,10 +141,7 @@ func (w *Log) Reset() error {
 
 // Close releases the log and its directory lock. It is safe to repeat.
 func (w *Log) Close() error {
-	if w == nil {
-		return nil
-	}
-	if w.closed {
+	if w == nil || w.closed {
 		return nil
 	}
 	w.closed = true
@@ -190,25 +187,19 @@ func recoverTail(path string) error {
 		}
 		segments = append(segments, entry)
 	}
-	if len(segments) == 0 {
+	switch {
+	case len(segments) == 0:
 		return nil
-	}
-	if start != -1 && end != -1 {
+	case start != -1 && end != -1:
 		return tidwallwal.ErrCorrupt
-	}
-	if start != -1 || end != -1 {
-		marker := start
-		if end != -1 {
-			marker = end
-		}
-		incomplete, err := inspectSegment(filepath.Join(path, segments[marker].Name()))
-		if err != nil {
+	case start != -1 || end != -1:
+		marker := max(start, end)
+		switch incomplete, err := inspectSegment(filepath.Join(path, segments[marker].Name())); {
+		case err != nil:
 			return err
-		}
-		if incomplete != -1 {
+		case incomplete != -1:
 			return tidwallwal.ErrCorrupt
-		}
-		if end != -1 {
+		case end != -1:
 			return nil
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"math"
 
 	"github.com/kelindar/s3"
 )
@@ -45,7 +46,7 @@ func (s Store) ReadVersion(ctx context.Context, key string) ([]byte, string, err
 	case info.Size() > s.maxObjectBytes:
 		return nil, "", ErrTooLarge
 	}
-	data, err := io.ReadAll(io.LimitReader(f, s.maxObjectBytes+1))
+	data, err := io.ReadAll(io.LimitReader(f, min(s.maxObjectBytes, math.MaxInt64-1)+1))
 	switch {
 	case err != nil:
 		return nil, "", err

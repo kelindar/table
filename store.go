@@ -5,35 +5,36 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
-	"strings"
 
 	"github.com/kelindar/async"
-	"github.com/kelindar/s3"
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/identity"
 	"github.com/kelindar/table/internal/store"
 	"github.com/kelindar/table/internal/upload"
 )
 
-// New creates a local store over an S3 bucket. Memory is a rebuildable cache;
-// only successfully uploaded segments are durable unless Options.WALDir is set,
-// in which case accepted mutations also survive a process restart on that disk.
-// The prefix may be empty.
-func New(bucket *s3.Bucket, prefix string, options ...Options) (*Store, error) {
-	if bucket == nil {
-		return nil, errors.New("table: nil S3 bucket")
+// New creates a store at s3://bucket or s3://bucket/prefix. It resolves AWS
+// credentials and S3_ENDPOINT unless Bucket supplies an existing bucket.
+// The bucket must already exist. Memory is a rebuildable cache; Receipt.Wait
+// waits for S3 durability. WALDir also enables local recovery.
+// Credential discovery is synchronous and may contact AWS services. Bucket
+// supplies an already configured connection instead.
+//
+// Options are applied in order and validated before connecting. Nil options
+// and negative numeric settings return an error.
+func New(location string, opts ...Option) (*Store, error) {
+	var config options
+	for _, apply := range opts {
+		if apply == nil {
+			return nil, errors.New("table: nil option")
+		}
+		apply(&config)
 	}
-	var opts Options
-	switch len(options) {
-	case 0:
-	case 1:
-		opts = options[0]
-	default:
-		return nil, errors.New("table: at most one Options value is allowed")
+	config, err := config.withDefaults()
+	if err != nil {
+		return nil, err
 	}
-	var err error
-	opts, err = opts.withDefaults()
+	bucket, prefix, err := connect(location, config.Bucket)
 	if err != nil {
 		return nil, err
 	}
@@ -44,12 +45,12 @@ func New(bucket *s3.Bucket, prefix string, options ...Options) (*Store, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	refreshCtx, cancelRefresh := context.WithCancel(context.Background())
 	return &Store{
-		storage:       store.New(bucket, opts.MaxObjectBytes),
-		prefix:        strings.Trim(prefix, "/"),
+		storage:       store.New(bucket, config.MaxObjectBytes),
+		prefix:        prefix,
 		actor:         actor,
 		tables:        make(map[string]*Table),
 		lifecycle:     make(chan struct{}, 1),
-		options:       opts,
+		options:       config,
 		uploads:       upload.New(ctx, maxUploads),
 		ctx:           ctx,
 		cancel:        cancel,
@@ -60,6 +61,8 @@ func New(bucket *s3.Bucket, prefix string, options ...Options) (*Store, error) {
 
 // Create creates a table with an immutable schema. It returns ErrExists when
 // the table already exists; use Open to access an existing table.
+// Create borrows schema for this call and keeps a copy. Do not mutate schema
+// until the call returns; later changes do not affect the table.
 func (s *Store) Create(ctx context.Context, id string, schema Schema) (*Table, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -83,7 +86,8 @@ func (s *Store) Create(ctx context.Context, id string, schema Schema) (*Table, e
 	case !errors.Is(err, ErrNotFound):
 		return nil, err
 	}
-	data, err := codec.Pack(objectSchema, schema)
+	stored := schema.stored()
+	data, err := codec.Pack(objectSchema, stored)
 	switch {
 	case err != nil:
 		return nil, fmt.Errorf("table: encode schema: %w", err)
@@ -97,7 +101,7 @@ func (s *Store) Create(ctx context.Context, id string, schema Schema) (*Table, e
 	case !created:
 		return nil, ErrExists
 	}
-	return s.openTableLocked(ctx, id, schema)
+	return s.openTableLocked(ctx, id, stored)
 }
 
 // Open loads an existing table and its immutable schema. It returns ErrNotFound
@@ -137,16 +141,17 @@ func (s *Store) lockLifecycle(ctx context.Context) error {
 
 func (s *Store) unlockLifecycle() { <-s.lifecycle }
 
-func (s *Store) openTableLocked(ctx context.Context, id string, schema Schema) (_ *Table, err error) {
+func (s *Store) openTableLocked(ctx context.Context, id string, schema storedSchema) (_ *Table, err error) {
 	t := s.tables[id]
 	switch {
-	case t != nil && !maps.Equal(t.schema, schema):
+	case t != nil && (!schema.matches(t.schema) || schemaHash(schema) != t.hash):
 		return nil, ErrInvalidSchema
 	case t != nil:
 		return t, nil
 	}
 
-	t = &Table{store: s, id: id, hash: schemaHash(schema), schema: maps.Clone(schema), maxRowBytes: rowSizeLimit(schema, s.options.MaxValueBytes)}
+	types := schema.types()
+	t = &Table{store: s, id: id, hash: schemaHash(schema), schema: types, maxRowBytes: rowSizeLimit(types, s.options.MaxValueBytes)}
 	candidate, err := t.load(ctx)
 	if err != nil {
 		return nil, err
@@ -187,9 +192,12 @@ func (s *Store) sync(ctx context.Context) error {
 	return async.InvokeAll(ctx, 0, tasks).Wait()
 }
 
-// Close flushes pending mutations. It is safe to retry after a timeout. Once
-// Close starts, Create, Open, Sync, and writes return ErrClosed. Repeated Close
-// calls return nil after shutdown completes.
+// Close drains accepted mutations and releases local resources. It is safe to
+// retry after a timeout. Once closing starts, writes, maintenance, Create, Open,
+// and Sync return ErrClosed. Read and Each can still use loaded tables, but
+// sleeping tables cannot reload. ID, Schema, RefreshStatus, and owned Row values
+// remain usable.
+// Repeated Close calls return nil after shutdown completes.
 func (s *Store) Close(ctx context.Context) error {
 	if s.state.Load() == storeClosed {
 		return nil
@@ -282,22 +290,6 @@ func (s *Store) finalize(ctx context.Context) error {
 		first = cmp.Or(first, table.finalize(ctx))
 	}
 	return first
-}
-
-func (o Options) withDefaults() (Options, error) {
-	if o.FlushInterval < 0 || o.MaxBatchBytes < 0 || o.MaxPendingWrites < 0 || o.MaxPendingBytes < 0 || o.MaxStorePendingWrites < 0 || o.MaxStorePendingBytes < 0 || o.MaxValueBytes < 0 || o.MaxObjectBytes < 0 || o.RefreshInterval < 0 {
-		return Options{}, errors.New("table: options must not be negative")
-	}
-	o.FlushInterval = cmp.Or(o.FlushInterval, batchWindow)
-	o.MaxBatchBytes = cmp.Or(o.MaxBatchBytes, 1<<20)
-	o.MaxPendingWrites = cmp.Or(o.MaxPendingWrites, maxPending)
-	o.MaxPendingBytes = cmp.Or(o.MaxPendingBytes, defaultMaxObjectBytes)
-	o.MaxStorePendingWrites = cmp.Or(o.MaxStorePendingWrites, maxPending*maxUploads)
-	o.MaxStorePendingBytes = cmp.Or(o.MaxStorePendingBytes, 256<<20)
-	o.MaxValueBytes = cmp.Or(o.MaxValueBytes, 1<<20)
-	o.MaxObjectBytes = cmp.Or(o.MaxObjectBytes, defaultMaxObjectBytes)
-	o.RefreshInterval = cmp.Or(o.RefreshInterval, defaultRefreshInterval)
-	return o, nil
 }
 
 func (s *Store) reservePending(writes int, bytes int64) error {

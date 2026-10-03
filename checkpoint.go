@@ -283,7 +283,7 @@ func (t *Table) validateCheckpoint(checkpoint diskCheckpoint) error {
 			field := key.String()
 			marker, exists := record.Fields[field]
 			definition, defined := t.schema[field]
-			value, ok := cellFromGJSON(input, definition.Type)
+			value, ok := cellFromGJSON(input, definition)
 			if !exists || !defined || !ok || !validStamp(marker) || newer(marker, checkpoint.MaxClock) || t.validateValue(field, value) != nil {
 				valid = false
 				return false

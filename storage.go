@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"math"
 	"path"
 	"strings"
@@ -200,7 +199,7 @@ func (t *Table) validateMutation(m mutation) error {
 
 func (t *Table) validateValue(id string, value cell) error {
 	field, ok := t.schema[id]
-	if !ok || value.Type != field.Type {
+	if !ok || value.Type != field {
 		return ErrInvalidSegment
 	}
 	switch value.Type {
@@ -303,13 +302,13 @@ func (t *Table) loadSchema(ctx context.Context) error {
 	switch {
 	case err != nil:
 		return err
-	case !maps.Equal(t.schema, schema):
+	case !schema.matches(t.schema) || schemaHash(schema) != t.hash:
 		return ErrInvalidSchema
 	}
 	return nil
 }
 
-func (s *Store) readSchema(ctx context.Context, id string) (Schema, error) {
+func (s *Store) readSchema(ctx context.Context, id string) (storedSchema, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -323,8 +322,8 @@ func (s *Store) readSchema(ctx context.Context, id string) (Schema, error) {
 	return decodeSchemaObject(data)
 }
 
-func decodeSchemaObject(data []byte) (Schema, error) {
-	var schema Schema
+func decodeSchemaObject(data []byte) (storedSchema, error) {
+	var schema storedSchema
 	if err := codec.Unpack(objectSchema, data, &schema); err != nil {
 		return nil, fmt.Errorf("table: decode schema: %w", err)
 	}

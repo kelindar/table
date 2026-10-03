@@ -11,7 +11,7 @@ import (
 	"github.com/zeebo/xxh3"
 )
 
-func schemaHash(schema Schema) uint64 {
+func schemaHash(schema storedSchema) uint64 {
 	ids := make([]string, 0, len(schema))
 	for id := range schema {
 		ids = append(ids, id)
@@ -25,7 +25,47 @@ func schemaHash(schema Schema) uint64 {
 	return xxh3.Hash(payload.Bytes())
 }
 
+func (s Schema) stored() storedSchema {
+	stored := make(storedSchema, len(s))
+	for id, kind := range s {
+		stored[id] = storedField{Type: kind}
+	}
+	return stored
+}
+
+func (s storedSchema) types() Schema {
+	schema := make(Schema, len(s))
+	for id, field := range s {
+		schema[id] = field.Type
+	}
+	return schema
+}
+
+func (s storedSchema) matches(schema Schema) bool {
+	if len(s) != len(schema) {
+		return false
+	}
+	for id, field := range s {
+		if kind, ok := schema[id]; !ok || kind != field.Type {
+			return false
+		}
+	}
+	return true
+}
+
 func (s Schema) validate() error {
+	if len(s) == 0 {
+		return fmt.Errorf("%w: no fields", ErrInvalidSchema)
+	}
+	for id, kind := range s {
+		if id == "" || kind < TypeText || kind > TypeSelect {
+			return ErrInvalidSchema
+		}
+	}
+	return nil
+}
+
+func (s storedSchema) validate() error {
 	if len(s) == 0 {
 		return fmt.Errorf("%w: no fields", ErrInvalidSchema)
 	}

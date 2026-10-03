@@ -35,16 +35,16 @@ func decompressRowPayload(payload []byte, maxBytes int64) ([]byte, error) {
 // JSON escaping can expand each key or text byte sixfold; fixed-point float64
 // formatting needs up to 327 bytes, and dates need up to 32 including quotes.
 func rowSizeLimit(schema Schema, maxValueBytes int) int64 {
-	if maxValueBytes <= 0 {
+	switch {
+	case maxValueBytes <= 0:
 		return 0
-	}
-	if int64(maxValueBytes) > (math.MaxInt64-2)/6 {
+	case int64(maxValueBytes) > (math.MaxInt64-2)/6:
 		return math.MaxInt64
 	}
 	size := int64(2)
-	for id, field := range schema {
+	for id, kind := range schema {
 		valueSize := int64(327)
-		switch field.Type {
+		switch kind {
 		case TypeText, TypeSelect:
 			valueSize = 2 + 6*int64(maxValueBytes)
 		case TypeDate:

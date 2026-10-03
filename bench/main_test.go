@@ -17,8 +17,8 @@ import (
 func TestBenchmarkSchema(t *testing.T) {
 	schema := benchmarkSchema()
 	assert.Len(t, schema, 2)
-	assert.Equal(t, table.TypeText, schema["name"].Type)
-	assert.Equal(t, table.TypeNumber, schema["score"].Type)
+	assert.Equal(t, table.TypeText, schema["name"])
+	assert.Equal(t, table.TypeNumber, schema["score"])
 }
 
 // BenchmarkDurable isolates one acknowledged update from background maintenance.
@@ -29,7 +29,7 @@ func BenchmarkDurable(b *testing.B) {
 			server := mock.New("table-durable-bench", "us-east-1")
 			defer server.Close()
 			bucket := s3.NewBucket(aws.DeriveKey(server.URL(), "access", "secret", "us-east-1", "s3"), "table-durable-bench")
-			store, err := table.New(bucket, "durable-bench", table.Options{RefreshInterval: time.Hour})
+			store, err := table.New("s3://table-durable-bench/durable-bench", table.Bucket(bucket), table.RefreshInterval(time.Hour))
 			require.NoError(b, err)
 			defer func() { require.NoError(b, store.Close(ctx)) }()
 			tbl, err := store.Create(ctx, "items", benchmarkSchema())
@@ -66,9 +66,9 @@ func BenchmarkRefresh(b *testing.B) {
 	server := mock.New("table-refresh-bench", "us-east-1")
 	defer server.Close()
 	bucket := s3.NewBucket(aws.DeriveKey(server.URL(), "access", "secret", "us-east-1", "s3"), "table-refresh-bench")
-	options := table.Options{FlushInterval: time.Nanosecond, RefreshInterval: time.Hour}
+	options := []table.Option{table.Bucket(bucket), table.FlushInterval(time.Nanosecond), table.RefreshInterval(time.Hour)}
 
-	writerStore, err := table.New(bucket, "refresh-bench", options)
+	writerStore, err := table.New("s3://table-refresh-bench/refresh-bench", options...)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -95,7 +95,7 @@ func BenchmarkRefresh(b *testing.B) {
 		}
 	}
 
-	readerStore, err := table.New(bucket, "refresh-bench", options)
+	readerStore, err := table.New("s3://table-refresh-bench/refresh-bench", options...)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -164,8 +164,8 @@ func BenchmarkCheckpointRefresh(b *testing.B) {
 	server := mock.New("table-checkpoint-bench", "us-east-1")
 	defer server.Close()
 	bucket := s3.NewBucket(aws.DeriveKey(server.URL(), "access", "secret", "us-east-1", "s3"), "table-checkpoint-bench")
-	options := table.Options{FlushInterval: time.Hour, RefreshInterval: time.Hour}
-	writerStore, err := table.New(bucket, "checkpoint-bench", options)
+	options := []table.Option{table.Bucket(bucket), table.FlushInterval(time.Hour), table.RefreshInterval(time.Hour)}
+	writerStore, err := table.New("s3://table-checkpoint-bench/checkpoint-bench", options...)
 	require.NoError(b, err)
 	defer func() { require.NoError(b, writerStore.Close(ctx)) }()
 	writer, err := writerStore.Create(ctx, "items", benchmarkSchema())
@@ -182,7 +182,7 @@ func BenchmarkCheckpointRefresh(b *testing.B) {
 	require.NoError(b, writerStore.Sync(ctx))
 	require.NoError(b, writer.Checkpoint(ctx))
 	require.NoError(b, writer.Prune(ctx))
-	readerStore, err := table.New(bucket, "checkpoint-bench", options)
+	readerStore, err := table.New("s3://table-checkpoint-bench/checkpoint-bench", options...)
 	require.NoError(b, err)
 	defer func() { require.NoError(b, readerStore.Close(ctx)) }()
 	reader, err := readerStore.Open(ctx, "items")

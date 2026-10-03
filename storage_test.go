@@ -27,7 +27,7 @@ import (
 func TestSyncError(t *testing.T) {
 	server, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New(bucket, "tests")
+	store, err := New("s3://table-test/tests", Bucket(bucket))
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
@@ -42,7 +42,7 @@ func TestSyncError(t *testing.T) {
 	require.NoError(t, receipt.Wait(ctx))
 	require.NoError(t, store.Sync(ctx))
 
-	other, err := New(bucket, "tests")
+	other, err := New("s3://table-test/tests", Bucket(bucket))
 	require.NoError(t, err)
 	reloaded, err := other.Open(ctx, "items")
 	require.NoError(t, err)
@@ -58,7 +58,7 @@ func TestSyncError(t *testing.T) {
 func TestCloseRetry(t *testing.T) {
 	server, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New(bucket, "close-retry")
+	store, err := New("s3://table-test/close-retry", Bucket(bucket))
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
@@ -76,7 +76,7 @@ func TestCloseRetry(t *testing.T) {
 func TestCloseAdmission(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New(bucket, "close")
+	store, err := New("s3://table-test/close", Bucket(bucket))
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
@@ -109,12 +109,13 @@ func TestCloseAdmission(t *testing.T) {
 		require.NoError(t, receipt.Wait(context.Background()))
 	}
 
-	other, err := New(bucket, "close")
+	other, err := New("s3://table-test/close", Bucket(bucket))
 	require.NoError(t, err)
 	reloaded, err := other.Open(ctx, "items")
 	require.NoError(t, err)
 	seen := 0
-	for range reloaded.Each(ctx) {
+	for _, err := range reloaded.Each(ctx) {
+		require.NoError(t, err)
 		seen++
 	}
 	assert.Equal(t, len(ids), seen)
@@ -123,7 +124,7 @@ func TestCloseAdmission(t *testing.T) {
 func TestRetryDrain(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New(bucket, "retry-drain", Options{FlushInterval: time.Hour})
+	store, err := New("s3://table-test/retry-drain", Bucket(bucket), FlushInterval(time.Hour))
 	require.NoError(t, err)
 
 	const tableCount = maxUploads * 2
@@ -164,13 +165,13 @@ func TestRetryDrain(t *testing.T) {
 func TestConcurrentLifecycle(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	writerStore, err := New(bucket, "concurrent-shutdown", Options{WALDir: t.TempDir()})
+	writerStore, err := New("s3://table-test/concurrent-shutdown", Bucket(bucket), WALDir(t.TempDir()))
 	require.NoError(t, err)
 	writer, err := writerStore.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
 	row, receipt := writeValues(t, writer, ctx, "", map[string]any{"score": 0})
 	require.NoError(t, receipt.Wait(ctx))
-	readerStore, err := New(bucket, "concurrent-shutdown")
+	readerStore, err := New("s3://table-test/concurrent-shutdown", Bucket(bucket))
 	require.NoError(t, err)
 	reader, err := readerStore.Open(ctx, "items")
 	require.NoError(t, err)
@@ -315,7 +316,7 @@ func TestConcurrentLifecycle(t *testing.T) {
 func TestPendingLimit(t *testing.T) {
 	server, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New(bucket, "limit")
+	store, err := New("s3://table-test/limit", Bucket(bucket))
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
@@ -334,20 +335,20 @@ func TestStorageSchemaObjects(t *testing.T) {
 	server, bucket := testBucket(t)
 	ctx := context.Background()
 	schema := testSchema()
-	valid, err := codec.Pack(objectSchema, schema)
+	valid, err := codec.Pack(objectSchema, schema.stored())
 	require.NoError(t, err)
 	server.PutObject("legacy/tables/items/schema.bin", valid)
-	store, err := New(bucket, "legacy")
+	store, err := New("s3://table-test/legacy", Bucket(bucket))
 	require.NoError(t, err)
 	table, err := store.Open(ctx, "items")
 	require.NoError(t, err)
 	assert.Equal(t, "items", table.ID())
 
-	bad, err := codec.Pack(objectSchema, schema)
+	bad, err := codec.Pack(objectSchema, schema.stored())
 	require.NoError(t, err)
 	bad[10]++
 	server.PutObject("bad/tables/items/schema.bin", bad)
-	badStore, err := New(bucket, "bad")
+	badStore, err := New("s3://table-test/bad", Bucket(bucket))
 	require.NoError(t, err)
 	_, err = badStore.Open(ctx, "items")
 	assert.Error(t, err)
@@ -361,7 +362,7 @@ func TestCreateAtomic(t *testing.T) {
 		schema Schema
 	}{
 		{name: "matching", schema: testSchema()},
-		{name: "conflicting", schema: Schema{"other": {Type: TypeText}}},
+		{name: "conflicting", schema: Schema{"other": TypeText}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			barrier := &createBarrier{arrived: make(chan struct{}), release: make(chan struct{})}
@@ -369,7 +370,7 @@ func TestCreateAtomic(t *testing.T) {
 			stores := make([]*Store, 2)
 			for i := range stores {
 				var err error
-				stores[i], err = New(bucket, "atomic")
+				stores[i], err = New("s3://table-test/atomic", Bucket(bucket))
 				require.NoError(t, err)
 			}
 
@@ -421,7 +422,7 @@ func TestCreateAtomic(t *testing.T) {
 func TestAcceptedRetry(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New(bucket, "accepted-retry", Options{FlushInterval: time.Hour})
+	store, err := New("s3://table-test/accepted-retry", Bucket(bucket), FlushInterval(time.Hour))
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
@@ -465,7 +466,7 @@ func TestAcceptedRetry(t *testing.T) {
 	require.NoError(t, store.Sync(ctx))
 	require.NoError(t, receipt.Wait(context.Background()))
 
-	readerStore, err := New(bucket, "accepted-retry")
+	readerStore, err := New("s3://table-test/accepted-retry", Bucket(bucket))
 	require.NoError(t, err)
 	reader, err := readerStore.Open(ctx, "items")
 	require.NoError(t, err)
@@ -486,7 +487,7 @@ func TestReceiptDurable(t *testing.T) {
 	}
 	server, bucket := testFaultBucket(t, lostResponse.handle)
 	ctx := context.Background()
-	store, err := New(bucket, "response-loss")
+	store, err := New("s3://table-test/response-loss", Bucket(bucket))
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
@@ -523,7 +524,7 @@ func TestReceiptDurable(t *testing.T) {
 	assert.Equal(t, 2, segmentWrites)
 	require.NoError(t, store.Sync(waitCtx))
 	cancel()
-	readerStore, err := New(bucket, "response-loss")
+	readerStore, err := New("s3://table-test/response-loss", Bucket(bucket))
 	require.NoError(t, err)
 	reader, err := readerStore.Open(ctx, "items")
 	require.NoError(t, err)
@@ -537,7 +538,7 @@ func TestReceiptDurable(t *testing.T) {
 func TestQueueDeadline(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New(bucket, "queue-deadline", Options{FlushInterval: time.Hour})
+	store, err := New("s3://table-test/queue-deadline", Bucket(bucket), FlushInterval(time.Hour))
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
@@ -607,7 +608,7 @@ func TestStorageContext(t *testing.T) {
 	stall := &stalledRequest{entered: make(chan struct{}, 1)}
 	_, bucket := testFaultBucket(t, stall.handle)
 	ctx := context.Background()
-	store, err := New(bucket, "storage-context")
+	store, err := New("s3://table-test/storage-context", Bucket(bucket))
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
@@ -646,7 +647,7 @@ func TestStorageContext(t *testing.T) {
 func TestSegmentAtomic(t *testing.T) {
 	server, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New(bucket, "segment-atomic")
+	store, err := New("s3://table-test/segment-atomic", Bucket(bucket))
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
@@ -682,9 +683,9 @@ func TestSegmentAtomic(t *testing.T) {
 }
 
 func TestSegmentFields(t *testing.T) {
-	table := &Table{store: &Store{options: Options{MaxValueBytes: 5}}, hash: 1, schema: map[string]Field{
-		"name":  {Type: TypeText},
-		"score": {Type: TypeNumber},
+	table := &Table{store: &Store{options: options{MaxValueBytes: 5}}, hash: 1, schema: map[string]Type{
+		"name":  TypeText,
+		"score": TypeNumber,
 	}}
 	marker := stamp{Physical: 1, Actor: "actor"}
 	valid := mutation{
@@ -722,14 +723,15 @@ func TestSegmentFields(t *testing.T) {
 func TestResourceLimits(t *testing.T) {
 	server, bucket := testBucket(t)
 	ctx := context.Background()
-	opts := Options{
-		FlushInterval: time.Hour, MaxBatchBytes: 200, MaxPendingWrites: 16,
-		MaxPendingBytes: 8192, MaxStorePendingWrites: 20,
-		MaxStorePendingBytes: 16384, MaxValueBytes: 4, MaxObjectBytes: 512,
+	opts := []Option{
+		Bucket(bucket), FlushInterval(time.Hour), MaxBatchBytes(200),
+		MaxPendingWrites(16), MaxPendingBytes(8192),
+		MaxStorePendingWrites(20), MaxStorePendingBytes(16384),
+		MaxValueBytes(4), MaxObjectBytes(512),
 	}
-	store, err := New(bucket, "resource-limits", opts)
+	store, err := New("s3://table-test/resource-limits", opts...)
 	require.NoError(t, err)
-	table, err := store.Create(ctx, "items", Schema{"name": {Type: TypeText}})
+	table, err := store.Create(ctx, "items", Schema{"name": TypeText})
 	require.NoError(t, err)
 	_, _, err = table.Write(ctx, "", func(row *Row) error { return row.Set("name", "12345") })
 	assert.ErrorIs(t, err, ErrTooLarge)
@@ -752,10 +754,10 @@ func TestResourceLimits(t *testing.T) {
 	for _, key := range segments {
 		object, ok := server.GetObject(key)
 		require.True(t, ok)
-		assert.LessOrEqual(t, int64(len(object.Content)), opts.MaxBatchBytes)
+		assert.LessOrEqual(t, int64(len(object.Content)), store.options.MaxBatchBytes)
 	}
 
-	server.PutObject("resource-limits/tables/items/segments/oversized.bin", make([]byte, opts.MaxObjectBytes+1))
+	server.PutObject("resource-limits/tables/items/segments/oversized.bin", make([]byte, store.options.MaxObjectBytes+1))
 	_, err = store.storage.Read(ctx, "resource-limits/tables/items/segments/oversized.bin")
 	assert.ErrorIs(t, err, ErrTooLarge)
 	require.NoError(t, store.Close(ctx))
@@ -764,7 +766,7 @@ func TestResourceLimits(t *testing.T) {
 func TestBatchSizeFlush(t *testing.T) {
 	server, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New(bucket, "batch-size", Options{FlushInterval: time.Hour})
+	store, err := New("s3://table-test/batch-size", Bucket(bucket), FlushInterval(time.Hour))
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
@@ -792,7 +794,7 @@ func BenchmarkBatchIntervals(b *testing.B) {
 	for _, interval := range []time.Duration{time.Millisecond, 10 * time.Millisecond, 50 * time.Millisecond} {
 		b.Run(interval.String(), func(b *testing.B) {
 			server, bucket := testBucket(b)
-			store, err := New(bucket, "batch-interval", Options{FlushInterval: interval})
+			store, err := New("s3://table-test/batch-interval", Bucket(bucket), FlushInterval(interval))
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -829,8 +831,8 @@ func BenchmarkBatchIntervals(b *testing.B) {
 func TestPendingLimits(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	opts := Options{FlushInterval: time.Hour, MaxPendingWrites: 2, MaxStorePendingWrites: 3}
-	store, err := New(bucket, "pending-limits", opts)
+	opts := []Option{Bucket(bucket), FlushInterval(time.Hour), MaxPendingWrites(2), MaxStorePendingWrites(3)}
+	store, err := New("s3://table-test/pending-limits", opts...)
 	require.NoError(t, err)
 	first, err := store.Create(ctx, "first", testSchema())
 	require.NoError(t, err)
@@ -853,7 +855,7 @@ func TestPendingLimits(t *testing.T) {
 func TestPendingBytes(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New(bucket, "pending-bytes", Options{MaxPendingBytes: 1, MaxStorePendingBytes: 1})
+	store, err := New("s3://table-test/pending-bytes", Bucket(bucket), MaxPendingBytes(1), MaxStorePendingBytes(1))
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
@@ -868,7 +870,7 @@ func TestPendingBytes(t *testing.T) {
 func TestWriteNoop(t *testing.T) {
 	server, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New(bucket, "noop", Options{FlushInterval: time.Hour})
+	store, err := New("s3://table-test/noop", Bucket(bucket), FlushInterval(time.Hour))
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
@@ -924,459 +926,6 @@ func TestWriteNoop(t *testing.T) {
 	require.NoError(t, store.Close(ctx))
 }
 
-func TestCheckpointReplay(t *testing.T) {
-	server, bucket := testBucket(t)
-	ctx := context.Background()
-	store, err := New(bucket, "checkpoint")
-	require.NoError(t, err)
-	table, err := store.Create(ctx, "items", testSchema())
-	require.NoError(t, err)
-	visible, receipt := writeValues(t, table, ctx, "", map[string]any{"name": "before", "score": 1})
-	require.NoError(t, receipt.Wait(ctx))
-	hidden, receipt := writeValues(t, table, ctx, "", map[string]any{"name": "hidden"})
-	require.NoError(t, receipt.Wait(ctx))
-	_, err = table.Delete(ctx, hidden.ID())
-	require.NoError(t, err)
-	require.NoError(t, store.Sync(ctx))
-
-	controlStore, err := New(bucket, "checkpoint-control")
-	require.NoError(t, err)
-	control, err := controlStore.Create(ctx, "items", testSchema())
-	require.NoError(t, err)
-	copySegments := func() {
-		for _, key := range server.ListObjects("checkpoint/tables/items/segments/") {
-			object, ok := server.GetObject(key)
-			require.True(t, ok)
-			server.PutObject("checkpoint-control"+strings.TrimPrefix(key, "checkpoint"), object.Content)
-		}
-	}
-	copySegments()
-	control, err = controlStore.Open(ctx, "items")
-	require.NoError(t, err)
-
-	require.NoError(t, table.Checkpoint(ctx))
-	_, receipt, err = table.Write(ctx, visible.ID(), func(row *Row) error { return row.Set("score", 2) })
-	require.NoError(t, err)
-	require.NoError(t, receipt.Wait(ctx))
-	_, err = table.Restore(ctx, hidden.ID())
-	require.NoError(t, err)
-	require.NoError(t, store.Sync(ctx))
-	copySegments()
-	require.NoError(t, control.Refresh(ctx))
-
-	restoredStore, err := New(bucket, "checkpoint")
-	require.NoError(t, err)
-	restored, err := restoredStore.Open(ctx, "items")
-	require.NoError(t, err)
-	assertRecordSnapshots(t, control.records, restored.records, testSchema())
-	assert.Equal(t, control.clock.Physical, restored.clock.Physical)
-	assert.Equal(t, control.clock.Logical, restored.clock.Logical)
-	assert.Len(t, restored.known, len(server.ListObjects("checkpoint/tables/items/segments/")))
-
-	require.NoError(t, restoredStore.Close(ctx))
-	require.NoError(t, controlStore.Close(ctx))
-	require.NoError(t, store.Close(ctx))
-}
-
-func TestCheckpointNoPending(t *testing.T) {
-	_, bucket := testBucket(t)
-	ctx := context.Background()
-	store, err := New(bucket, "checkpoint-optimistic", Options{FlushInterval: time.Hour})
-	require.NoError(t, err)
-	table, err := store.Create(ctx, "items", testSchema())
-	require.NoError(t, err)
-	row, receipt := writeValues(t, table, ctx, "", map[string]any{"score": 1})
-	require.NoError(t, store.Sync(ctx))
-	require.NoError(t, receipt.Wait(ctx))
-	_, optimistic, err := table.Write(ctx, row.ID(), func(row *Row) error { return row.Set("score", 2) })
-	require.NoError(t, err)
-	require.NoError(t, table.Checkpoint(ctx))
-
-	readerStore, err := New(bucket, "checkpoint-optimistic")
-	require.NoError(t, err)
-	reader, err := readerStore.Open(ctx, "items")
-	require.NoError(t, err)
-	read, found, err := reader.Read(ctx, row.ID())
-	require.NoError(t, err)
-	require.True(t, found)
-	value, ok := read.Get[int]("score")
-	require.True(t, ok)
-	assert.Equal(t, 1, value)
-
-	require.NoError(t, store.Sync(ctx))
-	require.NoError(t, optimistic.Wait(ctx))
-	require.NoError(t, reader.Refresh(ctx))
-	read, found, err = reader.Read(ctx, row.ID())
-	require.NoError(t, err)
-	require.True(t, found)
-	value, ok = read.Get[int]("score")
-	require.True(t, ok)
-	assert.Equal(t, 2, value)
-	require.NoError(t, readerStore.Close(ctx))
-	require.NoError(t, store.Close(ctx))
-}
-
-func TestCheckpointPruneCoverage(t *testing.T) {
-	server, bucket := testBucket(t)
-	ctx := context.Background()
-	store, err := New(bucket, "checkpoint-prune")
-	require.NoError(t, err)
-	table, err := store.Create(ctx, "items", testSchema())
-	require.NoError(t, err)
-	visible, receipt := writeValues(t, table, ctx, "", map[string]any{"name": "kept"})
-	require.NoError(t, receipt.Wait(ctx))
-	hidden, receipt := writeValues(t, table, ctx, "", map[string]any{"name": "hidden"})
-	require.NoError(t, receipt.Wait(ctx))
-	_, err = table.Delete(ctx, hidden.ID())
-	require.NoError(t, err)
-	require.NoError(t, store.Sync(ctx))
-	require.NoError(t, table.Checkpoint(ctx))
-	checkpoint, found, _, err := table.readCheckpointVersion(ctx)
-	require.NoError(t, err)
-	require.True(t, found)
-	covered := append([]string(nil), checkpoint.Coverage...)
-	coveredSet := make(map[string]struct{}, len(covered))
-	for _, name := range covered {
-		coveredSet[name] = struct{}{}
-	}
-
-	_, receipt, err = table.Write(ctx, visible.ID(), func(row *Row) error { return row.Set("score", 9) })
-	require.NoError(t, err)
-	require.NoError(t, receipt.Wait(ctx))
-	require.NoError(t, store.Sync(ctx))
-	segments := server.ListObjects("checkpoint-prune/tables/items/segments/")
-	require.Len(t, segments, len(covered)+1)
-	tail := strings.TrimPrefix(segments[0], "checkpoint-prune/tables/items/segments/")
-	for _, key := range segments {
-		name := strings.TrimPrefix(key, "checkpoint-prune/tables/items/segments/")
-		if _, ok := coveredSet[name]; !ok {
-			tail = name
-		}
-	}
-	base := store.storage
-	store.storage = &failCheckpointDelete{objectStore: base, deleteBeforeFailure: 1, fail: true}
-	assert.ErrorIs(t, table.Prune(ctx), errInjectedCheckpointCrash)
-	store.storage = base
-	partial := server.ListObjects("checkpoint-prune/tables/items/segments/")
-	assert.Greater(t, len(partial), 1)
-
-	readerStore, err := New(bucket, "checkpoint-prune")
-	require.NoError(t, err)
-	reader, err := readerStore.Open(ctx, "items")
-	require.NoError(t, err)
-	assert.Len(t, reader.known, len(partial))
-	require.NoError(t, table.Prune(ctx))
-	remaining := server.ListObjects("checkpoint-prune/tables/items/segments/")
-	require.Equal(t, []string{"checkpoint-prune/tables/items/segments/" + tail}, remaining)
-
-	assert.Len(t, reader.known, len(partial))
-	visibleRow, ok, err := reader.Read(ctx, visible.ID())
-	require.NoError(t, err)
-	require.True(t, ok)
-	score, ok := visibleRow.Get[int]("score")
-	assert.True(t, ok)
-	assert.Equal(t, 9, score)
-	_, ok, err = reader.Read(ctx, hidden.ID())
-	require.NoError(t, err)
-	assert.False(t, ok)
-	require.NoError(t, readerStore.Close(ctx))
-	require.NoError(t, store.Close(ctx))
-}
-
-func TestCheckpointCoverage(t *testing.T) {
-	server, bucket := testBucket(t)
-	ctx := context.Background()
-	store, err := New(bucket, "checkpoint-coverage")
-	require.NoError(t, err)
-	table, err := store.Create(ctx, "items", testSchema())
-	require.NoError(t, err)
-	var ids []string
-	for score := range 2 {
-		row, receipt := writeValues(t, table, ctx, "", map[string]any{"score": score})
-		ids = append(ids, row.ID())
-		require.NoError(t, receipt.Wait(ctx))
-		require.NoError(t, store.Sync(ctx))
-	}
-	require.NoError(t, table.Checkpoint(ctx))
-	checkpoint, found, _, err := table.readCheckpointVersion(ctx)
-	require.NoError(t, err)
-	require.True(t, found)
-	assert.Len(t, checkpoint.Coverage, 2)
-
-	base := store.storage
-	store.storage = &failCheckpointDelete{objectStore: base, deleteBeforeFailure: 1, fail: true}
-	assert.ErrorIs(t, table.Prune(ctx), errInjectedCheckpointCrash)
-	store.storage = base
-	partial := server.ListObjects("checkpoint-coverage/tables/items/segments/")
-	require.Len(t, partial, 1)
-	remaining := strings.TrimPrefix(partial[0], "checkpoint-coverage/tables/items/segments/")
-	require.NoError(t, table.Checkpoint(ctx))
-	checkpoint, found, _, err = table.readCheckpointVersion(ctx)
-	require.NoError(t, err)
-	require.True(t, found)
-	assert.Equal(t, []string{remaining}, checkpoint.Coverage)
-	require.NoError(t, table.Prune(ctx))
-	assert.Empty(t, server.ListObjects("checkpoint-coverage/tables/items/segments/"))
-
-	for score := 2; score < 10; score++ {
-		row, receipt := writeValues(t, table, ctx, "", map[string]any{"score": score})
-		ids = append(ids, row.ID())
-		require.NoError(t, receipt.Wait(ctx))
-		require.NoError(t, store.Sync(ctx))
-		require.NoError(t, table.Checkpoint(ctx))
-		checkpoint, found, _, err = table.readCheckpointVersion(ctx)
-		require.NoError(t, err)
-		require.True(t, found)
-		assert.Len(t, checkpoint.Coverage, 1)
-		require.NoError(t, table.Prune(ctx))
-		assert.Empty(t, server.ListObjects("checkpoint-coverage/tables/items/segments/"))
-	}
-
-	readerStore, err := New(bucket, "checkpoint-coverage")
-	require.NoError(t, err)
-	reader, err := readerStore.Open(ctx, "items")
-	require.NoError(t, err)
-	for _, id := range ids {
-		_, found, err := reader.Read(ctx, id)
-		require.NoError(t, err)
-		assert.True(t, found)
-	}
-	require.NoError(t, readerStore.Close(ctx))
-	require.NoError(t, store.Close(ctx))
-}
-
-var errInjectedCheckpointCrash = errors.New("injected checkpoint crash")
-
-type failCheckpointReplace struct {
-	objectStore
-	fail bool
-}
-
-func (s *failCheckpointReplace) Replace(ctx context.Context, key, etag string, data []byte) (string, bool, error) {
-	if s.fail {
-		s.fail = false
-		return "", false, errInjectedCheckpointCrash
-	}
-	return s.objectStore.Replace(ctx, key, etag, data)
-}
-
-type failCheckpointDelete struct {
-	objectStore
-	deleteBeforeFailure int
-	fail                bool
-}
-
-func (s *failCheckpointDelete) Delete(ctx context.Context, key string) error {
-	switch {
-	case s.fail && s.deleteBeforeFailure == 0:
-		s.fail = false
-		return errInjectedCheckpointCrash
-	case s.fail:
-		s.deleteBeforeFailure--
-	}
-	return s.objectStore.Delete(ctx, key)
-}
-
-type checkpointReplaceBarrier struct {
-	objectStore
-	entered chan struct{}
-	release chan struct{}
-}
-
-func (s *checkpointReplaceBarrier) Replace(ctx context.Context, key, etag string, data []byte) (string, bool, error) {
-	select {
-	case s.entered <- struct{}{}:
-	default:
-	}
-	select {
-	case <-s.release:
-	case <-ctx.Done():
-		return "", false, ctx.Err()
-	}
-	return s.objectStore.Replace(ctx, key, etag, data)
-}
-
-type checkpointListBarrier struct {
-	objectStore
-	once    sync.Once
-	entered chan struct{}
-	release chan struct{}
-}
-
-func (s *checkpointListBarrier) List(ctx context.Context, key string) ([]fs.DirEntry, error) {
-	entries, err := s.objectStore.List(ctx, key)
-	if err != nil {
-		return nil, err
-	}
-	if strings.HasSuffix(key, "/segments") {
-		s.once.Do(func() {
-			close(s.entered)
-			select {
-			case <-s.release:
-			case <-ctx.Done():
-			}
-		})
-	}
-	return entries, nil
-}
-
-func TestCheckpointPublishCrash(t *testing.T) {
-	server, bucket := testBucket(t)
-	ctx := context.Background()
-	store, err := New(bucket, "checkpoint-publish-crash")
-	require.NoError(t, err)
-	table, err := store.Create(ctx, "items", testSchema())
-	require.NoError(t, err)
-	row, receipt := writeValues(t, table, ctx, "", map[string]any{"score": 1})
-	require.NoError(t, receipt.Wait(ctx))
-	require.NoError(t, table.Checkpoint(ctx))
-	pointerBefore, ok := server.GetObject("checkpoint-publish-crash/tables/items/checkpoint.bin")
-	require.True(t, ok)
-	oldPointer := append([]byte(nil), pointerBefore.Content...)
-	_, receipt, err = table.Write(ctx, row.ID(), func(row *Row) error { return row.Set("score", 2) })
-	require.NoError(t, err)
-	require.NoError(t, receipt.Wait(ctx))
-	require.NoError(t, store.Sync(ctx))
-
-	base := store.storage
-	store.storage = &failCheckpointReplace{objectStore: base, fail: true}
-	err = table.Checkpoint(ctx)
-	assert.ErrorIs(t, err, errInjectedCheckpointCrash)
-	store.storage = base
-	pointerAfter, ok := server.GetObject("checkpoint-publish-crash/tables/items/checkpoint.bin")
-	require.True(t, ok)
-	assert.Equal(t, oldPointer, pointerAfter.Content)
-
-	readerStore, err := New(bucket, "checkpoint-publish-crash")
-	require.NoError(t, err)
-	reader, err := readerStore.Open(ctx, "items")
-	require.NoError(t, err)
-	result, found, err := reader.Read(ctx, row.ID())
-	require.NoError(t, err)
-	require.True(t, found)
-	score, ok := result.Get[int]("score")
-	assert.True(t, ok)
-	assert.Equal(t, 2, score)
-	require.NoError(t, readerStore.Close(ctx))
-	require.NoError(t, store.Close(ctx))
-}
-
-func TestCheckpointConcurrentRebase(t *testing.T) {
-	_, bucket := testBucket(t)
-	ctx := context.Background()
-	firstStore, err := New(bucket, "checkpoint-race")
-	require.NoError(t, err)
-	first, err := firstStore.Create(ctx, "items", testSchema())
-	require.NoError(t, err)
-	_, receipt := writeValues(t, first, ctx, "", map[string]any{"score": 1})
-	require.NoError(t, receipt.Wait(ctx))
-	require.NoError(t, firstStore.Sync(ctx))
-	require.NoError(t, first.Checkpoint(ctx))
-
-	secondStore, err := New(bucket, "checkpoint-race")
-	require.NoError(t, err)
-	second, err := secondStore.Open(ctx, "items")
-	require.NoError(t, err)
-	barrier := &checkpointReplaceBarrier{objectStore: firstStore.storage, entered: make(chan struct{}, 2), release: make(chan struct{})}
-	firstStore.storage = barrier
-	secondStore.storage = barrier
-	errs := make(chan error, 2)
-	go func() { errs <- first.Checkpoint(ctx) }()
-	go func() { errs <- second.Checkpoint(ctx) }()
-	for range 2 {
-		select {
-		case <-barrier.entered:
-		case <-time.After(2 * time.Second):
-			close(barrier.release)
-			t.Fatal("checkpoint builders did not reach conditional publication")
-		}
-	}
-	close(barrier.release)
-	assert.NoError(t, <-errs)
-	assert.NoError(t, <-errs)
-	firstStore.storage = barrier.objectStore
-	secondStore.storage = barrier.objectStore
-	require.NoError(t, firstStore.Close(ctx))
-	require.NoError(t, secondStore.Close(ctx))
-}
-
-func TestRefreshPruneRace(t *testing.T) {
-	_, bucket := testBucket(t)
-	ctx := context.Background()
-	writerStore, err := New(bucket, "checkpoint-reader-race")
-	require.NoError(t, err)
-	writer, err := writerStore.Create(ctx, "items", testSchema())
-	require.NoError(t, err)
-	readerStore, err := New(bucket, "checkpoint-reader-race")
-	require.NoError(t, err)
-	reader, err := readerStore.Open(ctx, "items")
-	require.NoError(t, err)
-	row, receipt := writeValues(t, writer, ctx, "", map[string]any{"name": "durable"})
-	require.NoError(t, receipt.Wait(ctx))
-	require.NoError(t, writerStore.Sync(ctx))
-
-	barrier := &checkpointListBarrier{objectStore: readerStore.storage, entered: make(chan struct{}), release: make(chan struct{})}
-	readerStore.storage = barrier
-	refreshResult := make(chan error, 1)
-	go func() { refreshResult <- reader.Refresh(ctx) }()
-	select {
-	case <-barrier.entered:
-	case <-time.After(2 * time.Second):
-		close(barrier.release)
-		t.Fatal("reader did not enter segment listing")
-	}
-	require.NoError(t, writer.Checkpoint(ctx))
-	require.NoError(t, writer.Prune(ctx))
-	close(barrier.release)
-	require.NoError(t, <-refreshResult)
-	loaded, found, err := reader.Read(ctx, row.ID())
-	require.NoError(t, err)
-	require.True(t, found)
-	name, ok := loaded.Get[string]("name")
-	assert.True(t, ok)
-	assert.Equal(t, "durable", name)
-
-	readerStore.storage = barrier.objectStore
-	require.NoError(t, readerStore.Close(ctx))
-	require.NoError(t, writerStore.Close(ctx))
-}
-
-func TestRefreshMissingSegment(t *testing.T) {
-	server, bucket := testBucket(t)
-	ctx := context.Background()
-	writerStore, err := New(bucket, "refresh-missing")
-	require.NoError(t, err)
-	writer, err := writerStore.Create(ctx, "items", testSchema())
-	require.NoError(t, err)
-	readerStore, err := New(bucket, "refresh-missing")
-	require.NoError(t, err)
-	reader, err := readerStore.Open(ctx, "items")
-	require.NoError(t, err)
-	_, receipt := writeValues(t, writer, ctx, "", map[string]any{"name": "uncovered"})
-	require.NoError(t, receipt.Wait(ctx))
-	require.NoError(t, writerStore.Sync(ctx))
-
-	barrier := &checkpointListBarrier{objectStore: readerStore.storage, entered: make(chan struct{}), release: make(chan struct{})}
-	readerStore.storage = barrier
-	refreshResult := make(chan error, 1)
-	go func() { refreshResult <- reader.Refresh(ctx) }()
-	select {
-	case <-barrier.entered:
-	case <-time.After(2 * time.Second):
-		close(barrier.release)
-		t.Fatal("reader did not enter segment listing")
-	}
-	segments := server.ListObjects("refresh-missing/tables/items/segments/")
-	require.Len(t, segments, 1)
-	server.DeleteObject(segments[0])
-	close(barrier.release)
-	assert.ErrorIs(t, <-refreshResult, fs.ErrNotExist)
-
-	readerStore.storage = barrier.objectStore
-	require.NoError(t, readerStore.Close(ctx))
-	require.NoError(t, writerStore.Close(ctx))
-}
-
 var errInjectedRefresh = errors.New("injected refresh failure")
 
 type countRefreshList struct {
@@ -1408,11 +957,11 @@ func (s *countRefreshList) count() int {
 func TestPeriodicRefreshStatus(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	writerStore, err := New(bucket, "periodic-refresh")
+	writerStore, err := New("s3://table-test/periodic-refresh", Bucket(bucket))
 	require.NoError(t, err)
 	writer, err := writerStore.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
-	readerStore, err := New(bucket, "periodic-refresh", Options{RefreshInterval: 15 * time.Millisecond})
+	readerStore, err := New("s3://table-test/periodic-refresh", Bucket(bucket), RefreshInterval(15*time.Millisecond))
 	require.NoError(t, err)
 	counting := &countRefreshList{objectStore: readerStore.storage}
 	readerStore.storage = counting
@@ -1588,7 +1137,7 @@ func (b *createBarrier) handle(_ *mock.Server, _ http.ResponseWriter, req *http.
 func TestStorageRefreshErrors(t *testing.T) {
 	server, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New(bucket, "refresh-errors")
+	store, err := New("s3://table-test/refresh-errors", Bucket(bucket))
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
@@ -1632,7 +1181,7 @@ func TestStorageRefreshErrors(t *testing.T) {
 func TestStorageQueue(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New(bucket, "queue")
+	store, err := New("s3://table-test/queue", Bucket(bucket))
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
@@ -1663,7 +1212,7 @@ func TestStorageQueue(t *testing.T) {
 func TestStorageFailureBranches(t *testing.T) {
 	server, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New(bucket, "failures")
+	store, err := New("s3://table-test/failures", Bucket(bucket))
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
@@ -1693,7 +1242,7 @@ func TestStorageFailureBranches(t *testing.T) {
 	require.NoError(t, table.sync(ctx))
 	require.NoError(t, receipt.Wait(ctx))
 
-	emptyStore, err := New(bucket, "missing-list")
+	emptyStore, err := New("s3://table-test/missing-list", Bucket(bucket))
 	require.NoError(t, err)
 	server.EnableErrorSimulation(mock.ErrorSimulation{InternalErrors: true})
 	_, err = emptyStore.Open(ctx, "items")
@@ -1706,7 +1255,7 @@ func TestStorageFailureBranches(t *testing.T) {
 func TestStorageDirectBranches(t *testing.T) {
 	server, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New(bucket, "direct")
+	store, err := New("s3://table-test/direct", Bucket(bucket))
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
@@ -1716,14 +1265,14 @@ func TestStorageDirectBranches(t *testing.T) {
 	_, err = store.readSchema(&countContext{cancelAt: 1}, "items")
 	assert.ErrorIs(t, err, context.Canceled)
 
-	otherSchema := Schema{"other": {Type: TypeText}}
-	otherData, err := codec.Pack(objectSchema, otherSchema)
+	otherSchema := Schema{"other": TypeText}
+	otherData, err := codec.Pack(objectSchema, otherSchema.stored())
 	require.NoError(t, err)
 	server.PutObject("direct/tables/items/schema.bin", otherData)
 	assert.ErrorIs(t, table.loadSchema(ctx), ErrInvalidSchema)
 
 	server.PutObject("empty/tables/items/schemas/nested/file.bin", []byte("ignored"))
-	emptyStore, err := New(bucket, "empty")
+	emptyStore, err := New("s3://table-test/empty", Bucket(bucket))
 	require.NoError(t, err)
 	_, err = emptyStore.Open(ctx, "items")
 	assert.ErrorIs(t, err, ErrNotFound)
@@ -1751,11 +1300,11 @@ func TestStorageTransportFailures(t *testing.T) {
 		return true
 	})
 	ctx := context.Background()
-	store, err := New(bucket, "transport")
+	store, err := New("s3://table-test/transport", Bucket(bucket))
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
-	readerStore, err := New(bucket, "transport", Options{RefreshInterval: time.Hour})
+	readerStore, err := New("s3://table-test/transport", Bucket(bucket), RefreshInterval(time.Hour))
 	require.NoError(t, err)
 	reader, err := readerStore.Open(ctx, "items")
 	require.NoError(t, err)
@@ -1795,7 +1344,7 @@ func TestStorageTransportFailures(t *testing.T) {
 	assert.Error(t, table.loadSchema(ctx))
 	clearFailure()
 
-	writeStore, err := New(bucket, "write-fail")
+	writeStore, err := New("s3://table-test/write-fail", Bucket(bucket))
 	require.NoError(t, err)
 	setFailure(http.MethodPut, "write-fail/", 0)
 	_, err = writeStore.Create(ctx, "items", testSchema())
@@ -1803,7 +1352,7 @@ func TestStorageTransportFailures(t *testing.T) {
 	clearFailure()
 
 	server.PutObject("read-fail/tables/items/schema.bin", mustPackSchema(t, testSchema()))
-	readStore, err := New(bucket, "read-fail")
+	readStore, err := New("s3://table-test/read-fail", Bucket(bucket))
 	require.NoError(t, err)
 	setFailure("", "/schema.bin", -1)
 	_, err = readStore.Open(ctx, "items")
@@ -1811,12 +1360,12 @@ func TestStorageTransportFailures(t *testing.T) {
 	clearFailure()
 
 	server.PutObject("bad-list/tables/items/schema.bin", []byte("bad"))
-	badList, err := New(bucket, "bad-list")
+	badList, err := New("s3://table-test/bad-list", Bucket(bucket))
 	require.NoError(t, err)
 	_, err = badList.Open(ctx, "items")
 	assert.Error(t, err)
 
-	versioned, err := codec.Pack(objectSchema, testSchema())
+	versioned, err := codec.Pack(objectSchema, testSchema().stored())
 	require.NoError(t, err)
 	versioned[4]++
 	_, err = decodeSchemaObject(versioned)
@@ -1833,7 +1382,7 @@ func TestStorageTransportFailures(t *testing.T) {
 
 func mustPackSchema(t *testing.T, schema Schema) []byte {
 	t.Helper()
-	data, err := codec.Pack(objectSchema, schema)
+	data, err := codec.Pack(objectSchema, schema.stored())
 	require.NoError(t, err)
 	return data
 }
@@ -1872,11 +1421,11 @@ func TestStorageSchemaPath(t *testing.T) {
 	server, bucket := testBucket(t)
 	ctx := context.Background()
 	schema := testSchema()
-	data, err := codec.Pack(objectSchema, schema)
+	data, err := codec.Pack(objectSchema, schema.stored())
 	require.NoError(t, err)
 	server.PutObject("listing/tables/items/schemas/schema.bin", data)
 	server.PutObject("listing/tables/items/schemas/nested/file.bin", data)
-	store, err := New(bucket, "listing")
+	store, err := New("s3://table-test/listing", Bucket(bucket))
 	require.NoError(t, err)
 	_, err = store.Open(ctx, "items")
 	assert.ErrorIs(t, err, ErrNotFound)
@@ -1893,13 +1442,13 @@ func TestStorageSchemaPath(t *testing.T) {
 
 func TestStorageTimeout(t *testing.T) {
 	_, bucket := testBucket(t)
-	store, err := New(bucket, "timeout")
+	store, err := New("s3://table-test/timeout", Bucket(bucket))
 	require.NoError(t, err)
 	_, err = store.Create(context.Background(), "items", testSchema())
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
 	defer cancel()
-	time.Sleep(time.Millisecond)
-	assert.Error(t, store.Sync(ctx))
+	<-ctx.Done()
+	assert.ErrorIs(t, store.Sync(ctx), context.DeadlineExceeded)
 	assert.NoError(t, store.Close(context.Background()))
 }

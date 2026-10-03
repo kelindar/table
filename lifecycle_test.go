@@ -11,10 +11,76 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestClosedReads(t *testing.T) {
+	for _, sleeping := range []bool{false, true} {
+		name := "active"
+		if sleeping {
+			name = "sleeping"
+		}
+		t.Run(name, func(t *testing.T) {
+			_, bucket := testBucket(t)
+			ctx := context.Background()
+			store, err := New("s3://table-test/closed-reads", Bucket(bucket), RefreshInterval(time.Hour))
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, store.Close(ctx)) })
+			table, err := store.Create(ctx, "items", testSchema())
+			require.NoError(t, err)
+			created, receipt, err := table.Insert(ctx, func(row *Row) error {
+				return row.Set("name", "retained")
+			})
+			require.NoError(t, err)
+			require.NoError(t, receipt.Wait(ctx))
+			if sleeping {
+				table.mu.Lock()
+				table.lastUsed = time.Now().Add(-24 * time.Hour)
+				table.mu.Unlock()
+				table.maintain(ctx)
+				require.False(t, table.isActive())
+			}
+
+			canceled, cancel := context.WithCancel(ctx)
+			cancel()
+			assert.ErrorIs(t, store.Close(canceled), context.Canceled)
+			for attempt := range 2 {
+				row, found, err := table.Read(ctx, created.ID())
+				if sleeping {
+					assert.False(t, found)
+					assert.ErrorIs(t, err, ErrClosed)
+				} else {
+					require.NoError(t, err)
+					require.True(t, found)
+					value, ok := row.Get[string]("name")
+					assert.True(t, ok)
+					assert.Equal(t, "retained", value)
+				}
+				seen := 0
+				for row, err := range table.Each(ctx) {
+					seen++
+					if sleeping {
+						assert.Empty(t, row.ID())
+						assert.ErrorIs(t, err, ErrClosed)
+					} else {
+						assert.NoError(t, err)
+						assert.Equal(t, created.ID(), row.ID())
+					}
+				}
+				assert.Equal(t, 1, seen)
+				if attempt == 0 {
+					require.NoError(t, store.Close(ctx))
+				}
+			}
+			value, ok := created.Get[string]("name")
+			assert.True(t, ok)
+			assert.Equal(t, "retained", value)
+			assert.Equal(t, testSchema(), table.Schema())
+		})
+	}
+}
+
 func TestIdleReload(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New(bucket, "idle-reload", Options{RefreshInterval: time.Hour})
+	store, err := New("s3://table-test/idle-reload", Bucket(bucket), RefreshInterval(time.Hour))
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
@@ -42,7 +108,7 @@ func TestIdleReload(t *testing.T) {
 func TestIdleClosed(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New(bucket, "idle-closed", Options{RefreshInterval: time.Hour})
+	store, err := New("s3://table-test/idle-closed", Bucket(bucket), RefreshInterval(time.Hour))
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
@@ -67,8 +133,8 @@ func TestWakeClosing(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	options := Options{WALDir: t.TempDir(), RefreshInterval: time.Hour}
-	store, err := New(bucket, "wake-closing", options)
+	options := []Option{Bucket(bucket), WALDir(t.TempDir()), RefreshInterval(time.Hour)}
+	store, err := New("s3://table-test/wake-closing", options...)
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
@@ -79,7 +145,7 @@ func TestWakeClosing(t *testing.T) {
 	require.False(t, table.isActive())
 
 	// Leave a recovered mutation in the sleeping table's log.
-	log, err := wal.Open(options.WALDir, store.prefix, table.id)
+	log, err := wal.Open(store.options.WALDir, store.prefix, table.id)
 	require.NoError(t, err)
 	payload, err := codec.Pack(objectMutation, mutation{ID: "recovered", Stamp: stamp{Physical: 1, Actor: "writer"}, Existence: existenceVisible})
 	require.NoError(t, err)
@@ -104,7 +170,7 @@ func TestWakeClosing(t *testing.T) {
 	assert.Zero(t, store.pending)
 	assert.Zero(t, store.pendingBytes)
 
-	reopened, err := New(bucket, "wake-closing", options)
+	reopened, err := New("s3://table-test/wake-closing", options...)
 	require.NoError(t, err)
 	recovered, err := reopened.Open(ctx, "items")
 	require.NoError(t, err)

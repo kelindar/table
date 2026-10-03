@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
+	"errors"
 	"maps"
 	"math"
 	"runtime"
@@ -18,12 +19,62 @@ import (
 
 func rawJSON(value string) jsontext.Value { return jsontext.Value(value) }
 
+func TestRowClone(t *testing.T) {
+	t.Run("staged", func(t *testing.T) {
+		row := Row{schema: testSchema()}
+		require.NoError(t, row.Set("name", "original"))
+		require.NoError(t, row.Set("score", 1))
+		clone := row.Clone()
+		require.NoError(t, clone.Set("name", "clone"))
+		require.NoError(t, row.Set("score", 2))
+		name, ok := row.Get[string]("name")
+		assert.True(t, ok)
+		assert.Equal(t, "original", name)
+		name, ok = clone.Get[string]("name")
+		assert.True(t, ok)
+		assert.Equal(t, "clone", name)
+		score, ok := clone.Get[int]("score")
+		assert.True(t, ok)
+		assert.Equal(t, 1, score)
+	})
+
+	t.Run("scan", func(t *testing.T) {
+		_, bucket := testBucket(t)
+		ctx := context.Background()
+		store, err := New("s3://table-test/clone", Bucket(bucket))
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, store.Close(ctx)) })
+		table, err := store.Create(ctx, "items", testSchema())
+		require.NoError(t, err)
+		created, receipt, err := table.Insert(ctx, func(row *Row) error {
+			return row.Set("name", "before")
+		})
+		require.NoError(t, err)
+		require.NoError(t, receipt.Wait(ctx))
+		var snapshot Row
+		for row, err := range table.Each(ctx) {
+			require.NoError(t, err)
+			snapshot = row.Clone()
+		}
+		require.Equal(t, created.ID(), snapshot.ID())
+		_, receipt, err = table.Write(ctx, created.ID(), func(row *Row) error {
+			return row.Set("name", "after")
+		})
+		require.NoError(t, err)
+		require.NoError(t, receipt.Wait(ctx))
+		require.NoError(t, store.Close(ctx))
+		name, ok := snapshot.Get[string]("name")
+		assert.True(t, ok)
+		assert.Equal(t, "before", name)
+	})
+}
+
 func TestRowSetGet(t *testing.T) {
-	row := Row{schema: map[string]Field{
-		"text":   {Type: TypeText},
-		"number": {Type: TypeNumber},
-		"date":   {Type: TypeDate},
-		"select": {Type: TypeSelect},
+	row := Row{schema: map[string]Type{
+		"text":   TypeText,
+		"number": TypeNumber,
+		"date":   TypeDate,
+		"select": TypeSelect,
 	}}
 	wantTime := time.Unix(12, 34)
 	require.NoError(t, row.Set("text", "discarded"))
@@ -75,12 +126,12 @@ func TestRowSetGet(t *testing.T) {
 }
 
 func TestRowSetJSON(t *testing.T) {
-	row := Row{schema: map[string]Field{
-		"text":    {Type: TypeText},
-		"escaped": {Type: TypeText},
-		"number":  {Type: TypeNumber},
-		"date":    {Type: TypeDate},
-		"select":  {Type: TypeSelect},
+	row := Row{schema: map[string]Type{
+		"text":    TypeText,
+		"escaped": TypeText,
+		"number":  TypeNumber,
+		"date":    TypeDate,
+		"select":  TypeSelect,
 	}}
 	date := jsontext.Value(`"2024-01-02T03:04:05.000000006Z"`)
 	for field, value := range map[string]jsontext.Value{
@@ -156,7 +207,7 @@ func BenchmarkSetJSON(b *testing.B) {
 		{"date", TypeDate, rawJSON(`"2024-01-02T03:04:05.000000006Z"`)},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			row := Row{schema: Schema{"value": {Type: tc.kind}}, edits: make(map[string]cell)}
+			row := Row{schema: Schema{"value": tc.kind}, edits: make(map[string]cell)}
 			b.ReportAllocs()
 			for b.Loop() {
 				if err := row.Set("value", tc.value); err != nil {
@@ -266,7 +317,7 @@ func TestRowUnmarshal(t *testing.T) {
 func TestJSONWrite(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New(bucket, "json-staging", Options{FlushInterval: time.Hour})
+	store, err := New("s3://table-test/json-staging", Bucket(bucket), FlushInterval(time.Hour))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, store.Close(ctx)) })
 	tbl, err := store.Create(ctx, "items", testSchema())
@@ -324,7 +375,7 @@ func BenchmarkUnmarshalJSON(b *testing.B) {
 }
 
 func TestRowSetNumbers(t *testing.T) {
-	row := Row{schema: map[string]Field{"n": {Type: TypeNumber}}}
+	row := Row{schema: map[string]Type{"n": TypeNumber}}
 	for _, input := range []any{float64(1), float32(2), int(3), int8(4), int16(5), int32(6), int64(7), uint(8), uint8(9), uint16(10), uint32(11), uint64(12)} {
 		require.NoError(t, row.Set("n", input))
 	}
@@ -343,10 +394,10 @@ func TestRowSetNumbers(t *testing.T) {
 	}
 	assert.ErrorIs(t, row.Set("n", time.Time{}), ErrInvalidValue)
 	tooEarly := time.Date(1000, time.January, 1, 0, 0, 0, 0, time.UTC)
-	dateRow := Row{schema: map[string]Field{"d": {Type: TypeDate}}}
+	dateRow := Row{schema: map[string]Type{"d": TypeDate}}
 	assert.ErrorIs(t, dateRow.Set("d", tooEarly), ErrInvalidValue)
 
-	invalidType := Row{schema: map[string]Field{"invalid": {Type: Type(99)}}}
+	invalidType := Row{schema: map[string]Type{"invalid": Type(99)}}
 	assert.ErrorIs(t, invalidType.Set("invalid", rawJSON(`1`)), ErrInvalidValue)
 	_, ok = as[jsontext.Value](cell{Type: TypeNumber, Number: math.NaN()})
 	assert.False(t, ok)
@@ -359,7 +410,7 @@ func TestRowSetNumbers(t *testing.T) {
 func TestRowNumberJSON(t *testing.T) {
 	for _, number := range []float64{0, math.Copysign(0, -1), 1.25, -17, math.MaxFloat64, math.SmallestNonzeroFloat64} {
 		row := Row{
-			schema:  Schema{"name": {Type: TypeText}, "number": {Type: TypeNumber}},
+			schema:  Schema{"name": TypeText, "number": TypeNumber},
 			payload: codec.Compress([]byte(`{"name":"kept","number":1}`)),
 		}
 		require.NoError(t, row.Set("number", number))
@@ -377,7 +428,7 @@ func TestRowNumberJSON(t *testing.T) {
 }
 
 func TestNumberGet(t *testing.T) {
-	row := Row{schema: map[string]Field{"n": {Type: TypeNumber}}}
+	row := Row{schema: map[string]Type{"n": TypeNumber}}
 	require.NoError(t, row.Set("n", 12))
 	tests := []struct {
 		name string
@@ -420,11 +471,11 @@ func TestNumberGet(t *testing.T) {
 func TestTableEach(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New(bucket, "query")
+	store, err := New("s3://table-test/query", Bucket(bucket))
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", Schema{
-		"name":  {Type: TypeText},
-		"score": {Type: TypeNumber},
+		"name":  TypeText,
+		"score": TypeNumber,
 	})
 	require.NoError(t, err)
 	created, receipt := writeValues(t, table, ctx, "", map[string]any{"name": "one", "score": 3.5})
@@ -432,7 +483,8 @@ func TestTableEach(t *testing.T) {
 	id := created.ID()
 
 	var seen int
-	for row := range table.Each(ctx) {
+	for row, err := range table.Each(ctx) {
+		require.NoError(t, err)
 		seen++
 		assert.Equal(t, id, row.ID())
 		name, ok := row.Get[string]("name")
@@ -455,14 +507,20 @@ func TestTableEach(t *testing.T) {
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
 	seen = 0
-	for range table.Each(canceled) {
+	for row, err := range table.Each(canceled) {
+		assert.Empty(t, row.ID())
+		assert.ErrorIs(t, err, context.Canceled)
 		seen++
 	}
-	assert.Zero(t, seen)
+	assert.Equal(t, 1, seen)
 	assert.ErrorIs(t, canceled.Err(), context.Canceled)
 
 	canceled, cancel = context.WithCancel(ctx)
-	for range table.Each(canceled) {
+	for _, err := range table.Each(canceled) {
+		if err != nil {
+			assert.ErrorIs(t, err, context.Canceled)
+			break
+		}
 		cancel()
 	}
 	cancel()
@@ -472,9 +530,98 @@ func TestTableEach(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, receipt.Wait(context.Background()))
 	seen = 0
-	for range table.Each(ctx) {
+	for _, err := range table.Each(ctx) {
+		require.NoError(t, err)
 		seen++
 	}
 	assert.Zero(t, seen)
 	require.NoError(t, store.Close(ctx))
+}
+
+type scanStore struct {
+	objectStore
+	err error
+}
+
+func (s scanStore) ReadVersion(context.Context, string) ([]byte, string, error) {
+	return nil, "", s.err
+}
+
+func TestEachErrors(t *testing.T) {
+	t.Run("wake", func(t *testing.T) {
+		_, bucket := testBucket(t)
+		ctx := context.Background()
+		store, err := New("s3://table-test/scan-errors", Bucket(bucket), RefreshInterval(time.Hour))
+		require.NoError(t, err)
+		original := store.storage
+		t.Cleanup(func() {
+			store.storage = original
+			assert.NoError(t, store.Close(ctx))
+		})
+		table, err := store.Create(ctx, "items", testSchema())
+		require.NoError(t, err)
+		_, receipt := writeValues(t, table, ctx, "", map[string]any{"name": "present"})
+		require.NoError(t, receipt.Wait(ctx))
+		table.mu.Lock()
+		table.lastUsed = time.Now().Add(-24 * time.Hour)
+		table.mu.Unlock()
+		table.maintain(ctx)
+		require.False(t, table.isActive())
+
+		failure := errors.New("storage unavailable")
+		store.storage = scanStore{objectStore: original, err: failure}
+		seen := 0
+		for row, err := range table.Each(ctx) {
+			seen++
+			assert.Empty(t, row.ID())
+			assert.ErrorIs(t, err, failure)
+		}
+		assert.Equal(t, 1, seen)
+		assert.NoError(t, ctx.Err())
+
+		store.storage = original
+		seen = 0
+		for row, err := range table.Each(ctx) {
+			require.NoError(t, err)
+			assert.NotEmpty(t, row.ID())
+			seen++
+		}
+		assert.Equal(t, 1, seen)
+	})
+
+	t.Run("cancellation", func(t *testing.T) {
+		table := benchmarkReadTable()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		rows, failures := 0, 0
+		for row, err := range table.Each(ctx) {
+			if err != nil {
+				failures++
+				assert.Empty(t, row.ID())
+				assert.ErrorIs(t, err, context.Canceled)
+				continue
+			}
+			rows++
+			cancel()
+		}
+		assert.Equal(t, 1, rows)
+		assert.Equal(t, 1, failures)
+	})
+
+	t.Run("break", func(t *testing.T) {
+		table := benchmarkReadTable()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		seen := 0
+		for _, err := range table.Each(ctx) {
+			require.NoError(t, err)
+			seen++
+			cancel()
+			break
+		}
+		assert.Equal(t, 1, seen)
+		_, found, err := table.Read(context.Background(), "row-0000")
+		assert.NoError(t, err)
+		assert.True(t, found)
+	})
 }

@@ -15,25 +15,25 @@ import (
 func TestRowLimits(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	opts := Options{MaxObjectBytes: 512, MaxValueBytes: 100, FlushInterval: time.Hour}
+	opts := []Option{Bucket(bucket), MaxObjectBytes(512), MaxValueBytes(100), FlushInterval(time.Hour)}
 	schema := Schema{}
 	for _, field := range []string{"a", "b", "c", "d", "e", "f"} {
-		schema[field] = Field{Type: TypeText}
+		schema[field] = TypeText
 	}
-	writer, err := New(bucket, "row-limits", opts)
+	writer, err := New("s3://table-test/row-limits", opts...)
 	require.NoError(t, err)
 	table, err := writer.Create(ctx, "items", schema)
 	require.NoError(t, err)
 	created, _, err := table.Write(ctx, "", func(row *Row) error { return nil })
 	require.NoError(t, err)
 	require.NoError(t, writer.Sync(ctx))
-	other, err := New(bucket, "row-limits", opts)
+	other, err := New("s3://table-test/row-limits", opts...)
 	require.NoError(t, err)
 	concurrent, err := other.Open(ctx, "items")
 	require.NoError(t, err)
 
 	// Each writer starts from the same row and adds disjoint, individually valid fields.
-	value := strings.Repeat("x", opts.MaxValueBytes)
+	value := strings.Repeat("x", writer.options.MaxValueBytes)
 	for i, field := range []string{"a", "b", "c", "d", "e", "f"} {
 		target := table
 		if i >= 3 {
@@ -56,13 +56,13 @@ func TestRowLimits(t *testing.T) {
 		}
 		raw, err := row.MarshalJSON()
 		require.NoError(t, err)
-		assert.Greater(t, int64(len(raw)), opts.MaxObjectBytes)
+		assert.Greater(t, int64(len(raw)), writer.options.MaxObjectBytes)
 		assert.NoError(t, row.UnmarshalJSON(raw))
 	}
 	require.NoError(t, table.Prune(ctx))
 	require.NoError(t, writer.Close(ctx))
 	require.NoError(t, other.Close(ctx))
-	reopened, err := New(bucket, "row-limits", opts)
+	reopened, err := New("s3://table-test/row-limits", opts...)
 	require.NoError(t, err)
 	loaded, err := reopened.Open(ctx, "items")
 	require.NoError(t, err)
@@ -87,9 +87,9 @@ func TestRowExpansion(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, bucket := testBucket(t)
 			ctx := context.Background()
-			store, err := New(bucket, "expansion", Options{MaxObjectBytes: 256, MaxValueBytes: 100})
+			store, err := New("s3://table-test/expansion", Bucket(bucket), MaxObjectBytes(256), MaxValueBytes(100))
 			require.NoError(t, err)
-			table, err := store.Create(ctx, "items", Schema{"value": {Type: tc.kind}})
+			table, err := store.Create(ctx, "items", Schema{"value": tc.kind})
 			require.NoError(t, err)
 			created, _ := writeValues(t, table, ctx, "", map[string]any{"value": tc.value})
 			row, ok, err := table.Read(ctx, created.ID())

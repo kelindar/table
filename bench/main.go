@@ -20,7 +20,7 @@ func main() {
 	key := aws.DeriveKey(server.URL(), "access", "secret", "us-east-1", "s3")
 	bucket := s3.NewBucket(key, "table-bench")
 	ctx := context.Background()
-	store, err := table.New(bucket, "bench")
+	store, err := table.New("s3://table-bench/bench", table.Bucket(bucket))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -33,7 +33,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	multiStore, err := table.New(bucket, "bench-multi")
+	multiStore, err := table.New("s3://table-bench/bench-multi", table.Bucket(bucket))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -69,7 +69,10 @@ func main() {
 		log.Fatal(err)
 	}
 	id := ""
-	for row := range t.Each(ctx) {
+	for row, err := range t.Each(ctx) {
+		if err != nil {
+			log.Fatal(err)
+		}
 		id = row.ID()
 		break
 	}
@@ -87,7 +90,7 @@ func main() {
 	}
 	jsonNumber := jsontext.Value(`12.5`)
 	jsonValue := []byte(`{"score":12.5}`)
-	otherStore, err := table.New(bucket, "bench")
+	otherStore, err := table.New("s3://table-bench/bench", table.Bucket(bucket))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -134,7 +137,10 @@ func main() {
 		drain()
 		b.Run("each/1000", func(int) {
 			count := 0
-			for range t.Each(ctx) {
+			for _, err := range t.Each(ctx) {
+				if err != nil {
+					panic(err)
+				}
 				count++
 			}
 			if count != 1000 {
@@ -144,7 +150,10 @@ func main() {
 		b.Run("each/values", func(int) {
 			count := 0
 			var total float64
-			for row := range t.Each(ctx) {
+			for row, err := range t.Each(ctx) {
+				if err != nil {
+					panic(err)
+				}
 				name, nameOK := row.Get[string]("name")
 				score, scoreOK := row.Get[float64]("score")
 				if !nameOK || !scoreOK || name == "" || score < 0 || score >= 1000 {
@@ -304,7 +313,7 @@ func main() {
 
 func benchmarkSchema() table.Schema {
 	return table.Schema{
-		"name":  {Type: table.TypeText},
-		"score": {Type: table.TypeNumber},
+		"name":  table.TypeText,
+		"score": table.TypeNumber,
 	}
 }

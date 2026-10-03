@@ -1,7 +1,3 @@
-// Package table provides a multi-writer table backed by an S3 bucket.
-//
-// A Store keeps a local cache, while uploaded immutable segments are the
-// durable source of truth. Background maintenance refreshes active tables.
 package table
 
 import (
@@ -34,35 +30,6 @@ const (
 	checkpointSegmentLimit  = 64
 	idleIntervals           = 12
 )
-
-// Options bounds buffering and object sizes. Zero fields use the defaults
-// listed on each field; negative values make New fail.
-type Options struct {
-	// FlushInterval sets the maximum time queued writes wait before upload.
-	// Default 10ms.
-	FlushInterval time.Duration
-	// WALDir enables a local write-ahead log when non-empty. The directory must
-	// be stable across restarts that need local recovery. Default disabled.
-	WALDir string
-	// MaxBatchBytes caps each encoded segment. Default 1 MiB.
-	MaxBatchBytes int64
-	// MaxPendingWrites and MaxPendingBytes bound one table's unresolved writes.
-	// Defaults 4096 writes and 64 MiB.
-	MaxPendingWrites int
-	MaxPendingBytes  int64
-	// MaxStorePendingWrites and MaxStorePendingBytes bound the whole store.
-	// Defaults 16384 writes and 256 MiB.
-	MaxStorePendingWrites int
-	MaxStorePendingBytes  int64
-	// MaxValueBytes caps each text or select value. Default 1 MiB.
-	MaxValueBytes int
-	// MaxObjectBytes caps encoded objects and reads. Default 64 MiB.
-	// Decoded rows are bounded by the schema and MaxValueBytes instead.
-	MaxObjectBytes int64
-	// RefreshInterval controls background refresh and idle hibernation. Zero uses
-	// the default.
-	RefreshInterval time.Duration
-}
 
 const (
 	storeOpen uint32 = iota
@@ -108,14 +75,16 @@ const (
 	TypeSelect
 )
 
-// Field describes one immutable table field.
-type Field struct {
-	Name string // Optional display name.
-	Type Type   // Accepted value type.
+// Schema maps stable field IDs to their accepted value types.
+type Schema map[string]Type
+
+// storedField preserves the schema object written by older releases.
+type storedField struct {
+	Name string
+	Type Type
 }
 
-// Schema maps stable field IDs to their definitions.
-type Schema map[string]Field
+type storedSchema map[string]storedField
 
 // cell is the typed value carried by a staged edit or mutation.
 type cell struct {
@@ -132,16 +101,15 @@ type Receipt struct {
 }
 
 // Store owns local table caches and S3 persistence. Writes are visible locally
-// immediately; Receipt.Wait makes them durable in S3. With Options.WALDir,
-// Write also syncs the local log before returning. A Store is safe for
-// concurrent use.
+// immediately; Receipt.Wait makes them durable in S3. WALDir makes Write
+// sync the local log before returning. A Store is safe for concurrent use.
 type Store struct {
 	storage       objectStore
 	prefix        string
 	actor         string
 	lifecycle     chan struct{}
 	tables        map[string]*Table
-	options       Options
+	options       options
 	budgetMu      sync.Mutex
 	pending       int
 	pendingBytes  int64

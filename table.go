@@ -13,6 +13,8 @@ func (t *Table) Schema() Schema { return maps.Clone(t.schema) }
 
 // Read returns an owned copy of a visible row from the local view. It returns
 // false without an error when the row is missing or deleted.
+// After Store.Close starts, loaded tables remain readable; sleeping tables
+// return ErrClosed because they cannot reload.
 func (t *Table) Read(ctx context.Context, id string) (Row, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return Row{}, false, err

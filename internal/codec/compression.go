@@ -56,12 +56,13 @@ func Decompress(payload []byte, maxBytes int64) ([]byte, error) {
 	}
 	// EncodeAll omits the content size only for rows below 256 bytes.
 	size := min(uint64(255), uint64(maxBytes))
-	if header.HasFCS {
+	switch {
+	case header.HasFCS:
 		size = header.FrameContentSize
 		if size > uint64(maxBytes) || size > uint64(math.MaxInt) {
 			return nil, ErrTooLarge
 		}
-	} else if header.FirstBlock.OK && header.FirstBlock.Last && header.FirstBlock.DecompressedSize > 0 {
+	case header.FirstBlock.OK && header.FirstBlock.Last && header.FirstBlock.DecompressedSize > 0:
 		size = min(size, uint64(header.FirstBlock.DecompressedSize))
 	}
 	raw, err := rowDecoder.DecodeAll(payload[1:], make([]byte, 0, int(size)))

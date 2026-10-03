@@ -26,8 +26,8 @@ func testBucket(t testing.TB) (*mock.Server, *s3.Bucket) {
 
 func testSchema() Schema {
 	return Schema{
-		"name":  {Name: "Name", Type: TypeText},
-		"score": {Name: "Score", Type: TypeNumber},
+		"name":  TypeText,
+		"score": TypeNumber,
 	}
 }
 
@@ -47,7 +47,7 @@ func writeValues(t *testing.T, table *Table, ctx context.Context, id string, val
 
 func TestTableCrud(t *testing.T) {
 	_, bucket := testBucket(t)
-	store, err := New(bucket, "tests")
+	store, err := New("s3://table-test/tests", Bucket(bucket))
 	require.NoError(t, err)
 	table, err := store.Create(context.Background(), "items", testSchema())
 	require.NoError(t, err)
@@ -84,7 +84,7 @@ func TestTableCrud(t *testing.T) {
 
 func TestTableValidation(t *testing.T) {
 	_, bucket := testBucket(t)
-	store, err := New(bucket, "tests")
+	store, err := New("s3://table-test/tests", Bucket(bucket))
 	require.NoError(t, err)
 	table, err := store.Create(context.Background(), "items", testSchema())
 	require.NoError(t, err)
@@ -101,7 +101,7 @@ func TestTableValidation(t *testing.T) {
 func TestTableReads(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New(bucket, "reads")
+	store, err := New("s3://table-test/reads", Bucket(bucket))
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
@@ -116,10 +116,12 @@ func TestTableReads(t *testing.T) {
 	_, _, err = table.Read(canceled, "missing")
 	assert.ErrorIs(t, err, context.Canceled)
 	seen := 0
-	for range table.Each(canceled) {
+	for row, err := range table.Each(canceled) {
+		assert.Empty(t, row.ID())
+		assert.ErrorIs(t, err, context.Canceled)
 		seen++
 	}
-	assert.Zero(t, seen)
+	assert.Equal(t, 1, seen)
 	assert.ErrorIs(t, canceled.Err(), context.Canceled)
 
 	row1, r := writeValues(t, table, ctx, "", map[string]any{"name": "one"})
@@ -145,12 +147,14 @@ func TestTableReads(t *testing.T) {
 	assert.Equal(t, "changed", name)
 
 	ids := make([]string, 0, 2)
-	for row := range table.Each(ctx) {
+	for row, err := range table.Each(ctx) {
+		require.NoError(t, err)
 		ids = append(ids, row.ID())
 	}
 	assert.Len(t, ids, 2)
 	seen = 0
-	for row := range table.Each(ctx) {
+	for row, err := range table.Each(ctx) {
+		require.NoError(t, err)
 		if row.ID() == id1 {
 			seen++
 		}
@@ -158,7 +162,11 @@ func TestTableReads(t *testing.T) {
 	assert.Equal(t, 1, seen)
 
 	canceled, cancel = context.WithCancel(ctx)
-	for range table.Each(canceled) {
+	for _, err := range table.Each(canceled) {
+		if err != nil {
+			assert.ErrorIs(t, err, context.Canceled)
+			break
+		}
 		cancel()
 	}
 	cancel()
@@ -175,7 +183,7 @@ func TestTableReads(t *testing.T) {
 func TestTableConcurrentReads(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New(bucket, "readers")
+	store, err := New("s3://table-test/readers", Bucket(bucket))
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
@@ -196,7 +204,10 @@ func TestTableConcurrentReads(t *testing.T) {
 				_, _, err := table.Read(ctx, id)
 				assert.NoError(t, err)
 				seen := 0
-				for row := range table.Each(ctx) {
+				for row, err := range table.Each(ctx) {
+					if !assert.NoError(t, err) {
+						return
+					}
 					if row.ID() == id {
 						seen++
 					}
@@ -244,7 +255,10 @@ func BenchmarkEach(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		var score float64
-		for row := range table.Each(ctx) {
+		for row, err := range table.Each(ctx) {
+			if err != nil {
+				b.Fatal(err)
+			}
 			value, ok := row.Get[float64]("score")
 			if ok {
 				score += value
@@ -274,7 +288,11 @@ func BenchmarkParallelEach(b *testing.B) {
 	b.ReportAllocs()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			for row := range table.Each(ctx) {
+			for row, err := range table.Each(ctx) {
+				if err != nil {
+					b.Error(err)
+					return
+				}
 				_, _ = row.Get[float64]("score")
 			}
 		}
@@ -338,11 +356,11 @@ func BenchmarkWriteAdmission(b *testing.B) {
 	ctx, cancel := context.WithCancel(context.Background())
 	table.store = &Store{actor: "bench", ctx: ctx}
 	defer cancel()
-	table.schema = map[string]Field{
-		"name":  {Type: TypeText},
-		"score": {Type: TypeNumber},
+	table.schema = map[string]Type{
+		"name":  TypeText,
+		"score": TypeNumber,
 	}
-	options, err := (Options{}).withDefaults()
+	options, err := (options{}).withDefaults()
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -371,19 +389,19 @@ func BenchmarkWriteAdmission(b *testing.B) {
 func BenchmarkWriteRows(b *testing.B) {
 	for _, width := range []int{2, 16, 64} {
 		b.Run(fmt.Sprintf("fields-%d", width), func(b *testing.B) {
-			options, err := (Options{}).withDefaults()
+			options, err := (options{}).withDefaults()
 			require.NoError(b, err)
 			ctx, cancel := context.WithCancel(context.Background())
 			options.FlushInterval = time.Hour
 			table := &Table{
 				store:  &Store{actor: "bench", options: options, ctx: ctx},
-				schema: make(map[string]Field, width), records: make(map[string]recordState),
+				schema: make(map[string]Type, width), records: make(map[string]recordState),
 				queue: make([]queued, 0, 1),
 			}
 			values := make(map[string]cell, width)
 			for i := 0; i < width; i++ {
 				id := fmt.Sprintf("field-%d", i)
-				table.schema[id] = Field{Type: TypeNumber}
+				table.schema[id] = TypeNumber
 				values[id] = cell{Type: TypeNumber, Number: float64(i)}
 			}
 			require.NoError(b, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, Existence: existenceVisible, Values: values}))

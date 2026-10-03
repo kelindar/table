@@ -3,6 +3,7 @@ package table
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -11,8 +12,36 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestStoreLimit(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx := context.Background()
+	opts := []Option{Bucket(bucket), MaxObjectBytes(math.MaxInt64)}
+	writer, err := New("s3://table-test/store-limit", opts...)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, writer.Close(ctx)) })
+	table, err := writer.Create(ctx, "items", testSchema())
+	require.NoError(t, err)
+	created, receipt, err := table.Insert(ctx, func(row *Row) error { return row.Set("name", "retained") })
+	require.NoError(t, err)
+	require.NoError(t, receipt.Wait(ctx))
+	require.NoError(t, writer.Close(ctx))
+
+	reader, err := New("s3://table-test/store-limit", opts...)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, reader.Close(ctx)) })
+	opened, err := reader.Open(ctx, "items")
+	require.NoError(t, err)
+	assert.Equal(t, testSchema(), opened.Schema())
+	row, found, err := opened.Read(ctx, created.ID())
+	require.NoError(t, err)
+	require.True(t, found)
+	value, ok := row.Get[string]("name")
+	assert.True(t, ok)
+	assert.Equal(t, "retained", value)
+}
+
 func TestPendingBudget(t *testing.T) {
-	store := &Store{options: Options{MaxStorePendingWrites: 2, MaxStorePendingBytes: 4}}
+	store := &Store{options: options{MaxStorePendingWrites: 2, MaxStorePendingBytes: 4}}
 	require.NoError(t, store.reservePending(1, 3))
 	assert.ErrorIs(t, store.reservePending(1, 2), ErrBackpressure)
 	assert.Equal(t, 1, store.pending)
@@ -41,7 +70,7 @@ func TestStoreOpen(t *testing.T) {
 func testStoreOpen(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New(bucket, "open")
+	store, err := New("s3://table-test/open", Bucket(bucket))
 	require.NoError(t, err)
 	_, err = store.Open(ctx, "items")
 	assert.ErrorIs(t, err, ErrNotFound)
@@ -58,9 +87,9 @@ func testStoreOpen(t *testing.T) {
 func TestTableWriters(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	first, err := New(bucket, "shared")
+	first, err := New("s3://table-test/shared", Bucket(bucket))
 	require.NoError(t, err)
-	second, err := New(bucket, "shared")
+	second, err := New("s3://table-test/shared", Bucket(bucket))
 	require.NoError(t, err)
 	t1, err := first.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
@@ -76,7 +105,8 @@ func TestTableWriters(t *testing.T) {
 	require.NoError(t, t2.Refresh(ctx))
 
 	seen := 0
-	for range t1.Each(ctx) {
+	for _, err := range t1.Each(ctx) {
+		require.NoError(t, err)
 		seen++
 	}
 	assert.Equal(t, 2, seen)
@@ -103,9 +133,9 @@ func TestTableWriters(t *testing.T) {
 func TestStoreValidation(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	_, err := New(nil, "prefix")
+	_, err := New("invalid")
 	assert.Error(t, err)
-	store, err := New(bucket, "/prefix/")
+	store, err := New("s3://table-test/prefix", Bucket(bucket))
 	require.NoError(t, err)
 
 	canceled, cancel := context.WithCancel(ctx)
@@ -144,17 +174,17 @@ func TestStoreValidation(t *testing.T) {
 func testStoreOpenBranches(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New(bucket, "open-branches")
+	store, err := New("s3://table-test/open-branches", Bucket(bucket))
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
-	otherSchema := Schema{"other": {Type: TypeText}}
+	otherSchema := Schema{"other": TypeText}
 	require.NoError(t, store.lockLifecycle(ctx))
-	_, err = store.openTableLocked(ctx, "items", otherSchema)
+	_, err = store.openTableLocked(ctx, "items", otherSchema.stored())
 	store.unlockLifecycle()
 	assert.ErrorIs(t, err, ErrInvalidSchema)
 
-	closing, err := New(bucket, "closing")
+	closing, err := New("s3://table-test/closing", Bucket(bucket))
 	require.NoError(t, err)
 	closing.state.Store(storeClosing)
 	_, err = closing.Open(ctx, "items")
@@ -168,7 +198,7 @@ func testStoreOpenBranches(t *testing.T) {
 func TestStoreManyTables(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New(bucket, "many")
+	store, err := New("s3://table-test/many", Bucket(bucket))
 	require.NoError(t, err)
 	const count = 24
 	for i := 0; i < count; i++ {
@@ -178,13 +208,14 @@ func TestStoreManyTables(t *testing.T) {
 		require.NoError(t, receipt.Wait(context.Background()))
 	}
 	require.NoError(t, store.Sync(ctx))
-	other, err := New(bucket, "many")
+	other, err := New("s3://table-test/many", Bucket(bucket))
 	require.NoError(t, err)
 	for i := 0; i < count; i++ {
 		table, err := other.Open(ctx, fmt.Sprintf("items-%d", i))
 		require.NoError(t, err)
 		seen := 0
-		for row := range table.Each(ctx) {
+		for row, err := range table.Each(ctx) {
+			require.NoError(t, err)
 			seen++
 			score, ok := row.Get[float64]("score")
 			assert.True(t, ok)
@@ -211,7 +242,7 @@ func TestConcurrent(t *testing.T) {
 func testConcurrentClose(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New(bucket, "concurrent-close")
+	store, err := New("s3://table-test/concurrent-close", Bucket(bucket))
 	require.NoError(t, err)
 	table, err := store.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
@@ -239,13 +270,13 @@ func TestCloseDuringOpen(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	writer, err := New(bucket, "close-during-open")
+	writer, err := New("s3://table-test/close-during-open", Bucket(bucket))
 	require.NoError(t, err)
 	_, err = writer.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
 	require.NoError(t, writer.Close(ctx))
 
-	store, err := New(bucket, "close-during-open", Options{RefreshInterval: time.Millisecond})
+	store, err := New("s3://table-test/close-during-open", Bucket(bucket), RefreshInterval(time.Millisecond))
 	require.NoError(t, err)
 	barrier := &checkpointListBarrier{objectStore: store.storage, entered: make(chan struct{}), release: make(chan struct{})}
 	store.storage = barrier
@@ -280,14 +311,14 @@ func testConcurrentWriters(t *testing.T) {
 	defer cancel()
 	const writerCount = 6
 	const rowsPerWriter = 24
-	base, err := New(bucket, "stress")
+	base, err := New("s3://table-test/stress", Bucket(bucket))
 	require.NoError(t, err)
 	first, err := base.Create(ctx, "items", testSchema())
 	require.NoError(t, err)
 	stores := []*Store{base}
 	tables := []*Table{first}
 	for i := 1; i < writerCount; i++ {
-		store, err := New(bucket, "stress")
+		store, err := New("s3://table-test/stress", Bucket(bucket))
 		require.NoError(t, err)
 		table, err := store.Open(ctx, "items")
 		require.NoError(t, err)
@@ -322,7 +353,7 @@ func testConcurrentWriters(t *testing.T) {
 			}
 		}(writer, table)
 	}
-	readerStore, err := New(bucket, "stress")
+	readerStore, err := New("s3://table-test/stress", Bucket(bucket))
 	require.NoError(t, err)
 	reader, err := readerStore.Open(ctx, "items")
 	require.NoError(t, err)
@@ -336,7 +367,11 @@ func testConcurrentWriters(t *testing.T) {
 					errs <- err
 					return
 				}
-				for range reader.Each(ctx) {
+				for _, err := range reader.Each(ctx) {
+					if err != nil {
+						errs <- err
+						return
+					}
 				}
 			}
 		}()
@@ -351,7 +386,8 @@ func testConcurrentWriters(t *testing.T) {
 	require.NoError(t, reader.Refresh(ctx))
 	firstID := ""
 	seen := 0
-	for row := range reader.Each(ctx) {
+	for row, err := range reader.Each(ctx) {
+		require.NoError(t, err)
 		if firstID == "" {
 			firstID = row.ID()
 		}

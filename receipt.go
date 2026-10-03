@@ -13,6 +13,7 @@ func (r *Receipt) finish() { close(r.done) }
 // not roll back local state, and the durable outcome may remain unresolved.
 // A caller's timeout does not cancel the accepted mutation. A nil Receipt,
 // returned by a Write that staged no change, has nothing to wait for.
+// Wait may be called concurrently and retried with a fresh context.
 func (r *Receipt) Wait(ctx context.Context) error {
 	if r == nil {
 		return nil

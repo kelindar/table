@@ -2,22 +2,29 @@ package table
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/identity"
 )
 
-func (t *Table) nextStamp() stamp {
+func (t *Table) nextStamp() (stamp, error) {
 	switch now := time.Now().UnixNano(); {
 	case now > t.clock.Physical:
 		t.clock.Physical, t.clock.Logical = now, 0
-	default:
+	case t.clock.Logical < math.MaxUint32:
 		t.clock.Logical++
+	case t.clock.Physical == math.MaxInt64:
+		return stamp{}, errors.New("table: mutation clock exhausted")
+	default:
+		t.clock.Physical++
+		t.clock.Logical = 0
 	}
 	t.clock.Actor = t.store.actor
-	return t.clock
+	return t.clock, nil
 }
 
 func (t *Table) observe(s stamp) {
@@ -29,12 +36,23 @@ func (t *Table) observe(s stamp) {
 	}
 }
 
+// Insert creates a row with a generated ID and returns its owned snapshot and
+// durability receipt. It is equivalent to Write with an empty ID.
+func (t *Table) Insert(ctx context.Context, edit func(*Row) error) (Row, *Receipt, error) {
+	return t.Write(ctx, "", edit)
+}
+
 // Write creates a row when id is empty, or atomically edits a visible row in
 // this table's local view when id is set. Returning an error aborts the write.
 // An existing-row callback that stages no Set returns its row and a nil receipt.
 // Explicit Set calls are mutations even when the value is unchanged. The
 // returned row owns a snapshot of the committed values. The callback runs
-// under the table lock: keep it short and do not call other Table methods from it.
+// under the table lock: keep it short and do not call table or store operations.
+// The callback's Row is borrowed until it returns. Do not retain its pointer or
+// shallow copies; keep the returned snapshot or use Clone for independent values.
+// Cancellation cannot interrupt the callback; it prevents commit when observed
+// before admission. After admission, canceling ctx does not undo the write.
+// An accepted write is locally visible; Receipt.Wait waits for S3 durability.
 func (t *Table) Write(ctx context.Context, id string, edit func(*Row) error) (Row, *Receipt, error) {
 	switch err := ctx.Err(); {
 	case err != nil:
@@ -120,7 +138,10 @@ func (t *Table) write(ctx context.Context, id string, creating bool, edit func(*
 		row.edits = nil
 		return row, nil, nil
 	}
-	stamp := t.nextStamp()
+	stamp, err := t.nextStamp()
+	if err != nil {
+		return Row{}, nil, err
+	}
 	field, value, values := rowChanges(row)
 	m := mutation{ID: id, Stamp: stamp, Field: field, Value: value, Values: values}
 	if creating {
@@ -165,7 +186,11 @@ func (t *Table) exist(ctx context.Context, id string, exists bool) (*Receipt, er
 		case exists && r.Exists:
 			return nil, ErrExists
 		}
-		m := mutation{ID: id, Stamp: t.nextStamp(), Existence: existenceDeleted}
+		stamp, err := t.nextStamp()
+		if err != nil {
+			return nil, err
+		}
+		m := mutation{ID: id, Stamp: stamp, Existence: existenceDeleted}
 		if exists {
 			m.Existence = existenceVisible
 		}

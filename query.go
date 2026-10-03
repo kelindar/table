@@ -14,8 +14,10 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// Row is a table row. Rows returned by Read and Write own their values. Rows
-// passed by Each are borrowed and valid only during the range body.
+// Row is a table row. Rows returned by Read, Insert, and Write own their values.
+// Rows passed by Each are borrowed and valid only during the range body; use
+// Clone to retain one. Copying a Row value can share staged edits; use Clone for
+// independent mutation. A Row does not support concurrent use.
 type Row struct {
 	id string
 	// A single staged field stays inline until another field is set.
@@ -30,6 +32,13 @@ type Row struct {
 
 // ID returns the stable row ID.
 func (r Row) ID() string { return r.id }
+
+// Clone returns an independent row snapshot that can outlive a scan or store.
+// It copies staged edits and shares the immutable payload and schema.
+func (r Row) Clone() Row {
+	r.edits = maps.Clone(r.edits)
+	return r
+}
 
 // MarshalJSON returns the row's schema values as a JSON object. The row keeps
 // its compressed payload opaque until a caller asks for its values.
@@ -58,7 +67,7 @@ func (r Row) MarshalJSON() ([]byte, error) {
 }
 
 // UnmarshalJSON stages schema-validated JSON field values on the row. It is
-// intended for use inside Write; the table still owns the eventual commit.
+// intended for use inside Insert or Write; the table owns the eventual commit.
 // Unlike Set, it skips values equal to the stored row unless the field is
 // already staged. On error the row is unchanged.
 func (r *Row) UnmarshalJSON(data []byte) error {
@@ -80,7 +89,7 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 			err = invalidField(field)
 			return false
 		}
-		value, ok := cellFromGJSON(input, definition.Type)
+		value, ok := cellFromGJSON(input, definition)
 		switch {
 		case !ok:
 			err = invalidField(field)
@@ -98,7 +107,7 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 					return false
 				}
 			}
-			current, exists := cellFromGJSON(gjson.GetBytes(previous, jsonPath(field)), definition.Type)
+			current, exists := cellFromGJSON(gjson.GetBytes(previous, jsonPath(field)), definition)
 			if exists && current == value {
 				return true
 			}
@@ -117,12 +126,13 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 // numeric Go values, and date fields take time.Time. Integers must be exactly
 // representable as float64. A jsontext.Value may be used for matching JSON
 // scalars; arrays, objects, and null are not table values.
+// Set stages an edit on this Row. Only an Insert or Write callback commits it.
 func (r *Row) Set[T any](field string, input T) error {
 	definition, ok := r.schema[field]
 	if !ok {
 		return invalidField(field)
 	}
-	value, ok := cellFrom(any(input), definition.Type)
+	value, ok := cellFrom(any(input), definition)
 	switch {
 	case !ok:
 		return invalidField(field)
@@ -185,7 +195,7 @@ func (r Row) field(field string) (cell, bool) {
 			return cell{}, false
 		}
 		value := gjson.GetBytes(raw, jsonPath(field))
-		return cellFromGJSON(value, definition.Type)
+		return cellFromGJSON(value, definition)
 	}
 	return cell{}, false
 }
@@ -429,17 +439,18 @@ func invalidField(field string) error {
 	return fmt.Errorf("%w: field %q", ErrInvalidValue, field)
 }
 
-// Each iterates visible rows without allocating a snapshot. Each row is valid
-// only during the range body. The iterator holds the table read lock while the
-// body runs; keep it short and do not mutate the table there. Cancellation
-// stops iteration; check ctx.Err after the loop to distinguish cancellation.
-func (t *Table) Each(ctx context.Context) iter.Seq[Row] {
-	return func(yield func(Row) bool) {
-		if err := ctx.Err(); err != nil {
-			return
-		}
+// Each iterates visible rows in unspecified order without allocating a snapshot.
+// Each row is borrowed and valid only during the range body. The iterator holds
+// the table read lock while the body runs; keep it short and do not call table
+// or store operations there. Use Row.Clone to retain a row. Cancellation or a
+// failed load yields one zero Row with an error, then stops. After Store.Close
+// starts, loaded tables remain scannable; sleeping tables yield ErrClosed.
+// Breaking the loop stops without an error.
+func (t *Table) Each(ctx context.Context) iter.Seq2[Row, error] {
+	return func(yield func(Row, error) bool) {
 		for {
 			if err := t.ensureActive(ctx); err != nil {
+				yield(Row{}, err)
 				return
 			}
 			t.mu.RLock()
@@ -450,15 +461,19 @@ func (t *Table) Each(ctx context.Context) iter.Seq[Row] {
 		}
 		defer t.mu.RUnlock()
 		for id, record := range t.records {
+			if err := ctx.Err(); err != nil {
+				yield(Row{}, err)
+				return
+			}
 			if !record.Exists {
 				continue
 			}
-			if !yield(Row{id: id, payload: record.Payload, schema: t.schema, maxValueBytes: t.store.options.MaxValueBytes, maxRowBytes: t.maxRowBytes}) {
+			if !yield(Row{id: id, payload: record.Payload, schema: t.schema, maxValueBytes: t.store.options.MaxValueBytes, maxRowBytes: t.maxRowBytes}, nil) {
 				return
 			}
-			if err := ctx.Err(); err != nil {
-				return
-			}
+		}
+		if err := ctx.Err(); err != nil {
+			yield(Row{}, err)
 		}
 	}
 }

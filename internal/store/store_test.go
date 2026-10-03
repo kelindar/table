@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"io/fs"
+	"math"
 	"testing"
 
 	"github.com/kelindar/s3"
@@ -93,6 +94,31 @@ func TestStore(t *testing.T) {
 	for name, run := range tests {
 		t.Run(name, func(t *testing.T) {
 			run(t, testStore(t, 16))
+		})
+	}
+}
+
+func TestReadVersionLimits(t *testing.T) {
+	tests := []struct {
+		name  string
+		limit int64
+	}{
+		{name: "one byte", limit: 1},
+		{name: "two bytes", limit: 2},
+		{name: "max int minus one", limit: math.MaxInt64 - 1},
+		{name: "max int", limit: math.MaxInt64},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			s := testStore(t, tt.limit)
+			want := []byte("x")
+			require.NoError(t, s.Write(ctx, "value.bin", want))
+
+			got, etag, err := s.ReadVersion(ctx, "value.bin")
+			require.NoError(t, err)
+			assert.Equal(t, want, got)
+			assert.NotEmpty(t, etag)
 		})
 	}
 }
