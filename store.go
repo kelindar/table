@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"time"
 
 	"github.com/kelindar/async"
 	"github.com/kelindar/table/internal/codec"
@@ -30,7 +32,7 @@ func New(location string, opts ...Option) (*Store, error) {
 		}
 		apply(&config)
 	}
-	config, err := config.withDefaults()
+	config, err := config.defaults()
 	if err != nil {
 		return nil, err
 	}
@@ -48,6 +50,7 @@ func New(location string, opts ...Option) (*Store, error) {
 		storage:       store.New(bucket, config.MaxObjectBytes),
 		prefix:        prefix,
 		actor:         actor,
+		started:       time.Now(),
 		tables:        make(map[string]*Table),
 		lifecycle:     make(chan struct{}, 1),
 		options:       config,
@@ -89,7 +92,7 @@ func (s *Store) Open(ctx context.Context, id string, schema Schema) (*Table, err
 	stored, err := s.readSchema(ctx, id)
 	switch {
 	case errors.Is(err, ErrNotFound) && schema != nil:
-		stored = schema.stored()
+		stored = maps.Clone(schema)
 		data, err := codec.Pack(objectSchema, stored)
 		switch {
 		case err != nil:
@@ -110,7 +113,7 @@ func (s *Store) Open(ctx context.Context, id string, schema Schema) (*Table, err
 	case err != nil:
 		return nil, err
 	}
-	if schema != nil && !stored.matches(schema) {
+	if schema != nil && !maps.Equal(stored, schema) {
 		return nil, ErrInvalidSchema
 	}
 	return s.openTableLocked(ctx, id, stored)
@@ -130,17 +133,16 @@ func (s *Store) lockLifecycle(ctx context.Context) error {
 
 func (s *Store) unlockLifecycle() { <-s.lifecycle }
 
-func (s *Store) openTableLocked(ctx context.Context, id string, schema storedSchema) (_ *Table, err error) {
+func (s *Store) openTableLocked(ctx context.Context, id string, schema Schema) (_ *Table, err error) {
 	t := s.tables[id]
 	switch {
-	case t != nil && (!schema.matches(t.schema) || schemaHash(schema) != t.hash):
+	case t != nil && !maps.Equal(schema, t.schema):
 		return nil, ErrInvalidSchema
 	case t != nil:
 		return t, nil
 	}
 
-	types := schema.types()
-	t = &Table{store: s, id: id, hash: schemaHash(schema), schema: types, maxRowBytes: rowSizeLimit(types, s.options.MaxValueBytes)}
+	t = &Table{store: s, id: id, hash: schemaHash(schema), schema: schema, maxRowBytes: rowSizeLimit(schema, s.options.MaxValueBytes)}
 	candidate, err := t.load(ctx)
 	if err != nil {
 		return nil, err
@@ -157,6 +159,7 @@ func (s *Store) openTableLocked(ctx context.Context, id string, schema storedSch
 
 // Sync flushes and waits for writes admitted before each table takes its queue
 // snapshot. A write admitted after that snapshot may require the next Sync.
+// Cancellation stops waiting, not admitted uploads; retry with a fresh context.
 func (s *Store) Sync(ctx context.Context) error {
 	if err := s.lockLifecycle(ctx); err != nil {
 		return err
@@ -186,6 +189,7 @@ func (s *Store) sync(ctx context.Context) error {
 // and Sync return ErrClosed. Read and Each can still use loaded tables, but
 // sleeping tables cannot reload. ID, Schema, RefreshStatus, and owned Row values
 // remain usable.
+// Closing starts even if ctx is already canceled; its deadline bounds waiting.
 // Repeated Close calls return nil after shutdown completes.
 func (s *Store) Close(ctx context.Context) error {
 	if s.state.Load() == storeClosed {
@@ -266,9 +270,8 @@ func (s *Store) stopUploads() error {
 	}
 	s.cancel()
 	for _, table := range s.tables {
-		if stopped := table.storageLoop.Wait(); stopped != nil && !errors.Is(stopped, context.Canceled) {
-			err = cmp.Or(err, stopped)
-		}
+		table.storageGate <- struct{}{}
+		<-table.storageGate
 	}
 	return err
 }

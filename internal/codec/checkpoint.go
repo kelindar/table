@@ -32,7 +32,7 @@ type Stamp struct {
 	Actor    string
 }
 
-// Keep the v8 layout while avoiding reflection over the record and field maps.
+// Encode record and field maps directly without reflection over their entries.
 type checkpointCodec struct{}
 
 func (*Checkpoint) GetBinaryCodec() kbinary.Codec { return checkpointCodec{} }

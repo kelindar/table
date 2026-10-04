@@ -2,7 +2,6 @@ package upload
 
 import (
 	"context"
-	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -11,19 +10,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-type flakyWriter struct {
-	failures int32
-	calls    atomic.Int32
-	err      error
-}
-
-func (w *flakyWriter) Write(context.Context, string, []byte) error {
-	if w.calls.Add(1) <= w.failures {
-		return w.err
-	}
-	return nil
-}
 
 func TestPool(t *testing.T) {
 	pool := New(context.Background(), 2)
@@ -39,38 +25,6 @@ func TestPool(t *testing.T) {
 	}
 	require.NoError(t, pool.Stop())
 	assert.Equal(t, int32(8), done.Load())
-}
-
-func TestWrite(t *testing.T) {
-	storageErr := errors.New("storage unavailable")
-	tests := map[string]struct {
-		failures  int32
-		timeout   time.Duration
-		wantErr   error
-		wantCalls int32
-	}{
-		"succeeds first try":      {failures: 0, wantCalls: 1},
-		"retries until success":   {failures: 2, wantCalls: 3},
-		"returns cause on cancel": {failures: 1 << 30, timeout: 50 * time.Millisecond, wantErr: storageErr},
-	}
-	for name, tc := range tests {
-		t.Run(name, func(t *testing.T) {
-			ctx := context.Background()
-			if tc.timeout > 0 {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, tc.timeout)
-				defer cancel()
-			}
-			writer := &flakyWriter{failures: tc.failures, err: storageErr}
-			err := Write(ctx, writer, "key", []byte("data"))
-			if tc.wantErr != nil {
-				assert.ErrorIs(t, err, tc.wantErr)
-				return
-			}
-			require.NoError(t, err)
-			assert.Equal(t, tc.wantCalls, writer.calls.Load())
-		})
-	}
 }
 
 func TestDelay(t *testing.T) {

@@ -38,6 +38,50 @@ func TestRowClone(t *testing.T) {
 		assert.Equal(t, 1, score)
 	})
 
+	t.Run("cached", func(t *testing.T) {
+		payload := codec.Compress([]byte(`{"name":"before","score":1}`))
+		row := Row{schema: testSchema(), payload: payload}
+		name, ok := row.Get[string]("name")
+		require.True(t, ok)
+		assert.Equal(t, "before", name)
+		decoded := &row.payload[0]
+
+		score, ok := row.Get[float64]("score")
+		require.True(t, ok)
+		assert.Equal(t, 1.0, score)
+		assert.Same(t, decoded, &row.payload[0])
+
+		require.NoError(t, row.Set("name", "parent"))
+		require.NoError(t, row.Set("score", 2))
+		clone := row.Clone()
+		assert.Same(t, &row.payload[0], &clone.payload[0])
+		require.NoError(t, clone.Set("name", "clone"))
+		require.NoError(t, row.Set("score", 3))
+
+		name, ok = row.Get[string]("name")
+		assert.True(t, ok)
+		assert.Equal(t, "parent", name)
+		name, ok = clone.Get[string]("name")
+		assert.True(t, ok)
+		assert.Equal(t, "clone", name)
+		score, ok = row.Get[float64]("score")
+		assert.True(t, ok)
+		assert.Equal(t, 3.0, score)
+		score, ok = clone.Get[float64]("score")
+		assert.True(t, ok)
+		assert.Equal(t, 2.0, score)
+		data, err := row.MarshalJSON()
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"name":"parent","score":3}`, string(data))
+		data, err = clone.MarshalJSON()
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"name":"clone","score":2}`, string(data))
+		original, err := decompressRowPayload(payload, 0)
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"name":"before","score":1}`, string(original))
+		assert.JSONEq(t, string(original), string(row.payload))
+	})
+
 	t.Run("scan", func(t *testing.T) {
 		_, bucket := testBucket(t)
 		ctx := context.Background()
@@ -216,6 +260,90 @@ func BenchmarkSetJSON(b *testing.B) {
 	}
 }
 
+func TestRowMarshalJSON(t *testing.T) {
+	t.Run("zero", func(t *testing.T) {
+		var row Row
+		data, err := row.MarshalJSON()
+		require.NoError(t, err)
+		assert.Equal(t, "{}", string(data))
+		assert.Empty(t, row.ID())
+		_, ok := row.Get[string]("name")
+		assert.False(t, ok)
+	})
+	t.Run("cached output is owned", func(t *testing.T) {
+		row := Row{
+			schema:  testSchema(),
+			payload: codec.Compress([]byte(`{"name":"before","score":1}`)),
+		}
+		_, ok := row.Get[string]("name")
+		require.True(t, ok)
+
+		var marshaler interface{ MarshalJSON() ([]byte, error) } = row
+		data, err := marshaler.MarshalJSON()
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"name":"before","score":1}`, string(data))
+		data[0] = '!'
+
+		data, err = marshaler.MarshalJSON()
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"name":"before","score":1}`, string(data))
+	})
+}
+
+func BenchmarkRowGet(b *testing.B) {
+	schema := Schema{"name": TypeText, "score": TypeNumber}
+	payload := codec.Compress([]byte(`{"name":"hello","score":12.5}`))
+	for _, tc := range []struct {
+		name   string
+		fields int
+	}{
+		{"one", 1},
+		{"two", 2},
+	} {
+		b.Run("cold/"+tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				row := Row{payload: payload, schema: schema}
+				name, ok := row.Get[string]("name")
+				if !ok {
+					b.Fatal("missing name")
+				}
+				if tc.fields == 2 {
+					if _, ok := row.Get[float64]("score"); !ok {
+						b.Fatal("missing score")
+					}
+				}
+				runtime.KeepAlive(name)
+			}
+		})
+		b.Run("warm/"+tc.name, func(b *testing.B) {
+			row := Row{payload: payload, schema: schema}
+			_, ok := row.Get[string]("name")
+			if !ok {
+				b.Fatal("missing name")
+			}
+			if tc.fields == 2 {
+				if _, ok := row.Get[float64]("score"); !ok {
+					b.Fatal("missing score")
+				}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				name, ok := row.Get[string]("name")
+				if !ok {
+					b.Fatal("missing name")
+				}
+				if tc.fields == 2 {
+					if _, ok := row.Get[float64]("score"); !ok {
+						b.Fatal("missing score")
+					}
+				}
+				runtime.KeepAlive(name)
+			}
+		})
+	}
+}
+
 func TestRowUnmarshal(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -282,6 +410,7 @@ func TestRowUnmarshal(t *testing.T) {
 	t.Run("stored equality", func(t *testing.T) {
 		row := Row{schema: testSchema(), payload: codec.Compress([]byte(`{"name":"before","score":1}`))}
 		require.NoError(t, row.UnmarshalJSON([]byte(`{"score":1}`)))
+		assert.JSONEq(t, `{"name":"before","score":1}`, string(row.payload))
 		field, _, values := rowChanges(row)
 		assert.Empty(t, field)
 		assert.Empty(t, values)
@@ -291,6 +420,13 @@ func TestRowUnmarshal(t *testing.T) {
 		assert.Equal(t, "score", field)
 		assert.Equal(t, cell{Type: TypeNumber, Number: 1}, value)
 		assert.Empty(t, values)
+	})
+
+	t.Run("cache rollback", func(t *testing.T) {
+		row := Row{schema: testSchema(), payload: codec.Compress([]byte(`{"name":"before","score":1}`))}
+		before := row
+		assert.ErrorIs(t, row.UnmarshalJSON([]byte(`{"name":"before","missing":2}`)), ErrInvalidValue)
+		assert.Equal(t, before, row)
 	})
 
 	t.Run("corrupt payload", func(t *testing.T) {
@@ -556,9 +692,7 @@ func TestEachErrors(t *testing.T) {
 		require.NoError(t, err)
 		_, receipt := writeValues(t, table, ctx, "", map[string]any{"name": "present"})
 		require.NoError(t, receipt.Wait())
-		table.mu.Lock()
-		table.lastUsed = time.Now().Add(-24 * time.Hour)
-		table.mu.Unlock()
+		table.lastUsed.Store(-int64(24 * time.Hour))
 		table.maintain(ctx)
 		require.False(t, table.isActive())
 

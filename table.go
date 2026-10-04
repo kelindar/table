@@ -24,14 +24,15 @@ func (t *Table) Read(ctx context.Context, id string) (Row, error) {
 		return Row{}, err
 	}
 	for {
-		if err := t.ensureActive(ctx); err != nil {
-			return Row{}, err
-		}
 		t.mu.RLock()
 		if t.records == nil {
 			t.mu.RUnlock()
+			if err := t.ensureActive(ctx); err != nil {
+				return Row{}, err
+			}
 			continue
 		}
+		t.touch()
 		r, ok := t.records[id]
 		if !ok || !r.Exists {
 			t.mu.RUnlock()

@@ -10,8 +10,7 @@ import (
 )
 
 func (t *Table) start() {
-	t.storageTasks = make(chan async.Task[struct{}], 1)
-	t.storageLoop = async.Consume(t.store.ctx, 1, t.storageTasks)
+	t.storageGate = make(chan struct{}, 1)
 	t.timer = time.AfterFunc(time.Hour, func() {
 		t.post(func() { _ = t.flushQueued() })
 	})
@@ -45,27 +44,30 @@ func (t *Table) post(action func()) {
 	_ = t.call(context.Background(), func() error { action(); return nil })
 }
 
-// run uses a separate serial consumer so storage never blocks table commands.
+// run serializes storage separately from commands; waiting honors cancellation.
 func (t *Table) run(ctx context.Context, action func(context.Context) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.store.ctx.Done():
+		return t.store.ctx.Err()
+	case t.storageGate <- struct{}{}:
+	}
+	defer func() { <-t.storageGate }()
+	switch {
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case t.store.ctx.Err() != nil:
+		return t.store.ctx.Err()
+	}
 	request, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(t.store.ctx, cancel)
 	defer stop()
 	defer cancel()
-	task := async.NewTask(func(context.Context) (struct{}, error) {
-		return struct{}{}, action(request)
-	})
-	select {
-	case <-request.Done():
-		return request.Err()
-	case t.storageTasks <- task:
-	}
-	select {
-	case <-request.Done():
-		task.Cancel()
-		return request.Err()
-	case <-async.Done(task):
-		return task.Wait()
-	}
+	return action(request)
 }
 
 func (t *Table) schedule(delay time.Duration) {
@@ -104,7 +106,7 @@ func (t *Table) sync(ctx context.Context) error {
 func (t *Table) flushQueued() error {
 	t.timer.Stop()
 	t.flushAt = time.Time{}
-	batches, err := t.prepareMany(t.queue)
+	batches, err := t.prepareBatches(t.queue)
 	switch err {
 	case nil:
 		t.queue = nil
@@ -118,16 +120,23 @@ func (t *Table) flushQueued() error {
 		t.schedule(upload.Delay(0))
 	}
 	for _, b := range t.batches {
-		if !b.running {
-			t.submit(b)
+		if b.running {
+			continue
 		}
+		if delay := time.Until(b.retryAt); delay > 0 {
+			t.schedule(delay)
+			continue
+		}
+		t.submit(b)
 	}
 	return err
 }
 
 func (t *Table) submit(b *batch) {
 	task := async.NewTask(func(ctx context.Context) (struct{}, error) {
-		err := upload.Write(ctx, t.store.storage, b.key, b.data)
+		attempt, cancel := context.WithTimeout(ctx, storageAttemptTimeout)
+		err := t.store.storage.Write(attempt, b.key, b.data)
+		cancel()
 		t.post(func() { t.finish(b, err) })
 		return struct{}{}, nil
 	})
@@ -141,7 +150,10 @@ func (t *Table) submit(b *batch) {
 func (t *Table) finish(b *batch, err error) {
 	b.running = false
 	if err != nil {
-		t.schedule(upload.Delay(0))
+		delay := upload.Delay(b.attempt)
+		b.attempt = min(b.attempt+1, 7)
+		b.retryAt = time.Now().Add(delay)
+		t.schedule(delay)
 		return
 	}
 	t.mu.Lock()

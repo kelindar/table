@@ -216,7 +216,7 @@ func TestTableConcurrentReads(t *testing.T) {
 }
 
 func benchmarkReadTable() *Table {
-	table := &Table{store: &Store{}, schema: testSchema(), records: make(map[string]recordState, 1024)}
+	table := &Table{store: &Store{started: time.Now()}, schema: testSchema(), records: make(map[string]recordState, 1024)}
 	for i := 0; i < 1024; i++ {
 		id := fmt.Sprintf("row-%04d", i)
 		marker := stamp{Physical: 1, Actor: "benchmark"}
@@ -241,6 +241,41 @@ func BenchmarkReadHot(b *testing.B) {
 		if err != nil || !scoreOK || score != 512 {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestReadActivity(t *testing.T) {
+	for _, operation := range []string{"read", "scan"} {
+		t.Run(operation, func(t *testing.T) {
+			table := benchmarkReadTable()
+			previous := -int64(time.Hour)
+			table.lastUsed.Store(previous)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			finished := make(chan error, 1)
+			table.mu.RLock()
+			go func() {
+				if operation == "read" {
+					_, err := table.Read(ctx, "row-0512")
+					finished <- err
+					return
+				}
+				for _, err := range table.Each(ctx) {
+					finished <- err
+					return
+				}
+			}()
+			select {
+			case err := <-finished:
+				table.mu.RUnlock()
+				assert.NoError(t, err)
+			case <-ctx.Done():
+				table.mu.RUnlock()
+				<-finished
+				t.Fatal("resident reads must not acquire the exclusive view lock")
+			}
+			assert.Greater(t, table.lastUsed.Load(), previous)
+		})
 	}
 }
 
@@ -350,13 +385,13 @@ func BenchmarkParallelApply(b *testing.B) {
 func BenchmarkWriteAdmission(b *testing.B) {
 	table := benchmarkReadTable()
 	ctx, cancel := context.WithCancel(context.Background())
-	table.store = &Store{actor: "bench", ctx: ctx}
+	table.store = &Store{actor: "bench", ctx: ctx, started: time.Now()}
 	defer cancel()
 	table.schema = map[string]Type{
 		"name":  TypeText,
 		"score": TypeNumber,
 	}
-	options, err := (options{}).withDefaults()
+	options, err := (options{}).defaults()
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -364,7 +399,7 @@ func BenchmarkWriteAdmission(b *testing.B) {
 	table.store.options = options
 	table.queue = make([]queued, 0, 1)
 	table.start()
-	defer func() { cancel(); assert.ErrorIs(b, table.storageLoop.Wait(), context.Canceled) }()
+	defer table.timer.Stop()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -385,12 +420,13 @@ func BenchmarkWriteAdmission(b *testing.B) {
 func BenchmarkWriteRows(b *testing.B) {
 	for _, width := range []int{2, 16, 64} {
 		b.Run(fmt.Sprintf("fields-%d", width), func(b *testing.B) {
-			options, err := (options{}).withDefaults()
+			options, err := (options{}).defaults()
 			require.NoError(b, err)
 			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 			options.FlushInterval = time.Hour
 			table := &Table{
-				store:  &Store{actor: "bench", options: options, ctx: ctx},
+				store:  &Store{actor: "bench", options: options, ctx: ctx, started: time.Now()},
 				schema: make(map[string]Type, width), records: make(map[string]recordState),
 				queue: make([]queued, 0, 1),
 			}
@@ -402,7 +438,7 @@ func BenchmarkWriteRows(b *testing.B) {
 			}
 			require.NoError(b, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, Existence: existenceVisible, Values: values}))
 			table.start()
-			defer func() { cancel(); assert.ErrorIs(b, table.storageLoop.Wait(), context.Canceled) }()
+			defer table.timer.Stop()
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {

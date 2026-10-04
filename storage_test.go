@@ -67,6 +67,9 @@ func TestCloseRetry(t *testing.T) {
 	assert.ErrorIs(t, receipt.wait(waitCtx), context.DeadlineExceeded)
 	assert.ErrorIs(t, store.Close(waitCtx), context.DeadlineExceeded)
 	cancel()
+	row, rejected := table.Insert(ctx, func(*Row) error { return nil })
+	assert.Empty(t, row.ID())
+	assert.ErrorIs(t, rejected.Wait(), ErrClosed)
 	server.DisableErrorSimulation()
 	require.NoError(t, receipt.Wait())
 	assert.NoError(t, store.Close(ctx))
@@ -332,7 +335,7 @@ func TestStorageSchemaObjects(t *testing.T) {
 	server, bucket := testBucket(t)
 	ctx := context.Background()
 	schema := testSchema()
-	valid, err := codec.Pack(objectSchema, schema.stored())
+	valid, err := codec.Pack(objectSchema, schema)
 	require.NoError(t, err)
 	server.PutObject("legacy/tables/items/schema.bin", valid)
 	store, err := New("s3://table-test/legacy", WithBucket(bucket))
@@ -341,7 +344,7 @@ func TestStorageSchemaObjects(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "items", table.ID())
 
-	bad, err := codec.Pack(objectSchema, schema.stored())
+	bad, err := codec.Pack(objectSchema, schema)
 	require.NoError(t, err)
 	bad[10]++
 	server.PutObject("bad/tables/items/schema.bin", bad)
@@ -423,7 +426,7 @@ func TestOpenAtomic(t *testing.T) {
 			require.NoError(t, err)
 			for _, store := range stores {
 				for _, table := range store.tables {
-					assert.Equal(t, stored.types(), table.Schema())
+					assert.Equal(t, stored, table.Schema())
 					assert.Equal(t, schemaHash(stored), table.hash)
 				}
 				assert.NoError(t, store.Close(context.Background()))
@@ -1276,7 +1279,7 @@ func TestStorageDirectBranches(t *testing.T) {
 	assert.ErrorIs(t, err, context.Canceled)
 
 	otherSchema := Schema{"other": TypeText}
-	otherData, err := codec.Pack(objectSchema, otherSchema.stored())
+	otherData, err := codec.Pack(objectSchema, otherSchema)
 	require.NoError(t, err)
 	server.PutObject("direct/tables/items/schema.bin", otherData)
 	assert.ErrorIs(t, table.loadSchema(ctx), ErrInvalidSchema)
@@ -1375,7 +1378,7 @@ func TestStorageTransportFailures(t *testing.T) {
 	_, err = badList.Open(ctx, "items", nil)
 	assert.Error(t, err)
 
-	versioned, err := codec.Pack(objectSchema, testSchema().stored())
+	versioned, err := codec.Pack(objectSchema, testSchema())
 	require.NoError(t, err)
 	versioned[4]++
 	_, err = decodeSchemaObject(versioned)
@@ -1392,7 +1395,7 @@ func TestStorageTransportFailures(t *testing.T) {
 
 func mustPackSchema(t *testing.T, schema Schema) []byte {
 	t.Helper()
-	data, err := codec.Pack(objectSchema, schema.stored())
+	data, err := codec.Pack(objectSchema, schema)
 	require.NoError(t, err)
 	return data
 }
@@ -1431,7 +1434,7 @@ func TestStorageSchemaPath(t *testing.T) {
 	server, bucket := testBucket(t)
 	ctx := context.Background()
 	schema := testSchema()
-	data, err := codec.Pack(objectSchema, schema.stored())
+	data, err := codec.Pack(objectSchema, schema)
 	require.NoError(t, err)
 	server.PutObject("listing/tables/items/schemas/schema.bin", data)
 	server.PutObject("listing/tables/items/schemas/nested/file.bin", data)

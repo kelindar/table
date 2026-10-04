@@ -101,7 +101,7 @@ func (t *Table) edit(ctx context.Context, action func() (Receipt, error)) (Recei
 				sleeping = true
 				return nil
 			}
-			t.lastUsed = time.Now()
+			t.touch()
 			switch {
 			case t.pending >= t.store.options.MaxPendingWrites:
 				return ErrBackpressure

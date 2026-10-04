@@ -11,7 +11,7 @@ import (
 )
 
 // Version identifies the persisted KTBL format.
-const Version = 8
+const Version = 9
 
 // MutationKind identifies a local WAL mutation in the KTBL format.
 const MutationKind byte = 5

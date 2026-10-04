@@ -1,6 +1,7 @@
 package table
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
@@ -18,13 +19,14 @@ import (
 // Rows passed by Each are borrowed and valid only during the range body; use
 // Clone to retain one. Copying a Row value can share staged edits; use Clone for
 // independent mutation. A Row does not support concurrent use.
+// The zero value has no ID or fields and marshals as an empty JSON object.
 type Row struct {
 	id string
 	// A single staged field stays inline until another field is set.
 	editField     string
 	editValue     cell
 	edits         map[string]cell // Staged edits; unchanged values stay in payload.
-	payload       []byte
+	payload       []byte          // Immutable compressed bytes, replaced with JSON on first access.
 	schema        Schema
 	maxValueBytes int
 	maxRowBytes   int64
@@ -40,12 +42,17 @@ func (r Row) Clone() Row {
 	return r
 }
 
-// MarshalJSON returns the row's schema values as a JSON object. The row keeps
-// its compressed payload opaque until a caller asks for its values.
+// MarshalJSON returns the row's schema values as a JSON object with owned bytes.
+// The row keeps its compressed payload opaque until a caller asks for its values.
 func (r Row) MarshalJSON() ([]byte, error) {
-	raw := []byte("{}")
+	var raw []byte
 	var err error
-	if len(r.payload) > 0 {
+	switch {
+	case len(r.payload) == 0:
+		raw = []byte("{}")
+	case r.payload[0] == '{':
+		raw = bytes.Clone(r.payload)
+	default:
 		raw, err = decompressRowPayload(r.payload, r.maxRowBytes)
 		if err != nil {
 			return nil, err
@@ -70,12 +77,13 @@ func (r Row) MarshalJSON() ([]byte, error) {
 // intended for use inside Insert or Write; the table owns the eventual commit.
 // Unlike Set, it skips values equal to the stored row unless the field is
 // already staged. On error the row is unchanged.
+// Fields omitted from the object keep their existing or staged values.
+// The input is borrowed for the call; the row retains no reference to it.
 func (r *Row) UnmarshalJSON(data []byte) error {
-	if len(r.schema) == 0 {
+	switch raw := jsontext.Value(data); {
+	case len(r.schema) == 0:
 		return ErrInvalidSchema
-	}
-	raw := jsontext.Value(data)
-	if !raw.IsValid() || raw.Kind() != '{' {
+	case !raw.IsValid() || raw.Kind() != '{':
 		return ErrInvalidValue
 	}
 	next := *r
@@ -102,7 +110,7 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 		staged = staged || next.editField != "" && next.editField == field
 		if !staged && len(r.payload) > 0 {
 			if previous == nil {
-				previous, err = decompressRowPayload(r.payload, r.maxRowBytes)
+				previous, err = next.decode()
 				if err != nil {
 					return false
 				}
@@ -127,6 +135,7 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 // representable as float64. A jsontext.Value may be used for matching JSON
 // scalars; arrays, objects, and null are not table values.
 // Set stages an edit on this Row. Only an Insert or Write callback commits it.
+// Text values are immutable; a jsontext.Value is borrowed only for this call.
 func (r *Row) Set[T any](field string, input T) error {
 	definition, ok := r.schema[field]
 	if !ok {
@@ -170,7 +179,8 @@ func cellBytes(value cell) int {
 // Get returns field as T. Numbers can be read as float64 or an exact built-in
 // numeric type; dates can be read as time.Time or Unix nanoseconds (int64).
 // Missing fields and incompatible or lossy conversions return false.
-func (r Row) Get[T any](field string) (T, bool) {
+// The first stored-field access decodes this snapshot; later accesses reuse its JSON.
+func (r *Row) Get[T any](field string) (T, bool) {
 	value, ok := r.field(field)
 	if !ok {
 		var zero T
@@ -179,7 +189,7 @@ func (r Row) Get[T any](field string) (T, bool) {
 	return as[T](value)
 }
 
-func (r Row) field(field string) (cell, bool) {
+func (r *Row) field(field string) (cell, bool) {
 	switch value, ok := r.edits[field]; {
 	case ok:
 		return value, true
@@ -190,7 +200,7 @@ func (r Row) field(field string) (cell, bool) {
 		if !ok {
 			return cell{}, false
 		}
-		raw, err := decompressRowPayload(r.payload, r.maxRowBytes)
+		raw, err := r.decode()
 		if err != nil {
 			return cell{}, false
 		}
@@ -198,6 +208,18 @@ func (r Row) field(field string) (cell, bool) {
 		return cellFromGJSON(value, definition)
 	}
 	return cell{}, false
+}
+
+func (r *Row) decode() ([]byte, error) {
+	// JSON objects start with '{'; compressed payloads have a binary version prefix.
+	if len(r.payload) > 0 && r.payload[0] != '{' {
+		raw, err := decompressRowPayload(r.payload, r.maxRowBytes)
+		if err != nil {
+			return nil, err
+		}
+		r.payload = raw
+	}
+	return r.payload, nil
 }
 
 func jsonPath(field string) string {
@@ -449,15 +471,20 @@ func invalidField(field string) error {
 func (t *Table) Each(ctx context.Context) iter.Seq2[Row, error] {
 	return func(yield func(Row, error) bool) {
 		for {
-			if err := t.ensureActive(ctx); err != nil {
+			if err := ctx.Err(); err != nil {
 				yield(Row{}, err)
 				return
 			}
 			t.mu.RLock()
 			if t.records != nil {
+				t.touch()
 				break
 			}
 			t.mu.RUnlock()
+			if err := t.ensureActive(ctx); err != nil {
+				yield(Row{}, err)
+				return
+			}
 		}
 		defer t.mu.RUnlock()
 		for id, record := range t.records {

@@ -185,6 +185,10 @@ The row is borrowed and valid only within that loop body. The scan holds the
 table's read lock while the body runs. Keep the body short and do not call table
 or store operations there. Use `row.Clone()` to retain an independent snapshot.
 Ordinary copies can share staged edits, so use `Clone` for independent mutation too.
+`Get` lazily decodes and caches JSON on the row value. Repeated field access
+reuses that decoded document; the table retains only the compressed payload.
+Call `Get` on a row variable, since it has a pointer receiver. JSON marshaling
+returns independent bytes, including when the row has already been decoded.
 Cancellation or a failed load of a sleeping table yields one error with a zero
 row, then ends the scan. A sleeping table yields `ErrClosed` after closing starts.
 An early `break` ends the scan normally.
@@ -217,6 +221,9 @@ values are invalid.
 Background maintenance checkpoints tables after 64 known segments and prunes
 segments covered by a published checkpoint. Idle tables hibernate after 12
 refresh intervals and reload on their next operation.
+
+Stored objects and WAL records use KTBL format version 9. Earlier versions are
+rejected; this release does not provide a migration path.
 
 ## Development
 

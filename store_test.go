@@ -198,7 +198,7 @@ func testStoreOpenBranches(t *testing.T) {
 	require.NoError(t, err)
 	otherSchema := Schema{"other": TypeText}
 	require.NoError(t, store.lockLifecycle(ctx))
-	_, err = store.openTableLocked(ctx, "items", otherSchema.stored())
+	_, err = store.openTableLocked(ctx, "items", otherSchema)
 	store.unlockLifecycle()
 	assert.ErrorIs(t, err, ErrInvalidSchema)
 

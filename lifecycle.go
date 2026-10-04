@@ -14,9 +14,7 @@ func (t *Table) isActive() bool {
 }
 
 func (t *Table) touch() {
-	t.mu.Lock()
-	t.lastUsed = time.Now()
-	t.mu.Unlock()
+	t.lastUsed.Store(int64(time.Since(t.store.started)))
 }
 
 func (t *Table) ensureActive(ctx context.Context) error {
@@ -24,7 +22,6 @@ func (t *Table) ensureActive(ctx context.Context) error {
 	case err != nil:
 		return err
 	case t.isActive():
-		t.touch()
 		return nil
 	}
 	return t.runActive(ctx, func(context.Context) error { return nil })
@@ -38,6 +35,9 @@ func (t *Table) runActive(ctx context.Context, action func(context.Context) erro
 		return ErrClosed
 	}
 	return t.run(ctx, func(ctx context.Context) error {
+		if t.store.state.Load() != storeOpen {
+			return ErrClosed
+		}
 		if err := t.activate(ctx); err != nil {
 			return err
 		}
@@ -110,7 +110,7 @@ func (t *Table) install(candidate *Table) {
 	t.records, t.known = candidate.records, candidate.known
 	t.clock, t.checkpoint = candidate.clock, candidate.checkpoint
 	t.lastRefresh, t.refreshErr = candidate.lastRefresh, candidate.refreshErr
-	t.lastUsed = time.Now()
+	t.touch()
 	t.mu.Unlock()
 	t.wal = candidate.wal
 	t.queue, t.queueBytes = candidate.queue, candidate.queueBytes
@@ -118,6 +118,9 @@ func (t *Table) install(candidate *Table) {
 }
 
 func (t *Table) maintain(ctx context.Context) {
+	if !t.isActive() {
+		return
+	}
 	_ = t.run(ctx, func(ctx context.Context) error {
 		if !t.isActive() {
 			return nil
@@ -143,7 +146,7 @@ func (t *Table) idle() bool {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return t.records != nil && t.pending == 0 &&
-		time.Since(t.lastUsed) >= t.store.options.RefreshInterval*idleIntervals
+		time.Since(t.store.started)-time.Duration(t.lastUsed.Load()) >= t.store.options.RefreshInterval*idleIntervals
 }
 
 func (t *Table) hibernate(ctx context.Context) error {
@@ -160,7 +163,7 @@ func (t *Table) hibernate(ctx context.Context) error {
 
 		// Reads or writes during compaction keep the cache resident.
 		if t.records == nil || t.pending != 0 ||
-			time.Since(t.lastUsed) < t.store.options.RefreshInterval*idleIntervals {
+			time.Since(t.store.started)-time.Duration(t.lastUsed.Load()) < t.store.options.RefreshInterval*idleIntervals {
 			return nil
 		}
 		if err := t.wal.Close(); err != nil {

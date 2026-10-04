@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"math"
 	"path"
 	"strings"
@@ -26,6 +27,8 @@ type objectStore interface {
 
 // Refresh merges every new immutable segment currently visible in S3 and
 // records the outcome for RefreshStatus.
+// Earlier merges remain visible if a later read or validation fails. Cancellation
+// does not roll them back; retrying resumes from the objects already merged.
 func (t *Table) Refresh(ctx context.Context) error {
 	return t.runActive(ctx, func(ctx context.Context) error {
 		err := t.refresh(ctx)
@@ -140,7 +143,8 @@ scan:
 	}
 }
 
-// RefreshStatus reports the last successful refresh time and most recent error.
+// RefreshStatus reports the last successful load or refresh time and the latest
+// attempted merge's error. Calls rejected before loading or merging leave it unchanged.
 func (t *Table) RefreshStatus() (time.Time, error) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
@@ -204,10 +208,10 @@ func (t *Table) validateValue(id string, value cell) error {
 	}
 	switch value.Type {
 	case TypeText, TypeSelect:
-		if value.Number != 0 || value.Date != 0 {
+		switch {
+		case value.Number != 0 || value.Date != 0:
 			return ErrInvalidSegment
-		}
-		if t.store != nil && t.store.options.MaxValueBytes > 0 && len(value.Text) > t.store.options.MaxValueBytes {
+		case t.store != nil && t.store.options.MaxValueBytes > 0 && len(value.Text) > t.store.options.MaxValueBytes:
 			return ErrInvalidSegment
 		}
 	case TypeNumber:
@@ -256,7 +260,7 @@ func (t *Table) prepare(items []queued) (batch, error) {
 	return batch{key: path.Join(t.key("segments"), id+".bin"), data: data, items: items}, nil
 }
 
-func (t *Table) prepareMany(items []queued) ([]batch, error) {
+func (t *Table) prepareBatches(items []queued) ([]batch, error) {
 	limit := t.batchLimit()
 	var batches []batch
 	start, size := 0, int64(0)
@@ -302,13 +306,13 @@ func (t *Table) loadSchema(ctx context.Context) error {
 	switch {
 	case err != nil:
 		return err
-	case !schema.matches(t.schema) || schemaHash(schema) != t.hash:
+	case !maps.Equal(schema, t.schema):
 		return ErrInvalidSchema
 	}
 	return nil
 }
 
-func (s *Store) readSchema(ctx context.Context, id string) (storedSchema, error) {
+func (s *Store) readSchema(ctx context.Context, id string) (Schema, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -322,8 +326,8 @@ func (s *Store) readSchema(ctx context.Context, id string) (storedSchema, error)
 	return decodeSchemaObject(data)
 }
 
-func decodeSchemaObject(data []byte) (storedSchema, error) {
-	var schema storedSchema
+func decodeSchemaObject(data []byte) (Schema, error) {
+	var schema Schema
 	if err := codec.Unpack(objectSchema, data, &schema); err != nil {
 		return nil, fmt.Errorf("table: decode schema: %w", err)
 	}

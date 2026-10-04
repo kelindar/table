@@ -33,8 +33,8 @@ func WithBucket(bucket *s3.Bucket) Option {
 	return func(o *options) { o.Bucket = bucket }
 }
 
-// WithFlushInterval sets the maximum time queued writes wait before upload.
-// Default 10ms.
+// WithFlushInterval sets the delay before queued writes are eligible for upload.
+// Full batches flush earlier; backlog and retries can delay durability. Default 10ms.
 func WithFlushInterval(interval time.Duration) Option {
 	return func(o *options) { o.FlushInterval = interval }
 }
@@ -90,7 +90,7 @@ func WithRefreshInterval(interval time.Duration) Option {
 	return func(o *options) { o.RefreshInterval = interval }
 }
 
-func (o options) withDefaults() (options, error) {
+func (o options) defaults() (options, error) {
 	if o.FlushInterval < 0 || o.MaxBatchBytes < 0 || o.MaxPendingWrites < 0 || o.MaxPendingBytes < 0 || o.MaxStorePendingWrites < 0 || o.MaxStorePendingBytes < 0 || o.MaxValueBytes < 0 || o.MaxObjectBytes < 0 || o.RefreshInterval < 0 {
 		return options{}, errors.New("table: options must not be negative")
 	}

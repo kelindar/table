@@ -48,7 +48,7 @@ var (
 	ErrNotFound = errors.New("table: record not found")
 	// ErrExists reports an attempt to restore a visible row.
 	ErrExists = errors.New("table: record already exists")
-	// ErrClosed reports an operation after the store has started closing.
+	// ErrClosed reports an operation requiring an open store after closing starts.
 	ErrClosed = errors.New("table: store is closed")
 	// ErrBackpressure reports a full pending-write queue.
 	ErrBackpressure = upload.ErrBackpressure
@@ -82,14 +82,6 @@ const (
 // Schema maps stable field IDs to their accepted value types.
 type Schema map[string]Type
 
-// storedField preserves the schema object written by older releases.
-type storedField struct {
-	Name string
-	Type Type
-}
-
-type storedSchema map[string]storedField
-
 // cell is the typed value carried by a staged edit or mutation.
 type cell struct {
 	Type   Type    // The active value type.
@@ -110,10 +102,12 @@ type Receipt struct {
 // Store owns local table caches and S3 persistence. Writes are visible locally
 // immediately; Receipt.Wait makes them durable in S3. WithWAL makes Write
 // sync the local log before returning. A Store is safe for concurrent use.
+// Create a ready Store with New; its zero value is not usable.
 type Store struct {
 	storage       objectStore
 	prefix        string
 	actor         string
+	started       time.Time // immutable monotonic origin for table activity.
 	lifecycle     chan struct{}
 	tables        map[string]*Table
 	options       options
@@ -134,6 +128,7 @@ type Store struct {
 // Table is a local view of one S3-backed table. Refresh merges segments written
 // by other stores; background maintenance does this for active tables. A Table
 // is safe for concurrent use; a Row is not.
+// Obtain a ready Table from Store.Open; its zero value is not usable.
 type Table struct {
 	store       *Store
 	id          string
@@ -141,18 +136,17 @@ type Table struct {
 	schema      Schema
 	maxRowBytes int64
 
-	mu          sync.RWMutex // protects the row view, activity, and refresh status
+	mu          sync.RWMutex // protects the row view and refresh status
 	records     map[string]recordState
 	known       map[string]struct{}
 	clock       stamp
-	lastUsed    time.Time
+	lastUsed    atomic.Int64 // elapsed nanoseconds since store.started.
 	checkpoint  string
 	lastRefresh time.Time
 	refreshErr  error
 
-	commandMu    sync.Mutex // serializes write buffering separately from storage I/O
-	storageTasks chan async.Task[struct{}]
-	storageLoop  async.Awaiter
+	commandMu   sync.Mutex    // serializes write buffering separately from storage I/O
+	storageGate chan struct{} // serializes storage operations without a resident worker.
 
 	// commandMu protects this mutable state.
 	queue        []queued
@@ -177,6 +171,8 @@ type batch struct {
 	items   []queued
 	index   int
 	running bool
+	attempt int
+	retryAt time.Time
 }
 
 type recordState = codec.Record

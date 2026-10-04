@@ -7,7 +7,6 @@ import (
 	"maps"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/kelindar/table/internal/codec"
 	"github.com/stretchr/testify/assert"
@@ -17,126 +16,58 @@ import (
 func TestSchemaHash(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
-		schema storedSchema
+		schema Schema
 		hash   uint64
 	}{
 		{name: "empty", hash: 0xc44bdff4074eecdb},
-		{name: "scalar", schema: storedSchema{"a": {Name: "Alpha", Type: TypeText}}, hash: 0xd8ffdadec7a8e028},
-		{name: "mixed", schema: storedSchema{"z": {Name: "Z", Type: TypeNumber}, "a": {Name: "A", Type: TypeDate}}, hash: 0x83f0ab0f4cc38ec9},
-		{name: "long", schema: storedSchema{"long": {Name: strings.Repeat("field", 512), Type: TypeSelect}}, hash: 0xea0dcc0268893ed2},
+		{name: "scalar", schema: Schema{"a": TypeText}, hash: 0x7a513a99e57d087e},
+		{name: "mixed", schema: Schema{"z": TypeNumber, "a": TypeDate}, hash: 0x82bf67602b1d2cd},
+		{name: "long", schema: Schema{strings.Repeat("field", 512): TypeSelect}, hash: 0xf1093ce0f7bebbc9},
 	} {
 		t.Run(tc.name, func(t *testing.T) { assert.Equal(t, tc.hash, schemaHash(tc.schema)) })
 	}
 }
 
-func TestLegacySchema(t *testing.T) {
+func TestSchemaRoundTrip(t *testing.T) {
 	server, bucket := testBucket(t)
 	ctx := context.Background()
-	legacy := storedSchema{
-		"name":  {Name: "Name", Type: TypeText},
-		"score": {Name: "Score", Type: TypeNumber},
-	}
-	hash := schemaHash(legacy)
-	schemaData, err := codec.Pack(objectSchema, legacy)
+	schema := testSchema()
+	store, err := New("s3://table-test/schema-round-trip", WithBucket(bucket))
 	require.NoError(t, err)
-	server.PutObject("legacy/tables/items/schema.bin", schemaData)
-
-	checkpointStamp := stamp{Physical: 1, Actor: "legacy-actor"}
-	checkpoint := diskCheckpoint{
-		SchemaHash: hash,
-		Coverage:   []string{"previous.bin"},
-		MaxClock:   checkpointStamp,
-		Records: map[string]recordState{
-			"checkpoint-row": {
-				Exists:    true,
-				Existence: checkpointStamp,
-				Fields:    map[string]stamp{"name": checkpointStamp, "score": checkpointStamp},
-				Payload:   codec.Compress([]byte(`{"name":"checkpoint","score":1}`)),
-			},
-		},
-	}
-	data, err := codec.Pack(objectCheckpoint, checkpoint)
+	table, err := store.Open(ctx, "items", schema)
 	require.NoError(t, err)
-	server.PutObject("legacy/tables/items/checkpoints/old-checkpoint.bin", data)
-	data, err = codec.Pack(objectCheckpointPointer, "old-checkpoint")
-	require.NoError(t, err)
-	server.PutObject("legacy/tables/items/checkpoint.bin", data)
-
-	segment := segment{
-		ID:         "old-segment",
-		SchemaHash: hash,
-		Mutations: []mutation{{
-			ID: "segment-row", Stamp: stamp{Physical: 2, Actor: "legacy-actor"},
-			Existence: existenceVisible,
-			Values: map[string]cell{
-				"name":  {Type: TypeText, Text: "segment"},
-				"score": {Type: TypeNumber, Number: 2},
-			},
-		}},
-	}
-	data, err = codec.Pack(objectSegment, segment)
-	require.NoError(t, err)
-	server.PutObject("legacy/tables/items/segments/old-segment.bin", data)
-
-	opts := []Option{WithBucket(bucket), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour)}
-	store, err := New("s3://table-test/legacy", opts...)
-	require.NoError(t, err)
-	table, err := store.Open(ctx, "items", Schema{"name": TypeText, "score": TypeNumber})
-	require.NoError(t, err)
-	assert.Equal(t, hash, table.hash)
-	assert.Equal(t, Schema{"name": TypeText, "score": TypeNumber}, table.Schema())
-	require.NoError(t, table.loadSchema(ctx))
-	changed := storedSchema{
-		"name":  {Name: "Display name changed", Type: TypeText},
-		"score": {Name: "Score", Type: TypeNumber},
-	}
-	data, err = codec.Pack(objectSchema, changed)
-	require.NoError(t, err)
-	server.PutObject("legacy/tables/items/schema.bin", data)
-	assert.ErrorIs(t, table.loadSchema(ctx), ErrInvalidSchema)
-	server.PutObject("legacy/tables/items/schema.bin", schemaData)
-	require.NoError(t, table.loadSchema(ctx))
-
-	row, err := table.Read(ctx, "checkpoint-row")
-	require.NoError(t, err)
-	name, ok := row.Get[string]("name")
-	assert.True(t, ok)
-	assert.Equal(t, "checkpoint", name)
-	row, err = table.Read(ctx, "segment-row")
-	require.NoError(t, err)
-	name, ok = row.Get[string]("name")
-	assert.True(t, ok)
-	assert.Equal(t, "segment", name)
-
-	_, receipt := table.Write(ctx, "segment-row", func(row *Row) error {
-		return row.Set("name", "appended")
-	})
-	require.NotNil(t, receipt.done)
-	require.NoError(t, store.Sync(ctx))
-	require.NoError(t, receipt.Wait())
-	require.NoError(t, table.Checkpoint(ctx))
+	object, found := server.GetObject("schema-round-trip/tables/items/schema.bin")
+	require.True(t, found)
+	var persisted Schema
+	require.NoError(t, codec.Unpack(objectSchema, object.Content, &persisted))
+	assert.Equal(t, schema, persisted)
+	assert.Equal(t, schemaHash(persisted), table.hash)
+	delete(schema, "name")
+	assert.Contains(t, table.Schema(), "name")
 	require.NoError(t, store.Close(ctx))
-
-	store, err = New("s3://table-test/legacy", opts...)
+	store, err = New("s3://table-test/schema-round-trip", WithBucket(bucket))
 	require.NoError(t, err)
 	table, err = store.Open(ctx, "items", nil)
 	require.NoError(t, err)
-	assert.Equal(t, hash, table.hash)
-	row, err = table.Read(ctx, "segment-row")
-	require.NoError(t, err)
-	name, ok = row.Get[string]("name")
-	assert.True(t, ok)
-	assert.Equal(t, "appended", name)
+	assert.Equal(t, persisted, table.Schema())
 	require.NoError(t, store.Close(ctx))
+}
+
+func TestSchemaVersion(t *testing.T) {
+	data, err := codec.Pack(objectSchema, testSchema())
+	require.NoError(t, err)
+	data[4] = 8
+	_, err = decodeSchemaObject(data)
+	assert.Error(t, err, "obsolete schemas must be rejected")
 }
 
 func BenchmarkSchemaHash(b *testing.B) {
 	for _, width := range []int{2, 16, 64} {
 		b.Run(fmt.Sprintf("fields-%d", width), func(b *testing.B) {
-			schema := make(storedSchema, width)
+			schema := make(Schema, width)
 			for i := range width {
 				id := fmt.Sprintf("field-%d", i)
-				schema[id] = storedField{Name: id, Type: TypeText}
+				schema[id] = TypeText
 			}
 			b.ReportAllocs()
 			for b.Loop() {
@@ -169,8 +100,7 @@ func TestEncodingValidation(t *testing.T) {
 	assert.True(t, maps.Equal(Schema{"a": TypeText, "b": TypeNumber}, Schema{"b": TypeNumber, "a": TypeText}))
 	assert.False(t, maps.Equal(testSchema(), Schema{"other": TypeText}))
 	assert.Equal(t, TypeText, testSchema()["name"])
-	assert.Equal(t, storedSchema{"a": {Type: TypeText}}, Schema{"a": TypeText}.stored())
-	assert.Equal(t, schemaHash(Schema{"a": TypeText, "b": TypeNumber}.stored()), schemaHash(Schema{"b": TypeNumber, "a": TypeText}.stored()))
+	assert.Equal(t, schemaHash(Schema{"a": TypeText, "b": TypeNumber}), schemaHash(Schema{"b": TypeNumber, "a": TypeText}))
 
 	copy := maps.Clone(testSchema())
 	delete(copy, "name")
@@ -205,17 +135,19 @@ func TestObjectDecodeErrors(t *testing.T) {
 	original, err := codec.Pack(objectSegment, segment{ID: "segment"})
 	require.NoError(t, err)
 
-	mutations := []func([]byte){
-		func(data []byte) { data[0] = 'X' },
-		func(data []byte) { data[4]++ },
-		func(data []byte) { data[5]++ },
-		func(data []byte) { data[9]++ },
-		func(data []byte) { data[10]++ },
+	mutations := map[string]func([]byte){
+		"magic":    func(data []byte) { data[0] = 'X' },
+		"version":  func(data []byte) { data[4]++ },
+		"kind":     func(data []byte) { data[5]++ },
+		"length":   func(data []byte) { data[9]++ },
+		"checksum": func(data []byte) { data[10]++ },
 	}
-	for _, mutate := range mutations {
-		data := append([]byte(nil), original...)
-		mutate(data)
-		assert.Error(t, codec.Unpack(objectSegment, data, &segment{}))
+	for name, mutate := range mutations {
+		t.Run(name, func(t *testing.T) {
+			data := append([]byte(nil), original...)
+			mutate(data)
+			assert.Error(t, codec.Unpack(objectSegment, data, &segment{}))
+		})
 	}
 	assert.Error(t, codec.Unpack(objectSegment, original[:5], &segment{}))
 	assert.Error(t, codec.Unpack(objectSegment, append(original, 1), &segment{}))
@@ -224,19 +156,19 @@ func TestObjectDecodeErrors(t *testing.T) {
 	assert.Error(t, err)
 	assert.Error(t, codec.Unpack(objectSchema, original, &segment{}))
 
-	badVersion, err := codec.Pack(objectSchema, testSchema().stored())
+	badVersion, err := codec.Pack(objectSchema, testSchema())
 	require.NoError(t, err)
 	badVersion[4]++
 	_, err = decodeSchemaObject(badVersion)
 	assert.Error(t, err)
 
-	badHash, err := codec.Pack(objectSchema, testSchema().stored())
+	badHash, err := codec.Pack(objectSchema, testSchema())
 	require.NoError(t, err)
 	badHash[10]++
 	_, err = decodeSchemaObject(badHash)
 	assert.Error(t, err)
 
-	invalidSchema, err := codec.Pack(objectSchema, Schema{}.stored())
+	invalidSchema, err := codec.Pack(objectSchema, Schema{})
 	require.NoError(t, err)
 	_, err = decodeSchemaObject(invalidSchema)
 	assert.ErrorIs(t, err, ErrInvalidSchema)

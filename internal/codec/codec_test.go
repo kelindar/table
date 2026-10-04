@@ -13,7 +13,7 @@ func TestObjectEncoding(t *testing.T) {
 	original := "record"
 	data, err := Pack(byte(2), original)
 	require.NoError(t, err)
-	assert.Equal(t, "4b54424c080200000007414ea23b1bd16f1a067265636f7264", hex.EncodeToString(data))
+	assert.Equal(t, "4b54424c090200000007414ea23b1bd16f1a067265636f7264", hex.EncodeToString(data))
 	var decoded string
 	require.NoError(t, Unpack(byte(2), data, &decoded))
 	assert.Equal(t, original, decoded)

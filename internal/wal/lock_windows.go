@@ -31,13 +31,14 @@ func lockWAL(file *os.File) error {
 		uintptr(unsafe.Pointer(&overlapped)),
 	)
 	runtime.KeepAlive(&overlapped)
-	if result == 0 {
-		if code, ok := err.(syscall.Errno); ok && code == syscall.Errno(33) {
-			return errWALLocked
-		}
+	switch code, ok := err.(syscall.Errno); {
+	case result != 0:
+		return nil
+	case ok && code == syscall.Errno(33):
+		return errWALLocked
+	default:
 		return err
 	}
-	return nil
 }
 
 func unlockWAL(file *os.File) error {

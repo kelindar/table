@@ -2,9 +2,12 @@ package table
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,8 +20,66 @@ type discardedUploads struct{ objectStore }
 
 func (discardedUploads) Write(context.Context, string, []byte) error { return nil }
 
+type failingUploads struct {
+	objectStore
+	started   chan string
+	recovered atomic.Bool
+}
+
+func (s *failingUploads) Write(ctx context.Context, key string, data []byte) error {
+	if strings.Contains(key, "/tables/failed-") && !s.recovered.Load() {
+		select {
+		case s.started <- key:
+		default:
+		}
+		return errors.New("upload unavailable")
+	}
+	return s.objectStore.Write(ctx, key, data)
+}
+
+func TestUploadFairness(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	store, err := New("s3://table-test/upload-fairness", WithBucket(bucket), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
+	require.NoError(t, err)
+	failed := make([]*Table, maxUploads)
+	for i := range failed {
+		failed[i], err = store.Open(ctx, fmt.Sprintf("failed-%d", i), testSchema())
+		require.NoError(t, err)
+	}
+	healthy, err := store.Open(ctx, "healthy", testSchema())
+	require.NoError(t, err)
+	storage := &failingUploads{objectStore: store.storage, started: make(chan string, maxUploads)}
+	store.storage = storage
+	t.Cleanup(func() {
+		storage.recovered.Store(true)
+		assert.NoError(t, store.Close(context.Background()))
+	})
+	for _, table := range failed {
+		_, receipt := table.Insert(ctx, func(*Row) error { return nil })
+		require.NoError(t, receipt.err)
+		require.NoError(t, table.call(ctx, table.flushQueued))
+	}
+	started := make(map[string]bool)
+	for len(started) < maxUploads {
+		select {
+		case key := <-storage.started:
+			started[key] = true
+		case <-ctx.Done():
+			t.Fatal("failed uploads did not start")
+		}
+	}
+	_, receipt := healthy.Insert(ctx, func(*Row) error { return nil })
+	require.NoError(t, receipt.err)
+	require.NoError(t, healthy.call(ctx, healthy.flushQueued))
+	wait, stop := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer stop()
+	assert.NoError(t, receipt.wait(wait), "healthy upload must progress while other batches back off")
+}
+
 func BenchmarkUpload(b *testing.B) {
-	options, err := (options{}).withDefaults()
+	options, err := (options{}).defaults()
 	require.NoError(b, err)
 	ctx, cancel := context.WithCancel(context.Background())
 	store := &Store{ctx: ctx, options: options, storage: discardedUploads{}, uploads: upload.New(ctx, 1)}
@@ -28,7 +89,6 @@ func BenchmarkUpload(b *testing.B) {
 		assert.NoError(b, store.uploads.Stop())
 		table.timer.Stop()
 		cancel()
-		assert.ErrorIs(b, table.storageLoop.Wait(), context.Canceled)
 	}()
 	data := []byte("encoded batch")
 	b.ReportAllocs()
@@ -137,6 +197,45 @@ func TestCoordinatorCancel(t *testing.T) {
 	store.budgetMu.Unlock()
 }
 
+func TestStorageGate(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	table := &Table{store: &Store{ctx: ctx}}
+	table.start()
+	defer table.timer.Stop()
+	entered, release := make(chan struct{}), make(chan struct{})
+	first := make(chan error, 1)
+	go func() {
+		first <- table.run(ctx, func(ctx context.Context) error {
+			close(entered)
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+	}()
+	<-entered
+	request, stop := context.WithCancel(ctx)
+	second := make(chan error, 1)
+	go func() {
+		second <- table.run(request, func(context.Context) error {
+			t.Error("canceled operation acquired the storage gate")
+			return nil
+		})
+	}()
+	stop()
+	select {
+	case err := <-second:
+		assert.ErrorIs(t, err, context.Canceled)
+	case <-ctx.Done():
+		t.Fatal("canceled operation waited for the active storage operation")
+	}
+	close(release)
+	assert.NoError(t, <-first)
+}
+
 func TestCoordinatorOps(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	table := &Table{store: &Store{ctx: ctx}}
@@ -158,7 +257,7 @@ func TestCoordinatorOps(t *testing.T) {
 	})
 	require.NoError(t, table.call(ctx, func() error { return nil }))
 	cancel()
-	assert.ErrorIs(t, table.storageLoop.Wait(), context.Canceled)
+	assert.ErrorIs(t, table.run(context.Background(), func(context.Context) error { t.Fatal("storage after shutdown"); return nil }), context.Canceled)
 	assert.ErrorIs(t, table.call(context.Background(), func() error { t.Fatal("command after shutdown"); return nil }), ErrClosed)
 	table.post(func() { t.Fatal("operation after shutdown") })
 }

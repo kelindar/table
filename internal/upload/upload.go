@@ -1,4 +1,4 @@
-// Package upload runs bounded background work and retries object writes.
+// Package upload runs bounded background work and supplies retry delays.
 package upload
 
 import (
@@ -12,11 +12,6 @@ import (
 
 // ErrBackpressure reports a full pending-work queue.
 var ErrBackpressure = errors.New("table: pending writes full")
-
-// Writer stores an object, borrowing data until Write returns.
-type Writer interface {
-	Write(context.Context, string, []byte) error
-}
 
 // Pool owns a bounded worker queue. Stop must follow completion of all producers.
 type Pool struct {
@@ -46,22 +41,6 @@ func (p *Pool) Enqueue(ctx context.Context, task async.Task[struct{}]) error {
 func (p *Pool) Stop() error {
 	close(p.tasks)
 	return p.consume.Wait()
-}
-
-// Write retries an immutable object until success or cancellation. It returns
-// the last storage error on cancellation so the caller can retain its cause.
-func Write(ctx context.Context, writer Writer, key string, data []byte) error {
-	for attempt := 0; ; attempt++ {
-		attemptCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err := writer.Write(attemptCtx, key, data)
-		cancel()
-		switch {
-		case err == nil:
-			return nil
-		case ctx.Err() != nil || !Wait(ctx, Delay(attempt)):
-			return err
-		}
-	}
 }
 
 // Delay returns capped exponential backoff with jitter.

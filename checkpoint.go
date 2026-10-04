@@ -185,12 +185,27 @@ func (t *Table) readCheckpointObject(ctx context.Context, id string) (diskCheckp
 func (t *Table) mergeCheckpoint(checkpoint diskCheckpoint) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	for id, record := range checkpoint.Records {
-		merged, err := mergeRecordState(t.records[id], record)
-		if err != nil {
-			return err
+
+	// Checkpoints are freshly decoded, so cold tables and unseen rows can take their storage.
+	switch len(t.records) {
+	case 0:
+		t.records = checkpoint.Records
+		if t.records == nil {
+			t.records = make(map[string]recordState)
 		}
-		t.records[id] = merged
+	default:
+		for id, record := range checkpoint.Records {
+			current, found := t.records[id]
+			if !found {
+				t.records[id] = record
+				continue
+			}
+			merged, err := mergeRecord(current, record)
+			if err != nil {
+				return err
+			}
+			t.records[id] = merged
+		}
 	}
 	for _, name := range checkpoint.Coverage {
 		t.known[name] = struct{}{}
@@ -298,9 +313,9 @@ func (t *Table) validateCheckpoint(checkpoint diskCheckpoint) error {
 	return nil
 }
 
-// mergeRecordState patches JSON only for winning fields. Incoming payloads are
+// mergeRecord patches JSON only for winning fields. Incoming payloads are
 // immutable; current field stamps change only after the replacement is prepared.
-func mergeRecordState(current, incoming recordState) (recordState, error) {
+func mergeRecord(current, incoming recordState) (recordState, error) {
 	var raw, source []byte
 	for field, marker := range incoming.Fields {
 		if old, ok := current.Fields[field]; ok && !newer(marker, old) {
