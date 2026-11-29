@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/kelindar/bench v0.4.3
-	github.com/kelindar/s3 v0.4.0
+	github.com/kelindar/s3 v0.4.1
 	github.com/kelindar/table v0.0.0
 	github.com/stretchr/testify v1.11.1
 )
