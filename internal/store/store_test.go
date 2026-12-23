@@ -87,6 +87,7 @@ func TestStore(t *testing.T) {
 			assert.ElementsMatch(t, []string{"one.bin", "two.bin"}, names)
 
 			require.NoError(t, s.Delete(ctx, "dir/one.bin"))
+			assert.NoError(t, s.Delete(ctx, "dir/one.bin"), "another writer already collected this object")
 			_, err = s.Read(ctx, "dir/one.bin")
 			assert.ErrorIs(t, err, fs.ErrNotExist)
 		},

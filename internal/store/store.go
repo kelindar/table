@@ -97,7 +97,22 @@ func (s Store) Replace(ctx context.Context, key, etag string, data []byte) (stri
 	return s.bucket.WriteIf(ctx, key, data, s3.IfMatch(etag))
 }
 
-// Delete removes an object.
+// Delete removes an object. Concurrent collectors may already have removed it.
 func (s Store) Delete(ctx context.Context, key string) error {
-	return s.bucket.Delete(ctx, key)
+	err := s.bucket.Delete(ctx, key)
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+
+	// Delete returns an untyped error for 404. Confirm absence before
+	// treating a failed request as successful.
+	f, check := s.bucket.OpenContext(ctx, key)
+	if check == nil {
+		defer f.Close()
+		_, check = f.Stat()
+	}
+	if errors.Is(check, fs.ErrNotExist) {
+		return nil
+	}
+	return err
 }
