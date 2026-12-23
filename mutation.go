@@ -78,32 +78,54 @@ func (t *Table) Write(ctx context.Context, id string, edit func(*Row) error) (Ro
 		return Row{}, Receipt{err: err}
 	}
 	var result Row
-	receipt, err := t.edit(ctx, id, func() (Receipt, error) {
-		var receipt Receipt
-		var err error
-		result, receipt, err = t.write(ctx, id, creating, edit)
-		return receipt, err
+	receipt := t.edit(ctx, id, func() Receipt {
+		state := t.records[id]
+		if !creating && !state.Exists {
+			return Receipt{err: ErrNotFound}
+		}
+		row := t.row(id, state.Payload)
+		if err := edit(&row); err != nil {
+			return Receipt{err: err}
+		}
+		if err := ctx.Err(); err != nil {
+			return Receipt{err: err}
+		}
+
+		// Transfer staged edits to the snapshot and detach the borrowed row.
+		result = row
+		row.edits = nil
+		row.editField = ""
+		row.editValue = cell{}
+		if !creating && len(result.edits) == 0 && result.editField == "" {
+			result.edits = nil
+			return Receipt{}
+		}
+		m := mutation{ID: id}
+		if creating {
+			m.Existence = existenceVisible
+		}
+		m.Field, m.Value, m.Values = rowChanges(result)
+		return t.commit(ctx, m)
 	})
-	if err != nil {
-		return Row{}, Receipt{err: err}
+	if receipt.err != nil {
+		return Row{}, receipt
 	}
-	receipt.ctx = ctx
 	return result, receipt
 }
 
 // Wait for shared durability only after releasing the command lock.
-func (t *Table) edit(ctx context.Context, id string, action func() (Receipt, error)) (Receipt, error) {
-	receipt, group, err := t.admit(ctx, id, action)
+func (t *Table) edit(ctx context.Context, id string, action func() Receipt) Receipt {
+	receipt, group := t.admit(ctx, id, action)
 	if group != nil {
 		<-group.done
 		if group.err != nil {
-			return Receipt{}, group.err
+			return Receipt{err: group.err}
 		}
 	}
-	return receipt, err
+	return receipt
 }
 
-func (t *Table) admit(ctx context.Context, id string, action func() (Receipt, error)) (receipt Receipt, group *writeGroup, err error) {
+func (t *Table) admit(ctx context.Context, id string, action func() Receipt) (receipt Receipt, group *writeGroup) {
 	for {
 		if t.store.options.WALDir != "" {
 			t.waiting.Add(1)
@@ -117,7 +139,7 @@ func (t *Table) admit(ctx context.Context, id string, action func() (Receipt, er
 		}
 		t.commandMu.Unlock()
 		if err := t.ensureActive(ctx); err != nil {
-			return Receipt{}, nil, err
+			return Receipt{err: err}, nil
 		}
 	}
 	defer t.commandMu.Unlock()
@@ -136,119 +158,75 @@ func (t *Table) admit(ctx context.Context, id string, action func() (Receipt, er
 			break
 		}
 	}
-	switch {
-	case ctx.Err() != nil:
-		return Receipt{}, nil, ctx.Err()
+	switch err := ctx.Err(); {
+	case err != nil:
+		return Receipt{err: err}, nil
 	case t.store.state.Load() != storeOpen:
-		return Receipt{}, nil, ErrClosed
+		return Receipt{err: ErrClosed}, nil
 	case t.pending+len(t.staged) >= t.store.options.MaxPendingWrites:
-		return Receipt{}, nil, ErrBackpressure
+		return Receipt{err: ErrBackpressure}, nil
 	}
 	t.touch()
 	if err := t.store.reservePending(1, 0); err != nil {
-		return Receipt{}, nil, err
+		return Receipt{err: err}, nil
 	}
 	defer func() {
 		if receipt.done == nil {
 			t.store.releasePending(1, 0)
 		}
 	}()
-	receipt, err = action()
+	receipt = action()
 	if receipt.done != nil {
+		receipt.ctx = ctx
 		group = t.group
 	}
-	return receipt, group, err
-}
-
-func (t *Table) write(ctx context.Context, id string, creating bool, edit func(*Row) error) (Row, Receipt, error) {
-	state, exists := t.records[id]
-	if !creating && (!exists || !state.Exists) {
-		return Row{}, Receipt{}, ErrNotFound
-	}
-	// Stored payloads are immutable; edits stage only the changed fields.
-	row := Row{id: id, payload: state.Payload, schema: t.schema, maxValueBytes: t.store.options.MaxValueBytes, maxRowBytes: t.maxRowBytes}
-	if err := edit(&row); err != nil {
-		return Row{}, Receipt{}, err
-	}
-	switch err := ctx.Err(); {
-	case err != nil:
-		return Row{}, Receipt{}, err
-	case !creating && len(row.edits) == 0 && row.editField == "":
-		row.edits = nil
-		return row, Receipt{}, nil
-	}
-	stamp, err := t.nextStamp()
-	if err != nil {
-		return Row{}, Receipt{}, err
-	}
-	field, value, values := rowChanges(row)
-	m := mutation{ID: id, Stamp: stamp, Field: field, Value: value, Values: values}
-	if creating {
-		m.Existence = existenceVisible
-	}
-	result := row
-	row.edits = nil
-	row.editField = ""
-	row.editValue = cell{}
-	receipt, err := t.commit(ctx, m)
-	if err != nil {
-		return Row{}, Receipt{}, err
-	}
-	return result, receipt, nil
+	return receipt, group
 }
 
 // Delete hides a row and returns a durability receipt. A later ordinary update
 // cannot make it visible again. Receipt.Wait reports ErrNotFound when the row
 // is missing or already deleted, or waits for durability using ctx.
 func (t *Table) Delete(ctx context.Context, id string) Receipt {
-	receipt, err := t.exist(ctx, id, false)
-	receipt.ctx, receipt.err = ctx, err
-	return receipt
+	return t.exist(ctx, id, existenceDeleted)
 }
 
 // Restore explicitly makes a deleted row visible again and returns a receipt.
 // Receipt.Wait reports ErrNotFound when the row is missing and ErrExists when
 // it is visible, or waits for durability using ctx.
 func (t *Table) Restore(ctx context.Context, id string) Receipt {
-	receipt, err := t.exist(ctx, id, true)
-	receipt.ctx, receipt.err = ctx, err
-	return receipt
+	return t.exist(ctx, id, existenceVisible)
 }
 
-func (t *Table) exist(ctx context.Context, id string, exists bool) (Receipt, error) {
+func (t *Table) exist(ctx context.Context, id string, change existence) Receipt {
 	if err := ctx.Err(); err != nil {
-		return Receipt{}, err
+		return Receipt{err: err}
 	}
 	if err := validateID(id); err != nil {
-		return Receipt{}, err
+		return Receipt{err: err}
 	}
-	return t.edit(ctx, id, func() (Receipt, error) {
+	return t.edit(ctx, id, func() Receipt {
 		r, ok := t.records[id]
 		switch {
-		case !ok, !exists && !r.Exists:
-			return Receipt{}, ErrNotFound
-		case exists && r.Exists:
-			return Receipt{}, ErrExists
+		case !ok, change == existenceDeleted && !r.Exists:
+			return Receipt{err: ErrNotFound}
+		case change == existenceVisible && r.Exists:
+			return Receipt{err: ErrExists}
 		}
-		stamp, err := t.nextStamp()
-		if err != nil {
-			return Receipt{}, err
-		}
-		m := mutation{ID: id, Stamp: stamp, Existence: existenceDeleted}
-		if exists {
-			m.Existence = existenceVisible
-		}
-		return t.commit(ctx, m)
+		return t.commit(ctx, mutation{ID: id, Existence: change})
 	})
 }
 
-func (t *Table) commit(ctx context.Context, m mutation) (Receipt, error) {
+func (t *Table) commit(ctx context.Context, m mutation) Receipt {
+	stamp, err := t.nextStamp()
+	if err != nil {
+		return Receipt{err: err}
+	}
+	m.Stamp = stamp
 	if err := ctx.Err(); err != nil {
-		return Receipt{}, err
+		return Receipt{err: err}
 	}
 	var payload []byte
 	var size int64
-	var err error
 	switch {
 	case t.wal == nil:
 		size, err = codec.Size(m)
@@ -257,34 +235,34 @@ func (t *Table) commit(ctx context.Context, m mutation) (Receipt, error) {
 		size = int64(len(payload))
 	}
 	if err != nil {
-		return Receipt{}, err
+		return Receipt{err: err}
 	}
 	// The conservative batch allowance avoids re-encoding ordinary writes.
 	// Near the limit, check the exact segment size so small batches still fit.
 	switch {
 	case size+batchOverhead > t.batchLimit() && !t.mutationFits(m):
-		return Receipt{}, ErrTooLarge
+		return Receipt{err: ErrTooLarge}
 	case size > t.store.options.MaxPendingBytes-t.pendingBytes:
-		return Receipt{}, ErrBackpressure
+		return Receipt{err: ErrBackpressure}
 	case len(payload) > defaultMaxObjectBytes:
-		return Receipt{}, ErrTooLarge
+		return Receipt{err: ErrTooLarge}
 	}
 	// Reclaim even a small durable prefix before rejecting a write.
 	if t.wal != nil && size > t.store.options.MaxPendingBytes-t.wal.Bytes() {
 		if err := t.trimWAL(0); err != nil {
-			return Receipt{}, err
+			return Receipt{err: err}
 		}
 		if size > t.store.options.MaxPendingBytes-t.wal.Bytes() {
 			t.schedule(0)
-			return Receipt{}, ErrBackpressure
+			return Receipt{err: ErrBackpressure}
 		}
 	}
 	rowPayload, _, err := prepareMutation(t.records[m.ID], m)
 	if err != nil {
-		return Receipt{}, err
+		return Receipt{err: err}
 	}
 	if err := t.store.reservePending(0, size); err != nil {
-		return Receipt{}, err
+		return Receipt{err: err}
 	}
 	grouped := t.wal != nil && (t.group != nil || t.waiting.Load() > 0)
 	var pos wal.Position
@@ -296,7 +274,7 @@ func (t *Table) commit(ctx context.Context, m mutation) (Receipt, error) {
 	if err != nil {
 		t.lastError = err
 		t.store.releasePending(0, size)
-		return Receipt{}, err
+		return Receipt{err: err}
 	}
 	receipt := newReceipt()
 	item := stagedWrite{queued{mutation: m, done: receipt.done, size: size, pos: pos}, rowPayload}
@@ -308,7 +286,7 @@ func (t *Table) commit(ctx context.Context, m mutation) (Receipt, error) {
 	} else {
 		t.publish([]stagedWrite{item})
 	}
-	return receipt, nil
+	return receipt
 }
 
 // commandMu serializes all record changes. Readers need to wait only while

@@ -495,7 +495,7 @@ func (t *Table) Each(ctx context.Context) iter.Seq2[Row, error] {
 			if !record.Exists {
 				continue
 			}
-			if !yield(Row{id: id, payload: record.Payload, schema: t.schema, maxValueBytes: t.store.options.MaxValueBytes, maxRowBytes: t.maxRowBytes}, nil) {
+			if !yield(t.row(id, record.Payload), nil) {
 				return
 			}
 		}

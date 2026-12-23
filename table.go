@@ -11,6 +11,15 @@ func (t *Table) ID() string { return t.id }
 // Schema returns a copy of the immutable table schema.
 func (t *Table) Schema() Schema { return maps.Clone(t.schema) }
 
+// The payload and schema are immutable. Each row stages its own edits.
+func (t *Table) row(id string, payload []byte) Row {
+	return Row{
+		id: id, payload: payload, schema: t.schema,
+		maxValueBytes: t.store.options.MaxValueBytes,
+		maxRowBytes:   t.maxRowBytes,
+	}
+}
+
 // Read returns an owned copy of a visible row from the local view. It returns
 // ErrNotFound and a zero row when the row is missing or deleted. Use IsNotFound
 // to distinguish absence from cancellation and other read failures.
@@ -38,7 +47,7 @@ func (t *Table) Read(ctx context.Context, id string) (Row, error) {
 			t.mu.RUnlock()
 			return Row{}, ErrNotFound
 		}
-		result := Row{id: id, payload: r.Payload, schema: t.schema, maxValueBytes: t.store.options.MaxValueBytes, maxRowBytes: t.maxRowBytes}
+		result := t.row(id, r.Payload)
 		t.mu.RUnlock()
 		return result, nil
 	}
