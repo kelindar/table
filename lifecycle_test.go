@@ -146,7 +146,8 @@ func TestWakeClosing(t *testing.T) {
 	require.NoError(t, err)
 	payload, err := codec.Pack(objectMutation, mutation{ID: "recovered", Stamp: stamp{Physical: 1, Actor: "writer"}, Existence: existenceVisible})
 	require.NoError(t, err)
-	require.NoError(t, log.Append(payload))
+	_, err = log.Append(payload)
+	require.NoError(t, err)
 	require.NoError(t, log.Close())
 	blocked := &blockedList{objectStore: store.storage, entered: make(chan struct{}), release: make(chan struct{})}
 	store.storage = blocked

@@ -70,6 +70,8 @@ func TestUploadFairness(t *testing.T) {
 			t.Fatal("failed uploads did not start")
 		}
 	}
+	require.Eventually(t, func() bool { return failed[0].Stats().LastError != nil }, time.Second, time.Millisecond)
+	assert.ErrorContains(t, failed[0].Stats().LastError, "upload unavailable")
 	_, receipt := healthy.Insert(ctx, func(*Row) error { return nil })
 	require.NoError(t, receipt.err)
 	require.NoError(t, healthy.call(ctx, healthy.flushQueued))
@@ -251,6 +253,7 @@ func TestCoordinatorOps(t *testing.T) {
 	}
 	posted.Wait()
 	table.post(func() { panic("background operation") })
+	assert.ErrorContains(t, table.Stats().LastError, "background operation")
 	require.NoError(t, table.call(ctx, func() error { assert.Equal(t, 160, count); return nil }))
 	assert.PanicsWithValue(t, "callback", func() {
 		_ = table.call(ctx, func() error { panic("callback") })
@@ -290,6 +293,16 @@ func TestSyncBatch(t *testing.T) {
 	assert.ErrorIs(t, table.sync(ctx), context.DeadlineExceeded)
 	close(last.done)
 	assert.NoError(t, table.sync(context.Background()))
+
+	// Replayed rows have no original receipt. Sync must still wait for the batch.
+	replayed := &table.batches[0].items[1]
+	replayed.done = nil
+	ctx, cancelReplay := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancelReplay()
+	assert.ErrorIs(t, table.sync(ctx), context.DeadlineExceeded)
+	require.NotNil(t, replayed.done)
+	close(replayed.done)
+	assert.NoError(t, table.sync(t.Context()))
 }
 
 // Completed receipts isolate snapshot and wait overhead from storage latency.
@@ -321,18 +334,23 @@ func TestSyncSnapshot(t *testing.T) {
 			_, bucket := testBucket(t)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			store, err := New("s3://table-test/sync-snapshot", WithBucket(bucket), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
+			store, err := New("s3://table-test/sync-snapshot", WithBucket(bucket), WithWAL(t.TempDir()),
+				WithPending(0, 512), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
 			require.NoError(t, err)
 			table, err := store.Open(ctx, "items", testSchema())
 			require.NoError(t, err)
 			firstKey, secondKey := table.key("segments/1.bin"), table.key("segments/2.bin")
+			ready := make(chan struct{})
+			close(ready)
 			blocked := &blockedBatches{objectStore: store.storage, started: make(chan string, 2), release: map[string]chan struct{}{
-				firstKey: make(chan struct{}), secondKey: make(chan struct{}),
+				firstKey: make(chan struct{}), secondKey: make(chan struct{}), table.key("segments/3.bin"): ready,
 			}}
 			store.storage = blocked
 			var id int
 			store.newSegmentID = func() (string, error) { id++; return fmt.Sprint(id), nil }
-			_, first := table.Write(ctx, "", func(*Row) error { return nil })
+			// The WAL has room for two of these writes.
+			edit := func(row *Row) error { return row.Set("name", strings.Repeat("x", 120)) }
+			_, first := table.Write(ctx, "", edit)
 			synced := make(chan error, 1)
 			go func() { synced <- store.Sync(ctx) }()
 			select {
@@ -341,7 +359,10 @@ func TestSyncSnapshot(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("first batch did not start")
 			}
-			_, second := table.Write(ctx, "", func(*Row) error { return nil })
+			firstBytes := table.wal.Bytes()
+			_, second := table.Write(ctx, "", edit)
+			totalBytes := table.wal.Bytes()
+			require.Greater(t, totalBytes, firstBytes)
 			require.NoError(t, table.call(ctx, table.flushQueued))
 			select {
 			case key := <-blocked.started:
@@ -354,6 +375,10 @@ func TestSyncSnapshot(t *testing.T) {
 				close(blocked.release[firstKey])
 				require.NoError(t, <-synced)
 				require.NoError(t, first.Wait())
+				assert.Equal(t, totalBytes, table.wal.Bytes(), "small durable prefixes wait for a batched trim")
+				_, third := table.Write(ctx, "", edit)
+				require.NoError(t, third.err, "a write needing space forces a small trim")
+				assert.LessOrEqual(t, table.wal.Bytes(), int64(512))
 				select {
 				case <-second.done:
 					t.Fatal("later batch completed before release")
@@ -363,6 +388,9 @@ func TestSyncSnapshot(t *testing.T) {
 			case "out-of-order":
 				close(blocked.release[secondKey])
 				require.NoError(t, second.Wait())
+				assert.Equal(t, totalBytes, table.wal.Bytes(), "a later upload cannot free an earlier gap")
+				_, third := table.Write(ctx, "", edit)
+				require.ErrorIs(t, third.err, ErrBackpressure)
 				select {
 				case err := <-synced:
 					t.Fatalf("Sync missed the earlier batch: %v", err)
@@ -371,7 +399,54 @@ func TestSyncSnapshot(t *testing.T) {
 				close(blocked.release[firstKey])
 				require.NoError(t, <-synced)
 			}
+			require.NoError(t, store.Sync(ctx))
+			assert.Zero(t, table.wal.Bytes())
 			require.NoError(t, store.Close(ctx))
 		})
 	}
+}
+
+type panicUploads struct {
+	objectStore
+	recovered atomic.Bool
+}
+
+func (s *panicUploads) Write(ctx context.Context, key string, data []byte) error {
+	if !s.recovered.Load() {
+		panic("broken storage")
+	}
+	return s.objectStore.Write(ctx, key, data)
+}
+
+func TestUploadPanic(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	store, err := New("s3://table-test/panic", WithBucket(bucket), WithWAL(t.TempDir()), WithFlushInterval(time.Hour))
+	require.NoError(t, err)
+	items, err := store.Open(ctx, "items", testSchema())
+	require.NoError(t, err)
+	storage := &panicUploads{objectStore: store.storage}
+	store.storage = storage
+	defer func() { storage.recovered.Store(true); assert.NoError(t, store.Close(ctx)) }()
+	row, receipt := writeValues(t, items, ctx, "", map[string]any{"name": "durable"})
+	require.NoError(t, items.call(ctx, items.flushQueued))
+	require.Eventually(t, func() bool { return items.Stats().LastError != nil }, time.Second, time.Millisecond)
+	stats := items.Stats()
+	assert.ErrorContains(t, stats.LastError, "broken storage")
+	assert.Equal(t, 1, stats.Rows)
+	assert.Equal(t, 1, stats.Uploads)
+	assert.Equal(t, 1, stats.PendingWrites)
+	assert.Positive(t, stats.PendingBytes)
+	assert.Equal(t, stats.PendingBytes, stats.WALBytes)
+	select {
+	case <-receipt.done:
+		t.Fatal("acknowledged a failed upload")
+	default:
+	}
+	storage.recovered.Store(true)
+	require.NoError(t, receipt.Wait())
+	require.NoError(t, items.Delete(ctx, row.ID()).err)
+	require.NoError(t, store.Close(ctx))
+	assert.Equal(t, Stats{Rows: 1, LastError: stats.LastError}, items.Stats())
 }

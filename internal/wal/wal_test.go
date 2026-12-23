@@ -17,23 +17,227 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// BenchmarkTrim appends 8 MiB per iteration with real syncs. Complete the
+// oldest upload as each window fills, then drain the remaining uploads.
+func BenchmarkTrim(b *testing.B) {
+	const size = 8 << 20
+	record := bytes.Repeat([]byte("w"), 8<<10)
+	for _, tc := range []struct{ kib, window int }{{64, 1}, {64, 4}, {64, 16}, {1024, 4}} {
+		for _, threshold := range []int64{0, 4 << 20} {
+			name := fmt.Sprintf("%dKiB/window%d/trim%dMiB", tc.kib, tc.window, threshold>>20)
+			b.Run(name, func(b *testing.B) {
+				log, err := Open(b.TempDir(), "bench", "items")
+				require.NoError(b, err)
+				defer func() { assert.NoError(b, log.Close()) }()
+				b.SetBytes(size)
+				batch := tc.kib << 10
+				positions := make([]Position, size/batch)
+				trims := 0
+				var rewritten int64
+				for b.Loop() {
+					sent := 0
+					for done := range positions {
+						for sent < min(done+tc.window, len(positions)) {
+							for j := range batch / len(record) {
+								pos, err := log.Append(record)
+								if err != nil {
+									b.Fatal(err)
+								}
+								if j == 0 {
+									positions[sent] = pos
+								}
+							}
+							sent++
+						}
+						var keep Position
+						if done+1 < sent {
+							keep = positions[done+1]
+						}
+						before := log.Bytes()
+						if err := log.Trim(keep, threshold); err != nil {
+							b.Fatal(err)
+						}
+						if log.Bytes() < before {
+							trims++
+							// This workload fits one segment. Every retained payload
+							// byte is copied to START, excluding framing and metadata.
+							rewritten += log.Bytes()
+						}
+					}
+					require.Zero(b, log.Bytes())
+				}
+				b.ReportMetric(float64(trims)/float64(b.N), "trims/op")
+				b.ReportMetric(1+float64(rewritten)/float64(b.N*size), "payload-write-amp")
+			})
+		}
+	}
+}
+
 func TestReplay(t *testing.T) {
 	root := t.TempDir()
 	log, err := Open(root, "prefix", "items")
 	require.NoError(t, err)
 	payload := []byte("record")
-	require.NoError(t, log.Append(payload))
+	_, err = log.Append(payload)
+	require.NoError(t, err)
+	assert.Equal(t, int64(len(payload)), log.Bytes())
 	require.NoError(t, log.Close())
 	log, err = Open(root, "prefix", "items")
 	require.NoError(t, err)
 	var records [][]byte
-	require.NoError(t, log.Replay(context.Background(), func(payload []byte) error {
-		records = append(records, payload)
+	require.NoError(t, log.Replay(context.Background(), func(_ Position, payload []byte) error {
+		records = append(records, bytes.Clone(payload))
 		return nil
 	}))
 	assert.Equal(t, [][]byte{payload}, records)
-	require.NoError(t, log.Reset())
+	assert.Equal(t, int64(len(payload)), log.Bytes())
+	require.NoError(t, log.Trim(Position{}, 1024))
+	assert.Zero(t, log.Bytes())
 	require.NoError(t, log.Close())
+}
+
+func TestTrimPrefix(t *testing.T) {
+	root := t.TempDir()
+	log, err := Open(root, "prefix", "items")
+	require.NoError(t, err)
+	_, err = log.Append([]byte("durable"))
+	require.NoError(t, err)
+	second, err := log.Append([]byte("second"))
+	require.NoError(t, err)
+	keep, err := log.Append([]byte("pending"))
+	require.NoError(t, err)
+	const threshold = int64(len("durablesecond"))
+	require.NoError(t, log.Trim(second, threshold))
+	assert.Equal(t, threshold+int64(len("pending")), log.Bytes())
+
+	// Block the atomic rename. A failed trim must not release any budget.
+	marker := segmentPath(root, int(keep.Index)) + ".START"
+	require.NoError(t, os.Mkdir(marker, 0o700))
+	require.Error(t, log.Trim(keep, threshold))
+	assert.Equal(t, threshold+int64(len("pending")), log.Bytes())
+	require.NoError(t, os.Remove(marker))
+	require.NoError(t, log.Trim(keep, threshold))
+	assert.Equal(t, int64(len("pending")), log.Bytes())
+	require.NoError(t, log.Close())
+
+	log, err = Open(root, "prefix", "items")
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, log.Close()) }()
+	var records []string
+	require.NoError(t, log.Replay(t.Context(), func(pos Position, data []byte) error {
+		assert.Equal(t, keep.Index, pos.Index)
+		records = append(records, string(data))
+		return nil
+	}))
+	assert.Equal(t, []string{"pending"}, records)
+	assert.Equal(t, int64(len("pending")), log.Bytes())
+}
+
+func TestTrimRecovery(t *testing.T) {
+	first := packedEntry(t, mutationFrame(t, "uploaded"))
+	second := packedEntry(t, mutationFrame(t, "pending"))
+	third := packedEntry(t, mutationFrame(t, "newest"))
+	retained := bytes.Join([][]byte{second, third}, nil)
+	for _, scenario := range []string{"empty marker", "missing last", "missing first", "gap before next segment"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := t.TempDir()
+			require.NoError(t, os.MkdirAll(testWALDir(root), 0o750))
+			original := segmentPath(root, 1)
+			data := append(first, retained...)
+			marker := segmentPath(root, 2) + ".START"
+			var damaged []byte
+			switch scenario {
+			case "missing last":
+				damaged = second
+			case "missing first":
+				damaged = third
+			case "gap before next segment":
+				original = segmentPath(root, 4)
+				data = packedEntry(t, mutationFrame(t, "next"))
+				damaged = second
+			}
+			require.NoError(t, os.WriteFile(original, data, 0o600))
+			require.NoError(t, os.WriteFile(marker, damaged, 0o600))
+			for range 2 {
+				log, err := Open(root, "prefix", "items")
+				require.NoError(t, log.Close())
+				require.ErrorContains(t, err, "corrupt")
+				actual, err := os.ReadFile(original)
+				require.NoError(t, err)
+				assert.Equal(t, data, actual)
+			}
+			require.NoError(t, os.WriteFile(marker, retained, 0o600))
+			log, err := Open(root, "prefix", "items")
+			require.NoError(t, err, "a complete replacement must remain recoverable")
+			require.NoError(t, log.Close())
+			actual, err := os.ReadFile(segmentPath(root, 2))
+			require.NoError(t, err)
+			assert.Equal(t, retained, actual)
+		})
+	}
+}
+
+func TestTrimFailure(t *testing.T) {
+	for _, step := range []string{"delete", "rename"} {
+		t.Run(step, func(t *testing.T) {
+			root := t.TempDir()
+			require.NoError(t, os.MkdirAll(testWALDir(root), 0o750))
+			first, second := segmentPath(root, 1), segmentPath(root, 2)
+			uploaded := packedEntry(t, mutationFrame(t, "uploaded"))
+			pending := packedEntry(t, mutationFrame(t, "pending"))
+			require.NoError(t, os.WriteFile(first, uploaded, 0o600))
+			if step == "delete" {
+				require.NoError(t, os.WriteFile(second, pending, 0o600))
+			} else {
+				appendRaw(t, first, pending)
+			}
+			log, err := Open(root, "prefix", "items")
+			require.NoError(t, err)
+			var keep Position
+			require.NoError(t, log.Replay(t.Context(), func(pos Position, _ []byte) error {
+				keep = pos
+				return nil
+			}))
+
+			// A nonempty directory blocks the chosen operation after START is synced.
+			block := second
+			if step == "delete" {
+				block = first
+				require.NoError(t, os.Remove(first))
+			}
+			require.NoError(t, os.Mkdir(block, 0o700))
+			child := filepath.Join(block, "block")
+			require.NoError(t, os.WriteFile(child, nil, 0o600))
+			before := log.Bytes()
+			require.Error(t, log.Trim(keep, 0))
+			assert.Equal(t, before, log.Bytes())
+			require.FileExists(t, second+".START")
+			_, err = log.Append(mutationFrame(t, "rejected"))
+			assert.Error(t, err)
+			assert.Error(t, log.Close())
+
+			if step == "rename" {
+				for range 2 {
+					_, err := Open(root, "prefix", "items")
+					require.Error(t, err)
+					require.FileExists(t, second+".START")
+				}
+			}
+			require.NoError(t, os.Remove(child))
+			require.NoError(t, os.Remove(block))
+			for range 2 {
+				log, err := Open(root, "prefix", "items")
+				require.NoError(t, err)
+				var indexes []uint64
+				require.NoError(t, log.Replay(t.Context(), func(pos Position, data []byte) error {
+					indexes = append(indexes, pos.Index)
+					return assertFrame(t, data, "pending")
+				}))
+				assert.Equal(t, []uint64{2}, indexes)
+				require.NoError(t, log.Close())
+			}
+		})
+	}
 }
 
 func TestExclusive(t *testing.T) {
@@ -66,7 +270,7 @@ func TestProcess(t *testing.T) {
 
 	log, err := Open(root, "prefix", "items")
 	require.NoError(t, err)
-	require.NoError(t, log.Replay(context.Background(), func(data []byte) error {
+	require.NoError(t, log.Replay(context.Background(), func(_ Position, data []byte) error {
 		return assertFrame(t, data, "first")
 	}))
 	runWALProcess(t, "contend", root)
@@ -76,7 +280,7 @@ func TestProcess(t *testing.T) {
 	log, err = Open(root, "prefix", "items")
 	require.NoError(t, err)
 	var records []string
-	require.NoError(t, log.Replay(context.Background(), func(data []byte) error {
+	require.NoError(t, log.Replay(context.Background(), func(_ Position, data []byte) error {
 		var value string
 		if err := codec.Unpack(5, data, &value); err != nil {
 			return err
@@ -84,7 +288,7 @@ func TestProcess(t *testing.T) {
 		records = append(records, value)
 		return nil
 	}))
-	assert.Equal(t, []string{"first", "second"}, records)
+	assert.Equal(t, []string{"first", "second", "third"}, records)
 	require.NoError(t, log.Close())
 }
 
@@ -94,14 +298,15 @@ func TestRecovery(t *testing.T) {
 		payload := mutationFrame(t, "first")
 		log, err := Open(root, "prefix", "items")
 		require.NoError(t, err)
-		require.NoError(t, log.Append(payload))
+		_, err = log.Append(payload)
+		require.NoError(t, err)
 		require.NoError(t, log.Close())
 		appendPartialFrame(t, root, mutationFrame(t, "second"))
 
 		log, err = Open(root, "prefix", "items")
 		require.NoError(t, err)
 		var records []string
-		require.NoError(t, log.Replay(context.Background(), func(data []byte) error {
+		require.NoError(t, log.Replay(context.Background(), func(_ Position, data []byte) error {
 			var value string
 			if err := codec.Unpack(5, data, &value); err != nil {
 				return err
@@ -117,13 +322,14 @@ func TestRecovery(t *testing.T) {
 		root := t.TempDir()
 		log, err := Open(root, "prefix", "items")
 		require.NoError(t, err)
-		require.NoError(t, log.Append(mutationFrame(t, "first")))
+		_, err = log.Append(mutationFrame(t, "first"))
+		require.NoError(t, err)
 		require.NoError(t, log.Close())
 		appendRaw(t, segmentPath(root, 1), []byte{0x80})
 
 		log, err = Open(root, "prefix", "items")
 		require.NoError(t, err)
-		require.NoError(t, log.Replay(context.Background(), func(data []byte) error {
+		require.NoError(t, log.Replay(context.Background(), func(_ Position, data []byte) error {
 			return assertFrame(t, data, "first")
 		}))
 		require.NoError(t, log.Close())
@@ -133,7 +339,8 @@ func TestRecovery(t *testing.T) {
 		root := t.TempDir()
 		log, err := Open(root, "prefix", "items")
 		require.NoError(t, err)
-		require.NoError(t, log.Append(mutationFrame(t, "first")))
+		_, err = log.Append(mutationFrame(t, "first"))
+		require.NoError(t, err)
 		require.NoError(t, log.Close())
 
 		segment := segmentPath(root, 1)
@@ -163,7 +370,8 @@ func TestRecovery(t *testing.T) {
 		root := t.TempDir()
 		log, err := Open(root, "prefix", "items")
 		require.NoError(t, err)
-		require.NoError(t, log.Append(mutationFrame(t, "first")))
+		_, err = log.Append(mutationFrame(t, "first"))
+		require.NoError(t, err)
 		require.NoError(t, log.Close())
 
 		segment := segmentPath(root, 1)
@@ -188,7 +396,8 @@ func TestRecovery(t *testing.T) {
 		root := t.TempDir()
 		log, err := Open(root, "prefix", "items")
 		require.NoError(t, err)
-		require.NoError(t, log.Append(mutationFrame(t, "first")))
+		_, err = log.Append(mutationFrame(t, "first"))
+		require.NoError(t, err)
 		require.NoError(t, log.Close())
 
 		segment := segmentPath(root, 1)
@@ -199,7 +408,7 @@ func TestRecovery(t *testing.T) {
 
 		log, err = Open(root, "prefix", "items")
 		require.NoError(t, err)
-		err = log.Replay(context.Background(), func(data []byte) error {
+		err = log.Replay(context.Background(), func(_ Position, data []byte) error {
 			var value string
 			return codec.Unpack(5, data, &value)
 		})
@@ -208,6 +417,26 @@ func TestRecovery(t *testing.T) {
 	})
 
 	for _, suffix := range []string{".START", ".END"} {
+		t.Run("bad checksum "+suffix, func(t *testing.T) {
+			root := t.TempDir()
+			require.NoError(t, os.MkdirAll(testWALDir(root), 0o750))
+			path := segmentPath(root, 1)
+			original := packedEntry(t, mutationFrame(t, "retained"))
+			require.NoError(t, os.WriteFile(path, original, 0o600))
+			damaged := bytes.Clone(original)
+			damaged[len(damaged)-1] ^= 1
+			require.NoError(t, os.WriteFile(path+suffix, damaged, 0o600))
+
+			log, err := Open(root, "prefix", "items")
+			if log != nil {
+				require.NoError(t, log.Close())
+			}
+			assert.ErrorContains(t, err, "checksum mismatch")
+			actual, err := os.ReadFile(path)
+			require.NoError(t, err)
+			assert.Equal(t, original, actual)
+		})
+
 		t.Run("valid "+suffix, func(t *testing.T) {
 			root := t.TempDir()
 			require.NoError(t, os.MkdirAll(testWALDir(root), 0o750))
@@ -217,7 +446,7 @@ func TestRecovery(t *testing.T) {
 
 			log, err := Open(root, "prefix", "items")
 			require.NoError(t, err)
-			require.NoError(t, log.Replay(context.Background(), func(data []byte) error {
+			require.NoError(t, log.Replay(context.Background(), func(_ Position, data []byte) error {
 				return assertFrame(t, data, "first")
 			}))
 			require.NoError(t, log.Close())
@@ -286,7 +515,7 @@ func TestEarlierSegment(t *testing.T) {
 
 	log, err := Open(root, "prefix", "items")
 	require.NoError(t, err)
-	err = log.Replay(context.Background(), func([]byte) error { return nil })
+	err = log.Replay(context.Background(), func(Position, []byte) error { return nil })
 	assert.ErrorContains(t, err, "corrupt")
 	contents, err := os.ReadFile(segmentPath(root, 1))
 	require.NoError(t, err)
@@ -312,8 +541,16 @@ func TestWALProcess(t *testing.T) {
 			value = "second"
 		}
 		data, err := codec.Pack(5, value)
-		if err == nil {
-			err = log.Append(data)
+		if err == nil && mode == "partial" {
+			_, err = log.Stage(data)
+			if err == nil {
+				_, err = log.Stage(mutationFrame(t, "third"))
+			}
+			if err == nil {
+				err = log.Commit()
+			}
+		} else if err == nil {
+			_, err = log.Append(data)
 		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)

@@ -123,6 +123,101 @@ func testMergeReplay(t *testing.T) {
 	require.NoError(t, store.Close(ctx))
 }
 
+func TestMutationModel(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	open := func(root string) (*Store, *Table) {
+		t.Helper()
+		store, err := New("s3://table-test/model", WithBucket(bucket), WithWAL(root),
+			WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
+		require.NoError(t, err)
+		items, err := store.Open(ctx, "items", testSchema())
+		require.NoError(t, err)
+		return store, items
+	}
+	type entry struct {
+		id      string
+		score   int
+		deleted bool
+	}
+	var model []entry
+	check := func(items *Table) {
+		t.Helper()
+		for _, want := range model {
+			row, err := items.Read(ctx, want.id)
+			if want.deleted {
+				require.ErrorIs(t, err, ErrNotFound, want.id)
+				continue
+			}
+			require.NoError(t, err, want.id)
+			got, ok := row.Get[int]("score")
+			require.True(t, ok, want.id)
+			require.Equal(t, want.score, got, want.id)
+		}
+	}
+
+	rng := rand.New(rand.NewSource(42))
+	store, items := open(dir)
+	for round := range 8 {
+		for step := range 250 {
+			if step == 125 {
+				require.NoError(t, store.Sync(ctx))
+				require.NoError(t, items.Checkpoint(ctx))
+			}
+			if len(model) == 0 || rng.Intn(12) == 0 {
+				row, _ := writeValues(t, items, ctx, "", map[string]any{"score": step})
+				model = append(model, entry{id: row.ID(), score: step})
+				continue
+			}
+			e := &model[rng.Intn(len(model))]
+			switch {
+			case e.deleted:
+				require.NoError(t, items.Restore(ctx, e.id).err)
+				e.deleted = false
+			case rng.Intn(4) == 0:
+				require.NoError(t, items.Delete(ctx, e.id).err)
+				e.deleted = true
+			case rng.Intn(8) == 0:
+				var wg sync.WaitGroup
+				for range 4 {
+					wg.Go(func() {
+						_, r := items.Write(ctx, e.id, func(row *Row) error {
+							score, _ := row.Get[int]("score")
+							return row.Set("score", score+1)
+						})
+						assert.NoError(t, r.err)
+					})
+				}
+				wg.Wait()
+				e.score += 4
+			default:
+				e.score = rng.Intn(10000)
+				writeValues(t, items, ctx, e.id, map[string]any{"score": e.score})
+			}
+		}
+		require.NoError(t, items.Refresh(ctx))
+		check(items)
+
+		// Alternate orderly close with a restart that leaves the second half
+		// of the round in the WAL only.
+		if round%2 == 0 {
+			store.cancelRefresh()
+			require.NoError(t, store.waitRefresh(ctx))
+			require.NoError(t, store.stopUploads())
+		} else {
+			require.NoError(t, store.Close(ctx))
+		}
+		store, items = open(dir)
+		check(items)
+	}
+	require.NoError(t, store.Close(ctx))
+	store, items = open("")
+	check(items)
+	require.NoError(t, store.Close(ctx))
+}
+
 func TestMutationErrors(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
@@ -233,6 +328,40 @@ func TestWriteAtomic(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, float64(writers*increments), count)
 	require.NoError(t, store.Close(ctx))
+}
+
+func TestReadDuringEdit(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx := t.Context()
+	store, err := New("s3://table-test/read-edit", WithBucket(bucket), WithWAL(t.TempDir()))
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, store.Close(ctx)) }()
+	items, err := store.Open(ctx, "items", testSchema())
+	require.NoError(t, err)
+	row, _ := writeValues(t, items, ctx, "", map[string]any{"name": "old"})
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan Receipt, 1)
+	go func() {
+		_, r := items.Write(ctx, row.ID(), func(edit *Row) error {
+			close(entered)
+			select {
+			case <-release:
+				return edit.Set("name", "new")
+			case <-time.After(3 * time.Second):
+				return context.DeadlineExceeded
+			}
+		})
+		done <- r
+	}()
+	<-entered
+	snapshot, err := items.Read(ctx, row.ID())
+	close(release)
+	require.NoError(t, err)
+	require.NoError(t, (<-done).Wait())
+	name, ok := snapshot.Get[string]("name")
+	assert.True(t, ok)
+	assert.Equal(t, "old", name)
 }
 
 func TestWriteSnapshot(t *testing.T) {

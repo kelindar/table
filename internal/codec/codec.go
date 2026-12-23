@@ -59,6 +59,14 @@ func Pack(kind byte, value any) ([]byte, error) {
 
 // Unpack validates the framing and checksum before decoding into dst.
 func Unpack(kind byte, data []byte, dst any) error {
+	if err := Validate(kind, data); err != nil {
+		return err
+	}
+	return kbinary.Unmarshal(data[headerSize:], dst)
+}
+
+// Validate checks a framed object without decoding its payload.
+func Validate(kind byte, data []byte) error {
 	if len(data) < headerSize || string(data[:4]) != "KTBL" || data[4] != Version || data[5] != kind {
 		return errors.New("table: invalid object header")
 	}
@@ -70,7 +78,7 @@ func Unpack(kind byte, data []byte, dst any) error {
 	if xxh3.Hash(payload) != binary.BigEndian.Uint64(data[10:headerSize]) {
 		return errors.New("table: object checksum mismatch")
 	}
-	return kbinary.Unmarshal(payload, dst)
+	return nil
 }
 
 // Incomplete reports whether data is a valid prefix of an unfinished KTBL frame.

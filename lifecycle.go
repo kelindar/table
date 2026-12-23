@@ -62,15 +62,17 @@ func (t *Table) load(ctx context.Context) (_ *Table, err error) {
 			_ = candidate.wal.Close()
 		}
 	}()
-	if err = candidate.wal.Replay(ctx, candidate.replay); err != nil {
+	// Load durable stamps first so replay only queues changes missing from storage.
+	if err = candidate.refresh(ctx); err != nil {
 		return nil, err
 	}
-	if err = candidate.refresh(ctx); err != nil {
+	if err = candidate.wal.Replay(ctx, candidate.replay); err != nil {
 		return nil, err
 	}
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
+	_ = candidate.trimWAL(0)
 	candidate.recordRefresh(nil)
 	return candidate, nil
 }
@@ -112,6 +114,9 @@ func (t *Table) install(candidate *Table) {
 	t.lastRefresh, t.refreshErr = candidate.lastRefresh, candidate.refreshErr
 	t.touch()
 	t.mu.Unlock()
+	if candidate.lastError != nil {
+		t.lastError = candidate.lastError
+	}
 	t.wal = candidate.wal
 	t.queue, t.queueBytes = candidate.queue, candidate.queueBytes
 	t.pending, t.pendingBytes = candidate.pending, candidate.pendingBytes

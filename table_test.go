@@ -20,8 +20,12 @@ func testBucket(t testing.TB) (*mock.Server, *s3.Bucket) {
 	t.Helper()
 	server := mock.New("table-test", "us-east-1")
 	t.Cleanup(server.Close)
-	key := aws.DeriveKey(server.URL(), "access", "secret", "us-east-1", "s3")
-	return server, s3.NewBucket(key, "table-test")
+	return server, testBucketAt(server.URL())
+}
+
+func testBucketAt(url string) *s3.Bucket {
+	key := aws.DeriveKey(url, "access", "secret", "us-east-1", "s3")
+	return s3.NewBucket(key, "table-test")
 }
 
 func testSchema() Schema {

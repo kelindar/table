@@ -145,10 +145,14 @@ type Table struct {
 	lastRefresh time.Time
 	refreshErr  error
 
-	commandMu   sync.Mutex    // serializes write buffering separately from storage I/O
+	commandMu   sync.Mutex    // serializes mutations and queue changes; take before mu
+	waiting     atomic.Int32  // WAL writers waiting on commandMu
 	storageGate chan struct{} // serializes storage operations without a resident worker.
 
 	// commandMu protects this mutable state.
+	lastError    error
+	group        *writeGroup
+	staged       []stagedWrite
 	queue        []queued
 	queueBytes   int64
 	batches      []*batch
@@ -161,6 +165,7 @@ type Table struct {
 
 type queued struct {
 	mutation mutation
+	pos      wal.Position
 	done     chan struct{}
 	size     int64
 }

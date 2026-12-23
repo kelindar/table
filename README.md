@@ -137,6 +137,31 @@ The library rejects concurrent owners of a table's local log. `WithoutWAL()`
 disables a WAL enabled by an earlier option. With WAL disabled, an abrupt process
 exit can lose writes whose receipts have not completed.
 
+Concurrent writes to different rows of one table can share a WAL sync. A lone
+write syncs immediately. Each mutation remains a separate recovery record.
+The table publishes the rows only after the sync succeeds. If it fails, every
+writer in the group gets an error. Some records may have reached disk, so
+reopen the store and check recovered state before retrying.
+
+The byte limit in `WithPending` also caps retained WAL payloads per table
+(64 MiB by default, excluding log framing). The table trims the durable prefix
+in batches of at least 4 MiB, stopping at the oldest outstanding write. It
+also trims when uploads drain, during recovery, or when a write needs space.
+If the next write would still exceed the limit, it returns
+`ErrBackpressure`. Wait for `Store.Sync(ctx)` to succeed before retrying.
+
+Call `items.Stats()` to check the backlog without loading a sleeping table.
+`Rows` includes cached tombstones, `PendingWrites` and `PendingBytes` count
+published mutations awaiting S3, and `Uploads` counts prepared batches including
+retries. `WALBytes` includes staged records and any retained durable prefix.
+
+`LastError` keeps the latest WAL write, trim, or background upload failure
+even after recovery. Check the backlog for current progress and use
+`Receipt.Wait()` or `Store.Sync(ctx)` to confirm durability. Uploads retry
+after storage errors and panics. A failed trim leaves the WAL budget charged
+and does not invalidate a successful upload. Use `RefreshStatus()` separately
+for refresh errors. Call `Stats()` outside write callbacks and scan loops.
+
 Set both table and store backpressure limits with paired options:
 
 ```go
@@ -227,14 +252,41 @@ rejected; this release does not provide a migration path.
 
 ## Development
 
+`TestSimulation` runs six writer processes against the same WAL and mock
+bucket. Concurrent edits add distinct bits to each row's score. One upload
+stalls while another retries after a failed request and a lost response.
+The writer exits without closing. The parent checks the bucket before replay,
+checks recovered state on restart, and verifies the final drain without the WAL.
+
+Run more scenarios or repeat a logged seed in a POSIX shell.
+
+```sh
+go test -run '^TestSimulation$' -count=50 -v .
+TABLE_SIM_SEED=42 go test -run '^TestSimulation$' -count=1 -v .
+```
+
+The seed reproduces the edits and checkpoint choices. Goroutine scheduling
+and disk timing still vary. The test uses process exits, so it cannot verify
+device behavior during a power loss.
+
+### Tests and benchmarks
+
 ```sh
 go test -race ./...
 go vet ./...
+go test -run '^$' -bench 'Benchmark(Sustained|Recovery|Trim)$' -benchmem . ./internal/wal
+go test -run '^$' -bench '^BenchmarkOutage$' -benchtime=30s .
 cd bench
 go test -race ./...
 go vet ./...
 go run .
 ```
+
+Each sustained round includes 2,048 inserts and a final sync. Percentiles
+measure local admission latency in microseconds. Recovery loads roughly
+60 MiB of WAL payload. The outage benchmark reports live Go heap growth
+at capacity and after continued backpressure. Trim amplification counts
+payload bytes appended and rewritten, excluding framing and filesystem I/O.
 
 The benchmark module uses `kelindar/s3/mock`. CI runs library tests on Linux and
 Windows and checks the benchmark module on both platforms.

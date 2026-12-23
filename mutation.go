@@ -9,6 +9,7 @@ import (
 
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/identity"
+	"github.com/kelindar/table/internal/wal"
 )
 
 func (t *Table) nextStamp() (stamp, error) {
@@ -49,7 +50,8 @@ func (t *Table) Insert(ctx context.Context, edit func(*Row) error) (Row, Receipt
 // returns its row and a receipt that succeeds immediately.
 // Explicit Set calls are mutations even when the value is unchanged. The
 // returned row owns a snapshot of the committed values. The callback runs
-// under the table lock: keep it short and do not call table or store operations.
+// under the writer lock. Concurrent readers see the last committed view.
+// Keep it short and do not call table or store operations.
 // The callback's Row is borrowed until it returns. Do not retain its pointer or
 // shallow copies; keep the returned snapshot or use Clone for independent values.
 // Cancellation cannot interrupt the callback; it prevents commit when observed
@@ -76,54 +78,86 @@ func (t *Table) Write(ctx context.Context, id string, edit func(*Row) error) (Ro
 		return Row{}, Receipt{err: err}
 	}
 	var result Row
-	receipt, err := t.edit(ctx, func() (Receipt, error) {
+	receipt, err := t.edit(ctx, id, func() (Receipt, error) {
 		var receipt Receipt
 		var err error
 		result, receipt, err = t.write(ctx, id, creating, edit)
 		return receipt, err
 	})
-	receipt.ctx, receipt.err = ctx, err
+	if err != nil {
+		return Row{}, Receipt{err: err}
+	}
+	receipt.ctx = ctx
 	return result, receipt
 }
 
-// edit serializes mutations and preserves callback atomicity with reads.
-func (t *Table) edit(ctx context.Context, action func() (Receipt, error)) (Receipt, error) {
-	for {
-		if err := t.ensureActive(ctx); err != nil {
-			return Receipt{}, err
-		}
-		var sleeping bool
-		var receipt Receipt
-		err := t.call(ctx, func() error {
-			t.mu.Lock()
-			defer t.mu.Unlock()
-			if t.records == nil {
-				sleeping = true
-				return nil
-			}
-			t.touch()
-			switch {
-			case t.pending >= t.store.options.MaxPendingWrites:
-				return ErrBackpressure
-			case t.store.state.Load() != storeOpen:
-				return ErrClosed
-			}
-			if err := t.store.reservePending(1, 0); err != nil {
-				return err
-			}
-			defer func() {
-				if receipt.done == nil {
-					t.store.releasePending(1, 0)
-				}
-			}()
-			var err error
-			receipt, err = action()
-			return err
-		})
-		if !sleeping {
-			return receipt, err
+// Wait for shared durability only after releasing the command lock.
+func (t *Table) edit(ctx context.Context, id string, action func() (Receipt, error)) (Receipt, error) {
+	receipt, group, err := t.admit(ctx, id, action)
+	if group != nil {
+		<-group.done
+		if group.err != nil {
+			return Receipt{}, group.err
 		}
 	}
+	return receipt, err
+}
+
+func (t *Table) admit(ctx context.Context, id string, action func() (Receipt, error)) (receipt Receipt, group *writeGroup, err error) {
+	for {
+		if t.store.options.WALDir != "" {
+			t.waiting.Add(1)
+			t.commandMu.Lock()
+			t.waiting.Add(-1)
+		} else {
+			t.commandMu.Lock()
+		}
+		if t.records != nil {
+			break
+		}
+		t.commandMu.Unlock()
+		if err := t.ensureActive(ctx); err != nil {
+			return Receipt{}, nil, err
+		}
+	}
+	defer t.commandMu.Unlock()
+	defer func() {
+		// Only defer a sync to an existing waiter. An abort or panic also
+		// finishes earlier writers, even if this caller never joined them.
+		if group == nil || t.waiting.Load() == 0 || len(t.staged) >= maxGroupWrites {
+			t.commitGroup()
+		}
+	}()
+
+	// A callback must see the previous edit to its row.
+	for i := range t.staged {
+		if t.staged[i].mutation.ID == id {
+			t.commitGroup()
+			break
+		}
+	}
+	switch {
+	case ctx.Err() != nil:
+		return Receipt{}, nil, ctx.Err()
+	case t.store.state.Load() != storeOpen:
+		return Receipt{}, nil, ErrClosed
+	case t.pending+len(t.staged) >= t.store.options.MaxPendingWrites:
+		return Receipt{}, nil, ErrBackpressure
+	}
+	t.touch()
+	if err := t.store.reservePending(1, 0); err != nil {
+		return Receipt{}, nil, err
+	}
+	defer func() {
+		if receipt.done == nil {
+			t.store.releasePending(1, 0)
+		}
+	}()
+	receipt, err = action()
+	if receipt.done != nil {
+		group = t.group
+	}
+	return receipt, group, err
 }
 
 func (t *Table) write(ctx context.Context, id string, creating bool, edit func(*Row) error) (Row, Receipt, error) {
@@ -188,7 +222,7 @@ func (t *Table) exist(ctx context.Context, id string, exists bool) (Receipt, err
 	if err := validateID(id); err != nil {
 		return Receipt{}, err
 	}
-	return t.edit(ctx, func() (Receipt, error) {
+	return t.edit(ctx, id, func() (Receipt, error) {
 		r, ok := t.records[id]
 		switch {
 		case !ok, !exists && !r.Exists:
@@ -232,51 +266,89 @@ func (t *Table) commit(ctx context.Context, m mutation) (Receipt, error) {
 		return Receipt{}, ErrTooLarge
 	case size > t.store.options.MaxPendingBytes-t.pendingBytes:
 		return Receipt{}, ErrBackpressure
+	case len(payload) > defaultMaxObjectBytes:
+		return Receipt{}, ErrTooLarge
 	}
-	rowPayload, err := prepareMutation(t.records[m.ID], m)
+	// Reclaim even a small durable prefix before rejecting a write.
+	if t.wal != nil && size > t.store.options.MaxPendingBytes-t.wal.Bytes() {
+		if err := t.trimWAL(0); err != nil {
+			return Receipt{}, err
+		}
+		if size > t.store.options.MaxPendingBytes-t.wal.Bytes() {
+			t.schedule(0)
+			return Receipt{}, ErrBackpressure
+		}
+	}
+	rowPayload, _, err := prepareMutation(t.records[m.ID], m)
 	if err != nil {
 		return Receipt{}, err
 	}
 	if err := t.store.reservePending(0, size); err != nil {
 		return Receipt{}, err
 	}
-	switch {
-	case t.wal != nil && len(payload) > defaultMaxObjectBytes:
-		err = ErrTooLarge
-	default:
-		err = t.wal.Append(payload)
+	grouped := t.wal != nil && (t.group != nil || t.waiting.Load() > 0)
+	var pos wal.Position
+	if grouped {
+		pos, err = t.wal.Stage(payload)
+	} else {
+		pos, err = t.wal.Append(payload)
 	}
 	if err != nil {
+		t.lastError = err
 		t.store.releasePending(0, size)
 		return Receipt{}, err
 	}
-	installMutation(t.records, m, rowPayload)
 	receipt := newReceipt()
-	t.queue = append(t.queue, queued{mutation: m, done: receipt.done, size: size})
-	t.queueBytes += size
-	t.pending++
-	t.pendingBytes += size
-	if len(t.queue) == 1 {
+	item := stagedWrite{queued{mutation: m, done: receipt.done, size: size, pos: pos}, rowPayload}
+	if grouped {
+		if t.group == nil {
+			t.group = &writeGroup{done: make(chan struct{})}
+		}
+		t.staged = append(t.staged, item)
+	} else {
+		t.publish([]stagedWrite{item})
+	}
+	return receipt, nil
+}
+
+// commandMu serializes all record changes. Readers need to wait only while
+// installing the new view, never during a callback or disk sync.
+func (t *Table) publish(writes []stagedWrite) {
+	t.mu.Lock()
+	for i := range writes {
+		item := &writes[i]
+		installMutation(t.records, item.mutation, item.payload)
+		t.enqueue(item.queued)
+	}
+	t.mu.Unlock()
+	if len(t.queue) == len(writes) {
 		t.schedule(t.store.options.FlushInterval)
 	}
 	if t.queueBytes+batchOverhead >= t.batchLimit() {
 		t.schedule(0)
 	}
-	return receipt, nil
+}
+
+func (t *Table) enqueue(item queued) {
+	t.queue = append(t.queue, item)
+	t.queueBytes += item.size
+	t.pending++
+	t.pendingBytes += item.size
 }
 
 func (t *Table) apply(m mutation) error { return applyMutation(t.records, m) }
 
 func applyMutation(records map[string]recordState, m mutation) error {
-	payload, err := prepareMutation(records[m.ID], m)
-	if err != nil {
+	payload, changed, err := prepareMutation(records[m.ID], m)
+	if err != nil || !changed {
 		return err
 	}
 	installMutation(records, m, payload)
 	return nil
 }
 
-func prepareMutation(current recordState, m mutation) ([]byte, error) {
+// prepareMutation reports whether any field or the existence stamp advances.
+func prepareMutation(current recordState, m mutation) ([]byte, bool, error) {
 	var raw []byte
 	patch := func(field string, value cell) error {
 		if old, ok := current.Fields[field]; ok && !newer(m.Stamp, old) {
@@ -299,18 +371,18 @@ func prepareMutation(current recordState, m mutation) ([]byte, error) {
 	}
 	if m.Field != "" {
 		if err := patch(m.Field, m.Value); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 	for field, value := range m.Values {
 		if err := patch(field, value); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 	if raw == nil {
-		return current.Payload, nil
+		return current.Payload, m.Existence != existenceUnchanged && newer(m.Stamp, current.Existence), nil
 	}
-	return codec.Compress(raw), nil
+	return codec.Compress(raw), true, nil
 }
 
 func installMutation(records map[string]recordState, m mutation, payload []byte) {

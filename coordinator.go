@@ -2,6 +2,7 @@ package table
 
 import (
 	"context"
+	"fmt"
 	"path"
 	"time"
 
@@ -35,13 +36,25 @@ func (t *Table) call(ctx context.Context, action func() error) error {
 	case t.store.ctx.Err() != nil:
 		return ErrClosed
 	}
+	// Resolve staged writes before sync, maintenance, or upload completion.
+	t.commitGroup()
 	return action()
 }
 
 // post isolates background callback panics, including those from timer goroutines.
 func (t *Table) post(action func()) {
-	defer func() { _ = recover() }()
-	_ = t.call(context.Background(), func() error { action(); return nil })
+	_ = t.call(context.Background(), func() error {
+		defer func() {
+			if v := recover(); v != nil {
+				t.lastError = fmt.Errorf("table: background panic: %v", v)
+				if t.pending > 0 {
+					t.schedule(upload.Delay(0))
+				}
+			}
+		}()
+		action()
+		return nil
+	})
 }
 
 // run serializes storage separately from commands; waiting honors cancellation.
@@ -88,7 +101,11 @@ func (t *Table) sync(ctx context.Context) error {
 		receipts = make([]chan struct{}, len(t.batches))
 		for i, b := range t.batches {
 			// The last receipt completes after every earlier receipt in the batch.
-			receipts[i] = b.items[len(b.items)-1].done
+			last := &b.items[len(b.items)-1]
+			if last.done == nil { // Replayed mutations have no waiting caller.
+				last.done = make(chan struct{})
+			}
+			receipts[i] = last.done
 		}
 		return nil
 	}); err != nil {
@@ -117,6 +134,7 @@ func (t *Table) flushQueued() error {
 			t.batches = append(t.batches, b)
 		}
 	default:
+		t.lastError = fmt.Errorf("table: prepare upload: %w", err)
 		t.schedule(upload.Delay(0))
 	}
 	for _, b := range t.batches {
@@ -134,9 +152,7 @@ func (t *Table) flushQueued() error {
 
 func (t *Table) submit(b *batch) {
 	task := async.NewTask(func(ctx context.Context) (struct{}, error) {
-		attempt, cancel := context.WithTimeout(ctx, storageAttemptTimeout)
-		err := t.store.storage.Write(attempt, b.key, b.data)
-		cancel()
+		err := t.upload(ctx, b)
 		t.post(func() { t.finish(b, err) })
 		return struct{}{}, nil
 	})
@@ -147,9 +163,22 @@ func (t *Table) submit(b *batch) {
 	b.running = true
 }
 
+// Treat a storage panic like a failed attempt so the batch can retry.
+func (t *Table) upload(ctx context.Context, b *batch) (err error) {
+	attempt, cancel := context.WithTimeout(ctx, storageAttemptTimeout)
+	defer cancel()
+	defer func() {
+		if v := recover(); v != nil {
+			err = fmt.Errorf("storage panic: %v", v)
+		}
+	}()
+	return t.store.storage.Write(attempt, b.key, b.data)
+}
+
 func (t *Table) finish(b *batch, err error) {
 	b.running = false
 	if err != nil {
+		t.lastError = fmt.Errorf("table: upload %q: %w", b.key, err)
 		delay := upload.Delay(b.attempt)
 		b.attempt = min(b.attempt+1, 7)
 		b.retryAt = time.Now().Add(delay)
@@ -165,17 +194,18 @@ func (t *Table) finish(b *batch, err error) {
 		bytes += item.size
 	}
 	t.pendingBytes -= bytes
-	if t.pending == 0 {
-		_ = t.wal.Reset()
-	}
 	t.store.releasePending(len(b.items), bytes)
 	last := t.batches[len(t.batches)-1]
 	t.batches[b.index] = last
 	last.index = b.index
 	t.batches[len(t.batches)-1] = nil
 	t.batches = t.batches[:len(t.batches)-1]
+	// Truncating rewrites the retained part of the segment. Batch small prefixes.
+	_ = t.trimWAL(4 << 20)
 	for _, item := range b.items {
-		close(item.done)
+		if item.done != nil {
+			close(item.done)
+		}
 	}
 	clear(b.items)
 }

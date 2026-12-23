@@ -2,6 +2,7 @@
 package wal
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -10,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 
 	"github.com/kelindar/table/internal/codec"
 	tidwallwal "github.com/tidwall/wal"
@@ -21,9 +21,15 @@ var errWALLocked = errors.New("WAL directory is already open")
 // Log stores durable records. Its owner must serialize calls, and Open permits
 // one owner per directory until Close or process exit. A nil Log disables persistence.
 type Log struct {
-	log    *tidwallwal.Log
-	lock   *os.File
-	closed bool
+	log      *tidwallwal.Log
+	lock     *os.File
+	base     int64
+	end      int64
+	closed   bool
+	batch    tidwallwal.Batch
+	next     uint64
+	staged   int64
+	writeErr error
 }
 
 // Open locks the stable directory derived from prefix and tableID until Close.
@@ -56,6 +62,7 @@ func Open(root, prefix, tableID string) (*Log, error) {
 	}
 	log, err := tidwallwal.Open(path, &tidwallwal.Options{
 		AllowEmpty: true,
+		NoCopy:     true,
 		DirPerms:   0o750,
 		FilePerms:  0o600,
 	})
@@ -65,28 +72,70 @@ func Open(root, prefix, tableID string) (*Log, error) {
 	return &Log{log: log, lock: lock}, nil
 }
 
-// Append synchronously persists payload. It does not retain the caller's slice.
-func (w *Log) Append(payload []byte) error {
-	switch {
-	case w == nil:
-		return nil
-	case w.closed:
-		return tidwallwal.ErrClosed
+// Position identifies the start of a record within this open log.
+type Position struct {
+	Index  uint64
+	offset int64
+}
+
+// Bytes includes staged records so admission cannot overfill a group.
+func (w *Log) Bytes() int64 { return w.end + w.staged - w.base }
+
+// Append synchronously persists one record.
+func (w *Log) Append(payload []byte) (Position, error) {
+	if w == nil {
+		return Position{}, nil
 	}
-	last, err := w.log.LastIndex()
+	pos, err := w.Stage(payload)
 	if err != nil {
-		return fmt.Errorf("table: read WAL index: %w", err)
+		return Position{}, err
 	}
-	if err := w.log.Write(last+1, payload); err != nil {
-		return fmt.Errorf("table: append WAL: %w", err)
+	if err := w.Commit(); err != nil {
+		return Position{}, err
 	}
+	return pos, nil
+}
+
+// Stage copies one independently replayable record into the current group.
+// The owner must serialize staging through Commit.
+func (w *Log) Stage(payload []byte) (Position, error) {
+	switch {
+	case w.closed:
+		return Position{}, tidwallwal.ErrClosed
+	case w.writeErr != nil:
+		return Position{}, w.writeErr
+	case w.next == 0:
+		last, err := w.log.LastIndex()
+		if err != nil {
+			return Position{}, fmt.Errorf("table: read WAL index: %w", err)
+		}
+		w.next = last + 1
+	}
+	pos := Position{w.next, w.end + w.staged}
+	w.batch.Write(w.next, payload)
+	w.next++
+	w.staged += int64(len(payload))
+	return pos, nil
+}
+
+// Commit syncs all staged records. After an I/O error only reopening the
+// log can establish which records made it to disk.
+func (w *Log) Commit() error {
+	if err := w.log.WriteBatch(&w.batch); err != nil {
+		w.staged = 0
+		w.writeErr = fmt.Errorf("table: append WAL: %w", err)
+		return w.writeErr
+	}
+	w.end += w.staged
+	w.staged = 0
 	return nil
 }
 
 // Replay delivers records in append order. It stops
 // at the first error or cancellation; already delivered records are not undone.
-// The callback owns the bytes and must not call methods on this log.
-func (w *Log) Replay(ctx context.Context, apply func([]byte) error) error {
+// The callback borrows read-only bytes until it returns. It must copy them
+// for retention and must not call methods on this log.
+func (w *Log) Replay(ctx context.Context, apply func(Position, []byte) error) error {
 	switch err := ctx.Err(); {
 	case err != nil:
 		return err
@@ -106,6 +155,7 @@ func (w *Log) Replay(ctx context.Context, apply func([]byte) error) error {
 	case last == 0 || first > last:
 		return nil
 	}
+	offset := w.base
 	for index := first; index <= last; index++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -114,28 +164,40 @@ func (w *Log) Replay(ctx context.Context, apply func([]byte) error) error {
 		if err != nil {
 			return fmt.Errorf("table: read WAL record: %w", err)
 		}
-		if err := apply(payload); err != nil {
+		if err := apply(Position{index, offset}, payload); err != nil {
 			return err
 		}
+		offset += int64(len(payload))
 	}
+	w.end = offset
 	return nil
 }
 
-// Reset removes all records. Call only after remote durability is confirmed.
-func (w *Log) Reset() error {
+// Trim removes the prefix before keep once it reaches minBytes.
+// A zero position always clears the drained log.
+func (w *Log) Trim(keep Position, minBytes int64) error {
 	switch {
 	case w == nil:
 		return nil
 	case w.closed:
 		return tidwallwal.ErrClosed
+	case w.writeErr != nil:
+		return w.writeErr
 	}
-	last, err := w.log.LastIndex()
-	if err != nil {
-		return fmt.Errorf("table: read WAL last index: %w", err)
+	switch {
+	case keep.Index == 0:
+		last, err := w.log.LastIndex()
+		if err != nil {
+			return fmt.Errorf("table: read WAL last index: %w", err)
+		}
+		keep = Position{last + 1, w.end}
+	case keep.offset-w.base < minBytes:
+		return nil
 	}
-	if err := w.log.TruncateFront(last + 1); err != nil {
+	if err := w.log.TruncateFront(keep.Index); err != nil {
 		return fmt.Errorf("table: truncate WAL: %w", err)
 	}
+	w.base = keep.offset
 	return nil
 }
 
@@ -163,8 +225,11 @@ func recoverTail(path string) error {
 	if err != nil {
 		return err
 	}
-	var segments []os.DirEntry
-	start, end := -1, -1
+	// ReadDir sorts by index. Match tidwall's last START and first END,
+	// which replace older segments when the log opens.
+	var start, end, tail string
+	var startIndex, tailIndex uint64
+	var check trimCheck
 	for _, entry := range entries {
 		name := entry.Name()
 		if entry.IsDir() || len(name) < 20 {
@@ -174,73 +239,96 @@ func recoverTail(path string) error {
 		if err != nil || index == 0 {
 			continue
 		}
-		isStart := len(name) == 26 && strings.HasSuffix(name, ".START")
-		isEnd := len(name) == 24 && strings.HasSuffix(name, ".END")
-		if len(name) != 20 && !isStart && !isEnd {
-			continue
+		switch name[20:] {
+		case "":
+			if start != "" && tail == "" {
+				check.count = index - startIndex
+			}
+			tail, tailIndex = name, index
+		case ".START":
+			check = trimCheck{source: tail, skip: index - tailIndex}
+			start, startIndex, tail = name, index, ""
+		case ".END":
+			if end == "" {
+				end = name
+			}
 		}
-		if isStart {
-			start = len(segments)
-		}
-		if isEnd && end == -1 {
-			end = len(segments)
-		}
-		segments = append(segments, entry)
 	}
-	switch {
-	case len(segments) == 0:
-		return nil
-	case start != -1 && end != -1:
-		return tidwallwal.ErrCorrupt
-	case start != -1 || end != -1:
-		marker := max(start, end)
-		switch incomplete, err := inspectSegment(filepath.Join(path, segments[marker].Name())); {
-		case err != nil:
-			return err
-		case incomplete != -1:
+	if end != "" {
+		if start != "" {
 			return tidwallwal.ErrCorrupt
-		case end != -1:
-			return nil
+		}
+		return recoverSegment(filepath.Join(path, end), trimCheck{})
+	}
+	if start != "" {
+		if err := recoverSegment(filepath.Join(path, start), check); err != nil {
+			return err
 		}
 	}
-	last := segments[len(segments)-1].Name()
-	if strings.HasSuffix(last, ".START") {
+	if tail == "" {
 		return nil
 	}
-	return recoverSegment(filepath.Join(path, last))
+	return recoverSegment(filepath.Join(path, tail), trimCheck{})
 }
 
-func recoverSegment(path string) error {
-	incomplete, err := inspectSegment(path)
-	if err != nil || incomplete == -1 {
-		return err
-	}
-	return truncateSegment(path, incomplete)
+// A START marker can lose whole records and still pass every checksum.
+// Verify it before tidwall deletes the original segment, if still present.
+type trimCheck struct {
+	source string
+	skip   uint64 // records removed from source
+	count  uint64 // records before the next segment, zero if unknown
 }
 
-func inspectSegment(path string) (int, error) {
+// Only an ordinary append tail can be torn. A trim marker must be complete
+// and checksummed before it is allowed to replace the original segment.
+func recoverSegment(path string, check trimCheck) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return -1, err
+		return err
 	}
+	marker := filepath.Ext(path) != ""
+	var count uint64
 	for offset := 0; offset < len(data); {
 		size, n := binary.Uvarint(data[offset:])
 		switch {
-		case n == 0:
-			return offset, nil
 		case n < 0:
-			return -1, tidwallwal.ErrCorrupt
-		case size > uint64(len(data)-offset-n):
-			partial := data[offset+n:]
-			if !codec.Incomplete(codec.MutationKind, partial, size) {
-				return -1, tidwallwal.ErrCorrupt
+			return tidwallwal.ErrCorrupt
+		case n == 0 || size > uint64(len(data)-offset-n):
+			if marker || (n > 0 && !codec.Incomplete(codec.MutationKind, data[offset+n:], size)) {
+				return tidwallwal.ErrCorrupt
 			}
-			return offset, nil
-		default:
-			offset += n + int(size)
+			return truncateSegment(path, offset)
 		}
+		offset += n
+		if marker {
+			if err := codec.Validate(codec.MutationKind, data[offset:offset+int(size)]); err != nil {
+				return err
+			}
+		}
+		offset += int(size)
+		count++
 	}
-	return -1, nil
+	if check.count != 0 && count != check.count {
+		return tidwallwal.ErrCorrupt
+	}
+	if check.source == "" {
+		return nil
+	}
+	source, err := os.ReadFile(filepath.Join(filepath.Dir(path), check.source))
+	if err != nil {
+		return err
+	}
+	for range check.skip {
+		size, n := binary.Uvarint(source)
+		if n <= 0 || size > uint64(len(source)-n) {
+			return tidwallwal.ErrCorrupt
+		}
+		source = source[n+int(size):]
+	}
+	if !bytes.Equal(source, data) {
+		return tidwallwal.ErrCorrupt
+	}
+	return nil
 }
 
 func truncateSegment(path string, size int) error {

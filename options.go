@@ -56,6 +56,7 @@ func WithMaxBatchBytes(bytes int64) Option {
 }
 
 // WithPending caps one table's unresolved writes and bytes.
+// With WAL enabled, the byte limit also caps retained WAL payloads.
 // Defaults 4096 writes and 64 MiB. Each zero selects its default.
 // A later WithPending replaces both limits.
 func WithPending(writes int, bytes int64) Option {
