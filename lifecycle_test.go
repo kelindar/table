@@ -176,3 +176,53 @@ func TestWakeClosing(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, reopened.Close(ctx))
 }
+
+func TestIdlePolling(t *testing.T) {
+	ctx := t.Context()
+	_, bucket := testBucket(t)
+	store, err := New("s3://table-test/poll", WithBucket(bucket), WithRefreshInterval(time.Hour))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, store.Close(context.Background())) })
+	calls := new(objectCalls)
+	store.storage = countedStore{store.storage, calls}
+	items, err := store.Open(ctx, "items", testSchema())
+	require.NoError(t, err)
+	poll := func(want int64) {
+		t.Helper()
+		calls.requests.Store(0)
+		items.maintain(ctx)
+		assert.Equal(t, want, calls.requests.Load())
+	}
+
+	items.lastUsed.Store(-int64(2 * time.Hour))
+	poll(2)
+	poll(2)
+	poll(0)
+	poll(2)
+	poll(0)
+	poll(0)
+	poll(0)
+	poll(2)
+	require.NoError(t, items.Refresh(ctx))
+	poll(2)
+	items.lastUsed.Store(-int64(2 * time.Hour))
+	poll(2)
+	poll(2)
+	poll(0)
+
+	other, err := New("s3://table-test/poll", WithBucket(bucket), WithRefreshInterval(time.Hour))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, other.Close(context.Background())) })
+	writer, err := other.Open(ctx, "items", nil)
+	require.NoError(t, err)
+	row, r := writeValues(t, writer, ctx, "", map[string]any{"score": 1})
+	require.NoError(t, r.Wait())
+	poll(3)
+	poll(2)
+	_, err = items.Read(ctx, row.ID())
+	require.NoError(t, err)
+	poll(2)
+	items.lastUsed.Store(-int64(24 * time.Hour))
+	items.maintain(ctx)
+	assert.False(t, items.isActive())
+}

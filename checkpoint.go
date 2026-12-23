@@ -11,14 +11,14 @@ import (
 	"strings"
 
 	"github.com/kelindar/table/internal/codec"
-	"github.com/kelindar/table/internal/identity"
 	"github.com/kelindar/table/internal/upload"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
 
 // Checkpoint writes a replay snapshot built from durable objects only. Original
-// segments remain available; the checkpoint reduces decoding, not listing cost.
+// segments remain available until Prune. Superseded checkpoint objects are
+// collected after publication. A cleanup error can follow a successful publish.
 // It returns ErrCheckpointConflict when concurrent checkpoints keep replacing
 // the published pointer; the call is safe to retry.
 func (t *Table) Checkpoint(ctx context.Context) error {
@@ -30,49 +30,39 @@ func (t *Table) checkpointObjects(ctx context.Context) error {
 		return err
 	}
 	for attempt := 0; attempt < 16; attempt++ {
-		previous, found, etag, err := t.readCheckpointVersion(ctx)
+		// List before reading the pointer. After a successful CAS, any listed
+		// object outside our snapshot belongs to an obsolete generation.
+		candidates, err := t.store.storage.List(ctx, t.key("checkpoints"))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("table: list checkpoint objects: %w", err)
+		}
+		head, found, etag, err := t.readCheckpointPointer(ctx)
 		if err != nil {
 			return err
 		}
-		checkpoint, err := t.buildCheckpoint(ctx, previous)
-		if err != nil {
-			return err
-		}
-		id, err := identity.New()
-		if err != nil {
-			return err
-		}
-		data, err := codec.Pack(objectCheckpoint, checkpoint)
-		switch {
-		case err != nil:
-			return fmt.Errorf("table: encode checkpoint: %w", err)
-		case int64(len(data)) > t.store.options.MaxObjectBytes:
-			return ErrTooLarge
-		}
-		checkpointKey := t.key(path.Join("checkpoints", id+".bin"))
-		_, created, err := t.store.storage.Create(ctx, checkpointKey, data)
-		switch {
-		case err != nil:
-			return fmt.Errorf("table: publish checkpoint object: %w", err)
-		case !created:
+		next, err := t.buildCheckpoint(ctx, head, len(candidates))
+		retry, err := t.retryCheckpoint(ctx, etag, err)
+		if retry {
 			continue
 		}
-		pointerData, err := codec.Pack(objectCheckpointPointer, id)
+		if err != nil || next == nil {
+			return err
+		}
+		pointer, data, err := t.writeManifest(ctx, *next)
 		if err != nil {
-			return fmt.Errorf("table: encode checkpoint pointer: %w", err)
+			return err
 		}
 		var advanced bool
-		switch {
-		case found:
-			_, advanced, err = t.store.storage.Replace(ctx, t.key("checkpoint.bin"), etag, pointerData)
-		default:
-			_, advanced, err = t.store.storage.Create(ctx, t.key("checkpoint.bin"), pointerData)
+		if found {
+			_, advanced, err = t.store.storage.Replace(ctx, t.key("checkpoint.bin"), etag, data)
+		} else {
+			_, advanced, err = t.store.storage.Create(ctx, t.key("checkpoint.bin"), data)
 		}
 		switch {
 		case err != nil:
 			return fmt.Errorf("table: advance checkpoint pointer: %w", err)
 		case advanced:
-			return nil
+			return t.collect(ctx, candidates, pointer, next.Shards)
 		case !upload.Wait(ctx, upload.Delay(attempt)):
 			return ctx.Err()
 		}
@@ -80,91 +70,113 @@ func (t *Table) checkpointObjects(ctx context.Context) error {
 	return ErrCheckpointConflict
 }
 
-func (t *Table) buildCheckpoint(ctx context.Context, checkpoint diskCheckpoint) (diskCheckpoint, error) {
-	// This checkpoint was freshly decoded for this attempt; take ownership.
-	records := checkpoint.Records
-	if records == nil {
-		records = make(map[string]recordState)
+func (t *Table) buildCheckpoint(ctx context.Context, head checkpointPointer, objects int) (*manifest, error) {
+	previous, err := t.readManifest(ctx, head)
+	if err != nil {
+		return nil, err
 	}
-	slices.Sort(checkpoint.Coverage)
-	maxClock := checkpoint.MaxClock
-	changed := false
+	names, err := t.segmentNames(ctx)
+	if err != nil {
+		return nil, err
+	}
 
+	// A retry after an interrupted publication must still fence orphaned
+	// objects with a fresh CAS, even when the rows have not changed.
+	expected := max(1, int(head.Parts)) + len(previous.Shards)
+	if head.ID != "" && objects == expected && (len(names) == 0 || slices.Equal(names, previous.Meta.Coverage)) {
+		return nil, nil
+	}
+	next := manifest{Meta: diskCheckpoint{SchemaHash: t.hash, Coverage: names, MaxClock: previous.Meta.MaxClock}}
+
+	// Load only ranges touched by new durable mutations. An empty table
+	// and a legacy checkpoint both start with one full-range partition.
+	shards := previous.Shards
+	if len(shards) == 0 {
+		shards = []shard{{End: ^uint64(0)}}
+	}
+	dirty := make([]map[string]recordState, len(shards))
+	dirty[0] = previous.Meta.Records
+	for _, name := range names {
+		if _, covered := slices.BinarySearch(previous.Meta.Coverage, name); covered {
+			continue
+		}
+		seg, err := t.readSegment(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range seg.Mutations {
+			i := shardIndex(shards, m.ID)
+			if dirty[i] == nil {
+				dirty[i], err = t.readShard(ctx, previous, i)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if err := applyMutation(dirty[i], m); err != nil {
+				return nil, fmt.Errorf("table: apply segment %q for checkpoint: %w", name, err)
+			}
+			next.Meta.MaxClock = maxStamp(next.Meta.MaxClock, m.Stamp)
+		}
+	}
+	for i, part := range shards {
+		if dirty[i] == nil {
+			next.Shards = append(next.Shards, part)
+			continue
+		}
+		if err := t.writeShard(ctx, &next, part.End, dirty[i], len(previous.Shards) == 0); err != nil {
+			return nil, err
+		}
+	}
+	return &next, nil
+}
+
+func (t *Table) segmentNames(ctx context.Context) ([]string, error) {
 	entries, err := t.store.storage.List(ctx, t.key("segments"))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return diskCheckpoint{}, fmt.Errorf("table: list segments for checkpoint: %w", err)
+		return nil, fmt.Errorf("table: list segments: %w", err)
 	}
-	// Records carry history forward; refresh coverage from the current segment listing.
 	names := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		switch err := ctx.Err(); {
 		case err != nil:
-			return diskCheckpoint{}, err
+			return nil, err
 		case entry.IsDir() || !strings.HasSuffix(entry.Name(), ".bin"):
 			continue
 		}
-		name := entry.Name()
-		names = append(names, name)
-		if _, covered := slices.BinarySearch(checkpoint.Coverage, name); covered {
-			continue
-		}
-		changed = true
-		data, err := t.store.storage.Read(ctx, t.key(path.Join("segments", name)))
-		if err != nil {
-			return diskCheckpoint{}, fmt.Errorf("table: read segment %q for checkpoint: %w", name, err)
-		}
-		var seg segment
-		switch err := codec.Unpack(objectSegment, data, &seg); {
-		case err != nil:
-			return diskCheckpoint{}, fmt.Errorf("table: decode segment %q for checkpoint: %w", name, err)
-		case seg.ID != strings.TrimSuffix(name, ".bin") || (seg.SchemaHash != t.hash):
-			return diskCheckpoint{}, fmt.Errorf("table: invalid segment %q for checkpoint", name)
-		}
-		if err := t.validateSegment(seg); err != nil {
-			return diskCheckpoint{}, fmt.Errorf("table: validate segment %q for checkpoint: %w", name, err)
-		}
-		for _, mutation := range seg.Mutations {
-			if err := applyMutation(records, mutation); err != nil {
-				return diskCheckpoint{}, fmt.Errorf("table: apply segment %q for checkpoint: %w", name, err)
-			}
-			maxClock = maxStamp(maxClock, mutation.Stamp)
-		}
+		names = append(names, entry.Name())
 	}
-
 	slices.Sort(names)
-	checkpoint = diskCheckpoint{SchemaHash: t.hash, Coverage: slices.Compact(names), MaxClock: maxClock, Records: records}
+	return slices.Compact(names), nil
+}
 
-	// Unchanged rows and coverage were validated when the previous object was read.
-	if changed {
-		if err := t.validateCheckpoint(checkpoint); err != nil {
-			return diskCheckpoint{}, err
+func (t *Table) readCheckpointVersion(ctx context.Context) (manifest, bool, string, error) {
+	for {
+		head, found, etag, err := t.readCheckpointPointer(ctx)
+		if err != nil || !found {
+			return manifest{}, found, etag, err
+		}
+		m, err := t.readManifest(ctx, head)
+		retry, err := t.retryCheckpoint(ctx, etag, err)
+		if !retry {
+			return m, true, etag, err
 		}
 	}
-	return checkpoint, nil
 }
 
-func (t *Table) readCheckpointVersion(ctx context.Context) (diskCheckpoint, bool, string, error) {
-	id, found, etag, err := t.readCheckpointPointer(ctx)
-	if err != nil || !found {
-		return diskCheckpoint{}, found, etag, err
+// Only a newer pointer can explain a checkpoint object disappearing.
+func (t *Table) retryCheckpoint(ctx context.Context, etag string, err error) (bool, error) {
+	if !errors.Is(err, fs.ErrNotExist) {
+		return false, err
 	}
-	checkpoint, err := t.readCheckpointObject(ctx, id)
-	return checkpoint, true, etag, err
-}
-
-func (t *Table) readCheckpointPointer(ctx context.Context) (string, bool, string, error) {
-	data, etag, err := t.store.storage.ReadVersion(ctx, t.key("checkpoint.bin"))
+	_, _, current, checkErr := t.readCheckpointPointer(ctx)
 	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		return "", false, "", nil
-	case err != nil:
-		return "", false, "", fmt.Errorf("table: read checkpoint: %w", err)
+	case checkErr != nil:
+		return false, checkErr
+	case current != etag:
+		return true, nil
+	default:
+		return false, err
 	}
-	var id string
-	if err := codec.Unpack(objectCheckpointPointer, data, &id); err != nil || validateID(id) != nil {
-		return "", false, "", ErrInvalidSegment
-	}
-	return id, true, etag, nil
 }
 
 func (t *Table) readCheckpointObject(ctx context.Context, id string) (diskCheckpoint, error) {
@@ -232,7 +244,7 @@ func (t *Table) pruneObjects(ctx context.Context) error {
 	case err != nil:
 		return fmt.Errorf("table: list segments for cleanup: %w", err)
 	}
-	deleted := make([]string, 0, len(checkpoint.Coverage))
+	deleted := make([]string, 0, len(checkpoint.Meta.Coverage))
 	for _, entry := range entries {
 		switch err := ctx.Err(); {
 		case err != nil:
@@ -240,7 +252,7 @@ func (t *Table) pruneObjects(ctx context.Context) error {
 		case entry.IsDir() || !strings.HasSuffix(entry.Name(), ".bin"):
 			continue
 		}
-		if _, covered := slices.BinarySearch(checkpoint.Coverage, entry.Name()); !covered {
+		if _, covered := slices.BinarySearch(checkpoint.Meta.Coverage, entry.Name()); !covered {
 			continue
 		}
 		if err := t.store.storage.Delete(ctx, t.key(path.Join("segments", entry.Name()))); err != nil {

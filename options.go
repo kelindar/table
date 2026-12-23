@@ -85,8 +85,9 @@ func WithMaxObjectBytes(bytes int64) Option {
 	return func(o *options) { o.MaxObjectBytes = bytes }
 }
 
-// WithRefreshInterval controls background refresh and idle hibernation.
-// Default 5s.
+// WithRefreshInterval sets the active polling interval (default 5s).
+// Unused, unchanged tables back off to four intervals and hibernate after
+// twelve idle intervals. Table.Refresh bypasses the delay.
 func WithRefreshInterval(interval time.Duration) Option {
 	return func(o *options) { o.RefreshInterval = interval }
 }

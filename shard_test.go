@@ -1,0 +1,295 @@
+package table
+
+import (
+	"context"
+	"io/fs"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func openShards(t *testing.T, url string) *Table {
+	t.Helper()
+	store, err := New("s3://table-test/sharded", WithBucket(testBucketAt(url)), WithMaxObjectBytes(512), WithRefreshInterval(time.Hour), WithFlushInterval(time.Hour))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, store.Close(context.Background())) })
+	items, err := store.Open(t.Context(), "items", testSchema())
+	require.NoError(t, err)
+	return items
+}
+
+func seedShards(t *testing.T, items *Table) map[string]int64 {
+	t.Helper()
+	ctx := t.Context()
+	scores := make(map[string]int64)
+	for i := range 48 {
+		row, r := writeValues(t, items, ctx, "", map[string]any{"score": i})
+		require.NoError(t, r.err)
+		scores[row.ID()] = int64(i)
+	}
+	require.NoError(t, items.store.Sync(ctx))
+	require.NoError(t, items.Checkpoint(ctx))
+	require.NoError(t, items.Prune(ctx))
+	return scores
+}
+
+func TestShardRefresh(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	writer := openShards(t, server.URL())
+	scores := seedShards(t, writer)
+	before, _, _, err := writer.readCheckpointVersion(ctx)
+	require.NoError(t, err)
+	require.Greater(t, len(before.Shards), 1)
+	head, _, _, err := writer.readCheckpointPointer(ctx)
+	require.NoError(t, err)
+	require.Greater(t, head.Parts, uint32(1))
+	require.NoError(t, writer.Checkpoint(ctx))
+	same, _, _, err := writer.readCheckpointPointer(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, head, same, "no new segments or orphan objects")
+	reader := openShards(t, server.URL())
+	checkScores(t, ctx, reader, scores)
+	calls := new(objectCalls)
+	reader.store.storage = countedStore{reader.store.storage, calls}
+	require.NoError(t, reader.Refresh(ctx))
+	assert.EqualValues(t, 2, calls.requests.Load())
+
+	var id string
+	for id = range scores {
+		break
+	}
+	_, r := writeValues(t, writer, ctx, id, map[string]any{"score": 100})
+	require.NoError(t, r.err)
+	scores[id] = 100
+	require.NoError(t, writer.store.Sync(ctx))
+	require.NoError(t, writer.Checkpoint(ctx))
+	require.NoError(t, writer.Prune(ctx))
+	after, _, _, err := writer.readCheckpointVersion(ctx)
+	require.NoError(t, err)
+	touched := shardIndex(before.Shards, id)
+	live := map[string]bool{}
+	for _, s := range after.Shards {
+		live[s.ID] = true
+	}
+	for i, s := range before.Shards {
+		assert.Equal(t, i != touched, live[s.ID])
+	}
+	head, _, _, err = writer.readCheckpointPointer(ctx)
+	require.NoError(t, err)
+	objects := server.ListObjects("sharded/tables/items/checkpoints/")
+	assert.Len(t, objects, len(after.Shards)+int(head.Parts))
+	calls.requests.Store(0)
+	require.NoError(t, reader.Refresh(ctx))
+	assert.EqualValues(t, 2+int(head.Parts)+len(after.Shards)-len(before.Shards)+1, calls.requests.Load())
+	checkScores(t, ctx, reader, scores)
+	checkScores(t, ctx, openShards(t, server.URL()), scores)
+
+	// Missing data in a stable generation is an error, not a reason to spin.
+	key := writer.key("checkpoints/" + after.Shards[0].ID + ".bin")
+	object, ok := server.GetObject(key)
+	require.True(t, ok)
+	server.DeleteObject(key)
+	err = writer.Refresh(ctx)
+	assert.ErrorIs(t, err, fs.ErrNotExist)
+	server.PutObject(key, object.Content)
+}
+
+type pausedShard struct {
+	objectStore
+	entered, release chan struct{}
+}
+
+func (s *pausedShard) Read(ctx context.Context, key string) ([]byte, error) {
+	if strings.Contains(key, "/checkpoints/") && strings.Count(key, ".") == 1 {
+		select {
+		case <-s.entered:
+		default:
+			close(s.entered)
+			select {
+			case <-s.release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+	}
+	return s.objectStore.Read(ctx, key)
+}
+
+func TestShardWriters(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	reader := openShards(t, server.URL())
+	first := openShards(t, server.URL())
+	scores := seedShards(t, first)
+	second := openShards(t, server.URL())
+	pause := &pausedShard{reader.store.storage, make(chan struct{}), make(chan struct{})}
+	reader.store.storage = pause
+	refreshed := make(chan error, 1)
+	go func() { refreshed <- reader.Refresh(ctx) }()
+	select {
+	case <-pause.entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+
+	barrier := &checkpointReplaceBarrier{objectStore: first.store.storage, entered: make(chan struct{}, 2), release: make(chan struct{})}
+	first.store.storage = barrier
+	second.store.storage = barrier
+
+	// Change every range so the reader's in-flight shard gets collected.
+	for id := range scores {
+		scores[id]++
+		_, r := writeValues(t, first, ctx, id, map[string]any{"score": scores[id]})
+		require.NoError(t, r.err)
+		_, r = writeValues(t, second, ctx, id, map[string]any{"name": "second"})
+		require.NoError(t, r.err)
+	}
+	results := make(chan error, 2)
+	for _, items := range []*Table{first, second} {
+		go func() {
+			if err := items.store.Sync(ctx); err != nil {
+				results <- err
+				return
+			}
+			results <- items.Checkpoint(ctx)
+		}()
+	}
+	for range 2 {
+		select {
+		case <-barrier.entered:
+		case err := <-results:
+			t.Fatalf("early checkpoint result: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	close(barrier.release)
+	for range 2 {
+		require.NoError(t, <-results)
+	}
+	require.NoError(t, first.Prune(ctx))
+	close(pause.release)
+	require.NoError(t, <-refreshed)
+	for _, items := range []*Table{reader, openShards(t, server.URL())} {
+		checkScores(t, ctx, items, scores)
+		for row, err := range items.Each(ctx) {
+			require.NoError(t, err)
+			name, ok := row.Get[string]("name")
+			assert.True(t, ok)
+			assert.Equal(t, "second", name)
+		}
+	}
+}
+
+// Terminate a real process after all parts are durable, on either side
+// of the one conditional write that makes them visible.
+type crashPointer struct {
+	objectStore
+	after bool
+}
+
+func (s crashPointer) Replace(ctx context.Context, key, etag string, data []byte) (string, bool, error) {
+	if s.after {
+		version, ok, err := s.objectStore.Replace(ctx, key, etag, data)
+		if err != nil || !ok {
+			return version, ok, err
+		}
+	}
+	os.Exit(crashExit)
+	return "", false, nil
+}
+
+func TestShardRecovery(t *testing.T) {
+	if url := os.Getenv("TABLE_SHARD_TEST_URL"); url != "" {
+		items := openShards(t, url)
+		items.store.storage = crashPointer{items.store.storage, os.Getenv("TABLE_SHARD_STAGE") == "after"}
+		require.NoError(t, items.Checkpoint(t.Context()))
+		t.Fatal("checkpoint did not reach publication")
+	}
+	for _, stage := range []string{"before", "after"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			server, _ := testBucket(t)
+			server.SetRequestLogging(false)
+			items := openShards(t, server.URL())
+			scores := seedShards(t, items)
+			old, _, _, err := items.readCheckpointPointer(ctx)
+			require.NoError(t, err)
+			for id := range scores {
+				require.NoError(t, items.Delete(ctx, id).err)
+				delete(scores, id)
+				break
+			}
+			require.NoError(t, items.store.Sync(ctx))
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestShardRecovery$")
+			cmd.Env = append(os.Environ(), "TABLE_SHARD_TEST_URL="+server.URL(), "TABLE_SHARD_STAGE="+stage)
+			out, err := cmd.CombinedOutput()
+			require.Error(t, err)
+			require.NotNil(t, cmd.ProcessState)
+			require.Equal(t, crashExit, cmd.ProcessState.ExitCode(), "%s", out)
+			require.NotContains(t, string(out), "DATA RACE")
+			head, _, _, err := items.readCheckpointPointer(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, stage == "before", head == old)
+			recovered := openShards(t, server.URL())
+			checkScores(t, ctx, recovered, scores)
+			require.NoError(t, recovered.Checkpoint(ctx))
+			require.NoError(t, recovered.Prune(ctx))
+			checkScores(t, ctx, openShards(t, server.URL()), scores)
+			head, _, _, err = recovered.readCheckpointPointer(ctx)
+			require.NoError(t, err)
+			m, err := recovered.readManifest(ctx, head)
+			require.NoError(t, err)
+			assert.Len(t, server.ListObjects("sharded/tables/items/checkpoints/"), len(m.Shards)+int(head.Parts))
+		})
+	}
+}
+
+func TestShardUpgrade(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	writer := openShards(t, server.URL())
+	row, _ := writeValues(t, writer, ctx, "", map[string]any{"score": 7})
+	require.NoError(t, writer.store.Sync(ctx))
+	require.NoError(t, writer.Checkpoint(ctx))
+	require.NoError(t, writer.Prune(ctx))
+	head, _, _, err := writer.readCheckpointPointer(ctx)
+	require.NoError(t, err)
+	require.Zero(t, head.Parts)
+	reader := openShards(t, server.URL())
+
+	// Force conversion from the single-object format, then interrupt cleanup.
+	scores := seedShards(t, writer)
+	scores[row.ID()] = 7
+	require.NoError(t, reader.Refresh(ctx))
+	checkScores(t, ctx, reader, scores)
+	_, r := writeValues(t, writer, ctx, row.ID(), map[string]any{"score": 9})
+	require.NoError(t, r.err)
+	require.NoError(t, writer.store.Sync(ctx))
+	scores[row.ID()] = 9
+	original := writer.store.storage
+	writer.store.storage = &failCheckpointDelete{objectStore: original, fail: true}
+	assert.ErrorIs(t, writer.Checkpoint(ctx), errInjectedCheckpointCrash)
+	writer.store.storage = original
+	require.NoError(t, writer.Prune(ctx))
+	checkScores(t, ctx, openShards(t, server.URL()), scores)
+	require.NoError(t, writer.Checkpoint(ctx))
+	m, _, _, err := writer.readCheckpointVersion(ctx)
+	require.NoError(t, err)
+	head, _, _, err = writer.readCheckpointPointer(ctx)
+	require.NoError(t, err)
+	assert.Len(t, server.ListObjects("sharded/tables/items/checkpoints/"), len(m.Shards)+int(head.Parts))
+	require.NoError(t, reader.Refresh(ctx))
+	checkScores(t, ctx, reader, scores)
+}

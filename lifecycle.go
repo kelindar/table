@@ -110,7 +110,8 @@ func (t *Table) activate(ctx context.Context) error {
 func (t *Table) install(candidate *Table) {
 	t.mu.Lock()
 	t.records, t.known = candidate.records, candidate.known
-	t.clock, t.checkpoint = candidate.clock, candidate.checkpoint
+	t.clock, t.checkpoint, t.shards = candidate.clock, candidate.checkpoint, candidate.shards
+	t.pollDelay, t.skipPolls = 1, 0
 	t.lastRefresh, t.refreshErr = candidate.lastRefresh, candidate.refreshErr
 	t.touch()
 	t.mu.Unlock()
@@ -130,14 +131,40 @@ func (t *Table) maintain(ctx context.Context) {
 		if !t.isActive() {
 			return nil
 		}
+
+		// Only back off unused tables. Local activity, a large segment
+		// backlog or the hibernation deadline always forces a poll.
+		used := t.lastUsed.Load()
+		idle := time.Since(t.store.started) - time.Duration(used)
+		interval := t.store.options.RefreshInterval
+		t.mu.RLock()
+		segments := len(t.known)
+		t.mu.RUnlock()
+		active := used != t.polled || idle < interval
+		if !active && t.skipPolls > 0 && segments < checkpointSegmentLimit && idle < interval*idleIntervals {
+			t.skipPolls--
+			return nil
+		}
+		t.polled = used
+		t.skipPolls = 0
+		if active {
+			t.pollDelay = 1
+		}
 		err := t.refresh(ctx)
 		t.recordRefresh(err)
 		if err != nil {
+			t.pollDelay = 1
 			return err
 		}
 		t.mu.RLock()
 		checkpoint := len(t.known) >= checkpointSegmentLimit
 		t.mu.RUnlock()
+		if !active && !checkpoint && t.pollDelay > 0 {
+			t.pollDelay = min(2*t.pollDelay, 4)
+			t.skipPolls = t.pollDelay - 1
+		} else {
+			t.pollDelay = 1
+		}
 		if checkpoint {
 			if err := t.compact(ctx); err != nil {
 				return err
@@ -176,7 +203,7 @@ func (t *Table) hibernate(ctx context.Context) error {
 		}
 		t.wal = nil
 		t.records, t.known = nil, nil
-		t.checkpoint, t.clock = "", stamp{}
+		t.checkpoint, t.clock, t.shards = "", stamp{}, nil
 		return nil
 	})
 }

@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +22,7 @@ import (
 	"github.com/kelindar/s3/aws"
 	"github.com/kelindar/s3/mock"
 	"github.com/kelindar/table/internal/codec"
+	"github.com/kelindar/table/internal/identity"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1464,4 +1467,201 @@ func TestStorageTimeout(t *testing.T) {
 	<-ctx.Done()
 	assert.ErrorIs(t, store.Sync(ctx), context.DeadlineExceeded)
 	assert.NoError(t, store.Close(context.Background()))
+}
+
+// BenchmarkReplication uses the mock bucket unless TABLE_BENCH_S3 is set.
+// Live runs leave objects under a fresh prefix. Use -benchtime=1x.
+func BenchmarkReplication(b *testing.B) {
+	size := func(name string, fallback int) int {
+		value := os.Getenv(name)
+		if value == "" {
+			return fallback
+		}
+		n, err := strconv.Atoi(value)
+		require.NoError(b, err, name)
+		require.Positive(b, n, name)
+		return n
+	}
+	rows := size("TABLE_BENCH_ROWS", 1024)
+	writers := size("TABLE_BENCH_WRITERS", 2)
+	require.LessOrEqual(b, writers, rows)
+	options := []Option{WithRefreshInterval(time.Hour)}
+	location := os.Getenv("TABLE_BENCH_S3")
+	if location == "" {
+		server, bucket := testBucket(b)
+		server.SetRequestLogging(false)
+		options = append(options, WithBucket(bucket))
+		location = "s3://table-test"
+	}
+	id, err := identity.New()
+	require.NoError(b, err)
+	location = strings.TrimRight(location, "/") + "/replication-" + id
+	b.Logf("replication-%s (%d rows, %d writers)", id, rows, writers)
+
+	ctx := b.Context()
+	var calls objectCalls
+	type totals struct {
+		elapsed                 time.Duration
+		requests, read, written int64
+	}
+	phases := make(map[string]*totals)
+	measure := func(name string, run func()) {
+		calls.requests.Store(0)
+		calls.read.Store(0)
+		calls.written.Store(0)
+		start := time.Now()
+		run()
+		elapsed := time.Since(start)
+		if phases[name] == nil {
+			phases[name] = new(totals)
+		}
+		t := phases[name]
+		t.elapsed += elapsed
+		t.requests += calls.requests.Load()
+		t.read += calls.read.Load()
+		t.written += calls.written.Load()
+	}
+	round := func() {
+		b.StopTimer()
+		tableID, err := identity.New()
+		require.NoError(b, err)
+		stores := make([]*Store, writers+1)
+		tables := make([]*Table, writers)
+		for i := range stores {
+			store, err := New(location, options...)
+			require.NoError(b, err)
+			defer func() { assert.NoError(b, store.Close(ctx)) }()
+			stores[i] = store
+			store.storage = countedStore{store.storage, &calls}
+			if i < writers {
+				tables[i], err = store.Open(ctx, tableID, Schema{"i": TypeNumber})
+				require.NoError(b, err)
+			}
+		}
+		b.StartTimer()
+		measure("publish", func() {
+			var group sync.WaitGroup
+			errs := make([]error, writers)
+			for i, table := range tables {
+				group.Go(func() {
+					for n := i; n < rows; n += writers {
+						_, receipt := table.Insert(ctx, func(r *Row) error { return r.Set("i", n) })
+						if receipt.err != nil {
+							errs[i] = receipt.err
+							return
+						}
+						if (n/writers+1)%2048 == 0 {
+							if errs[i] = stores[i].Sync(ctx); errs[i] != nil {
+								return
+							}
+						}
+					}
+					errs[i] = stores[i].Sync(ctx)
+				})
+			}
+			group.Wait()
+			for _, err := range errs {
+				require.NoError(b, err)
+			}
+		})
+		measure("converge", func() {
+			for _, table := range tables {
+				require.NoError(b, table.Refresh(ctx))
+				require.Equal(b, rows, table.Stats().Rows)
+			}
+		})
+		measure("idle", func() { require.NoError(b, tables[0].Refresh(ctx)) })
+		measure("checkpoint", func() {
+			require.NoError(b, tables[0].Checkpoint(ctx))
+			require.NoError(b, tables[0].Prune(ctx))
+		})
+		var reader *Table
+		measure("cold", func() {
+			reader, err = stores[writers].Open(ctx, tableID, nil)
+			require.NoError(b, err)
+			require.Equal(b, rows, reader.Stats().Rows)
+		})
+		var id string
+		for row, err := range reader.Each(ctx) {
+			require.NoError(b, err)
+			id = row.ID()
+			break
+		}
+		_, receipt := tables[0].Write(ctx, id, func(row *Row) error { return row.Set("i", -1) })
+		require.NoError(b, receipt.Wait())
+		measure("incremental", func() {
+			require.NoError(b, tables[0].Checkpoint(ctx))
+			require.NoError(b, tables[0].Prune(ctx))
+		})
+		measure("refresh", func() { require.NoError(b, reader.Refresh(ctx)) })
+		row, err := reader.Read(ctx, id)
+		require.NoError(b, err)
+		value, ok := row.Get[int]("i")
+		require.True(b, ok)
+		require.Equal(b, -1, value)
+		b.StopTimer()
+	}
+	for b.Loop() {
+		round()
+		b.StartTimer()
+	}
+	for name, t := range phases {
+		b.ReportMetric(float64(t.elapsed)/float64(b.N)/1e6, name+"-ms/op")
+		b.ReportMetric(float64(t.requests)/float64(b.N), name+"-calls/op")
+		b.ReportMetric(float64(t.read)/float64(b.N), name+"-read-B/op")
+		b.ReportMetric(float64(t.written)/float64(b.N), name+"-write-B/op")
+	}
+}
+
+// Count logical operations and object payloads, excluding headers, list
+// responses and retries internal to the S3 client.
+type objectCalls struct {
+	requests, read, written atomic.Int64
+}
+
+type countedStore struct {
+	objectStore
+	*objectCalls
+}
+
+func (s countedStore) Read(ctx context.Context, key string) ([]byte, error) {
+	s.requests.Add(1)
+	data, err := s.objectStore.Read(ctx, key)
+	s.read.Add(int64(len(data)))
+	return data, err
+}
+
+func (s countedStore) ReadVersion(ctx context.Context, key string) ([]byte, string, error) {
+	s.requests.Add(1)
+	data, version, err := s.objectStore.ReadVersion(ctx, key)
+	s.read.Add(int64(len(data)))
+	return data, version, err
+}
+
+func (s countedStore) List(ctx context.Context, key string) ([]fs.DirEntry, error) {
+	s.requests.Add(1)
+	return s.objectStore.List(ctx, key)
+}
+
+func (s countedStore) Write(ctx context.Context, key string, data []byte) error {
+	s.requests.Add(1)
+	s.written.Add(int64(len(data)))
+	return s.objectStore.Write(ctx, key, data)
+}
+
+func (s countedStore) Create(ctx context.Context, key string, data []byte) (string, bool, error) {
+	s.requests.Add(1)
+	s.written.Add(int64(len(data)))
+	return s.objectStore.Create(ctx, key, data)
+}
+
+func (s countedStore) Replace(ctx context.Context, key, etag string, data []byte) (string, bool, error) {
+	s.requests.Add(1)
+	s.written.Add(int64(len(data)))
+	return s.objectStore.Replace(ctx, key, etag, data)
+}
+
+func (s countedStore) Delete(ctx context.Context, key string) error {
+	s.requests.Add(1)
+	return s.objectStore.Delete(ctx, key)
 }

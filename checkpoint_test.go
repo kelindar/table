@@ -45,29 +45,26 @@ func TestBuildCoverage(t *testing.T) {
 	entries = append(entries, entries[0])
 	slices.Reverse(entries)
 	table := &Table{hash: 1, store: &Store{storage: checkpointListing{entries: entries}}}
-	checkpoint, err := table.buildCheckpoint(context.Background(), diskCheckpoint{Coverage: []string{"z.bin", "a.bin", "old.bin"}})
+	checkpoint, err := table.segmentNames(context.Background())
 	require.NoError(t, err)
-	assert.Equal(t, []string{"a.bin", "z.bin"}, checkpoint.Coverage)
-	assert.Empty(t, checkpoint.Records)
+	assert.Equal(t, []string{"a.bin", "z.bin"}, checkpoint)
 }
 
-func BenchmarkBuildCheckpoint(b *testing.B) {
+func BenchmarkSegmentNames(b *testing.B) {
 	for _, count := range []int{100, 1000, 10000} {
 		b.Run(fmt.Sprintf("segments-%d", count), func(b *testing.B) {
 			files := make(fstest.MapFS, count)
-			coverage := make([]string, 0, count)
 			for i := range count {
 				name := fmt.Sprintf("s%06d.bin", i)
 				files[name] = &fstest.MapFile{}
-				coverage = append(coverage, name)
 			}
 			entries, err := files.ReadDir(".")
 			require.NoError(b, err)
 			table := &Table{hash: 1, store: &Store{storage: checkpointListing{entries: entries}}}
-			previous := diskCheckpoint{Coverage: coverage}
+
 			b.ReportAllocs()
 			for b.Loop() {
-				if _, err := table.buildCheckpoint(context.Background(), previous); err != nil {
+				if _, err := table.segmentNames(context.Background()); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -137,10 +134,10 @@ func TestRefreshCheckpoint(t *testing.T) {
 	require.NoError(t, writerStore.Sync(ctx))
 	require.NoError(t, writer.Checkpoint(ctx))
 	require.NoError(t, writer.Prune(ctx))
-	id, found, _, err := writer.readCheckpointPointer(ctx)
+	head, found, _, err := writer.readCheckpointPointer(ctx)
 	require.NoError(t, err)
 	require.True(t, found)
-	key := writer.key("checkpoints/" + id + ".bin")
+	key := writer.key("checkpoints/" + head.ID + ".bin")
 	object, found := server.GetObject(key)
 	require.True(t, found)
 	server.PutObject(key, []byte("invalid"))
@@ -522,7 +519,7 @@ func TestCheckpointPruneCoverage(t *testing.T) {
 	checkpoint, found, _, err := table.readCheckpointVersion(ctx)
 	require.NoError(t, err)
 	require.True(t, found)
-	covered := append([]string(nil), checkpoint.Coverage...)
+	covered := append([]string(nil), checkpoint.Meta.Coverage...)
 	coveredSet := make(map[string]struct{}, len(covered))
 	for _, name := range covered {
 		coveredSet[name] = struct{}{}
@@ -586,7 +583,7 @@ func TestCheckpointCoverage(t *testing.T) {
 	checkpoint, found, _, err := table.readCheckpointVersion(ctx)
 	require.NoError(t, err)
 	require.True(t, found)
-	assert.Len(t, checkpoint.Coverage, 2)
+	assert.Len(t, checkpoint.Meta.Coverage, 2)
 
 	base := store.storage
 	store.storage = &failCheckpointDelete{objectStore: base, deleteBeforeFailure: 1, fail: true}
@@ -599,7 +596,7 @@ func TestCheckpointCoverage(t *testing.T) {
 	checkpoint, found, _, err = table.readCheckpointVersion(ctx)
 	require.NoError(t, err)
 	require.True(t, found)
-	assert.Equal(t, []string{remaining}, checkpoint.Coverage)
+	assert.Equal(t, []string{remaining}, checkpoint.Meta.Coverage)
 	require.NoError(t, table.Prune(ctx))
 	assert.Empty(t, server.ListObjects("checkpoint-coverage/tables/items/segments/"))
 
@@ -612,7 +609,7 @@ func TestCheckpointCoverage(t *testing.T) {
 		checkpoint, found, _, err = table.readCheckpointVersion(ctx)
 		require.NoError(t, err)
 		require.True(t, found)
-		assert.Len(t, checkpoint.Coverage, 1)
+		assert.Len(t, checkpoint.Meta.Coverage, 1)
 		require.NoError(t, table.Prune(ctx))
 		assert.Empty(t, server.ListObjects("checkpoint-coverage/tables/items/segments/"))
 	}
@@ -759,6 +756,9 @@ func TestCheckpointConcurrentRebase(t *testing.T) {
 	require.NoError(t, err)
 	second, err := secondStore.Open(ctx, "items", nil)
 	require.NoError(t, err)
+	_, receipt = writeValues(t, first, ctx, "", map[string]any{"score": 2})
+	require.NoError(t, receipt.Wait())
+	require.NoError(t, firstStore.Sync(ctx))
 	barrier := &checkpointReplaceBarrier{objectStore: firstStore.storage, entered: make(chan struct{}, 2), release: make(chan struct{})}
 	firstStore.storage = barrier
 	secondStore.storage = barrier

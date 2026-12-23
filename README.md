@@ -172,7 +172,10 @@ store, err := table.New("s3://my-bucket/inventory",
 )
 ```
 
-Active tables refresh every five seconds by default. `Table.Refresh(ctx)` merges
+Active tables refresh every five seconds by default. While a table is unused
+and unchanged, maintenance polls every two and then four intervals. A local
+read or write restores polling on the next maintenance tick. The first read
+after inactivity can return an older local view. `Table.Refresh(ctx)` merges
 remote changes immediately; `Table.RefreshStatus()` reports the last refresh
 time and error. Concurrent edits to different fields merge. Conflicts on the
 same field use timestamp ordering with a writer ID tie-breaker. Reads use the
@@ -247,8 +250,24 @@ Background maintenance checkpoints tables after 64 known segments and prunes
 segments covered by a published checkpoint. Idle tables hibernate after 12
 refresh intervals and reload on their next operation.
 
-Stored objects and WAL records use KTBL format version 9. Earlier versions are
-rejected; this release does not provide a migration path.
+Small checkpoints retain the single-object KTBL v9 format. When a checkpoint
+exceeds 8 MiB or the configured object limit, it splits by row ID hash.
+A single row and its merge metadata must still fit in one object. Later
+checkpoints reuse untouched shards. A refresh lists segments and reads the
+checkpoint pointer once in the quiet case. When the pointer changes, a warm
+reader downloads the manifest and only the shards it has not already merged.
+
+Writers upload immutable objects before conditionally updating the pointer.
+After publication, they collect obsolete objects listed before they read
+the previous pointer. Failed or interrupted cleanup can leave objects until
+the next successful checkpoint. A cleanup error can therefore follow a
+successful publication. Retrying `Checkpoint` is safe. Keep the table's
+`checkpoints/` prefix reserved for the library.
+
+**Upgrade all readers and writers before enabling checkpointing with this
+release.** Existing KTBL v9 tables and WALs remain readable. Older clients
+cannot read the new sharded pointer and manifest, and can miss a checkpoint
+object during cleanup. Formats older than v9 remain unsupported.
 
 ## Development
 
@@ -287,6 +306,25 @@ measure local admission latency in microseconds. Recovery loads roughly
 60 MiB of WAL payload. The outage benchmark reports live Go heap growth
 at capacity and after continued backpressure. Trim amplification counts
 payload bytes appended and rewritten, excluding framing and filesystem I/O.
+
+`TestShardWriters` races two publishers with a paused reader. `TestShardRecovery`
+exits a writer process immediately before and after conditional publication
+and checks recovery in a fresh store.
+
+Run the replication benchmark from the repository root in a POSIX shell.
+
+```sh
+TABLE_BENCH_ROWS=100000 TABLE_BENCH_WRITERS=4 go test -run '^$' -bench '^BenchmarkReplication$' -benchtime=1x .
+```
+
+The default is 1,024 rows and two writers against a mock bucket. The benchmark
+reports elapsed time, logical storage calls and payload bytes for publication,
+manual convergence, quiet refresh, checkpoint with pruning, cold open, and
+a one-row update followed by incremental checkpoint and refresh. Counts exclude
+listing response bodies, headers, client retries, setup and shutdown.
+Set `TABLE_BENCH_S3=s3://bucket/prefix` only for a live run. It creates a
+unique `replication-<id>` prefix, performs billable operations and leaves
+the resulting objects there.
 
 The benchmark module uses `kelindar/s3/mock`. CI runs library tests on Linux and
 Windows and checks the benchmark module on both platforms.

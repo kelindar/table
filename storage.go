@@ -38,36 +38,28 @@ func (t *Table) Refresh(ctx context.Context) error {
 }
 
 func (t *Table) refresh(ctx context.Context) error {
-	// The schema is immutable and was loaded when this table was opened.
 scan:
 	for {
-		id, found, startETag, err := t.readCheckpointPointer(ctx)
-		if err != nil {
-			return err
-		}
-		t.mu.RLock()
-		merged := t.checkpoint
-		t.mu.RUnlock()
-		if found && id != merged {
-			checkpoint, err := t.readCheckpointObject(ctx, id)
-			if err != nil {
-				return err
-			}
-			if err := t.call(ctx, func() error {
-				if err := t.mergeCheckpoint(checkpoint); err != nil {
-					return err
-				}
-				t.mu.Lock()
-				t.checkpoint = id
-				t.mu.Unlock()
-				return nil
-			}); err != nil {
-				return err
-			}
-		}
+		// List before reading the pointer: a segment already pruned from this
+		// listing must be represented by the snapshot we are about to read.
 		entries, err := t.store.storage.List(ctx, t.key("segments"))
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("table: list segments: %w", err)
+		}
+		head, found, etag, err := t.readCheckpointPointer(ctx)
+		if err != nil {
+			return err
+		}
+		changed := found && head.ID != t.checkpoint
+		if changed {
+			t.pollDelay = 0
+			retry, err := t.retryCheckpoint(ctx, etag, t.refreshCheckpoint(ctx, head))
+			if retry {
+				continue
+			}
+			if err != nil {
+				return err
+			}
 		}
 		known := make(map[string]struct{}, len(entries))
 		for _, entry := range entries {
@@ -85,33 +77,19 @@ scan:
 			if t.segmentKnown(name) {
 				continue
 			}
-			data, err := t.store.storage.Read(ctx, t.key(path.Join("segments", name)))
-			switch {
-			case errors.Is(err, fs.ErrNotExist):
-				switch _, _, currentETag, checkpointErr := t.readCheckpointPointer(ctx); {
-				case checkpointErr != nil:
-					return checkpointErr
-				case currentETag != startETag:
-					continue scan
-				}
-				return fmt.Errorf("table: read segment %q: %w", name, err)
-			case err != nil:
-				return fmt.Errorf("table: read segment %q: %w", name, err)
+			t.pollDelay = 0
+			seg, err := t.readSegment(ctx, name)
+
+			// The listing may predate more than one round of pruning.
+			if changed && errors.Is(err, fs.ErrNotExist) {
+				continue scan
 			}
-			if err := ctx.Err(); err != nil {
+			retry, err := t.retryCheckpoint(ctx, etag, err)
+			if retry {
+				continue scan
+			}
+			if err != nil {
 				return err
-			}
-			var seg segment
-			switch err := codec.Unpack(objectSegment, data, &seg); {
-			case err != nil:
-				return fmt.Errorf("table: decode segment %q: %w", name, err)
-			case seg.ID != strings.TrimSuffix(name, ".bin"):
-				return fmt.Errorf("table: unsupported segment %q", name)
-			case seg.SchemaHash != t.hash:
-				return fmt.Errorf("table: segment %q has a different schema", name)
-			}
-			if err := t.validateSegment(seg); err != nil {
-				return fmt.Errorf("table: validate segment %q: %w", name, err)
 			}
 			if err := t.call(ctx, func() error {
 				t.mu.Lock()
@@ -128,19 +106,66 @@ scan:
 				return err
 			}
 		}
-		_, _, endETag, err := t.readCheckpointPointer(ctx)
-		switch {
-		case err != nil:
+		return t.call(ctx, func() error {
+			t.mu.Lock()
+			t.known = known
+			t.mu.Unlock()
+			return nil
+		})
+	}
+}
+
+func (t *Table) readSegment(ctx context.Context, name string) (segment, error) {
+	data, err := t.store.storage.Read(ctx, t.key(path.Join("segments", name)))
+	if err != nil {
+		return segment{}, fmt.Errorf("table: read segment %q: %w", name, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return segment{}, err
+	}
+	var seg segment
+	switch err := codec.Unpack(objectSegment, data, &seg); {
+	case err != nil:
+		return segment{}, fmt.Errorf("table: decode segment %q: %w", name, err)
+	case seg.ID != strings.TrimSuffix(name, ".bin") || seg.SchemaHash != t.hash:
+		return segment{}, fmt.Errorf("table: invalid segment %q: %w", name, ErrInvalidSegment)
+	}
+	if err := t.validateSegment(seg); err != nil {
+		return segment{}, fmt.Errorf("table: validate segment %q: %w", name, err)
+	}
+	return seg, nil
+}
+
+func (t *Table) refreshCheckpoint(ctx context.Context, head checkpointPointer) error {
+	m, err := t.readManifest(ctx, head)
+	if err != nil {
+		return err
+	}
+	var merged map[string]struct{}
+	if len(m.Shards) > 0 {
+		merged = make(map[string]struct{}, len(m.Shards))
+	}
+	for i, s := range m.Shards {
+		merged[s.ID] = struct{}{}
+		if _, ok := t.shards[s.ID]; ok {
+			continue
+		}
+		records, err := t.readShard(ctx, m, i)
+		if err != nil {
 			return err
-		case startETag == endETag:
-			return t.call(ctx, func() error {
-				t.mu.Lock()
-				t.known = known
-				t.mu.Unlock()
-				return nil
-			})
+		}
+		if err := t.call(ctx, func() error {
+			return t.mergeCheckpoint(diskCheckpoint{Records: records, MaxClock: m.Meta.MaxClock})
+		}); err != nil {
+			return err
 		}
 	}
+	if err := t.call(ctx, func() error { return t.mergeCheckpoint(m.Meta) }); err != nil {
+		return err
+	}
+	// Serialized by the storage gate. Only cache a fully merged generation.
+	t.checkpoint, t.shards = head.ID, merged
+	return nil
 }
 
 // RefreshStatus reports the last successful load or refresh time and the latest

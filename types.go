@@ -141,13 +141,18 @@ type Table struct {
 	known       map[string]struct{}
 	clock       stamp
 	lastUsed    atomic.Int64 // elapsed nanoseconds since store.started.
-	checkpoint  string
 	lastRefresh time.Time
 	refreshErr  error
 
 	commandMu   sync.Mutex    // serializes mutations and queue changes; take before mu
 	waiting     atomic.Int32  // WAL writers waiting on commandMu
 	storageGate chan struct{} // serializes storage operations without a resident worker.
+
+	// Serialized by storageGate.
+	checkpoint           string
+	shards               map[string]struct{}
+	polled               int64 // lastUsed observed at the last maintenance poll
+	pollDelay, skipPolls int
 
 	// commandMu protects this mutable state.
 	lastError    error
