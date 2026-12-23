@@ -38,6 +38,7 @@ jobs:
           go test -race -count=1 -covermode=atomic -coverprofile=coverage/go ./...
 
       - name: Upload coverage to Coveralls
+        if: github.event.repository.private == false
         uses: shogo82148/actions-goveralls@v1
         with:
           path-to-profile: coverage/go
@@ -48,6 +49,14 @@ jobs:
         run: |
           go install github.com/jandelgado/gcov2lcov@v1.1.1
           gcov2lcov -infile=coverage/go -outfile=coverage/go.lcov
+
+      - name: Save private repository coverage
+        if: github.event.repository.private
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage/
+          if-no-files-found: error
 
       - name: Enforce new-code coverage
         if: github.event_name == 'pull_request'
