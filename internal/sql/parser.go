@@ -16,6 +16,7 @@ type Statement struct {
 	node       ast.Statement
 	query      bool
 	showCreate bool
+	grouped    bool
 }
 
 // Parse accepts one statement. Metadata commands and native type declarations
@@ -66,9 +67,10 @@ func Parse(text string) (Statement, error) {
 		case *ast.SelectStatement:
 			source, _ = n.Source.(*ast.QualifiedTableName)
 			s.query = true
-			if len(n.Columns) == 0 || n.WithClause != nil || n.Distinct.IsValid() || n.Compound != nil || len(n.GroupByExprs) > 0 || n.HavingExpr != nil || len(n.Windows) > 0 || n.Values.IsValid() {
+			if len(n.Columns) == 0 || n.WithClause != nil || n.Compound != nil || len(n.Windows) > 0 || n.Values.IsValid() {
 				return s, fmt.Errorf("unsupported SELECT clause")
 			}
+			s.grouped = grouped(n)
 		case *ast.InsertStatement:
 			if n.WithClause != nil || n.Replace.IsValid() || n.InsertOr.IsValid() || n.Alias != nil || n.Schema != nil || len(n.ValueLists) != 1 || len(n.Columns) == 0 || len(n.UpsertClauses) > 0 {
 				return s, fmt.Errorf("expected INSERT INTO table (columns) VALUES (values)")

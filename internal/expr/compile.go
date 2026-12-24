@@ -88,13 +88,29 @@ func Literal(x sql.Expr) (any, error) {
 type Program struct {
 	Kind   string
 	code   *vm.Program
-	direct func(any) (any, error)
+	direct evaluator
+}
+
+// Numeric returns an unboxed evaluator for numeric SQL row expressions.
+// The caller uses the component selected by Kind. VM expressions return nil.
+func (p *Program) Numeric() func() (int64, float64, bool, error) {
+	if p.direct == nil || !numeric(p.Kind) {
+		return nil
+	}
+	return func() (int64, float64, bool, error) {
+		v, err := p.direct(nil)
+		if err == nil && v.valid && (math.IsInf(v.f, 0) || math.IsNaN(v.f)) {
+			err = fmt.Errorf("non-finite result")
+		}
+		return v.i, v.f, v.valid, err
+	}
 }
 
 // Runner returns a reusable, single-goroutine evaluator.
 func (p *Program) Runner() func(any) (any, error) {
 	if p.direct != nil {
-		return p.direct
+		v := term{kind: p.Kind, eval: p.direct}
+		return func(env any) (any, error) { return result(v.boxed(env)) }
 	}
 	var machine vm.VM
 	return func(env any) (any, error) {
@@ -132,24 +148,29 @@ type term struct {
 }
 
 type translator struct {
-	bind   func(sql.Expr) (Input, error)
-	config conf.Config
-	next   int
-	env    bool
+	bind    func(sql.Expr) (Input, error)
+	resolve func(sql.Expr) (Input, error)
+	config  conf.Config
+	next    int
+	env     bool
 }
 
 // Compile binds leaves once in source order. The caller supplies only
 // columns, placeholders, and specialized native calls such as cosine_distance.
 func Compile(x sql.Expr, bind func(sql.Expr) (Input, error)) (*Program, error) {
-	t := translator{bind: bind, config: conf.Config{ShortCircuit: true, Optimize: true}}
+	return CompileGroup(x, bind, nil)
+}
+
+// CompileGroup lets SQL replace grouped expressions and aggregate calls
+// with reads of the current group. An empty Input leaves a node unchanged.
+func CompileGroup(x sql.Expr, bind, resolve func(sql.Expr) (Input, error)) (*Program, error) {
+	t := translator{bind: bind, resolve: resolve, config: conf.Config{ShortCircuit: true, Optimize: true}}
 	v, err := t.translate(x)
 	if err != nil {
 		return nil, err
 	}
 	if v.eval != nil {
-		return &Program{Kind: v.kind, direct: func(env any) (any, error) {
-			return result(v.boxed(env))
-		}}, nil
+		return &Program{Kind: v.kind, direct: v.eval}, nil
 	}
 	code, err := compiler.Compile(&parser.Tree{Node: v.node}, &t.config)
 	if err != nil {
@@ -197,6 +218,15 @@ func (t *translator) strict(x ast.Node, body func(ast.Node) ast.Node) ast.Node {
 }
 
 func (t *translator) translate(x sql.Expr) (term, error) {
+	if t.resolve != nil {
+		in, err := t.resolve(x)
+		if err != nil {
+			return term{}, err
+		}
+		if in.Read != nil {
+			return term{kind: in.Kind, node: t.call(func(...any) (any, error) { return in.Read(), nil })}, nil
+		}
+	}
 	switch n := x.(type) {
 	case *sql.ParenExpr:
 		return t.translate(n.X)

@@ -122,6 +122,128 @@ func BenchmarkSQL(b *testing.B) {
 		})
 	}
 
+	b.Run("sum-1000", func(b *testing.B) {
+		compareQueries(b, db, "SELECT SUM(score * ?) FROM items", 2, func(b *testing.B) {
+			var reader table.RowReader
+			var sum float64
+			for row, err := range items.Each(ctx) {
+				if err != nil {
+					b.Fatal(err)
+				}
+				reader.Reset(row)
+				v, _ := reader.Get[float64]("score")
+				sum += 2 * v
+			}
+			if sum != 999000 {
+				b.Fatal(sum)
+			}
+		}, func(b *testing.B, rows *sql.Rows) {
+			var sum float64
+			if !rows.Next() {
+				b.Fatal("missing sum", rows.Err())
+			}
+			if err := rows.Scan(&sum); err != nil {
+				b.Fatal(err)
+			}
+			if sum != 999000 {
+				b.Fatal(sum)
+			}
+		})
+	})
+	b.Run("aggregate-1000", func(b *testing.B) {
+		compareQueries(b, db, "SELECT COUNT(*), SUM(score), AVG(score), MIN(score), MAX(score) FROM items", nil, func(b *testing.B) {
+			var reader table.RowReader
+			var sum, lo, hi float64
+			count := 0
+			for row, err := range items.Each(ctx) {
+				if err != nil {
+					b.Fatal(err)
+				}
+				reader.Reset(row)
+				v, ok := reader.Get[float64]("score")
+				if !ok {
+					continue
+				}
+				if count == 0 || v < lo {
+					lo = v
+				}
+				if count == 0 || v > hi {
+					hi = v
+				}
+				count++
+				sum += v
+			}
+			if count != 1000 || sum != 499500 || sum/float64(count) != 499.5 || lo != 0 || hi != 999 {
+				b.Fatal(count, sum, lo, hi)
+			}
+		}, func(b *testing.B, rows *sql.Rows) {
+			var count int
+			var sum, avg, lo, hi float64
+			if !rows.Next() {
+				b.Fatal("missing aggregates", rows.Err())
+			}
+			if err := rows.Scan(&count, &sum, &avg, &lo, &hi); err != nil {
+				b.Fatal(err)
+			}
+			if count != 1000 || sum != 499500 || avg != 499.5 || lo != 0 || hi != 999 {
+				b.Fatal(count, sum, avg, lo, hi)
+			}
+		})
+	})
+	for _, tc := range []struct {
+		name, query string
+		grouped     bool
+	}{
+		{"group-1000", "SELECT score >= ? AS high, COUNT(*) AS n FROM items GROUP BY high HAVING n >= 500", true},
+		{"distinct-1000", "SELECT DISTINCT score >= ? FROM items", false},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			compareQueries(b, db, tc.query, 500, func(b *testing.B) {
+				var reader table.RowReader
+				counts := make(map[bool]int)
+				for row, err := range items.Each(ctx) {
+					if err != nil {
+						b.Fatal(err)
+					}
+					reader.Reset(row)
+					v, _ := reader.Get[float64]("score")
+					if tc.grouped {
+						counts[v >= 500]++
+					} else {
+						counts[v >= 500] = 1
+					}
+				}
+				if len(counts) != 2 || tc.grouped && (counts[true] != 500 || counts[false] != 500) {
+					b.Fatal(counts)
+				}
+			}, func(b *testing.B, rows *sql.Rows) {
+				var high bool
+				var count int
+				seen := 0
+				for rows.Next() {
+					if tc.grouped {
+						if err := rows.Scan(&high, &count); err != nil {
+							b.Fatal(err)
+						}
+						if count != 500 {
+							b.Fatal(count)
+						}
+					} else if err := rows.Scan(&high); err != nil {
+						b.Fatal(err)
+					}
+					if high {
+						seen += 2
+					} else {
+						seen++
+					}
+				}
+				if seen != 3 {
+					b.Fatal(seen)
+				}
+			})
+		})
+	}
+
 	b.Run("filter-1000", func(b *testing.B) {
 		const wantSum = float64((900+999)*100/2 + 100*len("row-900"))
 		compareQueries(b, db, "SELECT name, score FROM items WHERE score >= ?", 900,
@@ -216,12 +338,16 @@ func compareQueries(b *testing.B, db *sql.DB, query string, arg any, native func
 	})
 	for _, mode := range []string{"prepared", "sql"} {
 		b.Run(mode, func(b *testing.B) {
-			run := func() (*sql.Rows, error) { return db.QueryContext(ctx, query, arg) }
+			var args []any
+			if arg != nil {
+				args = []any{arg}
+			}
+			run := func() (*sql.Rows, error) { return db.QueryContext(ctx, query, args...) }
 			if mode == "prepared" {
 				stmt, err := db.PrepareContext(ctx, query)
 				require.NoError(b, err)
 				defer func() { require.NoError(b, stmt.Close()) }()
-				run = func() (*sql.Rows, error) { return stmt.QueryContext(ctx, arg) }
+				run = func() (*sql.Rows, error) { return stmt.QueryContext(ctx, args...) }
 			}
 			read := func() {
 				rows, err := run()

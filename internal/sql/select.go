@@ -99,14 +99,20 @@ func (r *ranking) Pop() any {
 	return last
 }
 
-func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectStatement) (Result, error) {
+func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectStatement, grouped bool) (Result, error) {
 	var out Result
 	var fields []expression
 	var count int64
 	var err error
+	var groups *groupPlan
 	call, isCall := n.Columns[0].Expr.(*ast.Call)
-	counting := len(n.Columns) == 1 && isCall && strings.EqualFold(call.Name.Name, "COUNT") && call.Star.IsValid() && call.Filter == nil && call.Over == nil
-	if counting {
+	counting := !grouped && !n.Distinct.IsValid() && len(n.Columns) == 1 && isCall && strings.EqualFold(call.Name.Name, "COUNT") && call.Star.IsValid() && call.Filter == nil && call.Over == nil
+	if grouped || n.Distinct.IsValid() {
+		groups, err = b.groupPlan(ctx, n, grouped, &out)
+		if err != nil {
+			return out, err
+		}
+	} else if counting {
 		out.Columns = []string{"COUNT(*)"}
 		if alias := n.Columns[0].Alias; alias != nil {
 			out.Columns[0] = alias.Name
@@ -140,7 +146,11 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 	}
 	var order expression
 	var ranked *ranking
-	if len(n.OrderingTerms) > 0 {
+	if groups != nil {
+		if err := groups.bind(ctx, b, n); err != nil {
+			return out, err
+		}
+	} else if len(n.OrderingTerms) > 0 {
 		term := n.OrderingTerms[0]
 		if counting || len(n.OrderingTerms) > 1 || term.Nulls.IsValid() {
 			return out, fmt.Errorf("expected one scalar ORDER BY expression")
@@ -186,6 +196,10 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 			return b.err() == nil
 		}
 		switch {
+		case groups != nil:
+			if err = groups.add(&reader); err != nil || (!grouped && groups.order.Read == nil && groups.rows >= keep) {
+				return false
+			}
 		case counting:
 			count++
 		case order.kind != "":
@@ -193,7 +207,7 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 			if order.number != nil {
 				h.number, h.numeric = order.number(&reader)
 			} else {
-				h.key = order.read(&reader)
+				h.key = order.value(&reader)
 			}
 			// Compare before cloning. Only rows retained for sorting outlive this visit.
 			h.row = row
@@ -218,11 +232,11 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 		return b.err() == nil
 	}
 	if id != "" {
-		row, err := t.Read(ctx, id)
-		if err == nil {
+		row, readErr := t.Read(ctx, id)
+		if readErr == nil {
 			visit(row)
-		} else if !table.IsNotFound(err) {
-			return out, err
+		} else if !table.IsNotFound(readErr) {
+			return out, readErr
 		}
 	} else {
 		for row, err := range t.Each(ctx) {
@@ -236,6 +250,12 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 	}
 	if b.err() != nil {
 		return Result{}, b.err()
+	}
+	if err != nil {
+		return Result{}, err
+	}
+	if groups != nil {
+		return groups.finish(ctx, out, offset, limit)
 	}
 	if counting && offset == 0 {
 		out.Values = []any{count}

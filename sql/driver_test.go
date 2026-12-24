@@ -412,3 +412,69 @@ func TestExpressionUpdate(t *testing.T) {
 	assert.Equal(t, 4, qty)
 	assert.Equal(t, 3.0, price)
 }
+
+func TestAggregates(t *testing.T) {
+	db, _ := database(t)
+	_, err := db.Exec("CREATE TABLE sales (dept TEXT, qty INTEGER, price REAL, active BOOLEAN)")
+	require.NoError(t, err)
+	check := func(query string, want [][]any, args ...any) {
+		t.Helper()
+		rows, err := db.Query(query, args...)
+		require.NoError(t, err, query)
+		defer rows.Close()
+		cols, err := rows.Columns()
+		require.NoError(t, err)
+		var got [][]any
+		for rows.Next() {
+			row := make([]any, len(cols))
+			dest := make([]any, len(cols))
+			for i := range row {
+				dest[i] = &row[i]
+			}
+			require.NoError(t, rows.Scan(dest...))
+			got = append(got, row)
+		}
+		require.NoError(t, rows.Err())
+		assert.Equal(t, want, got, query)
+	}
+	check("SELECT count(*), count(qty),sum(qty),avg(qty),min(qty),max(qty) FROM sales", [][]any{{int64(0), int64(0), nil, nil, nil, nil}})
+	check("SELECT dept, COUNT(*) FROM sales GROUP BY dept", nil)
+	for _, values := range []string{"'a',2,3.5,true", "'a',2,1.5,false", "'b',5,1.0,true", "'b',1,2.0,true"} {
+		_, err = db.Exec("INSERT INTO sales(dept,qty,price,active) VALUES (" + values + ")")
+		require.NoError(t, err)
+	}
+	for range 2 {
+		_, err = db.Exec("INSERT INTO sales(active) VALUES (false)")
+		require.NoError(t, err)
+	}
+	check("SELECT count(*),count(qty),count(distinct qty),sum(qty),sum(distinct qty),avg(qty),min(dept),max(price),min(active) FROM sales", [][]any{{int64(6), int64(4), int64(3), int64(10), int64(8), 2.5, "a", 3.5, false}})
+	check("SELECT dept,COUNT(*),sum(qty),avg(price) FROM sales GROUP BY dept ORDER BY dept", [][]any{{nil, int64(2), nil, nil}, {"a", int64(2), int64(4), 2.5}, {"b", int64(2), int64(6), 1.5}})
+	check("SELECT dept,SUM(qty*price+?) AS revenue FROM sales WHERE qty>=? GROUP BY dept HAVING COUNT(*)>=? AND revenue>? ORDER BY revenue DESC LIMIT ? OFFSET ?", [][]any{{"b", 9.0}}, 1, 1, 2, 5, 1, 1)
+	check("SELECT dept FROM sales GROUP BY dept HAVING sum(qty)>? ORDER BY max(price)", [][]any{{"b"}}, 4)
+	check("SELECT active,dept,COUNT(*) FROM sales GROUP BY active,dept HAVING count(*)>1 ORDER BY dept", [][]any{{false, nil, int64(2)}, {true, "b", int64(2)}})
+	check("SELECT upper(dept) AS team, sum(qty)+1 FROM sales GROUP BY team ORDER BY team", [][]any{{nil, nil}, {"A", int64(5)}, {"B", int64(7)}})
+	check("SELECT COUNT(*) FROM sales HAVING COUNT(*)>6", nil)
+	check("SELECT DISTINCT dept FROM sales ORDER BY dept LIMIT 1 OFFSET 1", [][]any{{"a"}})
+	check("SELECT DISTINCT dept,active FROM sales WHERE dept='a' ORDER BY active", [][]any{{"a", false}, {"a", true}})
+	check("SELECT DISTINCT COUNT(*) FROM sales GROUP BY dept", [][]any{{int64(2)}})
+	check("SELECT count(*),sum(qty) FROM sales WHERE qty > 100", [][]any{{int64(0), nil}})
+	check("SELECT DISTINCT dept AS team FROM sales ORDER BY dept DESC LIMIT 1", [][]any{{"b"}})
+	check("SELECT count(DISTINCT dept),count(DISTINCT qty),sum(qty*2),avg(DISTINCT qty) FROM sales", [][]any{{int64(2), int64(3), int64(20), 8.0 / 3}})
+	check("SELECT active,count(DISTINCT qty) AS n FROM sales GROUP BY active ORDER BY n", [][]any{{false, int64(1)}, {true, int64(3)}})
+	check("SELECT dept, SUM(qty * ?),SUM(qty * ?) FROM sales WHERE qty>? GROUP BY dept HAVING SUM(qty * ?) > ? ORDER BY dept", [][]any{{"b", int64(12), int64(18)}}, 2, 3, 0, 1, 4)
+	check("SELECT COUNT(*) FROM sales GROUP BY dept ORDER BY COUNT(*) LIMIT 1 OFFSET 9223372036854775807", nil)
+	check("SELECT MIN(qty),MAX(qty),COUNT(*) FROM sales WHERE _id=?", [][]any{{nil, nil, int64(0)}}, "missing")
+	for _, q := range []string{
+		"SELECT dept, SUM(qty) FROM sales", "SELECT qty FROM sales GROUP BY dept",
+		"SELECT SUM(dept) FROM sales", "SELECT SUM(*) FROM sales", "SELECT MAX(SUM(qty)) FROM sales",
+		"SELECT COUNT(qty,dept) FROM sales", "SELECT count(*) FROM sales HAVING 1",
+		"SELECT DISTINCT dept FROM sales ORDER BY price", "SELECT qty FROM sales WHERE sum(price)>1",
+		"SELECT COUNT(*) FROM sales GROUP BY avg(price)", "SELECT SUM(qty+9223372036854775807) FROM sales",
+	} {
+		rows, err := db.Query(q)
+		if rows != nil {
+			rows.Close()
+		}
+		assert.Error(t, err, q)
+	}
+}

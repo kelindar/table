@@ -76,7 +76,7 @@ func (s Statement) Run(ctx context.Context, e *Engine, args []driver.NamedValue,
 	}
 	switch n := s.node.(type) {
 	case *ast.SelectStatement:
-		return b.selectRows(ctx, t, n)
+		return b.selectRows(ctx, t, n, s.grouped)
 	case *ast.InsertStatement:
 		return b.insert(ctx, t, n)
 	case *ast.UpdateStatement:

@@ -60,10 +60,18 @@ type expression struct {
 	name, kind string
 	read       func(*table.RowReader) any
 	number     func(*table.RowReader) (float64, bool)
+	integer    func(*table.RowReader) (int64, bool)
 }
 
 // Box numbers only when returning a result to database/sql.
 func (f expression) value(row *table.RowReader) any {
+	if f.integer != nil {
+		v, ok := f.integer(row)
+		if !ok {
+			return nil
+		}
+		return v
+	}
 	if f.number == nil {
 		return f.read(row)
 	}
@@ -77,6 +85,10 @@ func (f expression) value(row *table.RowReader) any {
 func (f expression) missing(r *table.RowReader) bool {
 	if f.number != nil {
 		_, ok := f.number(r)
+		return !ok
+	}
+	if f.integer != nil {
+		_, ok := f.integer(r)
 		return !ok
 	}
 	if f.kind == "vector" {
@@ -104,7 +116,7 @@ func (b *binder) field(name string) (expression, error) {
 	case typ == "TEXT":
 		return read[string](name, "text"), nil
 	case typ == "INTEGER":
-		return read[int64](name, "integer"), nil
+		return expression{name: name, kind: "integer", integer: func(r *table.RowReader) (int64, bool) { return r.Get[int64](name) }}, nil
 	case typ == "BOOLEAN":
 		return read[bool](name, "boolean"), nil
 	case typ == "BLOB":
@@ -317,7 +329,7 @@ func (b *binder) where(ctx context.Context, x ast.Expr) (predicate, error) {
 		}, nil
 	}
 	return func(r *table.RowReader) bool {
-		v := col.read(r)
+		v := col.value(r)
 		return v != nil && test(compare(v, value))
 	}, nil
 }
@@ -390,8 +402,8 @@ func (b *binder) compiled(ctx context.Context, x ast.Expr) (expression, error) {
 		if f.number != nil {
 			return expr.Input{Kind: f.kind, Real: func() (float64, bool) { return f.number(current) }}, nil
 		}
-		if f.kind == "integer" {
-			return expr.Input{Kind: f.kind, Integer: func() (int64, bool) { return current.Get[int64](f.name) }}, nil
+		if f.integer != nil {
+			return expr.Input{Kind: f.kind, Integer: func() (int64, bool) { return f.integer(current) }}, nil
 		}
 		return expr.Input{Kind: f.kind, Read: func() any { return f.read(current) }}, nil
 	})
@@ -404,6 +416,25 @@ func (b *binder) compiled(ctx context.Context, x ast.Expr) (expression, error) {
 		b.evalErr = new(error)
 	}
 	failure := b.evalErr
+	if numeric := program.Numeric(); numeric != nil {
+		read := func(row *table.RowReader) (int64, float64, bool) {
+			if *failure != nil {
+				return 0, 0, false
+			}
+			current = row
+			i, f, ok, err := numeric()
+			current = nil
+			if err != nil {
+				*failure = fmt.Errorf("evaluate SQL expression: %w", err)
+				return 0, 0, false
+			}
+			return i, f, ok
+		}
+		if program.Kind == "integer" {
+			return expression{kind: "integer", integer: func(r *table.RowReader) (int64, bool) { i, _, ok := read(r); return i, ok }}, nil
+		}
+		return expression{kind: "number", number: func(r *table.RowReader) (float64, bool) { _, f, ok := read(r); return f, ok }}, nil
+	}
 	run := program.Runner()
 	return expression{kind: program.Kind, read: func(row *table.RowReader) any {
 		if *failure != nil {

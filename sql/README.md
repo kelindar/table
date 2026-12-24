@@ -88,6 +88,38 @@ if err := rows.Err(); err != nil {
 Missing fields read as SQL `NULL`. To leave a field unset, omit it from
 the insert. Explicit `NULL` writes aren't supported.
 
+## Summarizing books
+
+Use `COUNT(*)` to count all matching books. `COUNT(price)` counts books
+with a price. `SUM`, `AVG`, `MIN` and `MAX` also skip missing values and
+return `NULL` when there are no values. Without `GROUP BY` an aggregate
+query returns one row even when the filter matches no books.
+
+```sql
+SELECT price < 10 AS under_ten, COUNT(*) AS books,
+       AVG(price) AS average_price, SUM(price) AS total
+FROM books
+WHERE price IS NOT NULL
+GROUP BY under_ten
+HAVING COUNT(*) >= 2
+ORDER BY total DESC;
+```
+
+`WHERE` filters books before grouping. `HAVING` filters completed groups.
+You can group by multiple columns or expressions. Each selected column
+must be grouped or used in an aggregate. Missing keys form one group.
+`ORDER BY` takes one expression and applies before `LIMIT` and `OFFSET`.
+
+```sql
+SELECT DISTINCT title, price FROM books ORDER BY title LIMIT 20;
+SELECT COUNT(DISTINCT title), MIN(price), MAX(price) FROM books;
+```
+
+`SELECT DISTINCT` removes duplicate result rows, including duplicate
+`NULL` values. With `DISTINCT`, order by a selected column or alias.
+Grouping keeps one accumulator per aggregate per group. Distinct
+aggregates also keep a set of the unique values within each group.
+
 ## Changing the price
 
 Updates and deletes work on one row at a time and require an exact ID match.
@@ -102,8 +134,8 @@ if _, err := db.ExecContext(ctx,
 ```
 
 To remove the book, use `DELETE FROM books WHERE _id = ?` with the same ID.
-Run one statement per call. Queries cover a single table, with no joins,
-grouping, or transactions.
+Run one statement per call. Queries cover a single table, with no joins
+or transactions.
 
 ## Finding similar books
 
