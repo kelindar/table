@@ -51,6 +51,32 @@ if err != nil {
 You can run this again with the same schema. A table's schema is fixed,
 so if you just want to open it, use `store.Open(ctx, "books", nil)`.
 
+### Choosing column types
+
+The keys in a `Schema` are column names. The values describe what you can
+store in each column. Here are a few fields you might want in a catalog.
+
+| Column | Declaration | Go value |
+| --- | --- | --- |
+| Title | `TEXT` | `string` |
+| Price | `REAL >= 0` | `float64` |
+| Pages | `INTEGER > 0` | `int64` |
+| In print | `BOOLEAN` | `bool` |
+| Published | `DATETIME` | `time.Time` |
+| Cover image | `BLOB` | `[]byte` |
+| Metadata | `JSON` | A Go struct or raw JSON as `[]byte` |
+| Format | `TEXT IN ('paperback', 'hardcover', 'ebook')` | `string` |
+| Embedding | `VECTOR32(384)` | `[]float32` |
+
+A check applies only when you supply a value. For example, you can add
+a book before you know its price. Later, `row.Get[float64]("price")`
+returns a second value, `ok`, so you can tell a missing price from a free
+book. A price of zero gives you `0, true`.
+
+For a more involved rule, use a SQL expression such as
+`"title": "TEXT CHECK (length(title) BETWEEN 1 AND 200)"`.
+A check can only refer to its own column.
+
 ## Adding and updating a book
 
 `Insert` gives the book an ID. If either call to `Set` fails, returning
@@ -93,6 +119,27 @@ price, _ := current.Get[float64]("price")
 fmt.Printf("$%.2f\n", price) // $7.50
 ```
 
+### Deleting and restoring a book
+
+Say a book was listed by mistake. You can hide it from readers and searches
+without losing its ID or having to enter the details again.
+
+```go
+if err := books.Delete(ctx, book.ID()).Wait(); err != nil {
+    return err
+}
+
+_, err = books.Read(ctx, book.ID())
+fmt.Println(table.IsNotFound(err)) // true
+
+if err := books.Restore(ctx, book.ID()).Wait(); err != nil {
+    return err
+}
+```
+
+Only `Restore` brings the book back. A price update from another writer
+won't put a deleted book back on sale.
+
 ## Finding books
 
 If all you remember is part of the title, `Find` can search for a substring.
@@ -108,16 +155,82 @@ for match, err := range books.Find(ctx, "title", "Time") {
 ```
 
 Text matching is case-sensitive. Use `"The*"` for titles that start with
-"The". To visit every book, use `books.Each(ctx)`.
+"The". The pattern `"The ?ime Machine"` matches any one character in place
+of the question mark. To look up an exact price, pass a number instead,
+as in `books.Find(ctx, "price", 7.50)`.
 
-Both loops hold a read lock. Use `Clone()` to keep a row and wait until
-after the loop to call other table or store methods. Avoid those calls
-inside write callbacks too.
+### Scanning a table
 
-For similarity search, add a vector column when you create the table.
-With `"embedding": "VECTOR32(384)"`, pass a nonzero `[]float32` of length
-384 to `Find`. It scans the local table and returns the nearest matches
-first by cosine distance.
+To check how many books still need a price, you can walk the catalog with
+`Each`. It skips deleted rows and visits the rest in no particular order.
+
+```go
+missing := 0
+for row, err := range books.Each(ctx) {
+    if err != nil {
+        return err
+    }
+    if _, ok := row.Get[float64]("price"); !ok {
+        missing++
+    }
+}
+fmt.Println(missing)
+```
+
+`Each` and scalar `Find` hold a read lock during the loop. If you plan to
+update the matching books, collect their IDs and call `Write` after the
+loop. To keep a whole row, use `row.Clone()`. Inside write callbacks,
+work only with the supplied row.
+
+### Finding similar books
+
+Imagine you have embeddings for the book descriptions. You can store them
+alongside the titles or keep them in a separate table. Here we'll use
+three numbers per book so you can try the search without a model.
+
+```go
+descriptions, err := store.Open(ctx, "descriptions", table.Schema{
+    "title":     "TEXT",
+    "embedding": "VECTOR32(3)",
+})
+if err != nil {
+    return err
+}
+
+_, added := descriptions.Insert(ctx, func(row *table.Row) error {
+    if err := row.Set("title", "The Time Machine"); err != nil {
+        return err
+    }
+    return row.Set("embedding", []float32{1, 0, 0})
+})
+if err := added.Wait(); err != nil {
+    return err
+}
+```
+
+`Find` scans the local table and returns matches in order of increasing
+cosine distance. If you only want the closest book, stop at the first one.
+
+```go
+query := []float32{0.9, 0.1, 0}
+for match, err := range descriptions.Find(ctx, "embedding", query) {
+    if err != nil {
+        return err
+    }
+    title, _ := match.Get[string]("title")
+    fmt.Printf("%s (distance %.3f)\n", title, match.Distance)
+    break
+}
+```
+
+Choose the dimension to match your model. `VECTOR32` keeps the original
+`float32` values. `VECTOR16` and `VECTOR8` trade precision for smaller rows.
+All three take `[]float32` in Go.
+
+If your model implements [`Embedder`](options.go), pass
+`table.WithEmbedder(model)` when opening the store. You can then search
+with text, for example `descriptions.Find(ctx, "embedding", "time travel")`.
+Use the same model that produced the stored vectors.
 
 ## How do writers stay in sync?
 
@@ -126,9 +239,28 @@ the sale price sooner in another process, call `books.Refresh(ctx)` there
 after the first writer's receipt succeeds. If two writers change the same
 price, the latest timestamp wins. The writer ID breaks ties.
 
+There are two separate steps here. `store.Sync(ctx)` waits for your own
+writes to reach S3. `books.Refresh(ctx)` reads changes from S3. If you're
+checking why a price is out of date, `books.RefreshStatus()` gives you the
+last successful load or refresh time and the latest merge error.
+
+### Pending writes and recovery
+
 If your context expires while you wait, an accepted upload continues.
-Call `store.Sync(ctx)` with a fresh context to wait for pending writes.
-For crash recovery, pass `table.WithWAL(dir)` to `table.New` and reuse that
-writer's directory on restart.
+Use a fresh context for `store.Sync(ctx)` before deciding whether to retry.
+You can check the current backlog without waiting for it to drain.
+
+```go
+stats := books.Stats()
+fmt.Printf("%d writes waiting for S3 (%d bytes)\n", stats.PendingWrites, stats.PendingBytes)
+```
+
+If the queue fills up, `receipt.Wait()` returns `table.ErrBackpressure`.
+Wait for `store.Sync(ctx)` to succeed before retrying the rejected write.
+
+By default, a crash can lose writes that haven't reached S3. Pass
+`table.WithWAL(dir)` to `table.New` to save accepted writes in a local
+write-ahead log. Give each writer its own directory and reuse it on
+restart to recover pending writes.
 
 [Go reference](https://pkg.go.dev/github.com/kelindar/table) · [Store options](options.go) · [Apache 2.0 license](LICENSE)
