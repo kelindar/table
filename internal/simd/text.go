@@ -20,10 +20,13 @@ func asciiScalar(s string) bool {
 // RuneCount preserves Go's handling of invalid UTF-8.
 func RuneCount(s string) int {
 	// Short strings cost less to count directly than to dispatch to assembly.
-	if len(s) >= 32 && IsASCII(s) {
+	if len(s) < 32 {
+		return utf8.RuneCountInString(s)
+	}
+	if IsASCII(s) {
 		return len(s)
 	}
-	return utf8.RuneCountInString(s)
+	return countRunes(s)
 }
 
 // FieldOffset locates a top-level value in a compact JSON object. A zero

@@ -1,7 +1,6 @@
 package table
 
 import (
-	"encoding/base64"
 	"errors"
 	"math"
 	"slices"
@@ -27,7 +26,7 @@ func patchRowJSON(raw []byte, field string, value cell) ([]byte, error) {
 		return sjson.SetRawBytesOptions(raw, jsonPath(field), number, &sjson.Options{Optimistic: true, ReplaceInPlace: true})
 	}
 	if value.Type.binary() {
-		return sjson.SetBytesOptions(raw, jsonPath(field), base64.StdEncoding.EncodeToString([]byte(value.Text)), &sjson.Options{Optimistic: true, ReplaceInPlace: true})
+		return sjson.SetRawBytesOptions(raw, jsonPath(field), simd.Base64JSON(value.Text), &sjson.Options{Optimistic: true, ReplaceInPlace: true})
 	}
 	return sjson.SetBytesOptions(raw, jsonPath(field), dynamicValue(value), &sjson.Options{Optimistic: true, ReplaceInPlace: true})
 }

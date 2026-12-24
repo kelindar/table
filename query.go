@@ -3,7 +3,6 @@ package table
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"fmt"
@@ -125,18 +124,17 @@ func (r Row) MarshalJSON() ([]byte, error) {
 // Fields omitted from the object keep their existing or staged values.
 // The input is borrowed for the call; the row retains no reference to it.
 func (r *Row) UnmarshalJSON(data []byte) error {
-	switch raw := jsontext.Value(data); {
-	case len(r.schema) == 0:
+	if len(r.schema) == 0 {
 		return ErrInvalidSchema
-	case !raw.IsValid() || raw.Kind() != '{':
-		return ErrInvalidValue
+	}
+	if string(data) == "{}" {
+		return nil
 	}
 	next := *r
 	next.edits = maps.Clone(next.edits)
 	var err error
 	var previous []byte
-	gjson.ParseBytes(data).ForEach(func(key, input gjson.Result) bool {
-		field := key.String()
+	visit := func(field string, input gjson.Result) bool {
 		definition, ok := r.schema[field]
 		if !ok {
 			err = invalidField(field)
@@ -160,14 +158,20 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 					return false
 				}
 			}
-			current, exists := storedCell(gjson.GetBytes(previous, jsonPath(field)), definition, next.data)
+			current, exists := storedCell(lookupJSON(previous, field), definition, next.data)
 			if exists && current == value {
 				return true
 			}
 		}
 		next.stage(field, &value)
 		return true
-	})
+	}
+	if !visitCompact(data, visit) {
+		if raw := jsontext.Value(data); !raw.IsValid() || raw.Kind() != '{' {
+			return ErrInvalidValue
+		}
+		gjson.ParseBytes(data).ForEach(func(key, input gjson.Result) bool { return visit(key.String(), input) })
+	}
 	if err != nil {
 		return err
 	}
@@ -295,12 +299,14 @@ func lookupJSON(data []byte, field string) gjson.Result {
 	if tail[0] <= ' ' || tail[0] == '{' || tail[0] == '[' {
 		return gjson.Get(raw, jsonPath(field))
 	}
+	return parseScalar(tail, off)
+}
+
+// parseScalar reads the first validated scalar in tail.
+func parseScalar(tail string, off int) gjson.Result {
 	if tail[0] == '"' && len(tail) >= 64 {
-		if end := strings.IndexByte(tail[1:], '"'); end >= 0 {
-			str := tail[1 : end+1]
-			if strings.IndexByte(str, '\\') < 0 {
-				return gjson.Result{Type: gjson.String, Index: off, Raw: tail[:end+2], Str: str}
-			}
+		if v, ok := readString(tail, off); ok {
+			return v
 		}
 	}
 	value := gjson.Parse(tail)
@@ -373,7 +379,10 @@ func cellFromGJSON(value gjson.Result, d definition) (cell, bool) {
 		if value.Type != gjson.String {
 			return cell{}, false
 		}
-		return cellFrom(value.String(), d)
+		if kind == TypeText {
+			return cell{Type: kind, Text: value.Str}, true
+		}
+		return cellFrom(value.Str, d)
 	case TypeReal:
 		if value.Type != gjson.Number {
 			return cell{}, false
@@ -559,7 +568,7 @@ func as[T any](value cell) (T, bool) {
 		}
 	case jsontext.Value:
 		if value.Type.binary() {
-			return any(jsontext.Value(strconv.Quote(base64.StdEncoding.EncodeToString([]byte(value.Text))))).(T), true
+			return any(jsontext.Value(simd.Base64JSON(value.Text))).(T), true
 		}
 		if raw, err := jsonv2.Marshal(dynamicValue(value)); err == nil {
 			return any(jsontext.Value(raw)).(T), true

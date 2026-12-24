@@ -1,6 +1,8 @@
 package expr
 
 import (
+	"math"
+	"strings"
 	"testing"
 
 	sql "github.com/rqlite/sql"
@@ -29,5 +31,37 @@ func TestScalarCalls(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, want, got)
 		})
+	}
+}
+
+func TestSubstring(t *testing.T) {
+	for _, tc := range []struct {
+		input         string
+		start, length int64
+		want          string
+	}{
+		{"abcdef", 2, 3, "bcd"}, {"abcdef", -3, 2, "de"}, {"abcdef", 4, -2, "bc"},
+		{"abcdef", 0, 2, "a"}, {"abc界", 1, 3, "abc"}, {"abc界", 3, 2, "c界"},
+		{"éa🔥b", -2, 2, "🔥b"}, {"a\xffb", 2, 1, "�"}, {"abc", 1, math.MaxInt64, "abc"},
+		{"abcdef", math.MaxInt64, 5, ""}, {"a", math.MinInt64, 1, ""},
+	} {
+		for _, name := range []string{"substring", "substr"} {
+			got, err := textCall(name, []any{tc.input, tc.start, tc.length})
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got, tc)
+		}
+	}
+}
+
+func BenchmarkSubstring(b *testing.B) {
+	p, err := Compile(sql.MustParseExprString("substr(x,2048,16)"), func(sql.Expr) (Input, error) { return Input{Kind: "text", Env: true}, nil })
+	require.NoError(b, err)
+	run := p.Runner()
+	var input any = strings.Repeat("abcd", 1024)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := run(input); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

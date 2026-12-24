@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/expr-lang/expr/ast"
+	"github.com/kelindar/table/internal/simd"
 	sql "github.com/rqlite/sql"
 	"github.com/tidwall/gjson"
 )
@@ -189,9 +190,22 @@ func textCall(name string, a []any) (any, error) {
 				return nil, fmt.Errorf("substr expects integer offsets")
 			}
 		}
-		r := []rune(s)
-		size := int64(len(r))
 		start := asInteger(a[1])
+		size := int64(len(s))
+		// For a bounded positive range only the prefix through its end
+		// must be ASCII. Non-ASCII bytes beyond it cannot affect the slice.
+		prefix := s
+		if len(a) == 3 && start > 0 && start <= size {
+			if n := asInteger(a[2]); n >= 0 && n <= size-(start-1) {
+				prefix = s[:start-1+n]
+			}
+		}
+		var runes []rune
+		ascii := simd.IsASCII(prefix)
+		if !ascii {
+			runes = []rune(s)
+			size = int64(len(runes))
+		}
 		if start < 0 {
 			start += size
 		} else {
@@ -208,7 +222,11 @@ func textCall(name string, a []any) (any, error) {
 			}
 		}
 		start = max(0, min(start, size))
-		return string(r[start:max(start, min(end, size))]), nil
+		end = max(start, min(end, size))
+		if ascii {
+			return strings.Clone(s[start:end]), nil
+		}
+		return string(runes[start:end]), nil
 	}
 	cut := " "
 	if len(a) > 1 {
