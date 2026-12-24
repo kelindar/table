@@ -86,7 +86,7 @@ func (t *Table) buildCheckpoint(ctx context.Context, head checkpointPointer, obj
 	if head.ID != "" && objects == expected && (len(names) == 0 || slices.Equal(names, previous.Meta.Coverage)) {
 		return nil, nil
 	}
-	next := manifest{Meta: diskCheckpoint{SchemaHash: t.hash, Coverage: names, MaxClock: previous.Meta.MaxClock}}
+	next := manifest{ParentID: head.ID, Meta: diskCheckpoint{SchemaHash: t.hash, Coverage: names, MaxClock: previous.Meta.MaxClock}}
 
 	// Load only ranges touched by new durable mutations. An empty table
 	// and a legacy checkpoint both start with one full-range partition.

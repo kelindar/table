@@ -226,3 +226,27 @@ func TestIdlePolling(t *testing.T) {
 	items.maintain(ctx)
 	assert.False(t, items.isActive())
 }
+
+func TestCompactBacklog(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	peer := openShards(t, server.URL())
+	writer := openShards(t, server.URL())
+	_, r := writeValues(t, writer, ctx, "", map[string]any{"score": 42})
+	require.NoError(t, r.err)
+	require.NoError(t, writer.store.Sync(ctx))
+	require.NoError(t, peer.Refresh(ctx))
+	require.NoError(t, writer.Checkpoint(ctx))
+
+	calls := new(objectCalls)
+	peer.store.storage = countedStore{peer.store.storage, calls}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	assert.ErrorIs(t, peer.compactBacklog(canceled), context.Canceled)
+	require.NoError(t, peer.compactBacklog(ctx))
+	assert.EqualValues(t, 1, calls.requests.Load(), "only recheck the pointer after a peer published")
+	require.NoError(t, peer.Refresh(ctx))
+	require.NoError(t, peer.compactBacklog(ctx))
+	assert.Empty(t, peer.known)
+}
