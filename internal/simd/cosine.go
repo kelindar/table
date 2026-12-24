@@ -1,38 +1,38 @@
-// Package cosine computes cosine distance between finite float32 vectors.
-package cosine
+// Package simd packs, validates and scores vectors using native kernels or portable Go.
+package simd
 
 import (
 	"math"
 	"slices"
 )
 
-//go:generate go run github.com/kelindar/gocc/cmd/gocc@v0.4.0 csrc/dot.c -p cosine -o . -a arm64 -O3 -l -s _arm64
-//go:generate go run github.com/kelindar/gocc/cmd/gocc@v0.4.0 csrc/dot.c -p cosine -o . -a avx2 -O3 -l -s _amd64
+//go:generate go run github.com/kelindar/gocc/cmd/gocc@v0.4.0 csrc/dot.c -p simd -o . -a arm64 -O3 -l -s _arm64
+//go:generate go run github.com/kelindar/gocc/cmd/gocc@v0.4.0 csrc/dot.c -p simd -o . -a avx2 -O3 -l -s _amd64
 
-// Query owns its vector and precomputes the squared norm once per scan.
-type Query struct {
+// Cosine owns its vector and precomputes the squared norm once per scan.
+type Cosine struct {
 	vector []float32
 	norm2  float64
 }
 
-// New rejects zero and non-finite vectors.
-func New(v []float32) (Query, bool) {
+// NewCosine rejects zero and non-finite vectors.
+func NewCosine(v []float32) (Cosine, bool) {
 	norm2 := dot(v, v)
 	if !(norm2 > 0) || math.IsInf(norm2, 0) {
-		return Query{}, false
+		return Cosine{}, false
 	}
-	return Query{slices.Clone(v), norm2}, true
+	return Cosine{slices.Clone(v), norm2}, true
 }
 
 // Distance returns 1 minus the cosine, or false for incompatible vectors.
-func (q Query) Distance(v []float32) (float64, bool) {
+func (q Cosine) Distance(v []float32) (float64, bool) {
 	if len(v) != len(q.vector) {
 		return 0, false
 	}
 	return q.distance(fused(q.vector, v))
 }
 
-func (q Query) distance(norm2, product float64) (float64, bool) {
+func (q Cosine) distance(norm2, product float64) (float64, bool) {
 	if !(norm2 > 0) || math.IsInf(norm2, 0) {
 		return 0, false
 	}

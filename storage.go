@@ -263,7 +263,7 @@ func (t *Table) validateValue(id string, value cell) error {
 				return ErrInvalidSegment
 			}
 		}
-		if field.size > 0 && !field.validBinary([]byte(value.Text)) {
+		if field.size > 0 && !field.validBinary(value.Text) {
 			return ErrInvalidSegment
 		}
 		switch {

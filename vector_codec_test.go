@@ -6,88 +6,10 @@ import (
 	"math"
 	"testing"
 
-	"github.com/kelindar/table/internal/cosine"
+	"github.com/kelindar/table/internal/simd"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-func TestUnpackVector(t *testing.T) {
-	check := func(t *testing.T, kind Type, raw []byte, n int) {
-		t.Helper()
-		want, got := make([]float32, n+2), make([]float32, n+2)
-		want[0], want[n+1] = 1, 2
-		copy(got, want)
-		unpackScalar(want[1:n+1], kind, raw)
-		unpackVector(got[1:n+1], kind, raw)
-		for i, x := range want {
-			if math.Float32bits(x) != math.Float32bits(got[i]) {
-				assert.Equal(t, math.Float32bits(x), math.Float32bits(got[i]), "n=%d index=%d", n, i)
-				return
-			}
-		}
-	}
-	t.Run("int8", func(t *testing.T) {
-		raw := make([]byte, 1+4+255)[1:]
-		for i := range raw[4:] {
-			raw[4+i] = byte(i - 127)
-		}
-		for _, scale := range []float32{math.SmallestNonzeroFloat32, 0.123, 1} {
-			binary.LittleEndian.PutUint32(raw, math.Float32bits(scale))
-			for n := 0; n <= 255; n++ {
-				check(t, TypeVector8, raw[:4+n], n)
-			}
-		}
-	})
-	t.Run("half", func(t *testing.T) {
-		// Exercise every finite binary16 pattern, including signed zeros and subnormals.
-		raw := make([]byte, 1, 1+2*65536)[1:]
-		for i := range 65536 {
-			if i&0x7c00 != 0x7c00 {
-				raw = binary.LittleEndian.AppendUint16(raw, uint16(i))
-			}
-		}
-		for n := range 65 {
-			check(t, TypeVector16, raw[:2*n], n)
-		}
-		check(t, TypeVector16, raw, len(raw)/2)
-	})
-	t.Run("float", func(t *testing.T) {
-		raw := make([]byte, 1, 33)[1:]
-		for _, x := range []uint32{0, 0x80000000, 1, 0x7f7fffff, 0xff7fffff} {
-			raw = binary.LittleEndian.AppendUint32(raw, x)
-		}
-		check(t, TypeVector32, raw, len(raw)/4)
-	})
-}
-
-func BenchmarkUnpackVector(b *testing.B) {
-	for _, width := range []int{8, 16, 32} {
-		for _, n := range []int{64, 768, 1536} {
-			v := make([]float32, n)
-			for i := range v {
-				v[i] = float32(math.Sin(float64(i)))
-			}
-			name, d := parseType(fmt.Sprintf("VECTOR%d(%d)", width, n))
-			c, ok := encodeVector(v, d)
-			if !ok {
-				b.Fatal("encode vector")
-			}
-			raw := []byte(c.Text)
-			b.Run(name, func(b *testing.B) {
-				b.Run("scalar", func(b *testing.B) {
-					for b.Loop() {
-						unpackScalar(v, d.kind, raw)
-					}
-				})
-				b.Run("dispatch", func(b *testing.B) {
-					for b.Loop() {
-						unpackVector(v, d.kind, raw)
-					}
-				})
-			})
-		}
-	}
-}
 
 func TestPackedDistance(t *testing.T) {
 	for _, width := range []int{8, 16, 32} {
@@ -98,12 +20,12 @@ func TestPackedDistance(t *testing.T) {
 				a[i] = float32(math.Cos(float64(i)))
 				v[i] = float32(math.Sin(float64(i) + 0.37))
 			}
-			q, ok := cosine.New(a)
+			q, ok := simd.NewCosine(a)
 			require.True(t, ok)
 			c, ok := encodeVector(v, d)
 			require.True(t, ok)
 			raw := append([]byte{0}, c.Text...)[1:]
-			unpackScalar(v, d.kind, raw)
+			packedVector(d.kind, raw).Unpack(v)
 			want, ok := q.Distance(v)
 			require.True(t, ok)
 			got, ok := q.DistancePacked(packedVector(d.kind, raw))
@@ -121,14 +43,14 @@ func BenchmarkPackedDistance(b *testing.B) {
 			for i := range v {
 				v[i] = float32(math.Sin(float64(i)))
 			}
-			q, ok := cosine.New(v)
+			q, ok := simd.NewCosine(v)
 			require.True(b, ok)
 			c, ok := encodeVector(v, d)
 			require.True(b, ok)
 			raw := append([]byte{0}, c.Text...)[1:]
 			b.Run(name+"/unpack", func(b *testing.B) {
 				for b.Loop() {
-					unpackVector(v, d.kind, raw)
+					packedVector(d.kind, raw).Unpack(v)
 					q.Distance(v)
 				}
 			})
@@ -153,7 +75,7 @@ func TestPackedReader(t *testing.T) {
 		{schema: defs, editField: "v", editValue: c},
 	} {
 		reader.Reset(row)
-		packed, ok := reader.Get[cosine.Packed]("v")
+		packed, ok := reader.Get[simd.Packed]("v")
 		require.True(t, ok)
 		assert.Equal(t, 16, packed.Width)
 		assert.Equal(t, p.data, packed.Data)
@@ -166,53 +88,6 @@ func TestPackedReader(t *testing.T) {
 }
 
 func TestEncodeVector(t *testing.T) {
-	check := func(t *testing.T, width int, v []float32) {
-		t.Helper()
-		name, d := parseType(fmt.Sprintf("VECTOR%d(%d)", width, len(v)))
-		want := make([]byte, d.size)
-		valid := packScalar(v, d.kind, want)
-		c, ok := encodeVector(v, d)
-		require.Equal(t, valid, ok, name)
-		if !valid {
-			assert.Empty(t, c, name)
-			return
-		}
-		assert.Equal(t, d.kind, c.Type, name)
-		assert.Equal(t, want, []byte(c.Text), name)
-	}
-	for _, width := range []int{8, 16, 32} {
-		t.Run(fmt.Sprintf("vector%d", width), func(t *testing.T) {
-			for _, n := range []int{1, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 96, 127, 768, 1537} {
-				v := make([]float32, n)
-				check(t, width, v)
-				for i := range v {
-					v[i] = float32(math.Sin(float64(i)))
-				}
-				check(t, width, v)
-				for _, x := range []float32{math.Float32frombits(1 << 31), math.SmallestNonzeroFloat32, math.Nextafter32(65520, 0), 65520, -65520, math.MaxFloat32, float32(math.Inf(-1)), float32(math.NaN())} {
-					for _, i := range []int{0, n / 2, n - 1} {
-						old := v[i]
-						v[i] = x
-						check(t, width, v)
-						v[i] = old
-					}
-				}
-			}
-		})
-	}
-	t.Run("rounding", func(t *testing.T) {
-		for _, scale := range []float32{math.SmallestNonzeroFloat32, 0x1p-126, 0.123, 1, 49, 1e36} {
-			v := []float32{127 * scale}
-			for i := -127; i < 127; i++ {
-				x := (float32(i) + 0.5) * scale
-				v = append(v, math.Nextafter32(x, 0), x, math.Nextafter32(x, float32(math.Inf(1))))
-			}
-			check(t, 8, v)
-		}
-		// The rounded subnormal scale would yield +/-190 without clamping.
-		tiny := 190 * float32(math.SmallestNonzeroFloat32)
-		check(t, 8, []float32{tiny, -tiny})
-	})
 	t.Run("ownership", func(t *testing.T) {
 		for _, width := range []int{8, 16, 32} {
 			_, d := parseType(fmt.Sprintf("VECTOR%d(3)", width))
@@ -238,6 +113,54 @@ func BenchmarkEncodeVector(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {
 					encodeVector(v, d)
+				}
+			})
+		}
+	}
+}
+
+func TestValidBinary(t *testing.T) {
+	_, d := parseType("VECTOR8(65)")
+	raw := make([]byte, d.size)
+	for _, scale := range []float32{0, -1, math.MaxFloat32, float32(math.NaN()), float32(math.Inf(1))} {
+		binary.LittleEndian.PutUint32(raw, math.Float32bits(scale))
+		assert.False(t, d.validBinary(string(raw)))
+	}
+	binary.LittleEndian.PutUint32(raw, math.Float32bits(math.SmallestNonzeroFloat32))
+	assert.True(t, d.validBinary(string(raw)))
+	for i := 4; i < len(raw); i++ {
+		raw[i] = 0x80
+		require.False(t, d.validBinary(string(raw)))
+		raw[i] = 0x81
+	}
+	assert.True(t, d.validBinary(string(raw)))
+	for _, width := range []int{8, 16, 32} {
+		name, d := parseType(fmt.Sprintf("VECTOR%d(768)", width))
+		c, ok := encodeVector(make([]float32, d.dims), d)
+		require.True(t, ok)
+		assert.False(t, d.validBinary(c.Text[1:]))
+		assert.False(t, d.validBinary(c.Text+"x"))
+		tbl := Table{fields: fields{"v": d}}
+		seg := segment{ID: "segment", Mutations: []mutation{{ID: "row", Stamp: stamp{Physical: 1, Actor: "actor"}, Field: "v", Value: c}}}
+		require.NoError(t, tbl.validateSegment(seg))
+		assert.Zero(t, testing.AllocsPerRun(100, func() {
+			if err := tbl.validateSegment(seg); err != nil {
+				t.Fatal(err)
+			}
+		}), name)
+	}
+}
+
+func BenchmarkValidBinary(b *testing.B) {
+	for _, width := range []int{8, 16, 32} {
+		for _, n := range []int{64, 768, 1536} {
+			name, d := parseType(fmt.Sprintf("VECTOR%d(%d)", width, n))
+			c, ok := encodeVector(make([]float32, n), d)
+			require.True(b, ok)
+			b.Run(name, func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					d.validBinary(c.Text)
 				}
 			})
 		}

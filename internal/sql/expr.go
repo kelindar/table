@@ -14,8 +14,8 @@ import (
 	"time"
 
 	"github.com/kelindar/table"
-	"github.com/kelindar/table/internal/cosine"
 	"github.com/kelindar/table/internal/expr"
+	"github.com/kelindar/table/internal/simd"
 	ast "github.com/rqlite/sql"
 )
 
@@ -80,7 +80,7 @@ func (f expression) missing(r *table.RowReader) bool {
 		return !ok
 	}
 	if f.kind == "vector" {
-		_, ok := r.Get[cosine.Packed](f.name)
+		_, ok := r.Get[simd.Packed](f.name)
 		return !ok
 	}
 	return f.read(r) == nil
@@ -154,12 +154,12 @@ func (b *binder) expr(ctx context.Context, x ast.Expr) (expression, error) {
 			}
 		}
 		_, size, _ := strings.Cut(b.schema[col.Name], "(")
-		q, valid := cosine.New(v)
+		q, valid := simd.NewCosine(v)
 		if !valid || size != strconv.Itoa(len(v))+")" {
 			return expression{}, fmt.Errorf("cosine_distance: %w", table.ErrInvalidValue)
 		}
 		return expression{name: "cosine_distance", kind: "number", number: func(row *table.RowReader) (float64, bool) {
-			vec, ok := row.Get[cosine.Packed](col.Name)
+			vec, ok := row.Get[simd.Packed](col.Name)
 			if !ok {
 				return 0, false
 			}

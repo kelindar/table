@@ -1,4 +1,4 @@
-package cosine
+package simd
 
 import (
 	"fmt"
@@ -29,7 +29,7 @@ func TestDot(t *testing.T) {
 func TestDistance(t *testing.T) {
 	for _, scale := range []float32{1, math.SmallestNonzeroFloat32, math.MaxFloat32} {
 		v := []float32{scale, 0}
-		q, ok := New(v)
+		q, ok := NewCosine(v)
 		require.True(t, ok)
 		v[0] = 0
 		for i, w := range [][]float32{{scale, 0}, {0, scale}, {-scale, 0}} {
@@ -38,10 +38,10 @@ func TestDistance(t *testing.T) {
 			assert.InDelta(t, float64(i), d, 1e-14)
 		}
 	}
-	q, ok := New([]float32{1, 1})
+	q, ok := NewCosine([]float32{1, 1})
 	require.True(t, ok)
 	for _, bad := range [][]float32{nil, {0, 0}, {float32(math.NaN()), 1}, {1, float32(math.Inf(1))}} {
-		_, ok := New(bad)
+		_, ok := NewCosine(bad)
 		assert.False(t, ok)
 		_, ok = q.Distance(bad)
 		assert.False(t, ok)
@@ -54,7 +54,7 @@ func TestFusedDistance(t *testing.T) {
 		for i := range v {
 			v[i] = scale
 		}
-		q, ok := New(v)
+		q, ok := NewCosine(v)
 		require.True(t, ok)
 		for _, i := range []int{0, 32, 64} {
 			v[i] = -scale
@@ -78,7 +78,7 @@ func BenchmarkDistance(b *testing.B) {
 		for i := range a {
 			a[i], v[i] = rng.Float32()*2-1, rng.Float32()*2-1
 		}
-		q, ok := New(a)
+		q, ok := NewCosine(a)
 		require.True(b, ok)
 		b.Run(fmt.Sprint(n), func(b *testing.B) {
 			for b.Loop() {

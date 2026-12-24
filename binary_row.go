@@ -100,10 +100,14 @@ func binaryJSON(s string, d definition) (cell, bool) {
 		return cell{}, false
 	}
 	raw, err := base64.StdEncoding.Strict().DecodeString(s)
-	if err != nil || (d.size > 0 && !d.validBinary(raw)) {
+	if err != nil {
 		return cell{}, false
 	}
-	return cell{Type: d.kind, Text: string(raw)}, true
+	c := binaryCell(d.kind, raw)
+	if d.size > 0 && !d.validBinary(c.Text) {
+		return cell{}, false
+	}
+	return c, true
 }
 
 // Reject gaps, duplicate offsets and overlapping fields before replay.

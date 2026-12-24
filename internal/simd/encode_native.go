@@ -1,18 +1,18 @@
 //go:build !noasm && (amd64 || arm64)
 
-package table
+package simd
 
 import (
 	"encoding/binary"
 	"math"
 )
 
-//go:generate go run github.com/kelindar/gocc/cmd/gocc@v0.4.0 csrc/encode.c -p table -o . -a arm64 -O3 -l -s _arm64
-//go:generate go run github.com/kelindar/gocc/cmd/gocc@v0.4.0 csrc/encode.c -p table -o . -a avx2 -m f16c -O3 -l -s _amd64
+//go:generate go run github.com/kelindar/gocc/cmd/gocc@v0.4.0 csrc/encode.c -p simd -o . -a arm64 -O3 -l -s _arm64
+//go:generate go run github.com/kelindar/gocc/cmd/gocc@v0.4.0 csrc/encode.c -p simd -o . -a avx2 -m f16c -O3 -l -s _amd64
 
-func packVector(v []float32, kind Type, raw []byte) bool {
+func packVector(v []float32, width int, raw []byte) bool {
 	switch {
-	case kind == TypeVector8 && simdVector:
+	case width == 8 && simdVector:
 		peak := peakSIMD(v)
 		if peak > math.Float32bits(math.MaxFloat32) {
 			return false
@@ -31,12 +31,12 @@ func packVector(v []float32, kind Type, raw []byte) bool {
 		inv := math.Nextafter(1/float64(scale), math.Inf(1))
 		encode8(v, dst, inv)
 		return true
-	case kind == TypeVector16 && simdHalf:
+	case width == 16 && simdHalf:
 		// 65520 is the first magnitude that rounds to infinity in binary16.
 		return encode16(v, raw[:2*len(v):len(raw)]) < math.Float32bits(65520)
-	case kind == TypeVector32 && simdVector:
+	case width == 32 && simdVector:
 		return encode32(v, raw[:4*len(v):len(raw)]) <= math.Float32bits(math.MaxFloat32)
 	default:
-		return packScalar(v, kind, raw)
+		return packScalar(v, width, raw)
 	}
 }

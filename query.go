@@ -14,7 +14,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/kelindar/table/internal/cosine"
+	"github.com/kelindar/table/internal/simd"
 	"github.com/tidwall/gjson"
 )
 
@@ -501,10 +501,10 @@ func as[T any](value cell) (T, bool) {
 		if value.Type == TypeText {
 			return any(value.Text).(T), true
 		}
-	case []float32, cosine.Packed:
+	case []float32, simd.Packed:
 		switch value.Type {
 		case TypeVector8, TypeVector16, TypeVector32:
-			if _, ok := any(zero).(cosine.Packed); ok {
+			if _, ok := any(zero).(simd.Packed); ok {
 				return any(packedVector(value.Type, []byte(value.Text))).(T), true
 			}
 			return any(decodeVector(value)).(T), true
@@ -737,7 +737,7 @@ func (r *RowReader) Get[T any](field string) (T, bool) {
 			return numberAs[T](input.Num)
 		}
 		return any(input.Num).(T), true
-	case []float32, cosine.Packed:
+	case []float32, simd.Packed:
 		d := row.schema[field]
 		if d.dims == 0 {
 			return row.Get[T](field)
@@ -750,14 +750,14 @@ func (r *RowReader) Get[T any](field string) (T, bool) {
 		if !ok {
 			return zero, false
 		}
-		if _, ok := any(zero).(cosine.Packed); ok {
+		if _, ok := any(zero).(simd.Packed); ok {
 			return any(packedVector(d.kind, packed)).(T), true
 		}
 		if cap(r.vector) < d.dims {
 			r.vector = make([]float32, d.dims)
 		}
 		r.vector = r.vector[:d.dims]
-		unpackVector(r.vector, d.kind, packed)
+		packedVector(d.kind, packed).Unpack(r.vector)
 		return any(r.vector).(T), true
 	}
 	return row.Get[T](field)

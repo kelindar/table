@@ -1,10 +1,14 @@
 //go:build !noasm && (amd64 || arm64)
 
-package cosine
+package simd
 
 import "golang.org/x/sys/cpu"
 
-var accelerated = cpu.ARM64.HasASIMD || (cpu.X86.HasAVX2 && cpu.X86.HasFMA)
+var (
+	simdVector  = cpu.ARM64.HasASIMD || cpu.X86.HasAVX2
+	simdHalf    = cpu.ARM64.HasASIMD || (cpu.X86.HasAVX2 && cpu.X86.HasF16C)
+	accelerated = cpu.ARM64.HasASIMD || (cpu.X86.HasAVX2 && cpu.X86.HasFMA)
+)
 
 func dot(a, b []float32) float64 {
 	if accelerated {
@@ -23,7 +27,7 @@ func fused(a, b []float32) (norm2, product float64) {
 }
 
 func packed(a []float32, raw []byte, width int, scale float32) (norm2, product float64) {
-	if !accelerated || (width == 16 && cpu.X86.HasAVX2 && !cpu.X86.HasF16C) {
+	if !accelerated || (width == 16 && !simdHalf) {
 		return packedScalar(a, raw, width, scale)
 	}
 	var out [2]float64

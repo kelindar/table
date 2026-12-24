@@ -4,8 +4,8 @@ import (
 	"context"
 	"iter"
 
-	"github.com/kelindar/table/internal/cosine"
 	"github.com/kelindar/table/internal/search"
+	"github.com/kelindar/table/internal/simd"
 	"github.com/tidwall/gjson"
 )
 
@@ -101,15 +101,15 @@ func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Mat
 	}
 }
 
-func prepareFind(d definition, query any) (func(cell) bool, cosine.Query, bool) {
-	var zero cosine.Query
+func prepareFind(d definition, query any) (func(cell) bool, simd.Cosine, bool) {
+	var zero simd.Cosine
 	switch d.kind {
 	case TypeVector8, TypeVector16, TypeVector32:
 		v, ok := query.([]float32)
 		if !ok || len(v) != d.dims {
 			return nil, zero, false
 		}
-		q, ok := cosine.New(v)
+		q, ok := simd.NewCosine(v)
 		return nil, q, ok
 	case TypeText:
 		pattern, ok := query.(string)
