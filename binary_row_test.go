@@ -22,17 +22,16 @@ func TestBinaryRows(t *testing.T) {
 		return s
 	}
 	s := open()
-	schema := Schema{"name": "TEXT", "a": "vector8(3)", "b": "Vector16(3)", "c": "VECTOR32(3)", "d.x": "VECTOR64(3)"}
+	schema := Schema{"name": "TEXT", "a": "vector8(3)", "b": "Vector16(3)", "c.x": "VECTOR32(3)"}
 	tbl, err := s.Open(ctx, "items", schema)
 	require.NoError(t, err)
 	a := []float32{-1, 0, 1}
 	b := []float32{0.1, -0.2, 1}
 	c := []float32{1, -2, math.SmallestNonzeroFloat32}
-	d := []float64{math.Pi, math.MaxFloat64, -1}
-	row, receipt := writeValues(t, tbl, ctx, "", map[string]any{"name": "x", "a": a, "b": b, "c": c, "d.x": d})
+	row, receipt := writeValues(t, tbl, ctx, "", map[string]any{"name": "x", "a": a, "b": b, "c.x": c})
 	require.NoError(t, receipt.Wait())
 	id := row.ID()
-	a[1], b[0], d[0] = 1, 2, 0
+	a[1], b[0] = 1, 2
 	verify := func(row Row) {
 		got, ok := row.Get[[]float32]("a")
 		require.True(t, ok)
@@ -40,23 +39,20 @@ func TestBinaryRows(t *testing.T) {
 		half, ok := row.Get[[]float32]("b")
 		require.True(t, ok)
 		assert.Equal(t, []float32{0.099975586, -0.19995117, 1}, half)
-		single, ok := row.Get[[]float32]("c")
+		single, ok := row.Get[[]float32]("c.x")
 		require.True(t, ok)
 		assert.Equal(t, c, single)
-		double, ok := row.Get[[]float64]("d.x")
+		single[0] = 0
+		anyValue, ok := row.Get[any]("c.x")
 		require.True(t, ok)
-		assert.Equal(t, []float64{math.Pi, math.MaxFloat64, -1}, double)
-		double[0] = 0
-		anyValue, ok := row.Get[any]("d.x")
-		require.True(t, ok)
-		assert.Equal(t, math.Pi, anyValue.([]float64)[0])
-		_, ok = row.Get[[]float32]("d.x")
+		assert.Equal(t, c, anyValue)
+		_, ok = row.Get[[]float64]("c.x")
 		assert.False(t, ok)
 		raw, err := row.MarshalJSON()
 		require.NoError(t, err)
 		copy := Row{schema: tbl.fields}
 		require.NoError(t, copy.UnmarshalJSON(raw))
-		for _, id := range []string{"a", "b", "c", "d.x"} {
+		for _, id := range []string{"a", "b", "c.x"} {
 			value, ok := row.Get[jsontext.Value](id)
 			require.True(t, ok)
 			assert.Equal(t, jsontext.Kind('"'), value.Kind())
@@ -75,9 +71,9 @@ func TestBinaryRows(t *testing.T) {
 	require.NoError(t, stored.UnmarshalJSON(raw))
 	assert.Empty(t, stored.editField)
 	assert.Empty(t, stored.edits)
-	assert.Len(t, stored.data, 7+6+12+24)
+	assert.Len(t, stored.data, 7+6+12)
 	c = []float32{3, 4, 5}
-	_, receipt = writeValues(t, tbl, ctx, id, map[string]any{"name": strings.Repeat("z", 512), "c": c})
+	_, receipt = writeValues(t, tbl, ctx, id, map[string]any{"name": strings.Repeat("z", 512), "c.x": c})
 	require.NoError(t, receipt.Wait())
 	require.NoError(t, tbl.Checkpoint(ctx))
 	require.NoError(t, tbl.Prune(ctx))
@@ -95,7 +91,7 @@ func TestBinaryRows(t *testing.T) {
 }
 
 func TestVectorLimits(t *testing.T) {
-	defs := mustFields(Schema{"a": "VECTOR8(1)", "b": "VECTOR16(1)", "c": "VECTOR32(1)", "d": "VECTOR64(1)"})
+	defs := mustFields(Schema{"a": "VECTOR8(1)", "b": "VECTOR16(1)", "c": "VECTOR32(1)"})
 	row := Row{schema: defs}
 	for _, tc := range []struct {
 		id string
@@ -103,7 +99,7 @@ func TestVectorLimits(t *testing.T) {
 	}{
 		{"a", []float32{float32(math.NaN())}}, {"a", []float32{float32(math.Inf(1))}},
 		{"b", []float32{65536}}, {"b", []float32{float32(math.NaN())}},
-		{"c", []float32{float32(math.Inf(-1))}}, {"d", []float32{1}}, {"d", []float64{1, 2}}, {"d", []float64{math.Inf(1)}},
+		{"c", []float32{float32(math.Inf(-1))}}, {"c", []float64{1}}, {"c", []float32{1, 2}},
 	} {
 		assert.ErrorIs(t, row.Set(tc.id, tc.v), ErrInvalidValue)
 	}
@@ -117,7 +113,7 @@ func TestVectorLimits(t *testing.T) {
 		id  string
 		raw []byte
 	}{
-		{"a", []byte{0, 0, 0, 0, 1}}, {"a", []byte{0, 0, 128, 63, 128}}, {"b", []byte{0, 124}}, {"c", []byte{0, 0, 128, 127}}, {"d", []byte{0, 0, 0, 0, 0, 0, 240, 127}},
+		{"a", []byte{0, 0, 0, 0, 1}}, {"a", []byte{0, 0, 128, 63, 128}}, {"b", []byte{0, 124}}, {"c", []byte{0, 0, 128, 127}},
 	} {
 		raw := jsontext.Value(`"` + base64.StdEncoding.EncodeToString(tc.raw) + `"`)
 		assert.ErrorIs(t, row.Set(tc.id, raw), ErrInvalidValue)
@@ -125,7 +121,6 @@ func TestVectorLimits(t *testing.T) {
 	row.maxValueBytes = 4
 	require.NoError(t, row.Set("c", []float32{1}))
 	assert.ErrorIs(t, row.Set("a", []float32{1}), ErrTooLarge)
-	assert.ErrorIs(t, row.Set("d", []float64{1}), ErrTooLarge)
 }
 
 func TestBinaryMerge(t *testing.T) {

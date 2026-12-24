@@ -65,8 +65,6 @@ func appendComponent(dst []byte, x float64, width int) []byte {
 		return binary.LittleEndian.AppendUint16(dst, float16.Fromfloat32(float32(x)).Bits())
 	case 32:
 		return binary.LittleEndian.AppendUint32(dst, math.Float32bits(float32(x)))
-	case 64:
-		return binary.LittleEndian.AppendUint64(dst, math.Float64bits(x))
 	}
 	panic("invalid width")
 }
@@ -105,9 +103,6 @@ func vectorRow(s vectorSample, width int, format string) []byte {
 			case 32:
 				x := math.Float32frombits(binary.LittleEndian.Uint32(p))
 				row = strconv.AppendFloat(row, float64(x), 'g', -1, 32)
-			case 64:
-				x := math.Float64frombits(binary.LittleEndian.Uint64(p))
-				row = strconv.AppendFloat(row, x, 'g', -1, 64)
 			}
 			row = append(row, ',')
 		}
@@ -154,7 +149,7 @@ func unpackVector(s vectorSample, width int, format string) []byte {
 			dst = append(dst, byte(int8(n)))
 			continue
 		}
-		x, err := strconv.ParseFloat(string(token), max(width, 32))
+		x, err := strconv.ParseFloat(string(token), 32)
 		if err != nil {
 			panic(err)
 		}

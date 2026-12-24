@@ -256,7 +256,7 @@ func (t *Table) validateValue(id string, value cell) error {
 		if !field.validIndex(value.Number) || value.Text != "" || value.Date != 0 {
 			return ErrInvalidSegment
 		}
-	case TypeText, TypeVector8, TypeVector16, TypeVector32, TypeVector64:
+	case TypeText, TypeVector8, TypeVector16, TypeVector32:
 		if field.size > 0 && !field.validBinary([]byte(value.Text)) {
 			return ErrInvalidSegment
 		}

@@ -10,7 +10,7 @@ import (
 )
 
 func TestVectorStorage(t *testing.T) {
-	for _, width := range []int{8, 16, 32, 64} {
+	for _, width := range []int{8, 16, 32} {
 		s := vectorSamples(width)[0]
 		for _, format := range []string{"binary", "base64", "numbers"} {
 			row := vectorRow(s, width, format)
@@ -28,7 +28,7 @@ func TestVectorStorage(t *testing.T) {
 }
 
 func BenchmarkVectorStorage(b *testing.B) {
-	for _, width := range []int{8, 16, 32, 64} {
+	for _, width := range []int{8, 16, 32} {
 		samples := vectorSamples(width)
 		for _, format := range []string{"binary", "base64", "numbers"} {
 			b.Run(fmt.Sprintf("vector%d/%s", width, format), func(b *testing.B) {

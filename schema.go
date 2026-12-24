@@ -8,7 +8,7 @@ import (
 	"unicode/utf8"
 )
 
-// Schema maps field IDs to TEXT, NUMBER, DATE, ENUM('a','b') or VECTOR8/16/32/64(n).
+// Schema maps field IDs to TEXT, NUMBER, DATE, ENUM('a','b') or VECTOR8(n), VECTOR16(n) or VECTOR32(n).
 // Type names ignore case. Enum labels are case-sensitive and ordered.
 // Double a single quote inside a label to escape it.
 type Schema map[string]string
@@ -59,7 +59,7 @@ func parseType(decl string) (string, definition) {
 		return "", definition{}
 	}
 	switch name {
-	case "VECTOR8", "VECTOR16", "VECTOR32", "VECTOR64":
+	case "VECTOR8", "VECTOR16", "VECTOR32":
 		// Keep packed and base64 lengths representable even on 32-bit targets.
 		n, err := strconv.ParseUint(strings.TrimSpace(args), 10, 28)
 		if err == nil && n > 0 {
@@ -71,12 +71,8 @@ func parseType(decl string) (string, definition) {
 				d.kind, d.size = TypeVector16, 2*d.dims
 			case "VECTOR32":
 				d.kind, d.size = TypeVector32, 4*d.dims
-			case "VECTOR64":
-				d.kind, d.size = TypeVector64, 8*d.dims
 			}
-			if int64(d.size)*4/3+4 <= math.MaxInt {
-				return fmt.Sprintf("%s(%d)", name, n), d
-			}
+			return fmt.Sprintf("%s(%d)", name, n), d
 		}
 	case "ENUM":
 		return parseEnum(args)

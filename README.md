@@ -125,12 +125,11 @@ declarations. Text, numbers and dates take Go strings, numbers and `time.Time`.
 | `VECTOR8(n)` | `[]float32` | n + 4 | Signed int8 with one float32 scale per vector |
 | `VECTOR16(n)` | `[]float32` | 2n | IEEE binary16 |
 | `VECTOR32(n)` | `[]float32` | 4n | IEEE binary32 |
-| `VECTOR64(n)` | `[]float64` | 8n | IEEE binary64 |
 
 `VECTOR8` rounds components to the nearest integer in −127 through 127
 after dividing by the scale. `VECTOR16` rounds to half precision and rejects
 overflow. Both round at `Set`, so staged reads match persisted reads.
-`VECTOR32` and `VECTOR64` preserve finite inputs exactly.
+`VECTOR32` preserves finite inputs exactly.
 
 Rows with binary fields store JSON and packed bytes in one compressed
 payload. JSON holds byte offsets into the binary section. The schema supplies

@@ -20,7 +20,7 @@ func mustFields(s Schema) fields {
 }
 
 func TestSchemaTypes(t *testing.T) {
-	for _, decl := range []string{"ENUM", "enum()", "ENUM('a',)", "ENUM('a','a')", "ENUM('x' 'y')", "ENUM('a)", "ENUM(a)", "ENUM('a')x", "enum('a','\xff')", "vector", "VECTOR(2)", "vector32(0)", "vector(0)", "VECTOR(-1)", "vector(1.5)", "vector(1,2)", "TEXT()", "select"} {
+	for _, decl := range []string{"ENUM", "enum()", "ENUM('a',)", "ENUM('a','a')", "ENUM('x' 'y')", "ENUM('a)", "ENUM(a)", "ENUM('a')x", "enum('a','\xff')", "vector", "VECTOR(2)", "VECTOR64(2)", "vector32(0)", "vector(0)", "VECTOR(-1)", "vector(1.5)", "vector(1,2)", "TEXT()", "select"} {
 		t.Run(decl, func(t *testing.T) {
 			_, _, err := Schema{"field": decl}.compile()
 			assert.ErrorIs(t, err, ErrInvalidSchema)

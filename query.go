@@ -175,7 +175,7 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 // representable as float64. A jsontext.Value may be used for matching JSON
 // scalars; arrays, objects, and null are not table values.
 // Set stages an edit on this Row. Only an Insert or Write callback commits it.
-// VECTOR8/16/32 borrow []float32 and VECTOR64 borrows []float64 for the call.
+// Vectors borrow []float32 for the call.
 // Values must be finite and match the declared size. VECTOR8 and VECTOR16
 // round on write. JSON vectors are base64 strings of packed bytes.
 // A jsontext.Value is borrowed only for this call.
@@ -214,7 +214,7 @@ func cellBytes(value cell) int { return len(value.Text) }
 
 // Get returns field as T. Numbers can be read as float64 or an exact built-in
 // numeric type; dates can be read as time.Time or Unix nanoseconds (int64).
-// Vectors return an owned []float32 or []float64 for VECTOR64. Enums return their string label.
+// Vectors return an owned []float32. Enums return their string label.
 // Missing fields and incompatible or lossy conversions return false.
 // The first stored-field access decodes this snapshot; later accesses reuse its JSON.
 func (r *Row) Get[T any](field string) (T, bool) {
@@ -341,7 +341,7 @@ func cellFrom(input any, d definition) (cell, bool) {
 			index, exists := d.ids[label]
 			return cell{Type: kind, Number: float64(index)}, exists
 		}
-	case TypeVector8, TypeVector16, TypeVector32, TypeVector64:
+	case TypeVector8, TypeVector16, TypeVector32:
 		return encodeVector(input, d)
 	case TypeText:
 		if value, ok := input.(string); ok {
@@ -430,10 +430,10 @@ func as[T any](value cell) (T, bool) {
 		if value.Type == TypeText {
 			return any(value.Text).(T), true
 		}
-	case []float32, []float64:
-		if value.Type.binary() {
-			v, ok := decodeVector(value).(T)
-			return v, ok
+	case []float32:
+		switch value.Type {
+		case TypeVector8, TypeVector16, TypeVector32:
+			return any(decodeVector(value)).(T), true
 		}
 	case float64:
 		if value.Type == TypeNumber {
@@ -526,7 +526,7 @@ func unsignedNumber(value float64, bits int) (uint64, bool) {
 
 func dynamicValue(value cell) any {
 	switch value.Type {
-	case TypeVector8, TypeVector16, TypeVector32, TypeVector64:
+	case TypeVector8, TypeVector16, TypeVector32:
 		return decodeVector(value)
 	case TypeText:
 		return value.Text

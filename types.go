@@ -92,8 +92,6 @@ const (
 	TypeVector16
 	// TypeVector32 stores IEEE binary32 components.
 	TypeVector32
-	// TypeVector64 stores IEEE binary64 components.
-	TypeVector64
 )
 
 // cell is the typed value carried by a staged edit or mutation.

@@ -8,20 +8,6 @@ import (
 )
 
 func encodeVector(input any, d definition) (cell, bool) {
-	if d.kind == TypeVector64 {
-		v, ok := input.([]float64)
-		if !ok || len(v) != d.dims {
-			return cell{}, false
-		}
-		raw := make([]byte, 0, d.size)
-		for _, x := range v {
-			if _, ok := finite(x); !ok {
-				return cell{}, false
-			}
-			raw = binary.LittleEndian.AppendUint64(raw, math.Float64bits(x))
-		}
-		return cell{Type: d.kind, Text: string(raw)}, true
-	}
 	v, ok := input.([]float32)
 	if !ok || len(v) != d.dims {
 		return cell{}, false
@@ -98,19 +84,12 @@ func (d definition) validBinary(raw []byte) bool {
 			}
 			raw = raw[4:]
 		}
-	case TypeVector64:
-		for len(raw) > 0 {
-			if _, ok := finite(math.Float64frombits(binary.LittleEndian.Uint64(raw))); !ok {
-				return false
-			}
-			raw = raw[8:]
-		}
 	}
 	return true
 }
 
 // decodeVector only receives validated cells and returns caller-owned slices.
-func decodeVector(c cell) any {
+func decodeVector(c cell) []float32 {
 	raw := []byte(c.Text)
 	switch c.Type {
 	case TypeVector8:
@@ -126,16 +105,10 @@ func decodeVector(c cell) any {
 			v[i] = float16.Frombits(binary.LittleEndian.Uint16(raw[2*i:])).Float32()
 		}
 		return v
-	case TypeVector32:
+	default:
 		v := make([]float32, len(raw)/4)
 		for i := range v {
 			v[i] = math.Float32frombits(binary.LittleEndian.Uint32(raw[4*i:]))
-		}
-		return v
-	default:
-		v := make([]float64, len(raw)/8)
-		for i := range v {
-			v[i] = math.Float64frombits(binary.LittleEndian.Uint64(raw[8*i:]))
 		}
 		return v
 	}
