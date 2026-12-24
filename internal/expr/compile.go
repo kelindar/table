@@ -19,18 +19,20 @@ import (
 	"github.com/expr-lang/expr/vm"
 	"github.com/kelindar/table/internal/simd"
 	sql "github.com/rqlite/sql"
+	"github.com/tidwall/gjson"
 )
 
 // Input is a bound SQL leaf. Read, Real and Integer read row values. Env selects the
 // single scalar supplied to a column check. Otherwise Value is a constant.
 type Input struct {
-	Kind    string
-	Value   any
-	Read    func() any
-	Text    func() (string, bool) // Borrowed for a predicate only.
-	Real    func() (float64, bool)
-	Integer func() (int64, bool)
-	Env     bool
+	Kind     string
+	Value    any
+	Read     func() any
+	Text     func() (string, bool) // Borrowed for a predicate only.
+	Real     func() (float64, bool)
+	Integer  func() (int64, bool)
+	Document func() (gjson.Result, bool)
+	Env      bool
 }
 
 // Constant preserves SQL driver types, including signed 64-bit integers.
@@ -146,6 +148,7 @@ type term struct {
 	kind      string
 	nocase    bool
 	parameter bool
+	document  func() (gjson.Result, bool)
 	node      ast.Node
 	eval      evaluator
 	text      func() (string, bool)
@@ -318,7 +321,7 @@ func (t *translator) translate(x sql.Expr) (term, error) {
 			_, param := x.(*sql.BindExpr)
 			return term{kind: in.Kind, parameter: param, eval: func(any) (scalar, error) { n, ok := read(); return scalar{i: n, valid: ok}, nil }}, nil
 		case in.Read != nil:
-			return term{kind: in.Kind, text: in.Text, node: t.call(func(...any) (any, error) { return in.Read(), nil })}, nil
+			return term{kind: in.Kind, text: in.Text, document: in.Document, node: t.call(func(...any) (any, error) { return in.Read(), nil })}, nil
 		default:
 			return term{kind: in.Kind, node: constant(in.Value)}, nil
 		}

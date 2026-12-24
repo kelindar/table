@@ -20,10 +20,13 @@ import (
 	"github.com/kelindar/table/internal/sql/plan"
 	"github.com/kelindar/table/internal/sql/record"
 	ast "github.com/rqlite/sql"
+	"github.com/tidwall/gjson"
 )
 
 // Bind arguments in SQL text order, before entering any scan or write callback.
 type binder struct {
+	params        map[int]driver.NamedValue
+	options       *Options
 	validate      bool
 	shareDistance bool
 	distance      *distanceInput
@@ -55,6 +58,13 @@ func (b *binder) done() error {
 
 func (b *binder) Value(x ast.Expr) (any, error) {
 	if n, ok := x.(*ast.BindExpr); ok {
+		if b.params != nil {
+			a, ok := b.params[n.NamePos.Offset]
+			if !ok {
+				return nil, Failure("parameter", fmt.Errorf("missing parameter"))
+			}
+			b.args = []driver.NamedValue{a}
+		}
 		if n.Name != "?" || len(b.args) == 0 {
 			return nil, Failure("parameter", fmt.Errorf("expected argument for positional ? placeholder"))
 		}
@@ -168,7 +178,7 @@ func compare(a, b any) int {
 }
 
 func (b *binder) Where(ctx context.Context, x ast.Expr) (record.Predicate, error) {
-	if col, ok := x.(*ast.Ident); ok && strings.HasPrefix(b.schema[col.Name], "BOOLEAN") {
+	if col, ok := x.(*ast.Ident); b.catalog == nil && ok && strings.HasPrefix(b.schema[col.Name], "BOOLEAN") {
 		return func(r *table.RowReader) bool { v, _ := r.Get[bool](col.Name); return v }, nil
 	}
 	if paren, ok := x.(*ast.ParenExpr); ok {
@@ -193,6 +203,15 @@ func (b *binder) Where(ctx context.Context, x ast.Expr) (record.Predicate, error
 		right, err := b.Where(ctx, n.Y)
 		if err != nil {
 			return nil, err
+		}
+		if literal, ok := n.X.(*ast.BoolLit); ok {
+			if literal.Value == (n.Op == ast.OR) {
+				return left, nil
+			}
+			return right, nil
+		}
+		if literal, ok := n.Y.(*ast.BoolLit); ok && literal.Value == (n.Op == ast.AND) {
+			return left, nil
 		}
 		if n.Op == ast.AND {
 			return func(r *table.RowReader) bool { return left(r) && right(r) }, nil
@@ -278,6 +297,12 @@ func (b *binder) Where(ctx context.Context, x ast.Expr) (record.Predicate, error
 	}
 	if col.Kind == "text" && col.Name != "" && col.Name != "_id" && b.catalog == nil {
 		target := value.(string)
+		if (n.Op == ast.EQ || n.Op == ast.NE) && strings.HasPrefix(b.schema[col.Name], "TEXT CHECK") {
+			return func(r *table.RowReader) bool {
+				same, ok := r.TextEqual(col.Name, target)
+				return ok && same == (n.Op == ast.EQ)
+			}, nil
+		}
 		return func(r *table.RowReader) bool {
 			s, ok := r.BorrowText(col.Name)
 			return ok && test(strings.Compare(s, target))
@@ -451,6 +476,10 @@ func (b *binder) compile(ctx context.Context, x ast.Expr, cache *cachedExpr, dyn
 			return expr.Input{Kind: f.Kind, Integer: func() (int64, bool) { return f.Integer(current) }}, nil
 		}
 		in := expr.Input{Kind: f.Kind, Read: func() any { return f.Read(current) }}
+		if local.catalog == nil && f.Kind == "json" && f.Name != "" {
+			name := f.Name
+			in.Document = func() (gjson.Result, bool) { return current.Get[gjson.Result](name) }
+		}
 		if local.catalog == nil && f.Kind == "text" {
 			name := f.Name
 			in.Text = func() (string, bool) {

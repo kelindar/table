@@ -36,13 +36,16 @@ func (s *Statement) Prepare() {
 		}
 		return
 	}
-	if s.Catalog {
+	if s.Catalog || s.Complex {
 		return
 	}
 	if s.Grouped {
 		// Runners are leased per execution. Never freeze a clock, parameter or
 		// embedding in a reusable aggregate plan.
 		s.cacheGroup = true
+		// WHERE and bounds are always rebound and never captured by the reducer.
+		body := *n
+		body.WhereExpr, body.LimitExpr, body.OffsetExpr = nil, nil, nil
 		ast.Walk(ast.VisitFunc(func(node ast.Node) (ast.Node, error) {
 			switch v := node.(type) {
 			case *ast.BindExpr, *ast.TimestampLit:
@@ -57,7 +60,7 @@ func (s *Statement) Prepare() {
 				}
 			}
 			return node, nil
-		}), n)
+		}), &body)
 	}
 	if !s.Grouped && !n.Distinct.IsValid() && directProjection(n) {
 		s.projection = &projection{}
@@ -178,7 +181,11 @@ func (b *binder) bindAccess(ctx context.Context, p plan.Access) (scan, error) {
 
 func (s scan) each(ctx context.Context, t *table.Table, catalog *catalog, visit func(table.Row) bool) error {
 	if catalog != nil {
-		for i := range catalog.rows {
+		n := len(catalog.rows)
+		if d := catalog.data; d != nil {
+			n = len(d.Values) / len(d.Columns)
+		}
+		for i := range n {
 			catalog.current = i
 			if ctx.Err() != nil || !visit(table.Row{}) {
 				break

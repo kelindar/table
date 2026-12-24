@@ -12,6 +12,9 @@ import (
 )
 
 func (p *Plan) Finish(ctx context.Context, out record.Result, offset, limit int) (record.Result, error) {
+	if p.block != nil {
+		p.flushReal()
+	}
 	width := len(p.fields)
 	keep := min(p.Rows, offset) + min(limit, max(0, p.Rows-offset))
 	var ranks *groupRanks

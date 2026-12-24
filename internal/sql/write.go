@@ -79,6 +79,11 @@ func (w *batch) finish(err error) (Result, error) {
 }
 
 func (b *binder) insert(ctx context.Context, t *table.Table, n *ast.InsertStatement, source *plan.Statement) (Result, error) {
+	if source == nil {
+		if err := b.checkWrites(len(n.ValueLists), n.ReturningClause); err != nil {
+			return Result{}, err
+		}
+	}
 	var edits []func(*table.Row) error
 	var selected Result
 	if source == nil {
@@ -93,7 +98,7 @@ func (b *binder) insert(ctx context.Context, t *table.Table, n *ast.InsertStatem
 	} else {
 		var from *table.Table
 		var err error
-		input := binder{store: b.store, args: b.args, buffer: true}
+		input := binder{validate: b.validate, store: b.store, args: b.args, buffer: true}
 		if source.Catalog {
 			if err = input.loadCatalog(ctx, source.Name); err != nil {
 				return Result{}, err
@@ -129,6 +134,9 @@ func (b *binder) insert(ctx context.Context, t *table.Table, n *ast.InsertStatem
 	size := len(edits)
 	if source != nil {
 		size = len(selected.Values) / len(n.Columns)
+	}
+	if err := b.checkWrites(size, n.ReturningClause); err != nil || b.validate {
+		return Result{}, err
 	}
 	for i := range size {
 		row, r := t.Insert(ctx, func(row *table.Row) error {
@@ -198,6 +206,9 @@ func (b *binder) change(ctx context.Context, t *table.Table, access plan.Access,
 	if err != nil {
 		return Result{}, err
 	}
+	if b.validate {
+		return Result{}, nil
+	}
 	matches := func(row table.Row) bool {
 		if scan.match == nil {
 			return true
@@ -218,12 +229,18 @@ func (b *binder) change(ctx context.Context, t *table.Table, access plan.Access,
 				return Result{}, err
 			}
 			if matches(row) {
+				if err := b.checkWrites(len(ids)+1, returning); err != nil {
+					return Result{}, err
+				}
 				ids = append(ids, row.ID())
 			}
 			if err := b.err(); err != nil {
 				return Result{}, err
 			}
 		}
+	}
+	if err := b.checkWrites(len(ids), returning); err != nil {
+		return Result{}, err
 	}
 	apply := func(row *table.Row) error {
 		ok := matches(*row)
@@ -268,4 +285,30 @@ func (b *binder) change(ctx context.Context, t *table.Table, access plan.Access,
 		}
 	}
 	return w.finish(nil)
+}
+
+func (s *Statement) write(ctx context.Context, b *binder, t *table.Table) (Result, error) {
+	switch n := s.Node.(type) {
+	case *ast.InsertStatement:
+		return b.insert(ctx, t, n, s.Source)
+	case *ast.UpdateStatement:
+		return b.change(ctx, t, s.Access, s.Edits, n.ReturningClause, s.Window)
+	case *ast.DeleteStatement:
+		return b.change(ctx, t, s.Access, nil, n.ReturningClause, s.Window)
+	}
+	return Result{}, fmt.Errorf("expected write statement")
+}
+
+// Check candidates before issuing the first receipt, even for direct ID lists.
+func (b *binder) checkWrites(rows int, returning *ast.ReturningClause) error {
+	if b.options == nil {
+		return nil
+	}
+	if n := b.options.MaxAffectedRows; n > 0 && rows > n {
+		return Failure("limit", fmt.Errorf("write exceeds %d candidate rows", n))
+	}
+	if n := b.options.MaxReturningRows; returning != nil && n > 0 && rows > n {
+		return Failure("limit", fmt.Errorf("RETURNING exceeds %d rows", n))
+	}
+	return nil
 }

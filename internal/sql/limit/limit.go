@@ -12,13 +12,15 @@ import (
 // Options applies to a pool. Nonpositive limits are disabled. Limits apply
 // to SELECT, including EXPLAIN ANALYZE. They never truncate a result.
 type Options struct {
-	ReadOnly         bool
-	MaxScannedRows   int
-	MaxResultRows    int
-	MaxBufferedRows  int
-	MaxResultBytes   int64
-	MaxBufferedBytes int64
-	MaxGroups        int
+	ReadOnly                              bool
+	MaxAffectedRows, MaxReturningRows     int
+	MaxStatementBytes, MaxExpressionDepth int
+	MaxScannedRows                        int
+	MaxResultRows                         int
+	MaxBufferedRows                       int
+	MaxResultBytes                        int64
+	MaxBufferedBytes                      int64
+	MaxGroups                             int
 }
 
 // Error identifies the failure stage and preserves the underlying cause.

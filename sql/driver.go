@@ -49,6 +49,7 @@ func (d transport) Open(dsn string) (driver.Conn, error) {
 }
 
 type connector struct {
+	cache  statementCache
 	engine *engine.Engine
 	owned  bool
 }
@@ -84,31 +85,22 @@ func (c *conn) Close() error {
 }
 func (c *conn) Begin() (driver.Tx, error) { return nil, errors.New("table: transactions unsupported") }
 func (c *conn) Prepare(query string) (driver.Stmt, error) {
-	s, err := engine.Parse(query)
-	if err != nil {
-		return nil, engine.Failure("syntax", err)
-	}
-	s.Prepare()
-	return &stmt{engine: c.connector.engine, sql: s, inputs: s.NumInput(query)}, nil
+	return c.connector.statement(query)
 }
 
-// Execute one-off queries directly so database/sql need not prepare and
-// track a temporary statement on the connection.
 func (c *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	parsed, err := engine.Parse(query)
+	s, err := c.connector.statement(query)
 	if err != nil {
-		return nil, engine.Failure("syntax", err)
+		return nil, err
 	}
-	s := stmt{engine: c.connector.engine, sql: parsed}
 	return s.QueryContext(ctx, args)
 }
 
 func (c *conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	parsed, err := engine.Parse(query)
+	s, err := c.connector.statement(query)
 	if err != nil {
-		return nil, engine.Failure("syntax", err)
+		return nil, err
 	}
-	s := stmt{engine: c.connector.engine, sql: parsed}
 	return s.ExecContext(ctx, args)
 }
 

@@ -11,16 +11,17 @@ import (
 
 // Statement is immutable and reusable across executions.
 type Statement struct {
-	Name       string
-	names      []string
-	Window     *ast.SelectStatement
-	Edits      *Assignments
-	Schema     table.Schema
-	Node       ast.Statement
-	Query      bool
-	ShowCreate bool
-	Catalog    bool
-	Grouped    bool
+	Name          string
+	names         []string
+	Window        *ast.SelectStatement
+	Edits         *Assignments
+	Schema        table.Schema
+	Node          ast.Statement
+	Query         bool
+	ShowCreate    bool
+	JSON, Complex bool
+	Catalog       bool
+	Grouped       bool
 
 	Explain           bool
 	Analyze           bool
@@ -84,10 +85,17 @@ func Parse(text string) (Statement, error) {
 		}
 	default:
 		explain := p.take("EXPLAIN")
-		s.Validate = explain && p.take("VALIDATE")
-		if s.Validate || explain && p.take("ANALYZE") {
+		if explain && p.take("FORMAT") {
+			if !p.take("JSON") {
+				return s, fmt.Errorf("expected FORMAT JSON")
+			}
+			s.JSON, s.Explain = true, true
+			text = string([]rune(text)[p.pos.Offset:])
+		}
+		s.Validate = explain && !s.JSON && p.take("VALIDATE")
+		if s.Validate || explain && !s.JSON && p.take("ANALYZE") {
 			s.Verbose = !s.Validate && p.take("VERBOSE")
-			if p.kind != ast.SELECT {
+			if p.kind != ast.SELECT && p.kind != ast.WITH && p.kind != ast.VALUES && (!s.Validate || p.kind != ast.UPDATE && p.kind != ast.INSERT && p.kind != ast.DELETE) {
 				return s, fmt.Errorf("EXPLAIN ANALYZE requires SELECT")
 			}
 			s.Analyze = !s.Validate
@@ -98,6 +106,11 @@ func Parse(text string) (Statement, error) {
 			return s, err
 		}
 		list, err := ast.NewParser(strings.NewReader(text)).ParseStatements()
+		// Allow qualify as a column or alias when the ordinary grammar accepts it.
+		if err != nil && containsFold(text, "qualify") {
+			text = qualifyClause(text)
+			list, err = ast.NewParser(strings.NewReader(text)).ParseStatements()
+		}
 		if err != nil && (containsFold(text, "try_cast") || containsFold(text, "order")) {
 			if extended := extendedCalls(text); extended != text {
 				list, err = ast.NewParser(strings.NewReader(extended)).ParseStatements()
@@ -114,6 +127,10 @@ func Parse(text string) (Statement, error) {
 			s.Explain = true
 			s.Node = ex.Stmt
 		}
+		if n, ok := s.Node.(*ast.SelectStatement); ok && composed(n) {
+			s.Query, s.Complex = true, true
+			return s, nil
+		}
 		if strings.Contains(text, ".") {
 			// Resolve qualified names once, before sharing a prepared AST.
 			if err = qualify(s.Node); err != nil {
@@ -121,7 +138,7 @@ func Parse(text string) (Statement, error) {
 			}
 		}
 		err = s.plan()
-		if s.Explain {
+		if s.Explain || s.Validate {
 			s.Query = true
 		}
 		return s, err
@@ -224,7 +241,7 @@ func (s *Statement) plan() error {
 		}
 		if s.Catalog {
 			s.Name = strings.ToLower(s.Name)
-			if s.Name != "tables" && s.Name != "columns" {
+			if s.Name != "tables" && s.Name != "columns" && s.Name != "functions" {
 				return fmt.Errorf("unknown catalog table %q", s.Name)
 			}
 		}

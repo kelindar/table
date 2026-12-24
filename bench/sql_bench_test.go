@@ -34,6 +34,14 @@ func BenchmarkSQL(b *testing.B) {
 	items, id, err := seedItems(ctx, store)
 	require.NoError(b, err)
 
+	_, err = db.Exec("CREATE TABLE events (label TEXT CHECK (label IN ('A','B','C')),doc JSON)")
+	require.NoError(b, err)
+	events := make([]string, 1000)
+	for i := range events {
+		events[i] = fmt.Sprintf(`('%c','{"x":%d,"y":%d}')`, 'A'+i%3, i, i)
+	}
+	_, err = db.Exec("INSERT INTO events(label,doc) VALUES " + strings.Join(events, ","))
+	require.NoError(b, err)
 	list := make([]string, 256)
 	for i := range list {
 		list[i] = fmt.Sprint(i)
@@ -42,6 +50,14 @@ func BenchmarkSQL(b *testing.B) {
 		name, query string
 		want        int
 	}{
+		{"enum-group", "SELECT count(*) AS k FROM events GROUP BY label ORDER BY k DESC LIMIT 1", 334},
+		{"json-doc", "SELECT sum(CAST(json_extract(doc,'$.x') AS REAL)+CAST(json_extract(doc,'$.y') AS REAL)) FROM events", 999000},
+		{"extrema", "SELECT max(score)-min(score) FROM items", 999},
+		{"window", "SELECT row_number() OVER(ORDER BY score) AS rn FROM items ORDER BY score DESC LIMIT 1", 1000},
+		{"cte", "WITH x AS (SELECT score FROM items WHERE score>=500) SELECT SUM(score) FROM x", 374750},
+		{"group-param", "SELECT score FROM items WHERE score>=? GROUP BY score ORDER BY score DESC LIMIT 1", 999},
+		{"shared", "SELECT sum(abs(score)+abs(score)) FROM items", 999000},
+		{"json-fields", `SELECT sum(CAST(json_extract(json_object('s',score),'$.s') AS REAL)+CAST(json_extract(json_object('s',score),'$.s') AS REAL)) FROM items`, 999000},
 		{"percentiles", "SELECT round(median(score)+percentile(score,90)+percentile(score,99)) FROM items", 2388},
 		{"pattern", "SELECT COUNT(*) FROM items WHERE name REGEXP ?", 100},
 		{"texteq", "SELECT COUNT(*) FROM items WHERE name='row-42'", 1},
@@ -71,7 +87,9 @@ func BenchmarkSQL(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				var row *sql.Row
-				if tc.name == "pattern" {
+				if tc.name == "group-param" {
+					row = stmt.QueryRow(500)
+				} else if tc.name == "pattern" {
 					row = stmt.QueryRow("^row-9[0-9]{2}$")
 				} else if tc.name == "strings" {
 					toggle ^= 1
@@ -88,6 +106,15 @@ func BenchmarkSQL(b *testing.B) {
 			}
 		})
 	}
+	b.Run("adhoc", func(b *testing.B) {
+		b.ReportAllocs()
+		var count int
+		for b.Loop() {
+			if err := db.QueryRow("SELECT COUNT(*) FROM items WHERE _id=?", id).Scan(&count); err != nil || count != 1 {
+				b.Fatal(err, count)
+			}
+		}
+	})
 	b.Run("id-union", func(b *testing.B) {
 		stmt, err := db.Prepare("SELECT COUNT(*) FROM items WHERE _id=? OR _id=?")
 		require.NoError(b, err)

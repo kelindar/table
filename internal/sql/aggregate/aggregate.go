@@ -91,6 +91,7 @@ func addSample(s *accumulator, a aggregate, v record.Value) error {
 	if s.buffer == nil {
 		s.buffer = new(aggregateBuffer)
 	}
+	s.buffer.sorted = false
 	s.buffer.samples = append(s.buffer.samples, v.Real+float64(v.Int))
 	return nil
 }

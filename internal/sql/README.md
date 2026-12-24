@@ -11,10 +11,12 @@ text and group state scoped to that execution.
 | [sql](.) | Bind parameters and columns, select native scans or compiled expressions, stream results and apply writes. |
 | [expr](../expr) | Compile SQL expressions and checks, including scalar functions. |
 | [record](record) | Share typed values, row readers, ordering rules and results across executors. |
+| [compound](compound) | Resolve CTEs, derived inputs, subqueries, VALUES and set operations. |
+| [window](window) | Order partitions and evaluate rankings, offsets and aggregate frames. |
 | [aggregate](aggregate) | Bind group keys and reducers, accumulate values and rank groups. |
 | [function](function) | Register typed implementations and expose their signatures to the catalog. |
 | [limit](limit) | Track execution budgets, timings and structured errors. |
-| [test](test) | Compare single-table queries with SQLite in a separate Go module. |
+| [test](test) | Run the [YAML suite](test/README.md) against SQLite and benchmark each case. |
 
 ## Adding a function
 

@@ -762,6 +762,9 @@ func TestRowReader(t *testing.T) {
 	var reader RowReader
 	reader.Reset(first)
 	assert.Equal(t, first.ID(), reader.ID())
+	raw, found := reader.Get[gjson.Result]("doc")
+	require.True(t, found)
+	assert.Equal(t, 1.5, raw.Float())
 	text, ok := reader.BorrowText("name")
 	require.True(t, ok)
 	assert.Equal(t, "first", text)

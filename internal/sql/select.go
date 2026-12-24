@@ -33,7 +33,9 @@ func (b *binder) Project(ctx context.Context, cols []*ast.ResultColumn, out *Res
 	for _, col := range cols {
 		if col.Star.IsValid() {
 			names := slices.Sorted(maps.Keys(b.schema))
-			if b.catalog == nil {
+			if b.catalog != nil && b.catalog.data != nil {
+				names = b.catalog.data.Columns
+			} else if b.catalog == nil {
 				names = append([]string{"_id"}, names...)
 			}
 			for _, name := range names {
@@ -54,6 +56,8 @@ func (b *binder) Project(ctx context.Context, cols []*ast.ResultColumn, out *Res
 		name := f.Name
 		if col.Alias != nil {
 			name = col.Alias.Name
+		} else if id, ok := col.Expr.(*ast.Ident); ok && name == "" {
+			name = id.Name
 		} else if name == "" {
 			name = col.Expr.String()
 		}
@@ -161,7 +165,7 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 	var groups *aggregate.Plan
 	grouped := stmt.Grouped
 	counting := !grouped && !n.Distinct.IsValid() && plan.CountAll(n)
-	reuse := grouped && b.execution != nil && b.catalog == nil && len(b.args) == 0 && stmt.cacheGroup
+	reuse := grouped && b.execution != nil && b.catalog == nil && stmt.cacheGroup
 	cached := reuse && b.execution.group != nil
 	if cached {
 		groups = b.execution.group
@@ -265,6 +269,9 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 	if !b.buffer {
 		err = b.done()
 	}
+	if err == nil && b.validate && b.buffer {
+		return out, nil
+	}
 	if err == nil && stmt.Validate {
 		return stmt.explainPlan(), nil
 	}
@@ -282,6 +289,14 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 		return b.stream(ctx, t, out, fields, match, limit, offset, stmt.projection)
 	}
 	keep := offset + min(limit, math.MaxInt-offset)
+	// Avoid heap maintenance for a full sort or when most of a known
+	// input will survive. Retain the heap whenever a budget is active.
+	if ranked != nil && b.meter == nil && keep > 64 {
+		keep, err = ranked.strategy(ctx, b, t, scan.lookup, keep)
+		if err != nil {
+			return out, err
+		}
+	}
 	if ranked != nil && keep <= 64 {
 		ranked.hits = make([]hit, 0, keep)
 		if m := ranked.multi; m != nil {
@@ -439,7 +454,7 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 		if !started.IsZero() {
 			b.meter.SortTime += time.Since(started)
 		}
-		for i := offset; i < ranked.Len(); i++ {
+		for i := offset; i < ranked.Len() && i-offset < limit; i++ {
 			if err := ctx.Err(); err != nil {
 				return out, err
 			}
@@ -470,4 +485,26 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 		}
 	}
 	return out, ctx.Err()
+}
+
+func (r *ranking) strategy(ctx context.Context, b *binder, t *table.Table, lookup bool, keep int) (int, error) {
+	size := 0
+	var err error
+	if b.catalog != nil && b.catalog.data != nil {
+		size = len(b.catalog.data.Values) / len(b.catalog.data.Columns)
+	} else if t != nil && !lookup {
+		size, err = t.Count(ctx)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if size > 0 && size <= 65536 && keep >= size/2 {
+		r.hits = make([]hit, 0, size)
+		if r.multi != nil {
+			r.multi.keys = make([]record.Value, 0, size*len(r.multi.fields))
+		}
+		return math.MaxInt, nil
+	}
+
+	return keep, nil
 }

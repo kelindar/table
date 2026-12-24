@@ -294,6 +294,23 @@ func sameNumeric(x, y sql.Expr) bool {
 	case *sql.BinaryExpr:
 		b, ok := y.(*sql.BinaryExpr)
 		return ok && a.Op == b.Op && sameNumeric(a.X, b.X) && sameNumeric(a.Y, b.Y)
+	case *sql.StringLit:
+		b, ok := y.(*sql.StringLit)
+		return ok && a.Value == b.Value
+	case *sql.Call:
+		b, ok := y.(*sql.Call)
+		if !ok || a.Name.Name != b.Name.Name || len(a.Args) != len(b.Args) || a.Filter != nil || b.Filter != nil || a.Over != nil || b.Over != nil || VectorFunction(a.Name.Name) {
+			return false
+		}
+		for i, x := range a.Args {
+			if !sameNumeric(x, b.Args[i]) {
+				return false
+			}
+		}
+		return true
+	case *sql.CastExpr:
+		b, ok := y.(*sql.CastExpr)
+		return ok && a.Type.String() == b.Type.String() && sameNumeric(a.X, b.X)
 	case *sql.ParenExpr:
 		b, ok := y.(*sql.ParenExpr)
 		return ok && sameNumeric(a.X, b.X)

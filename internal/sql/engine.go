@@ -3,6 +3,7 @@ package sql
 import (
 	"context"
 	"database/sql/driver"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -10,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/kelindar/table"
+	"github.com/kelindar/table/internal/sql/compound"
 	"github.com/kelindar/table/internal/sql/limit"
 	"github.com/kelindar/table/internal/sql/plan"
 	"github.com/kelindar/table/internal/sql/record"
@@ -46,7 +48,15 @@ func (s *Statement) run(ctx context.Context, e *Engine, args []driver.NamedValue
 	if err != nil {
 		return out, Failure("parameter", err)
 	}
-	b := binder{store: e.Store, args: args, meter: m, validate: s.Validate}
+	b := binder{options: &e.Options, store: e.Store, args: args, meter: m, validate: s.Validate}
+	if n, ok := s.Node.(*ast.SelectStatement); ok && s.Complex {
+		q := compound.Query{Meter: m, Select: b.stage}
+		out, err := q.Run(ctx, n, args)
+		if s.Validate && err == nil {
+			return s.explainPlan(), nil
+		}
+		return out, err
+	}
 	if s.Catalog {
 		if err := b.loadCatalog(ctx, s.Name); err != nil {
 			return out, err
@@ -64,7 +74,7 @@ func (s *Statement) run(ctx context.Context, e *Engine, args []driver.NamedValue
 		}
 		if s.Name == "" {
 			ids, err := e.Store.Tables(ctx)
-			out.Columns = []string{"table"}
+			out.Columns = []string{tableColumn}
 			for _, id := range ids {
 				out.Values = append(out.Values, id)
 			}
@@ -100,12 +110,12 @@ func (s *Statement) run(ctx context.Context, e *Engine, args []driver.NamedValue
 	switch n := s.Node.(type) {
 	case *ast.SelectStatement:
 		return s.execute(ctx, b, t, n)
-	case *ast.InsertStatement:
-		return b.insert(ctx, t, n, s.Source)
-	case *ast.UpdateStatement:
-		return b.change(ctx, t, s.Access, s.Edits, n.ReturningClause, s.Window)
-	case *ast.DeleteStatement:
-		return b.change(ctx, t, s.Access, nil, n.ReturningClause, s.Window)
+	case *ast.InsertStatement, *ast.UpdateStatement, *ast.DeleteStatement:
+		result, err := s.write(ctx, &b, t)
+		if err == nil && s.Validate {
+			return s.explainPlan(), nil
+		}
+		return result, err
 	}
 	names := slices.Sorted(maps.Keys(b.schema))
 	if s.ShowCreate {
@@ -114,7 +124,7 @@ func (s *Statement) run(ctx context.Context, e *Engine, args []driver.NamedValue
 			fields = append(fields, quote(name)+" "+b.schema[name])
 		}
 		ddl := "CREATE TABLE " + quote(s.Name) + " (" + strings.Join(fields, ", ") + ")"
-		return Result{Columns: []string{"table", "sql"}, Values: []any{s.Name, ddl}}, nil
+		return Result{Columns: []string{tableColumn, "sql"}, Values: []any{s.Name, ddl}}, nil
 	}
 	out.Columns = []string{"field", "type"}
 	out.Values = append(out.Values, "_id", "TEXT")
@@ -212,7 +222,18 @@ func Parse(sql string) (Statement, error) {
 	return Statement{Statement: p}, err
 }
 func (s *Statement) explainPlan() Result {
-	return Result{Columns: []string{"plan"}, Values: []any{s.Description()}}
+	if s.JSON {
+		data, err := json.Marshal(struct {
+			Table  string   `json:"table,omitempty"`
+			Steps  []string `json:"steps"`
+			IDKeys int      `json:"id_keys"`
+		}{s.Name, strings.Split(s.Description(), " -> "), len(s.Access.IDs)})
+		if err != nil {
+			return Result{Columns: []string{planColumn}, Values: []any{nil}}
+		}
+		return Result{Columns: []string{planColumn}, Kinds: []string{kindJSON}, Values: []any{data}}
+	}
+	return Result{Columns: []string{planColumn}, Values: []any{s.Description()}}
 }
 
 type Result = record.Result

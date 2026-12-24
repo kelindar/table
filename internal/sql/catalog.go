@@ -8,17 +8,28 @@ import (
 	"strings"
 
 	"github.com/kelindar/table"
+	"github.com/kelindar/table/internal/sql/plan"
 	"github.com/kelindar/table/internal/sql/record"
 )
 
 // Catalog rows are small and rebuilt on each query, so prepared statements
 // observe newly created tables. They use the same filters, groups and sorts.
 type catalog struct {
+	data    *record.Result
+	extra   map[string]record.Result
 	rows    []map[string]any
 	current int
 }
 
 func (b *binder) loadCatalog(ctx context.Context, name string) error {
+	if name == functionsTable {
+		out, err := (Statement{Statement: plan.Statement{Show: signatures}}).inspect(ctx, nil)
+		if err != nil {
+			return err
+		}
+		b.useResult(&out)
+		return nil
+	}
 	schemas, err := b.store.Schemas(ctx)
 	if err != nil {
 		return err
@@ -55,11 +66,45 @@ func (b *binder) loadCatalog(ctx context.Context, name string) error {
 }
 
 func (c *catalog) field(name, typ string) (record.Expression, error) {
+	if x, ok := c.extra[name]; ok {
+		return record.Expression{Kind: x.Kinds[0], Read: func(*table.RowReader) any { return x.Values[c.current] }}, nil
+	}
+	if c.data != nil {
+		d := c.data
+		i := slices.Index(d.Columns, name)
+		if i < 0 {
+			return record.Expression{}, Failure("column", fmt.Errorf("unknown result column %q", name))
+		}
+		return record.Expression{Kind: d.Kinds[i], Read: func(*table.RowReader) any { return d.Values[c.current*len(d.Columns)+i] }}, nil
+	}
 	switch typ {
 	case "INTEGER":
-		return record.Expression{Kind: "integer", Integer: func(*table.RowReader) (int64, bool) { return c.rows[c.current][name].(int64), true }}, nil
+		return record.Expression{Kind: kindInteger, Integer: func(*table.RowReader) (int64, bool) { n, ok := c.rows[c.current][name].(int64); return n, ok }}, nil
 	case "TEXT":
 		return record.Expression{Kind: "text", Read: func(*table.RowReader) any { return c.rows[c.current][name] }}, nil
 	}
 	return record.Expression{}, fmt.Errorf("unknown catalog column %q", name)
 }
+
+func (b *binder) useResult(d *record.Result) {
+	b.schema = make(table.Schema, len(d.Columns))
+	for i, name := range d.Columns {
+		b.schema[name] = d.Kinds[i]
+	}
+	b.catalog = &catalog{data: d}
+}
+
+const (
+	kindText    = "text"
+	kindVector  = "vector"
+	planColumn  = "plan"
+	tableColumn = "table"
+
+	kindJSON       = "json"
+	kindBool       = "boolean"
+	kindInteger    = "integer"
+	kindNumber     = "number"
+	kindValue      = "value"
+	functionsTable = "functions"
+	signatures     = "signatures"
+)

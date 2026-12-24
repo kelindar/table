@@ -79,6 +79,9 @@ func planAccess(x ast.Expr) Access {
 }
 
 func (s Statement) Description() string {
+	if query, ok := s.Node.(*ast.SelectStatement); ok && s.Complex {
+		return describeQuery(query)
+	}
 	steps := []string{}
 	switch {
 	case countPlan(s):
@@ -241,7 +244,7 @@ func grouped(n *ast.SelectStatement) bool {
 // Nullable follows the source expression, including an aliased row ID.
 // For arbitrary expressions the driver leaves nullability unknown.
 func (s *Statement) Nullable(index, width int) (bool, bool) {
-	if s == nil || s.Explain || s.Validate || s.Analyze || s.Catalog {
+	if s == nil || s.Explain || s.Validate || s.Analyze || s.Catalog || s.Complex {
 		return false, false
 	}
 	n, ok := s.Node.(*ast.SelectStatement)

@@ -91,7 +91,9 @@ func init() {
 	family("json_array_length", "document [, path]", "integer", 1, 2, jsonCall)
 	family("json_contains", "document, candidate", "boolean", 2, 2, jsonQuery)
 	family("json_exists", "document, path", "boolean", 2, 2, jsonQuery)
-	family("json_extract", "document, path", "scalar", 2, 2, jsonCall)
+	add("json_extract", "document, path", "scalar", bound(2, 2, func(t *translator, name string, args []term) (term, error) {
+		return t.extract(name, "scalar", args), nil
+	}))
 	add("json_insert", "document, path, value, ...", "json", bound(3, -1, (*translator).document))
 	family("json_keys", "document", "json", 1, 1, jsonQuery)
 	add("json_object", "key, value, ...", "json", bound(0, -1, (*translator).document))

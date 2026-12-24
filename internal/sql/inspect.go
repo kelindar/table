@@ -19,7 +19,7 @@ func (s *Statement) Run(ctx context.Context, e *Engine, args []driver.NamedValue
 	if s.Analyze && !selecting {
 		return Result{}, Failure("read_only", errors.New("EXPLAIN ANALYZE requires SELECT"))
 	}
-	if e.Options.ReadOnly && !s.Explain && (s.Schema != nil || s.Node != nil && !selecting) {
+	if e.Options.ReadOnly && !s.Explain && !s.Validate && (s.Schema != nil || s.Node != nil && !selecting) {
 		return Result{}, Failure("read_only", errors.New("read-only SQL connection"))
 	}
 	limits := e.Options
@@ -60,12 +60,12 @@ func (s *Statement) Run(ctx context.Context, e *Engine, args []driver.NamedValue
 		}
 		m.ScanTime = time.Since(scanStart)
 	}
-	report := Result{Columns: []string{"plan", "scanned", "matched", "returned", "elapsed_ns"}, Kinds: []string{"text", "integer", "integer", "integer", "integer"}, Values: []any{s.explainPlan().Values[0], int64(m.Scanned), int64(m.Matched), int64(m.Returned), time.Since(start).Nanoseconds()}}
+	report := Result{Columns: []string{planColumn, "scanned", "matched", "returned", "elapsed_ns"}, Kinds: []string{kindText, kindInteger, kindInteger, kindInteger, kindInteger}, Values: []any{s.explainPlan().Values[0], int64(m.Scanned), int64(m.Matched), int64(m.Returned), time.Since(start).Nanoseconds()}}
 	if s.Verbose {
 		report.Columns = append(report.Columns, "groups", "sorted", "buffered_rows", "peak_buffered_bytes", "result_bytes", "scan_ns", "group_ns", "sort_ns")
 		report.Values = append(report.Values, int64(m.Groups), int64(m.Sorted), int64(m.Buffered), m.Peak, m.Bytes, m.ScanTime.Nanoseconds(), m.GroupTime.Nanoseconds(), m.SortTime.Nanoseconds())
 		for len(report.Kinds) < len(report.Columns) {
-			report.Kinds = append(report.Kinds, "integer")
+			report.Kinds = append(report.Kinds, kindInteger)
 		}
 	}
 	return report, nil
@@ -76,15 +76,16 @@ func (s Statement) inspect(ctx context.Context, e *Engine) (Result, error) {
 	case "stats":
 		return columnStats(ctx, e, s.Name)
 	case "capabilities":
-		return Result{Columns: []string{"feature", "supported"}, Kinds: []string{"text", "boolean"}, Values: []any{"single_table", true, "group_by", true, "ordered_aggregates", true, "vector_search", true, "json", true, "returning", true, "writes", !e.Options.ReadOnly, "joins", false, "transactions", false, "windows", false, "subqueries", false, "null_writes", false}}, nil
-	case "functions", "signatures":
+		return Result{Columns: []string{"feature", "supported"}, Kinds: []string{kindText, kindBool}, Values: []any{"single_table", true, "group_by", true, "ordered_aggregates", true, "vector_search", true, kindJSON, true, "returning", true, "writes", !e.Options.ReadOnly, "joins", false, "transactions", false, "windows", true, "subqueries", true, "cte", true, "compound", true, "qualify", true, "null_writes", false}}, nil
+	case functionsTable, signatures:
 		out := Result{Columns: []string{"name", "kind"}}
-		if s.Show == "signatures" {
+		if s.Show == signatures {
 			out.Columns = append(out.Columns, "signature", "returns")
+			out.Kinds = []string{kindText, kindText, kindText, kindText}
 		}
 		add := func(f function.Signature, kind string) {
 			out.Values = append(out.Values, f.Name, kind)
-			if s.Show == "signatures" {
+			if s.Show == signatures {
 				out.Values = append(out.Values, f.Name+"("+f.Args+")", f.Returns)
 			}
 		}
@@ -94,13 +95,23 @@ func (s Statement) inspect(ctx context.Context, e *Engine) (Result, error) {
 		for f := range aggregate.Functions() {
 			add(f, "aggregate")
 		}
+		for _, name := range []string{"row_number", "rank", "dense_rank", "lag", "lead", "first_value", "last_value"} {
+			args, ret := "", kindInteger
+			switch name {
+			case "lag", "lead":
+				args, ret = "value [, offset [, default]]", kindValue
+			case "first_value", "last_value":
+				args, ret = kindValue, kindValue
+			}
+			add(function.Signature{Name: name, Args: args, Returns: ret}, "window")
+		}
 		return out, nil
 	}
 	ids, err := e.Store.Tables(ctx)
 	if err != nil {
 		return Result{}, err
 	}
-	out := Result{Columns: []string{"table", "rows", "records", "pending_writes", "pending_bytes"}, Kinds: []string{"text", "integer", "integer", "integer", "integer"}}
+	out := Result{Columns: []string{tableColumn, "rows", "records", "pending_writes", "pending_bytes"}, Kinds: []string{kindText, kindInteger, kindInteger, kindInteger, kindInteger}}
 	for _, id := range ids {
 		t, err := e.Store.Open(ctx, id, nil)
 		if err != nil {

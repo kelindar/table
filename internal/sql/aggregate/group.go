@@ -16,6 +16,7 @@ import (
 // A plan belongs to one execution. Reads in the result expressions refer
 // to the current group, never to an arbitrary input row.
 type Plan struct {
+	block                *extremaBlock
 	Columns, Kinds       []string
 	meter                *limit.Meter
 	keys, inputs         []record.Expression
@@ -161,12 +162,16 @@ func (p *Plan) input(f record.Expression, row *table.RowReader) record.Value {
 }
 
 func (p *Plan) Add(row *table.RowReader) error {
+	if p.block != nil {
+		p.addReal(row)
+		return nil
+	}
 	key, args := p.scratch[:len(p.keys)], p.scratch[len(p.keys):]
 	index := 0
 	if len(key) > 0 {
 		for i, f := range p.keys {
 			if len(key) == 1 && f.Kind == "text" && f.Name != "" && f.Name != "_id" {
-				key[i].Text, key[i].Valid = row.BorrowText(f.Name)
+				key[i].Text, key[i].Int, key[i].Valid = row.BorrowTextKey(f.Name)
 			} else {
 				key[i] = record.ReadValue(f, row)
 			}
@@ -183,7 +188,12 @@ func (p *Plan) Add(row *table.RowReader) error {
 			lookup = p.folded
 		}
 		if len(key) == 1 && p.keys[0].Kind == "text" {
-			index, fresh = p.index.text(lookup[0], &key[0])
+			if p.fold == nil && key[0].Int > 0 {
+				index, fresh = p.index.number(key[0])
+				key[0].Int = 0
+			} else {
+				index, fresh = p.index.text(lookup[0], &key[0])
+			}
 		} else if len(key) == 1 && (numberKind(p.keys[0].Kind) || p.keys[0].Kind == "boolean" || p.keys[0].Kind == "date") {
 			index, fresh = p.index.number(lookup[0])
 		} else {
@@ -285,6 +295,9 @@ func (p *Plan) Add(row *table.RowReader) error {
 // Release row references on every exit, including cancellation. Retain
 // bounded scratch for a subsequent execution of this prepared statement.
 func (p *Plan) Reset() {
+	if p.block != nil {
+		p.block.n = 0
+	}
 	p.err = nil
 	p.meter = nil
 	p.current = 0
@@ -341,8 +354,14 @@ type Binder interface {
 func (p *Plan) Ordered() bool { return len(p.order) > 0 }
 func (p *Plan) Init(m *limit.Meter) error {
 	p.meter = m
+	if p.block == nil && p.canBatch() {
+		p.block = new(extremaBlock)
+	}
 	if m != nil && p.Rows > 0 {
 		return m.Group(p.Rows, int64(96*len(p.aggregates)))
 	}
 	return nil
 }
+
+// FrameValue reads a single ungrouped reducer without materializing a result row.
+func (p *Plan) FrameValue() any { return p.fields[0].Read() }

@@ -52,7 +52,7 @@ func (m *groupIndex) text(v record.Value, original *record.Value) (int, bool) {
 		if m.missing != 0 {
 			return m.missing - 1, false
 		}
-		m.missing = len(m.multi) + 1
+		m.missing = len(m.multi) + len(m.numeric) + 1
 		return m.missing - 1, true
 	}
 	if i, ok := m.multi[v.Text]; ok {

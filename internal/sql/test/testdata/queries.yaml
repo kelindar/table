@@ -1,0 +1,443 @@
+- name: basics
+  setup:
+    - sql: >-
+        CREATE TABLE samples (n INTEGER, word TEXT, cost REAL)
+    - sql: >-
+        INSERT INTO samples(n,word,cost) VALUES (1,'a',1.5),(2,'B',2.0),(3,'a',2.5),(4,'é',4.5),(5,'a%',5.0)
+    - sql: >-
+        INSERT INTO samples(n) VALUES(6)
+  queries:
+    - sql: >-
+        SELECT n AS a,word AS b FROM samples ORDER BY 2 NULLS LAST,1 DESC LIMIT 4 OFFSET 1
+    - sql: >-
+        SELECT word AS a,count(*) AS b,sum(n) AS c
+        FROM samples
+        GROUP BY 1
+        HAVING count(*)>=1
+        ORDER BY 2 DESC,1 NULLS FIRST LIMIT 3
+    - sql: >-
+        SELECT DISTINCT word AS a FROM samples ORDER BY 1 DESC NULLS FIRST LIMIT 2 OFFSET 1
+    - sql: >-
+        SELECT n AS a, CASE word WHEN 'a' THEN 1 WHEN 'B' THEN 2 ELSE 0 END AS b FROM samples ORDER BY n
+    - sql: >-
+        SELECT n AS a,ifnull(word,'?') AS b,nullif(word,'a') AS c FROM samples ORDER BY n
+    - sql: >-
+        SELECT word AS a,count(*) FILTER (WHERE n>2) AS b,sum(cost) FILTER (WHERE n<4) AS c
+        FROM samples
+        GROUP BY word
+        ORDER BY 1
+    - sql: >-
+        SELECT COUNT(DISTINCT word) FILTER (WHERE n<5) AS a,group_concat(word,':') FILTER (WHERE n=1) AS b
+        FROM samples
+    - sql: >-
+        SELECT n AS a FROM samples WHERE word LIKE 'a!%' ESCAPE '!' ORDER BY n
+    - sql: >-
+        SELECT n AS a FROM samples WHERE word COLLATE NOCASE = 'b' ORDER BY n
+    - sql: >-
+        SELECT n AS a FROM samples ORDER BY word COLLATE NOCASE,n
+    - sql: >-
+        SELECT n AS a,substr(word,1,1) AS b, length(word) AS c FROM samples WHERE n BETWEEN 2 AND 6 ORDER BY n
+    - sql: >-
+        SELECT n AS a FROM samples WHERE n NOT IN (1,2,NULL) ORDER BY 1
+    - sql: >-
+        SELECT n AS a, n*2+1 AS b FROM samples WHERE n%2=0 ORDER BY 2 DESC LIMIT 2
+    - sql: >-
+        SELECT json_extract(json_set('{}','$.a',42),'$.a') AS a, json_array_length(json_array(1,2,NULL)) AS b
+    - sql: >-
+        SELECT date('2024-02-28','+1 day') AS a,unixepoch('1970-01-01') AS b
+- name: expressions
+  setup:
+    - sql: >-
+        CREATE TABLE items (n INTEGER, word TEXT, amount REAL, active BOOLEAN, doc JSON)
+    - sql: >-
+        INSERT INTO items(n,word,amount,active,doc) VALUES (1,'alpha',1.5,true,'{"k":2}'),(2,'bravo',-3.5,false,'{"k":3}'),(3,'alpha',2.25,true,'{}')
+    - sql: >-
+        INSERT INTO items(n) VALUES (4)
+  queries:
+    - sql: >-
+        SELECT i.n,i.word FROM items AS i WHERE i.active OR i.amount IS NULL ORDER BY i.n
+    - sql: >-
+        SELECT n, CASE WHEN active THEN upper(word) ELSE 'other' END AS label FROM items ORDER BY n
+    - sql: >-
+        SELECT n, coalesce(nullif(word,'alpha'),'missing') AS label FROM items ORDER BY n
+    - sql: >-
+        SELECT n, word || ':' || lower(word) AS label FROM items ORDER BY n
+    - sql: >-
+        SELECT n, replace(substr(word,2),'a','_') AS label, instr(word,'a') AS pos FROM items ORDER BY n
+    - sql: >-
+        SELECT n, round(abs(amount),1) AS rounded, CAST(amount AS INTEGER) AS whole FROM items ORDER BY n
+    - sql: >-
+        SELECT n, (n << 2) | 1 AS bits FROM items WHERE (n & 1)=0 ORDER BY n
+    - sql: >-
+        SELECT n FROM items WHERE (n,word) IN ((1,'alpha'),(2,'alpha')) ORDER BY n
+    - sql: >-
+        SELECT n FROM items WHERE NOT (word LIKE 'al%' OR amount BETWEEN 1.0 AND 3.0) ORDER BY n
+    - sql: >-
+        SELECT n,json_extract(doc,'$.k') AS k FROM items ORDER BY n
+    - sql: >-
+        SELECT n FROM items WHERE json_extract(doc,'$.k') >= 2 ORDER BY n
+    - sql: >-
+        SELECT DISTINCT active,word FROM items ORDER BY active DESC NULLS LAST,word
+    - sql: >-
+        SELECT word,count(*) AS cnt,sum(amount) AS cost
+        FROM items
+        GROUP BY word
+        HAVING count(*)>1
+        ORDER BY cost DESC
+    - sql: >-
+        SELECT count(DISTINCT word) AS words, avg(amount) FILTER(WHERE active) AS mean, min(n) AS lo, max(n) AS hi
+        FROM items
+    - sql: >-
+        SELECT count(*) AS cnt, sum(amount) AS cost, total(amount) AS tot FROM items WHERE n<0
+    - sql: >-
+        SELECT group_concat(word, ':' ORDER BY n DESC) AS words FROM items
+    - sql: >-
+        SELECT n,amount FROM items ORDER BY amount DESC NULLS FIRST,n LIMIT 2 OFFSET 1
+    - sql: >-
+        SELECT strftime('%Y-%m', '2023-12-31', '+1 day') AS month, time('12:00:00','+1 hour') AS clock
+    - sql: >-
+        SELECT n,json_extract(doc,'$.k') AS k,json_type(doc,'$.k') AS t,doc ->> 'k' AS v FROM items ORDER BY n
+    - sql: >-
+        SELECT sum(abs(amount)+abs(amount)) AS cost FROM items
+    - sql: >-
+        SELECT n FROM items WHERE TRUE AND (active OR FALSE) ORDER BY n
+    - sql: >-
+        SELECT n, abs(n)+abs(n) AS doubled FROM items ORDER BY n
+    - sql: >-
+        SELECT n, coalesce(upper(word),'?') AS w FROM items WHERE n IN (1,2,NULL) ORDER BY n
+- name: groups
+  data: points
+  insert: INSERT INTO points(n,bucket) VALUES
+  setup:
+    - sql: >-
+        CREATE TABLE points (n INTEGER,bucket INTEGER)
+  queries:
+    - sql: >-
+        SELECT bucket AS b, COUNT(*) AS k, SUM(n) FILTER (WHERE n%3=0) AS total
+        FROM points
+        GROUP BY 1
+        HAVING COUNT(*)>=2
+        ORDER BY 3 DESC NULLS FIRST, 2, 1 LIMIT 1 OFFSET 3
+    - sql: >-
+        SELECT bucket AS b, COUNT(*) AS k, SUM(n) FILTER (WHERE n%3=0) AS total
+        FROM points
+        GROUP BY 1
+        HAVING COUNT(*)>=2
+        ORDER BY 3 DESC NULLS FIRST, 2, 1 LIMIT 7 OFFSET 3
+    - sql: >-
+        SELECT bucket AS b, COUNT(*) AS k, SUM(n) FILTER (WHERE n%3=0) AS total
+        FROM points
+        GROUP BY 1
+        HAVING COUNT(*)>=2
+        ORDER BY 3 DESC NULLS FIRST, 2, 1 LIMIT 64 OFFSET 3
+    - sql: >-
+        SELECT bucket AS b, COUNT(*) AS k, SUM(n) FILTER (WHERE n%3=0) AS total
+        FROM points
+        GROUP BY 1
+        HAVING COUNT(*)>=2
+        ORDER BY 3 DESC NULLS FIRST, 2, 1 LIMIT 90 OFFSET 3
+- name: random
+  data: samples
+  seeds: [42, 97, 319, 1201]
+  insert: INSERT INTO samples(n,word,cost) VALUES
+  missing: INSERT INTO samples(n) VALUES
+  leaves: [n, length(word), "instr(word,'a')", CAST(cost AS INTEGER), "json_extract(json_object('n',n),'$.n')", "{digit}"]
+  branches:
+    - coalesce({x}, 4)
+    - CASE WHEN word IS NULL THEN {x} ELSE {y} END
+    - ({x} + {y})
+    - ({x} - {y})
+    - ({x} * {y})
+  setup:
+    - sql: >-
+        CREATE TABLE samples(n INTEGER,word TEXT,cost REAL)
+  queries:
+    - sql: >-
+        SELECT count(distinct word COLLATE NOCASE) AS a FROM samples
+    - sql: >-
+        SELECT n AS a FROM samples WHERE word COLLATE NOCASE IN ('A','b') ORDER BY n
+    - sql: >-
+        SELECT n AS a FROM samples WHERE word GLOB '[a-c]?*' ORDER BY n
+    - sql: >-
+        SELECT n AS a FROM samples WHERE word IS DISTINCT FROM 'A' ORDER BY n
+    - sql: >-
+        SELECT n AS a FROM samples WHERE n IS TRUE AND cost IS NOT FALSE ORDER BY n
+    - sql: >-
+        SELECT n AS a, json_extract(json_object('n',n),'$.n') * 3 + 1 AS b FROM samples ORDER BY n
+    - sql: >-
+        SELECT n AS a FROM samples WHERE (cost,word) = (NULL,'b') ORDER BY n
+    - sql: >-
+        SELECT n AS a FROM samples WHERE cost IS NOT DISTINCT FROM NULL ORDER BY n
+    - sql: >-
+        SELECT n AS a FROM samples WHERE n IN (1+1,3,n%7+5,NULL) ORDER BY n
+    - sql: >-
+        SELECT n AS a FROM samples WHERE n NOT IN (1,2,3,4,5,6,7,8,9,NULL) ORDER BY n
+    - sql: >-
+        SELECT n%3 AS a, group_concat(word,':'
+        ORDER BY cost DESC NULLS FIRST,n) AS b
+        FROM samples
+        GROUP BY n%3
+        ORDER BY 1
+    - sql: >-
+        SELECT n AS a FROM samples WHERE (word,n%3) IN (('A',1),('b',2),(NULL,0)) ORDER BY n
+    - sql: >-
+        SELECT n AS a
+        FROM samples
+        WHERE json_extract(json_object('k',word),'$.k') COLLATE NOCASE IN ('a')
+        ORDER BY n
+    - sql: >-
+        SELECT n AS a, ~n AS b, ((n<<2) | (n & 7)) AS c FROM samples ORDER BY n
+    - sql: >-
+        SELECT NULL || 'abc' AS a, NULL GLOB '*' AS b, 'a' LIKE NULL AS c
+    - sql: >-
+        SELECT n AS a FROM samples WHERE n IN () ORDER BY n
+    - sql: >-
+        SELECT n AS a FROM samples WHERE (cost,n) {op} ({small},{n}) ORDER BY cost,n LIMIT 12
+      repeat: 32
+    - sql: >-
+        SELECT n AS a FROM samples WHERE n {op} {n}.0 AND word IS NOT 'A' ORDER BY n
+      repeat: 32
+    - sql: >-
+        SELECT n AS a FROM samples WHERE (n {op} {n}) IS TRUE AND cost IN (-1,0,1,2,3,4,5,6) ORDER BY n
+      repeat: 32
+    - sql: >-
+        SELECT word AS a,count(*) AS b,sum(n) AS c
+        FROM samples
+        WHERE n {op} {n}
+        GROUP BY word
+        ORDER BY 2 DESC,1 LIMIT 5
+      repeat: 32
+    - sql: >-
+        SELECT n AS a,{tree} AS b FROM samples WHERE {expr} IS NOT NULL ORDER BY n LIMIT 8 OFFSET {digit}
+      repeat: 32
+    - sql: >-
+        SELECT DISTINCT word,cost
+        FROM samples
+        WHERE n {op} {n}
+        ORDER BY word NULLS LAST,cost DESC LIMIT 12 OFFSET {digit}
+      repeat: 32
+    - sql: >-
+        SELECT n, CASE WHEN cost {op} {small} THEN 'yes' ELSE 'no' END AS v FROM samples WHERE n>{n} ORDER BY n
+      repeat: 32
+    - sql: >-
+        SELECT count(*) AS a,avg(cost) AS b,sum(n) AS c FROM samples WHERE n {op} {n}
+      repeat: 32
+    - sql: >-
+        SELECT n FROM samples WHERE n>{n} ORDER BY cost DESC NULLS FIRST,word,n LIMIT {digit} OFFSET {digit}
+      repeat: 32
+    - sql: >-
+        SELECT n AS a,word AS b FROM samples WHERE n>=? AND word GLOB ? ORDER BY n LIMIT 8
+      prepared: 24
+- name: stages
+  data: items
+  seeds: [183, 231, 418, 1009]
+  insert: INSERT INTO items(n,g,cost) VALUES
+  missing: INSERT INTO items(n) VALUES
+  setup:
+    - sql: >-
+        CREATE TABLE items (n INTEGER,g TEXT,cost REAL)
+  queries:
+    - sql: >-
+        VALUES (1,'x'),(2,'y'),(3,NULL)
+    - sql: >-
+        WITH x(n,g) AS (VALUES(1,'x'),(2,'y')) SELECT * FROM x ORDER BY 1
+    - sql: >-
+        SELECT t.n FROM (SELECT n FROM items WHERE n<10) AS t WHERE t.n>2 ORDER BY t.n
+    - sql: >-
+        WITH x AS (SELECT g,sum(cost) AS total
+        FROM items
+        GROUP BY g), y AS (SELECT *
+        FROM x
+        WHERE total IS NOT NULL) SELECT *
+        FROM y
+        ORDER BY total,g
+    - sql: >-
+        SELECT n FROM items WHERE n IN (SELECT n FROM items WHERE g='C') ORDER BY n
+    - sql: >-
+        SELECT n FROM items WHERE g NOT IN (SELECT g FROM items WHERE n<5) ORDER BY n
+    - sql: >-
+        SELECT n FROM items WHERE EXISTS(SELECT n FROM items WHERE n=2) ORDER BY n LIMIT 3
+    - sql: >-
+        SELECT n FROM items WHERE NOT EXISTS(SELECT n FROM items WHERE n<0) ORDER BY n LIMIT 3
+    - sql: >-
+        SELECT n FROM items WHERE cost>(SELECT avg(cost) FROM items) ORDER BY n
+    - sql: >-
+        SELECT (SELECT n FROM items ORDER BY n DESC LIMIT 1) AS m
+    - sql: >-
+        SELECT n,rank() OVER(PARTITION BY g
+        ORDER BY cost DESC) AS r,dense_rank() OVER(PARTITION BY g
+        ORDER BY cost DESC) AS dr
+        FROM items
+        ORDER BY n
+    - sql: >-
+        SELECT n,lag(g,2,'na') OVER(ORDER BY n) AS prev,lead(cost) OVER(ORDER BY n) AS next FROM items ORDER BY n
+    - sql: >-
+        SELECT n,avg(cost) OVER(PARTITION BY g) AS a,count(*) OVER() AS cnt FROM items ORDER BY n
+    - sql: >-
+        SELECT n,sum(n) OVER(ORDER BY cost) AS running FROM items ORDER BY n
+    - sql: >-
+        SELECT n, row_number() OVER w AS r, sum(n) OVER w AS s
+        FROM items WINDOW w AS (PARTITION BY g
+        ORDER BY n)
+        ORDER BY n
+    - sql: >-
+        SELECT n, sum(cost) FILTER(WHERE n%2=1) OVER(ORDER BY n ROWS 4 PRECEDING) AS s FROM items ORDER BY n
+    - sql: >-
+        SELECT n,first_value(g) OVER(ORDER BY n ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING) AS f,last_value(cost) OVER(ORDER BY n ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING) AS l
+        FROM items
+        ORDER BY n
+    - sql: >-
+        SELECT g, sum(cost) AS total, rank() OVER(ORDER BY sum(cost) DESC) AS r FROM items GROUP BY g ORDER BY g
+    - sql: >-
+        WITH r AS (SELECT n,g,row_number() OVER(PARTITION BY g
+        ORDER BY n DESC) AS rn
+        FROM items) SELECT *
+        FROM r
+        WHERE rn<=2
+        ORDER BY n
+    - sql: >-
+        SELECT n FROM items UNION ALL SELECT n FROM items INTERSECT SELECT n FROM items WHERE n<5 ORDER BY n DESC
+    - sql: >-
+        SELECT n, sum(cost) OVER(ORDER BY n ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS s
+        FROM items
+        ORDER BY n
+    - sql: >-
+        SELECT n,row_number() OVER(ORDER BY n)+1 AS r FROM items ORDER BY n
+    - sql: >-
+        SELECT n,lead(n,0) OVER(ORDER BY n) AS v FROM items ORDER BY n
+    - sql: >-
+        SELECT n,sum(n) OVER(ORDER BY n ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS s
+        FROM items
+        ORDER BY n
+    - sql: >-
+        SELECT n FROM items WHERE n IN (SELECT n FROM items WHERE n<0) ORDER BY n
+    - sql: >-
+        SELECT n FROM items WHERE n NOT IN (SELECT n FROM items WHERE n<0) ORDER BY n
+    - sql: >-
+        SELECT (SELECT n FROM items WHERE n<0) AS empty
+    - sql: >-
+        WITH x AS (SELECT g,n FROM items WHERE n<3) SELECT n FROM x UNION ALL SELECT n FROM x ORDER BY n
+    - sql: >-
+        SELECT n FROM (SELECT n FROM items WHERE n<0) ORDER BY n
+    - sql: >-
+        SELECT n,rank() OVER (ORDER BY cost NULLS LAST) AS r FROM items ORDER BY n LIMIT 0
+    - sql: >-
+        SELECT count(*) AS cnt FROM (SELECT n FROM items WHERE n<0)
+    - sql: >-
+        SELECT n,avg(cost) OVER (PARTITION BY g
+        ORDER BY n ROWS BETWEEN ? PRECEDING AND ? FOLLOWING) AS v
+        FROM items
+        ORDER BY n
+      args: [2, 3]
+    - sql: >-
+        WITH x AS (SELECT n
+        FROM items
+        WHERE n>?) SELECT n+? AS a
+        FROM x
+        WHERE n IN(SELECT n
+        FROM items
+        WHERE n<?)
+        ORDER BY n
+      args: [2, 10, 9]
+    - sql: >-
+        SELECT n,row_number() OVER(PARTITION BY g ORDER BY cost,n) AS rn FROM items QUALIFY rn<=2 ORDER BY n
+      sqlite: >-
+        SELECT * FROM (SELECT n,row_number() OVER(PARTITION BY g ORDER BY cost,n) AS rn FROM items) WHERE rn<=2 ORDER BY n
+    - sql: >-
+        SELECT {field} AS a
+        FROM items
+        WHERE n<{id} {set} SELECT {field}
+        FROM items
+        WHERE n>{id}
+        ORDER BY a NULLS LAST LIMIT 20 OFFSET 1
+      repeat: 32
+    - sql: >-
+        SELECT n,{fn} OVER(PARTITION BY g
+        ORDER BY cost DESC NULLS FIRST,n ROWS BETWEEN {digit} PRECEDING AND {digit} FOLLOWING) AS a
+        FROM items
+        ORDER BY n
+      repeat: 32
+    - sql: >-
+        SELECT n,{fn} OVER(ORDER BY n ROWS BETWEEN {digit} PRECEDING AND CURRENT ROW) AS a FROM items ORDER BY n
+      repeat: 32
+    - sql: >-
+        SELECT n,lag(cost,{digit}) OVER(PARTITION BY g
+        ORDER BY n) AS a,lead(g,{digit}) OVER(ORDER BY n) AS b
+        FROM items
+        ORDER BY n
+      repeat: 32
+    - sql: >-
+        WITH x AS (SELECT n,cost
+        FROM items
+        WHERE n {op} {id}) SELECT n
+        FROM x
+        ORDER BY cost,n LIMIT 8 OFFSET {digit}
+      repeat: 32
+    - sql: >-
+        SELECT n FROM items WHERE n IN (SELECT n FROM items WHERE cost {op} {small}) ORDER BY n
+      repeat: 32
+    - sql: >-
+        SELECT n FROM items WHERE cost {op} (SELECT avg(cost) FROM items WHERE n<{id}) ORDER BY n
+      repeat: 32
+    - sql: >-
+        SELECT n
+        FROM (SELECT n,rank() OVER(PARTITION BY g
+        ORDER BY cost) AS r
+        FROM items)
+        WHERE r<={digit}
+        ORDER BY n
+      repeat: 32
+    - sql: >-
+        SELECT n, sum(n) FILTER (WHERE n>{id}) OVER(PARTITION BY g ORDER BY cost) AS a FROM items ORDER BY n
+      repeat: 32
+- name: boundaries
+  queries:
+    - sql: >-
+        WITH x(n) AS (VALUES(1)), y AS (WITH x(n) AS (VALUES(2)) SELECT n FROM x) SELECT n FROM x UNION ALL SELECT n FROM y ORDER BY n
+    - sql: >-
+        WITH x(n) AS (VALUES(1),(2),(NULL)) SELECT n FROM x WHERE n NOT IN (SELECT n FROM x WHERE 0=1) ORDER BY n
+    - sql: >-
+        WITH x(n) AS (VALUES(1),(2),(NULL)) SELECT n FROM x WHERE n NOT IN (SELECT n FROM x WHERE n IS NULL) ORDER BY n
+    - sql: >-
+        WITH x(n) AS (VALUES(1),(2)) SELECT (SELECT n FROM x WHERE n>3) AS empty_result
+    - sql: >-
+        WITH x(n) AS (VALUES(1),(2)) SELECT (SELECT n FROM x ORDER BY n DESC) AS first_result
+    - sql: >-
+        SELECT NULL AS n UNION SELECT NULL UNION SELECT 1 ORDER BY n
+    - sql: >-
+        SELECT NULL AS n INTERSECT SELECT NULL
+    - sql: >-
+        SELECT NULL AS n EXCEPT SELECT NULL
+    - sql: >-
+        WITH x(n) AS (VALUES(1),(2),(3)) SELECT n,count(*) OVER (ORDER BY n ROWS BETWEEN 2 FOLLOWING AND 1 FOLLOWING) AS c FROM x ORDER BY n
+    - sql: >-
+        WITH x(n) AS (VALUES(1),(2),(3)) SELECT n,sum(n) OVER (ORDER BY n ROWS BETWEEN 2 FOLLOWING AND 1 FOLLOWING) AS s FROM x ORDER BY n
+- name: writes
+  verify: SELECT n,word FROM items ORDER BY n
+  setup:
+    - sql: >-
+        CREATE TABLE items (n INTEGER, word TEXT)
+    - sql: >-
+        INSERT INTO items(n,word) VALUES (?,?),(?,?)
+      args: [1, one, 2, two]
+  queries:
+    - sql: >-
+        INSERT INTO items(n,word) VALUES (3,'three') RETURNING n,word
+      restore: DELETE FROM items WHERE n=3
+    - sql: >-
+        UPDATE items SET word=upper(word) WHERE n=2 RETURNING n,word
+      restore: UPDATE items SET word='two' WHERE n=2
+    - sql: >-
+        DELETE FROM items WHERE n=1 RETURNING n,word
+      restore: INSERT INTO items(n,word) VALUES (1,'one')
+    - sql: >-
+        UPDATE items SET n=n+10 WHERE n>=2
+      restore: UPDATE items SET n=n-10 WHERE n>=12
+      exec: true
+    - sql: >-
+        DELETE FROM items WHERE n>20
+      exec: true
+    - sql: >-
+        DELETE FROM items WHERE TRUE
+      restore: INSERT INTO items(n,word) VALUES (12,'TWO'),(13,'three')
+      exec: true

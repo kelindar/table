@@ -399,7 +399,7 @@ func TestExpressionErrors(t *testing.T) {
 	for _, query := range []string{
 		"SELECT n + 1 FROM facts", "SELECT n FROM facts WHERE n + 1 > 0", "SELECT n FROM facts ORDER BY n + 1",
 		"SELECT lower(n) FROM facts", "SELECT n + name FROM facts", "SELECT unknown(name) FROM facts",
-		"SELECT missing + 1 FROM facts", "SELECT n FROM facts WHERE name LIKE ?", "SELECT n FROM facts WHERE n IN (SELECT n FROM facts)",
+		"SELECT missing + 1 FROM facts", "SELECT n FROM facts WHERE name LIKE ?", "SELECT n FROM facts WHERE n IN (SELECT n,name FROM facts)",
 	} {
 		t.Run(query, func(t *testing.T) { var v any; err := db.QueryRow(query).Scan(&v); assert.Error(t, err, fmt.Sprint(v)) })
 	}

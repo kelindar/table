@@ -44,7 +44,12 @@ db := tablesql.OpenWithOptions(store, tablesql.Options{
 defer db.Close()
 ```
 
-Positive limits apply to `SELECT`, `EXPLAIN ANALYZE` and `SHOW STATS FROM`. Exceeding one returns
+`MaxStatementBytes` limits the SQL text before parsing. `MaxExpressionDepth`
+checks nesting after parsing. On writable pools, set `MaxAffectedRows` and
+`MaxReturningRows` to bound write candidates before mutation. A direct ID
+list can count IDs that no longer exist.
+
+Positive scan and result limits apply to `SELECT`, `EXPLAIN ANALYZE` and `SHOW STATS FROM`. Exceeding one returns
 an error, possibly through `rows.Err()` after some rows have been read.
 Scans count candidate rows before filtering. A direct count reads the
 visible row counter and scans zero rows. The buffer limit counts retained
@@ -210,6 +215,31 @@ FROM books;
 depend on scan order. `CORR(x, y)`, `COVAR_POP(x, y)`, `COVAR_SAMP(x, y)`
 and `WEIGHTED_AVG(value, weight)` likewise use complete pairs. Undefined
 results such as zero total weight return NULL.
+
+## Query stages and windows
+
+Each SELECT reads at most one source. Use a nonrecursive CTE or a derived
+table to feed one stage into another. CTEs can refer to earlier definitions.
+Uncorrelated scalar subqueries return the first row or NULL for empty input.
+Subqueries also work with `IN` and `EXISTS`. Combine rows with `VALUES`,
+`UNION`, `UNION ALL`, `INTERSECT` or `EXCEPT`.
+
+```sql
+WITH priced AS (SELECT title, price FROM books WHERE price IS NOT NULL)
+SELECT title, price, rank() OVER (ORDER BY price) AS r
+FROM priced
+QUALIFY r <= 3
+ORDER BY price, title;
+```
+
+The top-level `QUALIFY` filters window results before final ordering and
+pagination. Use named or inline windows with `row_number`, `rank`,
+`dense_rank`, `lag`, `lead`, `first_value`, `last_value` or aggregates.
+With ordering, the default frame includes all peers of the current row.
+For an explicit frame use `ROWS`, for example
+`sum(price) OVER (ORDER BY title, _id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)`.
+Explicit `RANGE`, `GROUPS` and `EXCLUDE` are unsupported. These queries
+materialize intermediate rows. Moving frames may rescan their contents.
 
 ## Sorting results
 
@@ -381,10 +411,14 @@ Additional expressions include
 Simple projections reuse bound column readers. Prepared queries and writes
 reuse compiled expressions with numeric, boolean and text slots. A type
 change or a different specialized pattern or long IN list can require
-rebinding. Parameter-free grouped queries can reuse bindings and bounded
-scratch space. Each active execution has its own evaluation state.
+rebinding. Grouped queries can reuse reducer plans with parameters in
+WHERE and pagination. Each pool caches up to 32 statements of at most
+4096 bytes each in insertion order. Each active execution has its own evaluation state.
 
 ```sql
+EXPLAIN FORMAT JSON SELECT title FROM books WHERE _id = ?;
+EXPLAIN VALIDATE UPDATE books SET price = ? WHERE _id = ?;
+SELECT name, kind FROM information_schema.functions ORDER BY name;
 EXPLAIN QUERY PLAN SELECT title FROM books WHERE _id IN (?, ?) AND price < ?;
 EXPLAIN DELETE FROM books WHERE price < 0;
 EXPLAIN ANALYZE SELECT title FROM books WHERE price > 0 ORDER BY price LIMIT 5;
@@ -401,22 +435,23 @@ WHERE table_name = 'books' ORDER BY ordinal_position;
 ```
 
 `EXPLAIN` returns one text column named `plan` without executing the
-statement. It describes the access strategy before schema or argument
+statement. `EXPLAIN FORMAT JSON` returns the plan as JSON. It describes the access strategy before schema or argument
 validation. `EXPLAIN ANALYZE` executes a SELECT and reports the plan,
 scanned, matched and returned row counts, and elapsed nanoseconds for
 the entire query. Writes are rejected. Equality and `IN` on `_id` use direct
 reads, including unions and intersections of ID predicates.
-`EXPLAIN VALIDATE` binds a SELECT with its arguments and checks columns
+`EXPLAIN VALIDATE` binds SELECT, INSERT, UPDATE or DELETE and checks columns
 without scanning data rows or calling a text embedder. Row-dependent
-errors can still occur at execution. `EXPLAIN ANALYZE VERBOSE` also reports
+errors, type conversions and CHECK failures can still occur at execution. `EXPLAIN ANALYZE VERBOSE` also reports
 group and sort counts, peak buffered rows, estimated peak buffered bytes,
 result bytes and scan, grouping and sort times in nanoseconds. Grouping
 work during the scan is included in scan time.
 
 `SHOW CAPABILITIES` lists supported features and whether writes are enabled.
-`SHOW FUNCTIONS` lists scalar and aggregate calls. Append `FULL` to include
+`SHOW FUNCTIONS` lists scalar, aggregate and window calls. Append `FULL` to include
 signatures and return types. `SHOW STATS FROM books` scans the table to
-compute per-column row, NULL and exact distinct non-NULL counts. It retains
+compute per-column row, NULL and exact distinct non-NULL counts,
+minimum and maximum values, and the mean for numeric columns. It retains
 one key per distinct value per column, so set limits on large tables.
 
 `SHOW TABLE STATUS`

@@ -7,6 +7,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestQualifyIdentifier(t *testing.T) {
+	for _, q := range []string{"SELECT qualify FROM t", "SELECT n AS qualify FROM t ORDER BY qualify"} {
+		s, err := Parse(q)
+		require.NoError(t, err, q)
+		assert.False(t, s.Complex, q)
+	}
+}
+
 func TestParse(t *testing.T) {
 	s, err := Parse(`/* schema */ create table if not exists "my table" ("group" TEXT CHECK ("group" IN ('é,b','it''s',';')), vec VECTOR16(4));`)
 	require.NoError(t, err)

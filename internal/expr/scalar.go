@@ -24,6 +24,23 @@ func bindMath(t *translator, name string, args []term) (term, error) {
 			return term{}, fmt.Errorf("abs expects a number")
 		}
 		kind = args[0].kind
+		if read := args[0].eval; read != nil {
+			return term{kind: kind, eval: func(env any) (scalar, error) {
+				v, err := read(env)
+				if err != nil || !v.valid {
+					return v, err
+				}
+				switch {
+				case kind == "number":
+					v.f = math.Abs(v.f)
+				case v.i == math.MinInt64:
+					return scalar{}, fmt.Errorf("integer overflow in abs")
+				case v.i < 0:
+					v.i = -v.i
+				}
+				return v, nil
+			}}, nil
+		}
 		fn = func(a []any) (any, error) {
 			if f, ok := a[0].(float64); ok {
 				return math.Abs(f), nil
@@ -295,46 +312,36 @@ func jsonCall(name string, a []any) (any, error) {
 	if !gjson.Valid(raw) {
 		return nil, fmt.Errorf("invalid JSON")
 	}
-	v := gjson.Parse(raw)
+	var path any
 	if len(a) > 1 {
-		path := fmt.Sprint(a[1])
-		if name == "->" || name == "->>" {
-			if !strings.HasPrefix(path, "$") {
-				path = "$." + path
-			}
-		}
-		if !strings.HasPrefix(path, "$") {
-			return nil, fmt.Errorf("invalid JSON path %q", path)
-		}
-		for path = path[1:]; len(path) > 0; {
-			var key string
-			switch path[0] {
-			case '.':
-				path = path[1:]
-				end := strings.IndexAny(path, ".[")
-				if end < 0 {
-					end = len(path)
-				}
-				key, path = path[:end], path[end:]
-				if key == "" || strings.ContainsAny(key, "*?#@|!\\") {
-					return nil, fmt.Errorf("invalid JSON field")
-				}
-			case '[':
-				var ok bool
-				key, path, ok = strings.Cut(path[1:], "]")
-				if _, err := strconv.ParseUint(key, 10, 32); !ok || err != nil {
-					return nil, fmt.Errorf("invalid JSON array index")
-				}
-				if !v.IsArray() {
-					if name == "json_exists" {
-						return false, nil
-					}
+		path = a[1]
+	}
+	return jsonPathValue(name, gjson.Parse(raw), path)
+}
+
+// A literal path on a stored JSON field needs no VM argument slice or
+// repeated validation. The row reader owns the cached document.
+func (t *translator) extract(name, kind string, args []term) term {
+	if read := args[0].document; read != nil && len(args) == 2 {
+		if path, ok := args[1].node.(*ast.ConstantNode); ok && path.Value != nil {
+			return term{kind: kind, node: t.call(func(...any) (any, error) {
+				v, ok := read()
+				if !ok {
 					return nil, nil
 				}
-			default:
-				return nil, fmt.Errorf("invalid JSON path")
-			}
-			v = v.Get(key)
+				return jsonPathValue(name, v, path.Value)
+			})}
+		}
+	}
+	return t.invoke(kind, args, named(name, jsonCall))
+}
+
+func jsonPathValue(name string, v gjson.Result, input any) (any, error) {
+	if input != nil {
+		var err error
+		v, err = lookupPath(v, name, input)
+		if err != nil {
+			return nil, err
 		}
 	}
 	if name == "json_exists" {
@@ -354,6 +361,59 @@ func jsonCall(name string, a []any) (any, error) {
 		v.ForEach(func(_, _ gjson.Result) bool { count++; return true })
 		return count, nil
 	}
+	return jsonScalar(name, v)
+}
+
+func lookupPath(v gjson.Result, name string, input any) (gjson.Result, error) {
+	path, ok := input.(string)
+	if !ok {
+		path = fmt.Sprint(input)
+	}
+	if (name == "->" || name == "->>") && !strings.HasPrefix(path, "$") {
+		path = "$." + path
+	}
+	if !strings.HasPrefix(path, "$") {
+		return gjson.Result{}, fmt.Errorf("invalid JSON path %q", path)
+	}
+	for path = path[1:]; len(path) > 0; {
+		index := path[0] == '['
+		key, rest, err := pathStep(path)
+		if err != nil {
+			return gjson.Result{}, err
+		}
+		if index && !v.IsArray() {
+			return gjson.Result{}, nil
+		}
+		v = v.Get(key)
+		path = rest
+	}
+	return v, nil
+}
+
+func pathStep(path string) (string, string, error) {
+	switch path[0] {
+	case '.':
+		path = path[1:]
+		end := strings.IndexAny(path, ".[")
+		if end < 0 {
+			end = len(path)
+		}
+		key := path[:end]
+		if key == "" || strings.ContainsAny(key, "*?#@|!\\") {
+			return "", "", fmt.Errorf("invalid JSON field")
+		}
+		return key, path[end:], nil
+	case '[':
+		key, rest, ok := strings.Cut(path[1:], "]")
+		if _, err := strconv.ParseUint(key, 10, 32); !ok || err != nil {
+			return "", "", fmt.Errorf("invalid JSON array index")
+		}
+		return key, rest, nil
+	}
+	return "", "", fmt.Errorf("invalid JSON path")
+}
+
+func jsonScalar(name string, v gjson.Result) (any, error) {
 	kind := v.Type.String()
 	switch v.Type {
 	case gjson.JSON:

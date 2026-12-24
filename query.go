@@ -714,11 +714,22 @@ type RowReader struct {
 	row    Row
 	buf    rowBuffer
 	vector []float32
+	doc    *jsonField
+}
+
+type jsonField struct {
+	name  string
+	value gjson.Result
 }
 
 // Reset borrows row until the next Reset or the end of the row's lifetime,
 // whichever comes first. It invalidates any vector returned by Get.
-func (r *RowReader) Reset(row Row) { r.row = row }
+func (r *RowReader) Reset(row Row) {
+	r.row = row
+	if r.doc != nil {
+		*r.doc = jsonField{}
+	}
+}
 
 // ID returns the current row ID.
 func (r *RowReader) ID() string { return r.row.id }
@@ -726,27 +737,66 @@ func (r *RowReader) ID() string { return r.row.id }
 // BorrowText returns a text field valid until the next Reset. Use Get[string]
 // to keep the string beyond the current row.
 func (r *RowReader) BorrowText(field string) (string, bool) {
+	s, _, ok := r.BorrowTextKey(field)
+	return s, ok
+}
+
+// BorrowTextKey also returns a one-based dictionary key, or zero for
+// plain text. Keys are local to a column. Text is borrowed until Reset.
+func (r *RowReader) BorrowTextKey(field string) (string, int64, bool) {
 	row := &r.row
-	if row.editField != "" || row.edits != nil || len(row.payload) == 0 || row.schema[field].kind != TypeText {
-		return row.Get[string](field)
+	d := row.schema[field]
+	if row.editField != "" || row.edits != nil || len(row.payload) == 0 || d.kind != TypeText && d.kind != dictionaryText {
+		s, ok := row.Get[string](field)
+		return s, 0, ok
 	}
 	if row.payload[0] != '{' {
 		raw, err := r.buf.unpack(row.payload, row.maxRowBytes)
 		if err != nil {
-			return "", false
+			return "", 0, false
 		}
 		row.payload, row.data = raw.json, raw.data
 	}
 	input := lookupJSON(row.payload, field)
-	return input.Str, input.Type == gjson.String
+	if d.kind == dictionaryText {
+		if input.Type != gjson.Number || !d.validIndex(input.Num) {
+			return "", 0, false
+		}
+		i := int(input.Num)
+		return d.labels[i], int64(i + 1), true
+	}
+	return input.Str, 0, input.Type == gjson.String
+}
+
+// TextEqual compares dictionary-backed text by key. The second result
+// distinguishes a missing column from a different label.
+func (r *RowReader) TextEqual(field, target string) (bool, bool) {
+	text, key, ok := r.BorrowTextKey(field)
+	if key == 0 {
+		return text == target && ok, ok
+	}
+	id, found := r.row.schema[field].ids[target]
+	return found && int64(id+1) == key, true
 }
 
 // Get reads a field like Row.Get. A returned []float32 is read-only and
 // valid only until the next Get or Reset. Other results are owned.
+// Get[gjson.Result] shares the last parsed JSON column until Reset.
 func (r *RowReader) Get[T any](field string) (T, bool) {
 	var zero T
 	row := &r.row
 	if row.editField != "" || row.edits != nil || len(row.payload) == 0 {
+		if _, ok := any(zero).(gjson.Result); ok {
+			if row.schema[field].kind != TypeJSON {
+				return zero, false
+			}
+			c, ok := row.field(field)
+			if !ok {
+				return zero, false
+			}
+			v, ok := any(gjson.Parse(c.Text)).(T)
+			return v, ok
+		}
 		return row.Get[T](field)
 	}
 	if row.payload[0] != '{' {
@@ -757,6 +807,22 @@ func (r *RowReader) Get[T any](field string) (T, bool) {
 		row.payload, row.data = raw.json, raw.data
 	}
 	switch any(zero).(type) {
+	case gjson.Result:
+		if row.schema[field].kind != TypeJSON {
+			return zero, false
+		}
+		if r.doc == nil {
+			r.doc = new(jsonField)
+		}
+		if r.doc.name != field {
+			raw := lookupJSON(row.payload, field)
+			if !raw.Exists() {
+				return zero, false
+			}
+			*r.doc = jsonField{field, gjson.Parse(strings.Clone(raw.Raw))}
+		}
+		v, ok := any(r.doc.value).(T)
+		return v, ok
 	case string:
 		if row.schema[field].kind != TypeText {
 			return row.Get[T](field)

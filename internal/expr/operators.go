@@ -111,6 +111,19 @@ func (t *translator) binary(n *sql.BinaryExpr) (term, error) {
 			return term{kind: a.kind, eval: eval}, nil
 		}
 	}
+	if a.eval == nil && b.eval == nil && a.kind == b.kind && (n.Op == sql.PLUS || n.Op == sql.MINUS || n.Op == sql.STAR) && sameNumeric(n.X, n.Y) {
+		var combined term
+		var bindErr error
+		node := t.let(a.node, func(shared ast.Node) ast.Node {
+			a.node, b.node = shared, shared
+			combined, bindErr = t.operation(n.Op, a, b)
+			return t.node(combined)
+		})
+		if bindErr != nil {
+			return term{}, bindErr
+		}
+		return term{kind: combined.kind, node: node}, nil
+	}
 	return t.operation(n.Op, a, b)
 }
 
@@ -153,7 +166,7 @@ func (t *translator) operation(op sql.Token, a, b term) (term, error) {
 		if name == "->>" {
 			kind = "scalar"
 		}
-		return t.invoke(kind, []term{a, b}, named(name, jsonCall)), nil
+		return t.extract(name, kind, []term{a, b}), nil
 	}
 	if op == sql.AND || op == sql.OR {
 		return t.logic(op, a, b)
