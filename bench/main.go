@@ -50,34 +50,9 @@ func main() {
 			log.Fatal(err)
 		}
 	}
-	t, err := store.Open(ctx, "items", benchmarkSchema())
+	t, id, err := seedItems(ctx, store)
 	if err != nil {
 		log.Fatal(err)
-	}
-	for i := 0; i < 1000; i++ {
-		admitted, receipt := t.Write(ctx, "", func(row *table.Row) error {
-			if err := row.Set("name", fmt.Sprintf("row-%d", i)); err != nil {
-				return err
-			}
-			return row.Set("score", float64(i))
-		})
-		if admitted.ID() == "" {
-			log.Fatal(receipt.Wait())
-		}
-	}
-	if err := store.Sync(ctx); err != nil {
-		log.Fatal(err)
-	}
-	id := ""
-	for row, err := range t.Each(ctx) {
-		if err != nil {
-			log.Fatal(err)
-		}
-		id = row.ID()
-		break
-	}
-	if id == "" {
-		log.Fatal("seed table: no rows")
 	}
 	jsonRow, err := t.Read(ctx, id)
 	if err != nil {

@@ -1,0 +1,213 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"testing"
+	"time"
+
+	"github.com/kelindar/s3"
+	"github.com/kelindar/s3/aws"
+	"github.com/kelindar/s3/mock"
+	"github.com/kelindar/table"
+	tablesql "github.com/kelindar/table/sql"
+	"github.com/stretchr/testify/require"
+)
+
+// BenchmarkSQL uses one warm store for all paths. Each operation consumes
+// the result, including database/sql conversion and cursor cleanup.
+func BenchmarkSQL(b *testing.B) {
+	ctx := context.Background()
+	server := mock.New("table-sql-bench", "us-east-1")
+	defer server.Close()
+	key := aws.DeriveKey(server.URL(), "access", "secret", "us-east-1", "s3")
+	store, err := table.New("s3://table-sql-bench/bench",
+		table.WithBucket(s3.NewBucket(key, "table-sql-bench")), table.WithRefreshInterval(time.Hour))
+	require.NoError(b, err)
+	defer func() { require.NoError(b, store.Close(ctx)) }()
+	db := tablesql.Open(store)
+	defer func() { require.NoError(b, db.Close()) }()
+
+	items, id, err := seedItems(ctx, store)
+	require.NoError(b, err)
+
+	b.Run("lookup", func(b *testing.B) {
+		compareQueries(b, db, "SELECT name, score FROM items WHERE _id = ?", id,
+			func(b *testing.B) {
+				row, err := items.Read(ctx, id)
+				if err != nil {
+					b.Fatal(err)
+				}
+				name, _ := row.Get[string]("name")
+				score, _ := row.Get[float64]("score")
+				if name != "row-999" || score != 999 {
+					b.Fatal(name, score)
+				}
+			},
+			func(b *testing.B, rows *sql.Rows) {
+				var name string
+				var score float64
+				if !rows.Next() {
+					b.Fatal("missing row", rows.Err())
+				}
+				if err := rows.Scan(&name, &score); err != nil {
+					b.Fatal(err)
+				}
+				if name != "row-999" || score != 999 {
+					b.Fatal(name, score)
+				}
+			})
+	})
+
+	b.Run("count-1000", func(b *testing.B) {
+		compareQueries(b, db, "SELECT COUNT(*) FROM items WHERE score >= ?", 900,
+			func(b *testing.B) {
+				count := 0
+				for row, err := range items.Each(ctx) {
+					if err != nil {
+						b.Fatal(err)
+					}
+					if score, ok := row.Get[float64]("score"); ok && score >= 900 {
+						count++
+					}
+				}
+				if count != 100 {
+					b.Fatal(count)
+				}
+			},
+			func(b *testing.B, rows *sql.Rows) {
+				var count int
+				if !rows.Next() {
+					b.Fatal("missing count", rows.Err())
+				}
+				if err := rows.Scan(&count); err != nil {
+					b.Fatal(err)
+				}
+				if count != 100 {
+					b.Fatal(count)
+				}
+			})
+	})
+
+	b.Run("filter-1000", func(b *testing.B) {
+		const wantSum = float64((900+999)*100/2 + 100*len("row-900"))
+		compareQueries(b, db, "SELECT name, score FROM items WHERE score >= ?", 900,
+			func(b *testing.B) {
+				var sum float64
+				for row, err := range items.Each(ctx) {
+					if err != nil {
+						b.Fatal(err)
+					}
+					score, ok := row.Get[float64]("score")
+					if !ok || score < 900 {
+						continue
+					}
+					name, _ := row.Get[string]("name")
+					sum += score + float64(len(name))
+				}
+				if sum != wantSum {
+					b.Fatal(sum)
+				}
+			},
+			func(b *testing.B, rows *sql.Rows) {
+				var sum, score float64
+				var name string
+				for rows.Next() {
+					if err := rows.Scan(&name, &score); err != nil {
+						b.Fatal(err)
+					}
+					sum += score + float64(len(name))
+				}
+				if sum != wantSum {
+					b.Fatal(sum)
+				}
+			})
+	})
+
+	b.Run("top10-1000", func(b *testing.B) {
+		vectors, err := seedVectors(ctx, store)
+		require.NoError(b, err)
+		query := make([]float32, 64)
+		query[0] = 1
+		native := func(b *testing.B) (out [10]float64) {
+			i := 0
+			for match, err := range vectors.Find(ctx, "embedding", query) {
+				if err != nil {
+					b.Fatal(err)
+				}
+				out[i] = match.Distance
+				i++
+				if i == len(out) {
+					break
+				}
+			}
+			if i != len(out) {
+				b.Fatal(i)
+			}
+			return out
+		}
+		expected := native(b)
+		compareQueries(b, db, "SELECT cosine_distance(embedding, ?) AS d FROM vectors ORDER BY d LIMIT 10", query,
+			func(b *testing.B) {
+				if native(b) != expected {
+					b.Fatal("unexpected distances")
+				}
+			},
+			func(b *testing.B, rows *sql.Rows) {
+				var got [10]float64
+				i := 0
+				for rows.Next() {
+					if i == len(got) {
+						b.Fatal("too many rows")
+					}
+					if err := rows.Scan(&got[i]); err != nil {
+						b.Fatal(err)
+					}
+					i++
+				}
+				if i != len(got) || got != expected {
+					b.Fatal(got)
+				}
+			})
+	})
+}
+
+func compareQueries(b *testing.B, db *sql.DB, query string, arg any, native func(*testing.B), scan func(*testing.B, *sql.Rows)) {
+	ctx := context.Background()
+	b.Run("native", func(b *testing.B) {
+		native(b)
+		b.ReportAllocs()
+		for b.Loop() {
+			native(b)
+		}
+	})
+	for _, mode := range []string{"prepared", "sql"} {
+		b.Run(mode, func(b *testing.B) {
+			run := func() (*sql.Rows, error) { return db.QueryContext(ctx, query, arg) }
+			if mode == "prepared" {
+				stmt, err := db.PrepareContext(ctx, query)
+				require.NoError(b, err)
+				defer func() { require.NoError(b, stmt.Close()) }()
+				run = func() (*sql.Rows, error) { return stmt.QueryContext(ctx, arg) }
+			}
+			read := func() {
+				rows, err := run()
+				if err != nil {
+					b.Fatal(err)
+				}
+				scan(b, rows)
+				if err := rows.Close(); err != nil {
+					b.Fatal(err)
+				}
+				if err := rows.Err(); err != nil {
+					b.Fatal(err)
+				}
+			}
+			read()
+			b.ReportAllocs()
+			for b.Loop() {
+				read()
+			}
+		})
+	}
+}

@@ -97,6 +97,88 @@ callback rejects its edits. The callback's row is borrowed; keep the returned
 row for committed values. Do not call table or store operations inside the
 callback.
 
+## SQL
+
+Import `github.com/kelindar/table/sql` as `tablesql` to query an existing
+store through Go's `database/sql`. The pool shares the store's local view.
+Close the pool before closing the store.
+
+```go
+db := tablesql.Open(store)
+defer db.Close()
+
+_, err := db.ExecContext(ctx, `
+    CREATE TABLE products (
+        name TEXT, price REAL, status ENUM('active','archived'),
+        embedding VECTOR32(3)
+    )`)
+if err != nil {
+    return err
+}
+
+var id string
+err = db.QueryRowContext(ctx, `
+    INSERT INTO products (name, price, status, embedding)
+    VALUES (?, ?, ?, ?) RETURNING _id`,
+    "notebook", 12.50, "active", []float32{1, 0, 0},
+).Scan(&id)
+if err != nil {
+    return err
+}
+```
+
+Alternatively, import `database/sql` and blank-import
+`_ "github.com/kelindar/table/sql"`. Then call
+`db, err := sql.Open("table", "s3://my-bucket/inventory")`.
+This pool owns a single store and closes it on `db.Close()`.
+
+Run one statement per call. Use `?` for positional parameters. These examples
+show the supported forms.
+
+```sql
+SHOW TABLES;
+DESCRIBE products;
+SHOW CREATE TABLE products;
+SELECT * FROM products WHERE _id = ?;
+SELECT COUNT(*) FROM products WHERE status = 'active';
+SELECT name, cosine_distance(embedding, ?) AS distance
+FROM products
+WHERE status = 'active' AND price < ? AND embedding IS NOT NULL
+ORDER BY distance LIMIT 10;
+UPDATE products SET price = ? WHERE _id = ?;
+DELETE FROM products WHERE _id = ?;
+```
+
+- `SHOW TABLES` lists persisted table IDs under the store prefix.
+  `DESCRIBE` (or `DESC`) returns field names and canonical types.
+  `SHOW CREATE TABLE` returns the table name and its DDL. Creation follows
+  `Store.Open` semantics, so an existing table must match the supplied schema.
+- Names are case-sensitive. SQL reserves `_id` for the generated string ID.
+  `SELECT *` returns it first, followed by fields in name order. Missing
+  values read as SQL NULL. Use `IS NULL` or `IS NOT NULL` to test them.
+- Single-table queries support scalar comparisons against literals or
+  parameters, parentheses, `AND`, `OR`, aliases, one `ORDER BY` expression,
+  `LIMIT` and `OFFSET`. Results are buffered before returning to the caller.
+  Use a limit for large queries. Ordered queries with a limit retain at most
+  the requested limit plus offset in candidate rows.
+- Bind `INTEGER` as `int64`, `REAL` as `float64`, `BOOLEAN` as `bool`, and
+  `DATETIME` as `time.Time`. Integer literals and parameters retain all 64 bits.
+  Boolean literals are `TRUE` and `FALSE`.
+- Bind `BLOB` as `[]byte` or use a hex literal like `X'00FF'`. For `JSON`,
+  pass the encoded document as `[]byte` or SQL text, e.g. `'{"a":1}'`.
+  Both column types scan into `[]byte`. JSON comparisons use compact bytes
+  with sorted object keys. JSON `'null'` is present. Omit a column on insert
+  to leave it missing. Explicit SQL `NULL` writes are rejected.
+- Bind vectors as `[]float32`. Vector columns scan
+  into `[]byte` as JSON arrays. With `WithEmbedder`, a string can also supply
+  a vector. Cosine distance returns NULL for missing or zero row vectors.
+  NULL sorts first in ascending order.
+- Writes affect one row and wait for its receipt. Use `QueryRowContext` for
+  `INSERT ... RETURNING` and `ExecContext` for writes without results.
+  Updates and deletes require equality on `_id`. Cancellation after admission
+  can leave durability uncertain. Transactions, joins and grouping are
+  unsupported.
+
 ## Field types
 
 ```go
@@ -321,6 +403,12 @@ row, then ends the scan. A sleeping table yields `ErrClosed` after closing start
 An early `break` ends the scan normally.
 `Store` and `Table` support concurrent use; a `Row` does not.
 
+For repeated reads during a scan, declare `var reader table.RowReader`
+outside the loop and call `reader.Reset(row)` inside it. Use
+`reader.Get[T](field)` to reuse the decompression and vector buffers.
+Copy any returned vector you need to keep before the next `Get` or `Reset`.
+The reader borrows the row and cannot extend its lifetime.
+
 ## Find rows
 
 `Find(ctx, field, query)` returns an iterator like `Each`. Each match embeds
@@ -488,8 +576,21 @@ go test -run '^$' -bench '^BenchmarkOutage$' -benchtime=30s .
 cd bench
 go test -race ./...
 go vet ./...
+go test -run '^$' -bench '^BenchmarkSQL$' -benchmem -benchtime=500ms -count=5 .
 go run .
 ```
+
+`BenchmarkSQL` compares native reads, a reused prepared statement, and
+`db.QueryContext` with SQL text on every call. Each path uses the same warm
+store. Seeding, syncing, initial table access and statement preparation for
+the prepared case happen before timing. SQL timings include scanning results
+and closing the cursor.
+
+The lookup reads two fields by ID. The count and filter both scan 1,000
+rows and match 100. The filter reads both fields for every match. The vector
+case returns the ten smallest cosine distances across 1,000 64-dimensional
+vectors. Native `Find` ranks all matches while SQL uses a bounded heap, so
+this case compares the full search implementations.
 
 Each sustained round includes 2,048 inserts and a final sync. Percentiles
 measure local admission latency in microseconds. Recovery loads roughly
