@@ -303,6 +303,6 @@ func main() {
 func benchmarkSchema() table.Schema {
 	return table.Schema{
 		"name":  "TEXT",
-		"score": "NUMBER",
+		"score": "REAL",
 	}
 }

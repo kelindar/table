@@ -262,7 +262,7 @@ func (t *Table) commit(ctx context.Context, m mutation) Receipt {
 			return Receipt{err: ErrBackpressure}
 		}
 	}
-	rowPayload, _, err := prepareMutation(t.records[m.ID], m)
+	rowPayload, _, err := t.fields.prepareMutation(t.records[m.ID], m)
 	if err != nil {
 		return Receipt{err: err}
 	}
@@ -319,10 +319,10 @@ func (t *Table) enqueue(item queued) {
 	t.pendingBytes += item.size
 }
 
-func (t *Table) apply(m mutation) error { return applyMutation(t.records, m) }
+func (t *Table) apply(m mutation) error { return t.fields.applyMutation(t.records, m) }
 
-func applyMutation(records map[string]recordState, m mutation) error {
-	payload, changed, err := prepareMutation(records[m.ID], m)
+func (defs fields) applyMutation(records map[string]recordState, m mutation) error {
+	payload, changed, err := defs.prepareMutation(records[m.ID], m)
 	if err != nil || !changed {
 		return err
 	}
@@ -331,7 +331,7 @@ func applyMutation(records map[string]recordState, m mutation) error {
 }
 
 // prepareMutation reports whether any field or the existence stamp advances.
-func prepareMutation(current recordState, m mutation) ([]byte, bool, error) {
+func (defs fields) prepareMutation(current recordState, m mutation) ([]byte, bool, error) {
 	var raw rowPayload
 	patch := func(field string, value cell) error {
 		if old, ok := current.Fields[field]; ok && !newer(m.Stamp, old) {
@@ -340,7 +340,7 @@ func prepareMutation(current recordState, m mutation) ([]byte, bool, error) {
 		if err := raw.load(current.Payload); err != nil {
 			return fmt.Errorf("table: decode row payload: %w", err)
 		}
-		if err := raw.patch(field, value); err != nil {
+		if err := raw.patch(field, value, defs); err != nil {
 			return fmt.Errorf("table: patch row field %q: %w", field, err)
 		}
 		return nil

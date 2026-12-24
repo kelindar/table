@@ -104,7 +104,7 @@ func WithStorePending(writes int, bytes int64) Option {
 	}
 }
 
-// WithMaxValueBytes caps each text or packed vector value. Default 1 MiB.
+// WithMaxValueBytes caps each text, compact JSON, BLOB or packed vector value. Default 1 MiB.
 func WithMaxValueBytes(bytes int) Option {
 	return func(o *options) { o.MaxValueBytes = bytes }
 }

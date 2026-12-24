@@ -26,10 +26,10 @@ func (defs fields) hash(schema Schema) uint64 {
 		switch decl := schema[id]; decl {
 		case "TEXT":
 			payload.WriteByte(byte(TypeText))
-		case "NUMBER":
-			payload.WriteByte(byte(TypeNumber))
-		case "DATE":
-			payload.WriteByte(byte(TypeDate))
+		case "REAL":
+			payload.WriteByte(byte(TypeReal))
+		case "DATETIME":
+			payload.WriteByte(byte(TypeDateTime))
 		default:
 			if defs[id].legacy {
 				decl = strings.Replace(decl, "VECTOR32(", "VECTOR(", 1)

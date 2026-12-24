@@ -114,8 +114,8 @@ func TestRowClone(t *testing.T) {
 func TestRowSetGet(t *testing.T) {
 	row := Row{schema: mustFields(Schema{
 		"text":   "TEXT",
-		"number": "NUMBER",
-		"date":   "DATE",
+		"number": "REAL",
+		"date":   "DATETIME",
 		"status": "ENUM('first','choice')",
 	})}
 	wantTime := time.Unix(12, 34)
@@ -171,8 +171,8 @@ func TestRowSetJSON(t *testing.T) {
 	row := Row{schema: mustFields(Schema{
 		"text":    "TEXT",
 		"escaped": "TEXT",
-		"number":  "NUMBER",
-		"date":    "DATE",
+		"number":  "REAL",
+		"date":    "DATETIME",
 		"status":  "ENUM('first','choice')",
 	})}
 	date := jsontext.Value(`"2024-01-02T03:04:05.000000006Z"`)
@@ -245,8 +245,8 @@ func BenchmarkSetJSON(b *testing.B) {
 		kind  string
 		value jsontext.Value
 	}{
-		{"number", "NUMBER", rawJSON(`12.5`)},
-		{"date", "DATE", rawJSON(`"2024-01-02T03:04:05.000000006Z"`)},
+		{"number", "REAL", rawJSON(`12.5`)},
+		{"date", "DATETIME", rawJSON(`"2024-01-02T03:04:05.000000006Z"`)},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			row := Row{schema: mustFields(Schema{"value": tc.kind}), edits: make(map[string]cell)}
@@ -418,7 +418,7 @@ func TestRowUnmarshal(t *testing.T) {
 		require.NoError(t, row.UnmarshalJSON([]byte(`{"score":1}`)))
 		field, value, values := rowChanges(row)
 		assert.Equal(t, "score", field)
-		assert.Equal(t, cell{Type: TypeNumber, Number: 1}, value)
+		assert.Equal(t, cell{Type: TypeReal, Number: 1}, value)
 		assert.Empty(t, values)
 	})
 
@@ -507,7 +507,7 @@ func BenchmarkUnmarshalJSON(b *testing.B) {
 }
 
 func TestRowSetNumbers(t *testing.T) {
-	row := Row{schema: mustFields(Schema{"n": "NUMBER"})}
+	row := Row{schema: mustFields(Schema{"n": "REAL"})}
 	for _, input := range []any{float64(1), float32(2), int(3), int8(4), int16(5), int32(6), int64(7), uint(8), uint8(9), uint16(10), uint32(11), uint64(12)} {
 		require.NoError(t, row.Set("n", input))
 	}
@@ -526,12 +526,12 @@ func TestRowSetNumbers(t *testing.T) {
 	}
 	assert.ErrorIs(t, row.Set("n", time.Time{}), ErrInvalidValue)
 	tooEarly := time.Date(1000, time.January, 1, 0, 0, 0, 0, time.UTC)
-	dateRow := Row{schema: mustFields(Schema{"d": "DATE"})}
+	dateRow := Row{schema: mustFields(Schema{"d": "DATETIME"})}
 	assert.ErrorIs(t, dateRow.Set("d", tooEarly), ErrInvalidValue)
 
 	invalidType := Row{schema: fields{"invalid": {}}}
 	assert.ErrorIs(t, invalidType.Set("invalid", rawJSON(`1`)), ErrInvalidValue)
-	_, ok = as[jsontext.Value](cell{Type: TypeNumber, Number: math.NaN()})
+	_, ok = as[jsontext.Value](cell{Type: TypeReal, Number: math.NaN()})
 	assert.False(t, ok)
 	_, ok = as[bool](cell{Type: TypeText, Text: "true"})
 	assert.False(t, ok)
@@ -542,7 +542,7 @@ func TestRowSetNumbers(t *testing.T) {
 func TestRowNumberJSON(t *testing.T) {
 	for _, number := range []float64{0, math.Copysign(0, -1), 1.25, -17, math.MaxFloat64, math.SmallestNonzeroFloat64} {
 		row := Row{
-			schema:  mustFields(Schema{"name": "TEXT", "number": "NUMBER"}),
+			schema:  mustFields(Schema{"name": "TEXT", "number": "REAL"}),
 			payload: codec.Compress([]byte(`{"name":"kept","number":1}`)),
 		}
 		require.NoError(t, row.Set("number", number))
@@ -560,7 +560,7 @@ func TestRowNumberJSON(t *testing.T) {
 }
 
 func TestNumberGet(t *testing.T) {
-	row := Row{schema: mustFields(Schema{"n": "NUMBER"})}
+	row := Row{schema: mustFields(Schema{"n": "REAL"})}
 	require.NoError(t, row.Set("n", 12))
 	tests := []struct {
 		name string
@@ -607,7 +607,7 @@ func TestTableEach(t *testing.T) {
 	require.NoError(t, err)
 	table, err := store.Open(ctx, "items", Schema{
 		"name":  "TEXT",
-		"score": "NUMBER",
+		"score": "REAL",
 	})
 	require.NoError(t, err)
 	created, receipt := writeValues(t, table, ctx, "", map[string]any{"name": "one", "score": 3.5})

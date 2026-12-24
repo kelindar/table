@@ -132,7 +132,7 @@ func TestBinaryMerge(t *testing.T) {
 		for _, id := range []string{first, second} {
 			c, ok := encodeVector([]float32{n}, defs[id])
 			require.True(t, ok)
-			require.NoError(t, p.patch(id, c))
+			require.NoError(t, p.patch(id, c, defs))
 		}
 		return recordState{Payload: p.compress(), Existence: old, Fields: map[string]stamp{first: recent, second: old}}
 	}
@@ -165,7 +165,7 @@ func TestBinaryMerge(t *testing.T) {
 	_, err = splitRow([]byte{2})
 	assert.ErrorIs(t, err, ErrInvalidValue)
 	broken := rowPayload{json: []byte(`{"a":8}`), data: make([]byte, 4)}
-	assert.ErrorIs(t, broken.patch("a", cell{Type: TypeVector32, Text: "abcd"}), ErrInvalidValue)
+	assert.ErrorIs(t, broken.patch("a", cell{Type: TypeVector32, Text: "abcd"}, defs), ErrInvalidValue)
 }
 
 func TestLegacyVectors(t *testing.T) {

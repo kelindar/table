@@ -78,7 +78,7 @@ func testStoreOpen(t *testing.T) {
 	schema := testSchema()
 	created, err := store.Open(ctx, "items", schema)
 	require.NoError(t, err)
-	schema["name"] = "NUMBER"
+	schema["name"] = "REAL"
 	assert.Equal(t, testSchema(), created.Schema())
 	again, err := store.Open(ctx, "items", testSchema())
 	require.NoError(t, err)

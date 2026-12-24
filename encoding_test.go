@@ -21,7 +21,7 @@ func TestSchemaHash(t *testing.T) {
 	}{
 		{name: "empty", hash: 0xc44bdff4074eecdb},
 		{name: "scalar", schema: Schema{"a": "TEXT"}, hash: 0x7a513a99e57d087e},
-		{name: "mixed", schema: Schema{"z": "NUMBER", "a": "DATE"}, hash: 0x82bf67602b1d2cd},
+		{name: "mixed", schema: Schema{"z": "REAL", "a": "DATETIME"}, hash: 0x82bf67602b1d2cd},
 		{name: "long", schema: Schema{strings.Repeat("field", 512): "ENUM('a')"}, hash: 0x30f1510dae66bc9a},
 	} {
 		t.Run(tc.name, func(t *testing.T) { assert.Equal(t, tc.hash, schemaHash(tc.schema)) })
@@ -98,10 +98,10 @@ func TestEncodingValidation(t *testing.T) {
 	assert.NoError(t, validateID("row-1"))
 
 	assert.True(t, maps.Equal(testSchema(), maps.Clone(testSchema())))
-	assert.True(t, maps.Equal(Schema{"a": "TEXT", "b": "NUMBER"}, Schema{"b": "NUMBER", "a": "TEXT"}))
+	assert.True(t, maps.Equal(Schema{"a": "TEXT", "b": "REAL"}, Schema{"b": "REAL", "a": "TEXT"}))
 	assert.False(t, maps.Equal(testSchema(), Schema{"other": "TEXT"}))
 	assert.Equal(t, "TEXT", testSchema()["name"])
-	assert.Equal(t, schemaHash(Schema{"a": "TEXT", "b": "NUMBER"}), schemaHash(Schema{"b": "NUMBER", "a": "TEXT"}))
+	assert.Equal(t, schemaHash(Schema{"a": "TEXT", "b": "REAL"}), schemaHash(Schema{"b": "REAL", "a": "TEXT"}))
 
 	copy := maps.Clone(testSchema())
 	delete(copy, "name")
@@ -122,7 +122,7 @@ func TestEncodingHelpers(t *testing.T) {
 
 	_, _, many = rowChanges(Row{edits: map[string]cell{
 		"name":  {Type: TypeText, Text: "one"},
-		"score": {Type: TypeNumber, Number: 2},
+		"score": {Type: TypeReal, Number: 2},
 	}})
 	assert.Len(t, many, 2)
 

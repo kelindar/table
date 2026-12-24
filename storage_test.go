@@ -676,7 +676,7 @@ func TestSegmentAtomic(t *testing.T) {
 	}
 	second := mutation{
 		ID: "bad/row", Stamp: stamp{Physical: 2, Actor: "b"}, Existence: existenceVisible,
-		Field: "score", Value: cell{Type: TypeNumber, Number: 2},
+		Field: "score", Value: cell{Type: TypeReal, Number: 2},
 	}
 	key := "segment-atomic/tables/items/segments/atomic.bin"
 	data, err := codec.Pack(objectSegment, segment{ID: "atomic", SchemaHash: table.hash, Mutations: []mutation{first, second}})
@@ -702,7 +702,7 @@ func TestSegmentAtomic(t *testing.T) {
 func TestSegmentFields(t *testing.T) {
 	table := &Table{store: &Store{options: options{MaxValueBytes: 5}}, hash: 1, fields: mustFields(Schema{
 		"name":  "TEXT",
-		"score": "NUMBER",
+		"score": "REAL",
 	})}
 	marker := stamp{Physical: 1, Actor: "actor"}
 	valid := mutation{
@@ -717,14 +717,14 @@ func TestSegmentFields(t *testing.T) {
 	cases := map[string]func(*mutation){
 		"row ID":        func(m *mutation) { m.ID = "bad/id" },
 		"field ID":      func(m *mutation) { m.Field = "missing" },
-		"value type":    func(m *mutation) { m.Value.Type = TypeNumber },
+		"value type":    func(m *mutation) { m.Value.Type = TypeReal },
 		"value payload": func(m *mutation) { m.Value.Number = 3 },
 		"value length":  func(m *mutation) { m.Value.Text = "longer" },
 		"zero clock":    func(m *mutation) { m.Stamp.Physical = 0 },
 		"missing actor": func(m *mutation) { m.Stamp.Actor = "" },
-		"non-finite":    func(m *mutation) { m.Field = "score"; m.Value = cell{Type: TypeNumber, Number: math.NaN()} },
+		"non-finite":    func(m *mutation) { m.Field = "score"; m.Value = cell{Type: TypeReal, Number: math.NaN()} },
 		"two forms": func(m *mutation) {
-			m.Values = map[string]cell{"score": {Type: TypeNumber, Number: 1}}
+			m.Values = map[string]cell{"score": {Type: TypeReal, Number: 1}}
 		},
 		"no operation": func(m *mutation) { m.Existence = existenceUnchanged; m.Field = ""; m.Value = cell{} },
 	}
@@ -1534,7 +1534,7 @@ func BenchmarkReplication(b *testing.B) {
 			stores[i] = store
 			store.storage = countedStore{store.storage, &calls}
 			if i < writers {
-				tables[i], err = store.Open(ctx, tableID, Schema{"i": "NUMBER"})
+				tables[i], err = store.Open(ctx, tableID, Schema{"i": "REAL"})
 				require.NoError(b, err)
 			}
 		}

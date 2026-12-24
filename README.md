@@ -102,16 +102,33 @@ callback.
 ```go
 schema := table.Schema{
     "name":      "TEXT",
-    "price":     "NUMBER",
-    "created":   "DATE",
+    "quantity":  "INTEGER",
+    "available": "BOOLEAN",
+    "photo":     "BLOB",
+    "metadata":  "JSON",
+    "price":     "REAL",
+    "created":   "DATETIME",
     "status":    "ENUM('pending','active','archived')",
     "embedding": "VECTOR32(1536)",
 }
 ```
 
 `Open` accepts case-insensitive type names. `Table.Schema()` returns canonical
-declarations. Text, numbers and dates take Go strings, numbers and `time.Time`.
+declarations. Existing tables with `NUMBER` or `DATE` open as `REAL` or
+`DATETIME`. Use the new names in schema declarations and update Go references
+to `TypeReal` and `TypeDateTime`.
 
+* `TEXT` takes a string, `BOOLEAN` a bool, and `DATETIME` a `time.Time`.
+* `REAL` stores finite float64 values. Integer inputs must be exactly
+  representable. `INTEGER` accepts Go integers in the signed 64-bit range.
+  Use `row.Get[int64]("quantity")` for the full range. Narrower integer
+  reads return false on overflow.
+* `BLOB` copies a `[]byte` on write. `row.Get[[]byte]("photo")` returns
+  an independent slice.
+* `JSON` takes raw JSON as `[]byte` or `jsontext.Value`. Other Go values
+  are marshaled, so a Go string becomes a JSON string. Use
+  `row.Get[jsontext.Value]("metadata")` for raw JSON or read into a Go
+  type such as a struct. JSON `null` is a present value.
 * Use `row.Set("status", "active")` and `row.Get[string]("status")`. Enum
   labels are unique and case-sensitive. Double a quote inside a label, as in
   `ENUM('it''s ready','waiting')`. Stored rows use zero-based IDs, so order
@@ -133,7 +150,8 @@ overflow. Both round at `Set`, so staged reads match persisted reads.
 
 Rows with binary fields store JSON and packed bytes in one compressed
 payload. JSON holds byte offsets into the binary section. The schema supplies
-each field's width. Scalar-only rows keep their existing format. Public JSON
+vector widths. Each BLOB has a variable-length byte count followed by its
+raw bytes. Rows without binary fields keep their existing format. Public JSON
 uses standard Base64 of the little-endian packed bytes. For `VECTOR8`, the
 four-byte scale comes first, followed by the signed bytes.
 
@@ -279,7 +297,9 @@ Missing fields and deleted rows are skipped.
 | Column | Query | Result order |
 | --- | --- | --- |
 | `TEXT` | Case-sensitive substring, or a whole-string pattern with `*` for any sequence and `?` for one character | Unspecified |
-| `NUMBER`, `DATE`, `ENUM` | Exact number, `time.Time`, or enum label | Unspecified |
+| `REAL`, `INTEGER`, `BOOLEAN`, `DATETIME`, `ENUM` | Exact value of the declared type | Unspecified |
+| `BLOB` | Identical bytes | Unspecified |
+| `JSON` | Whole value after compaction and object key sorting. Numeric spelling matters | Unspecified |
 | Vector | Nonzero finite `[]float32` of the column dimension, or text with an embedder | Increasing cosine distance, then row ID |
 
 Scalar matches stream under the same read lock as `Each`. Their distance is
@@ -362,7 +382,7 @@ Pass options to `New` to change these defaults:
 | `WithMaxBatchBytes(bytes)` | 1 MiB |
 | `WithPending(writes, bytes)` | 4,096 writes / 64 MiB per table |
 | `WithStorePending(writes, bytes)` | 16,384 writes / 256 MiB per store |
-| `WithMaxValueBytes(bytes)` | 1 MiB per text or packed vector value |
+| `WithMaxValueBytes(bytes)` | 1 MiB per text, compact JSON, BLOB or packed vector value |
 | `WithMaxObjectBytes(bytes)` | 64 MiB per encoded object |
 
 Full pending queues report `ErrBackpressure` through the receipt; oversized

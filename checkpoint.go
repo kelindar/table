@@ -112,7 +112,7 @@ func (t *Table) buildCheckpoint(ctx context.Context, head checkpointPointer, obj
 					return nil, err
 				}
 			}
-			if err := applyMutation(dirty[i], m); err != nil {
+			if err := t.fields.applyMutation(dirty[i], m); err != nil {
 				return nil, fmt.Errorf("table: apply segment %q for checkpoint: %w", name, err)
 			}
 			next.Meta.MaxClock = maxStamp(next.Meta.MaxClock, m.Stamp)
@@ -312,9 +312,9 @@ func (t *Table) validateCheckpoint(checkpoint diskCheckpoint) error {
 			marker, exists := record.Fields[field]
 			definition, defined := t.fields[field]
 			value, ok := storedCell(input, definition, raw.data)
-			if ok && definition.size > 0 && input.Type == gjson.Number {
-				off, _ := binaryOffset(input, definition.size, len(raw.data))
-				spans = append(spans, binarySpan{off, definition.size})
+			if ok && definition.kind.binary() && input.Type == gjson.Number {
+				span, _ := binaryRange(input, definition.size, raw.data)
+				spans = append(spans, span)
 			}
 			if !exists || !defined || !ok || !validStamp(marker) || newer(marker, checkpoint.MaxClock) || t.validateValue(field, value) != nil {
 				valid = false
@@ -351,12 +351,12 @@ func mergeRecord(current, incoming recordState, defs fields) (recordState, error
 		if !value.Exists() {
 			return recordState{}, ErrInvalidSegment
 		}
-		if d := defs[field]; d.size > 0 {
+		if d := defs[field]; d.kind.binary() {
 			c, ok := storedCell(value, d, source.data)
 			if !ok {
 				return recordState{}, ErrInvalidSegment
 			}
-			err = raw.patch(field, c)
+			err = raw.patch(field, c, defs)
 		} else {
 			raw.json, err = sjson.SetRawBytesOptions(raw.json, jsonPath(field), []byte(value.Raw), &sjson.Options{Optimistic: true, ReplaceInPlace: true})
 		}
