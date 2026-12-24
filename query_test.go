@@ -752,3 +752,31 @@ func TestEachErrors(t *testing.T) {
 		assert.NoError(t, err)
 	})
 }
+
+func TestRowReader(t *testing.T) {
+	defs := mustFields(Schema{"name": "TEXT", "x.y": "REAL", "n": "INTEGER", "doc": "JSON"})
+	first := Row{id: "first", schema: defs, payload: codec.Compress([]byte(`{"name":"first","x.y":2.5,"n":9223372036854775807,"doc":1.5}`))}
+	var reader RowReader
+	reader.Reset(first)
+	assert.Equal(t, first.ID(), reader.ID())
+	value, ok := reader.Get[float64]("x.y")
+	assert.True(t, ok)
+	assert.Equal(t, 2.5, value)
+	num, ok := reader.Get[int64]("n")
+	assert.True(t, ok)
+	assert.Equal(t, int64(math.MaxInt64), num)
+	v, ok := reader.Get[float64]("doc")
+	assert.True(t, ok)
+	assert.Equal(t, 1.5, v)
+	name, ok := reader.Get[string]("name")
+	assert.True(t, ok)
+	reader.Reset(Row{schema: defs, payload: codec.Compress([]byte(`{"name":"other"}`))})
+	_, ok = reader.Get[float64]("x.y")
+	assert.False(t, ok)
+	assert.Equal(t, "first", name)
+	require.NoError(t, first.Set("x.y", 3.5))
+	reader.Reset(first)
+	value, ok = reader.Get[float64]("x.y")
+	assert.True(t, ok)
+	assert.Equal(t, 3.5, value)
+}

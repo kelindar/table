@@ -12,6 +12,7 @@ import (
 	"math"
 	"strconv"
 	"time"
+	"unsafe"
 
 	"github.com/tidwall/gjson"
 )
@@ -662,4 +663,95 @@ func (t *Table) Each(ctx context.Context) iter.Seq2[Row, error] {
 			yield(Row{}, err)
 		}
 	}
+}
+
+// RowReader reuses decompression and vector buffers across rows in a scan.
+// The zero value is ready for use. Do not copy a reader after first use or
+// share it between goroutines.
+type RowReader struct {
+	row    Row
+	buf    rowBuffer
+	vector []float32
+}
+
+// Reset borrows row until the next Reset or the end of the row's lifetime,
+// whichever comes first. It invalidates any vector returned by Get.
+func (r *RowReader) Reset(row Row) { r.row = row }
+
+// ID returns the current row ID.
+func (r *RowReader) ID() string { return r.row.id }
+
+// Get reads a field like Row.Get. A returned []float32 is read-only and
+// valid only until the next Get or Reset. Other results are owned.
+func (r *RowReader) Get[T any](field string) (T, bool) {
+	var zero T
+	row := &r.row
+	if row.editField != "" || row.edits != nil || len(row.payload) == 0 {
+		return row.Get[T](field)
+	}
+	if row.payload[0] != '{' {
+		raw, err := r.buf.unpack(row.payload, row.maxRowBytes)
+		if err != nil {
+			return zero, false
+		}
+		row.payload, row.data = raw.json, raw.data
+	}
+	switch any(zero).(type) {
+	case string:
+		if row.schema[field].kind != TypeText {
+			return row.Get[T](field)
+		}
+		// GetBytes copies the string so it survives reuse of the row buffer.
+		input := gjson.GetBytes(row.payload, jsonPath(field))
+		if input.Type != gjson.String {
+			return zero, false
+		}
+		return any(input.Str).(T), true
+	case float64, int64:
+		kind := row.schema[field].kind
+		if kind != TypeReal && kind != TypeInteger {
+			return row.Get[T](field)
+		}
+		// Only numeric values escape. Keep the string view and any substrings
+		// local to this lookup while the decompression buffer is immutable.
+		raw := unsafe.String(unsafe.SliceData(row.payload), len(row.payload))
+		input := gjson.Get(raw, jsonPath(field))
+		if input.Type != gjson.Number {
+			return zero, false
+		}
+		if kind == TypeInteger {
+			if _, ok := any(zero).(int64); !ok {
+				return zero, false
+			}
+			n, err := strconv.ParseInt(input.Raw, 10, 64)
+			return any(n).(T), err == nil
+		}
+		if math.IsInf(input.Num, 0) || math.IsNaN(input.Num) {
+			return zero, false
+		}
+		if _, ok := any(zero).(int64); ok {
+			return numberAs[T](input.Num)
+		}
+		return any(input.Num).(T), true
+	case []float32:
+		d := row.schema[field]
+		if d.dims == 0 {
+			return row.Get[T](field)
+		}
+		input := gjson.GetBytes(row.payload, jsonPath(field))
+		if !input.Exists() {
+			return zero, false
+		}
+		packed, ok := binaryField(input, d, row.data)
+		if !ok {
+			return zero, false
+		}
+		if cap(r.vector) < d.dims {
+			r.vector = make([]float32, d.dims)
+		}
+		r.vector = r.vector[:d.dims]
+		unpackVector(r.vector, d.kind, packed)
+		return any(r.vector).(T), true
+	}
+	return row.Get[T](field)
 }

@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
+	"slices"
 	"time"
 
 	"github.com/kelindar/async"
@@ -303,4 +305,43 @@ func (s *Store) releasePending(writes int, bytes int64) {
 	s.pending -= writes
 	s.pendingBytes -= bytes
 	s.budgetMu.Unlock()
+}
+
+// Tables returns an owned, sorted list of table IDs under this store's prefix,
+// including tables created by other stores. Discovery does not load rows.
+func (s *Store) Tables(ctx context.Context) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s.state.Load() != storeOpen {
+		return nil, ErrClosed
+	}
+	entries, err := s.storage.List(ctx, s.key("", ""))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("table: list tables: %w", err)
+	}
+	var ids []string
+	for _, entry := range entries {
+		id := entry.Name()
+		if !entry.IsDir() || !identity.Valid(id) {
+			continue
+		}
+		_, _, err := s.readSchema(ctx, id)
+		if IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids, nil
+}
+
+// EmbedText runs the configured embedder once and returns an owned vector.
+// It returns ErrInvalidValue if the store has no embedder.
+func (s *Store) EmbedText(ctx context.Context, text string) ([]float32, error) {
+	v, err := embedText(ctx, s.options.Embedder, text)
+	return slices.Clone(v), err
 }
