@@ -1,4 +1,4 @@
-// Package simd packs, validates and scores vectors using native kernels or portable Go.
+// Package simd accelerates vector and text operations using native kernels or portable Go.
 package simd
 
 import (

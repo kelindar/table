@@ -2,11 +2,10 @@ package expr
 
 import (
 	"fmt"
-	"regexp"
-	"strings"
 	"time"
 
 	"github.com/expr-lang/expr/ast"
+	"github.com/kelindar/table/internal/search"
 	sql "github.com/rqlite/sql"
 )
 
@@ -153,9 +152,12 @@ func (t *translator) operation(op sql.Token, a, b term) (term, error) {
 		if !ok || a.kind != "text" || b.kind != "text" {
 			return term{}, fmt.Errorf("LIKE requires text and a constant pattern")
 		}
-		pattern := strings.NewReplacer("%", ".*", "_", ".").Replace(regexp.QuoteMeta(c.Value.(string)))
+		match, err := search.Like(c.Value.(string))
+		if err != nil {
+			return term{}, err
+		}
 		v := term{kind: "boolean", node: t.strict(t.node(a), func(x ast.Node) ast.Node {
-			return binary("matches", x, &ast.StringNode{Value: "(?s)^" + pattern + "$"})
+			return t.call(func(args ...any) (any, error) { return match(args[0].(string)), nil }, x)
 		})}
 		if op == sql.NOTLIKE {
 			return t.not(v)

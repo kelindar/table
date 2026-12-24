@@ -12,6 +12,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/kelindar/table/internal/expr"
+	"github.com/kelindar/table/internal/search"
+	"github.com/kelindar/table/internal/simd"
 	sql "github.com/rqlite/sql"
 )
 
@@ -157,7 +159,7 @@ func (p *checkParser) term() condition {
 		result.test = func(c cell) bool {
 			n := len(c.Text)
 			if c.Type == TypeText {
-				n = utf8.RuneCountInString(c.Text)
+				n = simd.RuneCount(c.Text)
 			}
 			return test(cell{Type: TypeInteger, Integer: int64(n)})
 		}
@@ -205,12 +207,11 @@ func (p *checkParser) comparison(kind Type, lhs string) condition {
 		if kind != TypeText {
 			return condition{}
 		}
-		pattern := strings.NewReplacer("%", ".*", "_", ".").Replace(regexp.QuoteMeta(v.Text))
-		re, err := regexp.Compile("(?s)^" + pattern + "$")
+		match, err := search.Like(v.Text)
 		if err != nil {
 			return condition{}
 		}
-		result.test = func(c cell) bool { return re.MatchString(c.Text) }
+		result.test = func(c cell) bool { return match(c.Text) }
 	case "BETWEEN":
 		if !p.take("AND") {
 			return condition{}

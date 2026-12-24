@@ -11,6 +11,7 @@ import (
 	"maps"
 	"math"
 	"strconv"
+	"strings"
 	"time"
 	"unsafe"
 
@@ -261,8 +262,11 @@ func (r *Row) field(field string) (cell, bool) {
 		if err != nil {
 			return cell{}, false
 		}
-		value := gjson.GetBytes(raw, jsonPath(field))
-		return storedCell(value, definition, r.data)
+		value, ok := storedCell(lookupJSON(raw, field), definition, r.data)
+		if value.Type == TypeText || value.Type == TypeJSON {
+			value.Text = strings.Clone(value.Text)
+		}
+		return value, ok
 	}
 	return cell{}, false
 }
@@ -277,6 +281,31 @@ func (r *Row) decode() ([]byte, error) {
 		r.payload, r.data = raw.json, raw.data
 	}
 	return r.payload, nil
+}
+
+// lookupJSON borrows the row buffer. Clone any strings retained by callers.
+func lookupJSON(data []byte, field string) gjson.Result {
+	raw := unsafe.String(unsafe.SliceData(data), len(data))
+	off := simd.FieldOffset(raw, field)
+	if off == 0 {
+		return gjson.Get(raw, jsonPath(field))
+	}
+	tail := raw[off:]
+	// Parse consumes the entire suffix for containers, so use a bounded lookup.
+	if tail[0] <= ' ' || tail[0] == '{' || tail[0] == '[' {
+		return gjson.Get(raw, jsonPath(field))
+	}
+	if tail[0] == '"' && len(tail) >= 64 {
+		if end := strings.IndexByte(tail[1:], '"'); end >= 0 {
+			str := tail[1 : end+1]
+			if strings.IndexByte(str, '\\') < 0 {
+				return gjson.Result{Type: gjson.String, Index: off, Raw: tail[:end+2], Str: str}
+			}
+		}
+	}
+	value := gjson.Parse(tail)
+	value.Index = off
+	return value
 }
 
 func jsonPath(field string) string {
@@ -705,21 +734,18 @@ func (r *RowReader) Get[T any](field string) (T, bool) {
 		if row.schema[field].kind != TypeText {
 			return row.Get[T](field)
 		}
-		// GetBytes copies the string so it survives reuse of the row buffer.
-		input := gjson.GetBytes(row.payload, jsonPath(field))
+		// Keep the result valid across reuse of the row buffer.
+		input := lookupJSON(row.payload, field)
 		if input.Type != gjson.String {
 			return zero, false
 		}
-		return any(input.Str).(T), true
+		return any(strings.Clone(input.Str)).(T), true
 	case float64, int64:
 		kind := row.schema[field].kind
 		if kind != TypeReal && kind != TypeInteger {
 			return row.Get[T](field)
 		}
-		// Only numeric values escape. Keep the string view and any substrings
-		// local to this lookup while the decompression buffer is immutable.
-		raw := unsafe.String(unsafe.SliceData(row.payload), len(row.payload))
-		input := gjson.Get(raw, jsonPath(field))
+		input := lookupJSON(row.payload, field)
 		if input.Type != gjson.Number {
 			return zero, false
 		}
@@ -742,7 +768,7 @@ func (r *RowReader) Get[T any](field string) (T, bool) {
 		if d.dims == 0 {
 			return row.Get[T](field)
 		}
-		input := gjson.GetBytes(row.payload, jsonPath(field))
+		input := lookupJSON(row.payload, field)
 		if !input.Exists() {
 			return zero, false
 		}

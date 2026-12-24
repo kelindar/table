@@ -6,7 +6,6 @@ import (
 
 	"github.com/kelindar/table/internal/search"
 	"github.com/kelindar/table/internal/simd"
-	"github.com/tidwall/gjson"
 )
 
 // Match embeds the matching row. Distance is 1 minus cosine similarity
@@ -51,7 +50,7 @@ func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Mat
 		}
 		var hits []search.Hit
 		var buf rowBuffer
-		path := jsonPath(field)
+
 		for row, err := range t.Each(ctx) {
 			if err != nil {
 				yield(Match{}, err)
@@ -65,7 +64,7 @@ func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Mat
 				yield(Match{}, err)
 				return
 			}
-			input := gjson.GetBytes(raw.json, path)
+			input := lookupJSON(raw.json, field)
 			if !input.Exists() {
 				continue
 			}

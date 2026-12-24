@@ -2,6 +2,7 @@ package search
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -15,6 +16,7 @@ func TestText(t *testing.T) {
 	}{
 		{"", "", true}, {"tea", "green tea", true}, {"Tea", "tea", false}, {"a?c", "a界c", true},
 		{"a?c", "abcde", false}, {"a*c", "a\nc", true}, {"*.txt", "xatxt", false}, {"*.[a]", "x.[a]", true},
+		{"*tea*", "green tea!", true}, {"ab*bc", "abc", false}, {"a*b*c", "abbc", true}, {"*", "", true},
 	} {
 		match, err := Text(tc.query)
 		require.NoError(t, err)
@@ -29,5 +31,34 @@ func TestNearest(t *testing.T) {
 	for hit := range Nearest(hits) {
 		assert.Equal(t, "f", hit.ID)
 		break
+	}
+}
+
+func TestLike(t *testing.T) {
+	for _, tc := range []struct {
+		pattern, input string
+		want           bool
+	}{
+		{"%", "", true}, {"", "a", false}, {"a", "ba", false}, {"a%", "ab", true}, {"%b", "ab", true},
+		{"ab%bc", "abc", false}, {"ab%bc", "abbc", true}, {"%a.b%", "xa.by", true},
+		{"%a.b%", "xabby", false}, {"%a%b%", "a\nb", true}, {"a_b", "a界b", true},
+		{"_", "\n", true}, {"%%", "ab", true}, {"%�", "\xff", true}, {"*?", "*?", true},
+	} {
+		match, err := Like(tc.pattern)
+		require.NoError(t, err)
+		assert.Equal(t, tc.want, match(tc.input), tc)
+	}
+}
+
+func BenchmarkText(b *testing.B) {
+	s := "prefix" + strings.Repeat("a", 4096) + "suffix"
+	for _, pattern := range []string{"prefix*", "*suffix", "*suffix*", "prefix*suffix", "prefix?*suffix"} {
+		match, err := Text(pattern)
+		require.NoError(b, err)
+		b.Run(pattern, func(b *testing.B) {
+			for b.Loop() {
+				match(s)
+			}
+		})
 	}
 }

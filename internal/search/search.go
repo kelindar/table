@@ -6,6 +6,7 @@ import (
 	"iter"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 // Text compiles a case-sensitive substring or a whole-string wildcard pattern.
@@ -14,9 +15,42 @@ func Text(pattern string) (func(string) bool, error) {
 	if !strings.ContainsAny(pattern, "*?") {
 		return func(s string) bool { return strings.Contains(s, pattern) }, nil
 	}
+	return wildcard(pattern, "*", "?")
+}
+
+// Like compiles a whole-string SQL LIKE pattern. Percent matches any
+// number of runes and underscore matches exactly one, including newlines.
+func Like(pattern string) (func(string) bool, error) {
+	return wildcard(pattern, "%", "_")
+}
+
+func wildcard(pattern, many, one string) (func(string) bool, error) {
+	// The regexp engine also matches invalid UTF-8 bytes as RuneError.
+	if !strings.Contains(pattern, one) && !strings.ContainsRune(pattern, utf8.RuneError) {
+		switch strings.Count(pattern, many) {
+		case 0:
+			return func(s string) bool { return s == pattern }, nil
+		case 1:
+			left, right, _ := strings.Cut(pattern, many)
+			if left == "" {
+				return func(s string) bool { return strings.HasSuffix(s, right) }, nil
+			}
+			if right == "" {
+				return func(s string) bool { return strings.HasPrefix(s, left) }, nil
+			}
+			return func(s string) bool {
+				return len(s) >= len(left)+len(right) && strings.HasPrefix(s, left) && strings.HasSuffix(s, right)
+			}, nil
+		case 2:
+			if strings.HasPrefix(pattern, many) && strings.HasSuffix(pattern, many) {
+				needle := pattern[len(many) : len(pattern)-len(many)]
+				return func(s string) bool { return strings.Contains(s, needle) }, nil
+			}
+		}
+	}
 	quoted := regexp.QuoteMeta(pattern)
-	quoted = strings.ReplaceAll(quoted, `\*`, ".*")
-	quoted = strings.ReplaceAll(quoted, `\?`, ".")
+	quoted = strings.ReplaceAll(quoted, regexp.QuoteMeta(many), ".*")
+	quoted = strings.ReplaceAll(quoted, regexp.QuoteMeta(one), ".")
 	re, err := regexp.Compile("(?s)^" + quoted + "$")
 	if err != nil {
 		return nil, err

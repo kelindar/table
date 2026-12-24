@@ -16,6 +16,7 @@ import (
 	"github.com/expr-lang/expr/conf"
 	"github.com/expr-lang/expr/parser"
 	"github.com/expr-lang/expr/vm"
+	"github.com/kelindar/table/internal/simd"
 	sql "github.com/rqlite/sql"
 )
 
@@ -395,6 +396,11 @@ func (t *translator) function(n *sql.Call) (term, error) {
 	case "length":
 		if a.kind != "text" && a.kind != "blob" && a.kind != "null" {
 			return term{}, fmt.Errorf("length expects text or blob")
+		}
+		if a.kind == "text" {
+			return term{kind: "integer", node: t.strict(t.node(a), func(x ast.Node) ast.Node {
+				return t.call(func(args ...any) (any, error) { return simd.RuneCount(args[0].(string)), nil }, x)
+			})}, nil
 		}
 		name, kind = "len", "integer"
 	case "lower", "upper":

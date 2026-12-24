@@ -9,12 +9,15 @@ import (
 	"maps"
 	"math"
 	"runtime"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/kelindar/table/internal/codec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func rawJSON(value string) jsontext.Value { return jsontext.Value(value) }
@@ -779,4 +782,38 @@ func TestRowReader(t *testing.T) {
 	value, ok = reader.Get[float64]("x.y")
 	assert.True(t, ok)
 	assert.Equal(t, 3.5, value)
+}
+
+func TestLookupJSON(t *testing.T) {
+	long := strings.Repeat("ab,界", 100)
+	for _, doc := range []string{
+		`{"a":"` + long + `","x":42,"b":false}`,
+		`{"a":"` + long + `\"tail","x":-0,"b":true}`,
+		`{"a":[{"x":1}],"x":{"x":3},"b":null}`,
+		`{"a": {"x":9},"x": [true,false],"b":2}`,
+		`{"\u0078":1,"x":2,"a":"\u0061"}`,
+		`{"a":"\"x\":2","x":-1.23e+12}`,
+		`{"x":9223372036854775807,"a":-9223372036854775808}`,
+		`{"x.y":3,"*":4,":key":5,"x":6}`,
+		`{ "x" : "a", "a" : 1 }`,
+	} {
+		for _, key := range []string{"a", "x", "b", "x.y", "*", ":key", "missing"} {
+			want := gjson.Get(doc, jsonPath(key))
+			got := lookupJSON([]byte(doc), key)
+			assert.Equal(t, want, got, key)
+			assert.Equal(t, math.Signbit(want.Num), math.Signbit(got.Num))
+		}
+	}
+}
+
+func BenchmarkLookupJSON(b *testing.B) {
+	for _, n := range []int{16, 256, 4096} {
+		doc := []byte(`{"name":"` + strings.Repeat("a", n) + `","score":12.5}`)
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			b.SetBytes(int64(len(doc)))
+			for b.Loop() {
+				lookupJSON(doc, "score")
+			}
+		})
+	}
 }
