@@ -224,7 +224,7 @@ func TestCheckpointMerge(t *testing.T) {
 	assert.Equal(t, newerExistence, merged.Existence)
 	assert.Equal(t, newerField, merged.Fields["name"])
 	assert.Equal(t, old, merged.Fields["score"])
-	row := Row{payload: merged.Payload, schema: mustFields(Schema{"name": "TEXT", "score": "NUMBER"})}
+	row := Row{payload: merged.Payload, schema: mustFields(Schema{"name": "TEXT", "score": "REAL"})}
 	name, ok := row.Get[string]("name")
 	assert.True(t, ok)
 	assert.Equal(t, "new", name)
@@ -303,7 +303,7 @@ func TestCheckpointLocalState(t *testing.T) {
 	assert.Equal(t, checkpointField, incoming["row"].Fields["score"])
 	assert.Equal(t, incomingOnlyPayload, table.records["new"].Payload)
 
-	row := Row{id: "row", payload: table.records["row"].Payload, schema: mustFields(Schema{"name": "TEXT", "score": "NUMBER"})}
+	row := Row{id: "row", payload: table.records["row"].Payload, schema: mustFields(Schema{"name": "TEXT", "score": "REAL"})}
 	name, ok := row.Get[string]("name")
 	assert.True(t, ok)
 	assert.Equal(t, "local", name)

@@ -31,7 +31,7 @@ func testBucketAt(url string) *s3.Bucket {
 func testSchema() Schema {
 	return Schema{
 		"name":  "TEXT",
-		"score": "NUMBER",
+		"score": "REAL",
 	}
 }
 
@@ -371,7 +371,7 @@ func BenchmarkParallelApply(b *testing.B) {
 		ID:    "row-0512",
 		Stamp: stamp{Physical: 1},
 		Field: "score",
-		Value: cell{Type: TypeNumber, Number: 1},
+		Value: cell{Type: TypeReal, Number: 1},
 	}
 	b.ReportAllocs()
 	b.RunParallel(func(pb *testing.PB) {
@@ -393,7 +393,7 @@ func BenchmarkWriteAdmission(b *testing.B) {
 	defer cancel()
 	table.fields = mustFields(Schema{
 		"name":  "TEXT",
-		"score": "NUMBER",
+		"score": "REAL",
 	})
 	options, err := (options{}).defaults()
 	if err != nil {
@@ -437,8 +437,8 @@ func BenchmarkWriteRows(b *testing.B) {
 			values := make(map[string]cell, width)
 			for i := 0; i < width; i++ {
 				id := fmt.Sprintf("field-%d", i)
-				table.fields[id] = definition{kind: TypeNumber}
-				values[id] = cell{Type: TypeNumber, Number: float64(i)}
+				table.fields[id] = definition{kind: TypeReal}
+				values[id] = cell{Type: TypeReal, Number: float64(i)}
 			}
 			require.NoError(b, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, Existence: existenceVisible, Values: values}))
 			table.start()

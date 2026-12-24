@@ -3,6 +3,7 @@ package table
 import (
 	"cmp"
 	"encoding/base64"
+	"encoding/binary"
 	"slices"
 	"strconv"
 
@@ -51,14 +52,35 @@ func binaryOffset(ref gjson.Result, size, limit int) (int, bool) {
 	return offset, err == nil && offset >= 0 && offset <= limit-size
 }
 
-func (p *rowPayload) patch(field string, c cell) error {
+// Fixed-width fields have a schema-defined size. Variable-width fields
+// include a length prefix so even empty values occupy a distinct span.
+func binaryRange(ref gjson.Result, width int, data []byte) (binarySpan, bool) {
+	off, ok := binaryOffset(ref, width, len(data))
+	if !ok {
+		return binarySpan{}, false
+	}
+	if width > 0 {
+		return binarySpan{off: off, size: width}, true
+	}
+	n, k := binary.Uvarint(data[off:])
+	if k <= 0 || n > uint64(len(data)-off-k) {
+		return binarySpan{}, false
+	}
+	return binarySpan{off: off, size: k + int(n), header: k}, true
+}
+
+func (p *rowPayload) patch(field string, c cell, defs fields) error {
 	var err error
 	if !c.Type.binary() {
 		p.json, err = patchRowJSON(p.json, field, c)
 		return err
 	}
 	path := jsonPath(field)
-	if ref := gjson.GetBytes(p.json, path); ref.Type == gjson.Number {
+	ref := gjson.GetBytes(p.json, path)
+	if c.Type == TypeBlob {
+		return p.patchBlob(path, ref, c.Text, defs)
+	}
+	if ref.Type == gjson.Number {
 		offset, ok := binaryOffset(ref, len(c.Text), len(p.data))
 		if !ok {
 			return ErrInvalidValue
@@ -74,11 +96,11 @@ func (p *rowPayload) patch(field string, c cell) error {
 }
 
 func binaryJSON(s string, d definition) (cell, bool) {
-	if len(s) != base64.StdEncoding.EncodedLen(d.size) {
+	if d.size > 0 && len(s) != base64.StdEncoding.EncodedLen(d.size) {
 		return cell{}, false
 	}
 	raw, err := base64.StdEncoding.Strict().DecodeString(s)
-	if err != nil || !d.validBinary(raw) {
+	if err != nil || (d.size > 0 && !d.validBinary(raw)) {
 		return cell{}, false
 	}
 	return cell{Type: d.kind, Text: string(raw)}, true
@@ -86,7 +108,7 @@ func binaryJSON(s string, d definition) (cell, bool) {
 
 // Reject gaps, duplicate offsets and overlapping fields before replay.
 // Otherwise an in-place overwrite could silently modify another field.
-type binarySpan struct{ off, size int }
+type binarySpan struct{ off, size, header int }
 
 func coversBinary(spans []binarySpan, size int) bool {
 	slices.SortFunc(spans, func(a, b binarySpan) int { return cmp.Compare(a.off, b.off) })
@@ -98,4 +120,54 @@ func coversBinary(spans []binarySpan, size int) bool {
 		end += s.size
 	}
 	return end == size
+}
+
+// Resize only when a BLOB changes length. Offsets before it remain valid.
+// All patches operate on a private copy of the decompressed row.
+func (p *rowPayload) patchBlob(path string, ref gjson.Result, value string, defs fields) error {
+	var header [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(header[:], uint64(len(value)))
+	if !ref.Exists() {
+		doc, err := sjson.SetBytes(p.json, path, len(p.data))
+		if err != nil {
+			return err
+		}
+		p.json = doc
+		p.data = append(p.data, header[:n]...)
+		p.data = append(p.data, value...)
+		return nil
+	}
+	old, ok := binaryRange(ref, 0, p.data)
+	if !ok {
+		return ErrInvalidValue
+	}
+	delta := n + len(value) - old.size
+	if delta != 0 {
+		end := old.off + old.size
+		for id, d := range defs {
+			if !d.kind.binary() {
+				continue
+			}
+			key := jsonPath(id)
+			other := gjson.GetBytes(p.json, key)
+			if other.Type != gjson.Number || other.Int() < int64(end) {
+				continue
+			}
+			doc, err := sjson.SetBytes(p.json, key, other.Int()+int64(delta))
+			if err != nil {
+				return err
+			}
+			p.json = doc
+		}
+		if delta > 0 {
+			p.data = append(p.data, make([]byte, delta)...)
+		}
+		copy(p.data[end+delta:], p.data[end:])
+		if delta < 0 {
+			p.data = p.data[:len(p.data)+delta]
+		}
+	}
+	copy(p.data[old.off:], header[:n])
+	copy(p.data[old.off+n:], value)
+	return nil
 }

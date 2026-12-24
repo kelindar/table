@@ -72,17 +72,23 @@ type Type uint8
 const (
 	// TypeText accepts text values.
 	TypeText Type = iota + 1
-	// TypeNumber accepts numeric values.
-	TypeNumber
-	// TypeDate accepts date values.
-	TypeDate
+	// TypeReal accepts numeric values.
+	TypeReal
+	// TypeDateTime accepts time.Time values.
+	TypeDateTime
 	// TypeEnum accepts declared string labels.
 	TypeEnum
 	legacyVector // Original Base64 float32 mutation, read only.
+	// TypeInteger stores signed 64-bit integers.
+	TypeInteger
+	// TypeBoolean stores true and false.
+	TypeBoolean
+	// TypeJSON stores a single JSON value.
+	TypeJSON
 )
 
 // Packed field kinds reserve the high bit. The row codec only needs
-// this flag and the fixed byte width from the compiled definition.
+// this flag and the byte width from the compiled definition.
 const binaryType Type = 0x80
 
 const (
@@ -92,14 +98,16 @@ const (
 	TypeVector16
 	// TypeVector32 stores IEEE binary32 components.
 	TypeVector32
+	// TypeBlob stores variable-length byte strings.
+	TypeBlob
 )
 
 // cell is the typed value carried by a staged edit or mutation.
 type cell struct {
-	Type   Type    // The active value type.
-	Text   string  // Text or immutable packed bytes for binary fields.
-	Number float64 // Number or zero-based enum index.
-	Date   int64   // Unix nanoseconds when TypeDate.
+	Type    Type    // The active value type.
+	Text    string  // Text, compact JSON or immutable packed bytes for binary fields.
+	Number  float64 // Number or zero-based enum index.
+	Integer int64   // Integer, boolean (0/1), or Unix nanoseconds.
 }
 
 // Receipt reports a mutation's admission error or waits for its S3 durability.

@@ -80,7 +80,7 @@ func TestRowExpansion(t *testing.T) {
 		value any
 	}{
 		{"text", "TEXT", strings.Repeat("\x00", 100)},
-		{"number", "NUMBER", -math.SmallestNonzeroFloat64},
+		{"number", "REAL", -math.SmallestNonzeroFloat64},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, bucket := testBucket(t)

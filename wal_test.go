@@ -189,7 +189,7 @@ func TestGroupAbort(t *testing.T) {
 func TestRowJSON(t *testing.T) {
 	row := Row{schema: mustFields(Schema{
 		"name":  "TEXT",
-		"score": "NUMBER",
+		"score": "REAL",
 	})}
 	require.NoError(t, json.Unmarshal([]byte(`{"name":"agent","score":3.5}`), &row))
 	data, err := json.Marshal(row)
@@ -375,7 +375,7 @@ func TestWALValidation(t *testing.T) {
 		{"clock", func(m *mutation) { m.Stamp.Physical = 0 }},
 		{"actor", func(m *mutation) { m.Stamp.Actor = "" }},
 		{"field", func(m *mutation) { m.Field = "missing" }},
-		{"value", func(m *mutation) { m.Value.Type = TypeNumber }},
+		{"value", func(m *mutation) { m.Value.Type = TypeReal }},
 		{"length", func(m *mutation) { m.Value.Text = "longer" }},
 		{"existence", func(m *mutation) { m.Existence = existenceDeleted + 1 }},
 	} {

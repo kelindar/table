@@ -26,7 +26,7 @@ func TestSchemaTypes(t *testing.T) {
 			assert.ErrorIs(t, err, ErrInvalidSchema)
 		})
 	}
-	for _, k := range []Type{TypeText, TypeNumber, TypeDate, TypeEnum} {
+	for _, k := range []Type{TypeText, TypeReal, TypeDateTime, TypeEnum} {
 		data, err := codec.Pack(legacySchema, map[string]Type{"a": k})
 		require.NoError(t, err)
 		s, _, err := decodeSchemaObject(data)
@@ -35,7 +35,7 @@ func TestSchemaTypes(t *testing.T) {
 			continue
 		}
 		require.NoError(t, err)
-		assert.Equal(t, []string{"", "TEXT", "NUMBER", "DATE"}[k], s["a"])
+		assert.Equal(t, []string{"", "TEXT", "REAL", "DATETIME"}[k], s["a"])
 		data[10]++
 		_, _, err = decodeSchemaObject(data)
 		assert.Error(t, err)

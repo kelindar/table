@@ -17,7 +17,7 @@ import (
 func TestFind(t *testing.T) {
 	ctx := t.Context()
 	_, bucket := testBucket(t)
-	schema := Schema{"v.8": "VECTOR8(2)", "v16": "VECTOR16(2)", "v32": "VECTOR32(2)", "name": "TEXT", "score": "NUMBER", "status": "ENUM('active','done')", "date": "DATE"}
+	schema := Schema{"v.8": "VECTOR8(2)", "v16": "VECTOR16(2)", "v32": "VECTOR32(2)", "name": "TEXT", "score": "REAL", "status": "ENUM('active','done')", "date": "DATETIME"}
 	open := func() (*Store, *Table) {
 		s, err := New("s3://table-test/find", WithBucket(bucket))
 		require.NoError(t, err)

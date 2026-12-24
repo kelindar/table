@@ -11,7 +11,10 @@ import (
 )
 
 func patchRowJSON(raw []byte, field string, value cell) ([]byte, error) {
-	if value.Type == TypeNumber || value.Type == TypeEnum {
+	if value.Type == TypeJSON {
+		return sjson.SetRawBytesOptions(raw, jsonPath(field), []byte(value.Text), &sjson.Options{Optimistic: true, ReplaceInPlace: true})
+	}
+	if value.Type == TypeReal || value.Type == TypeEnum {
 		number := strconv.AppendFloat(nil, value.Number, 'f', -1, 64)
 		return sjson.SetRawBytesOptions(raw, jsonPath(field), number, &sjson.Options{Optimistic: true, ReplaceInPlace: true})
 	}
@@ -55,9 +58,17 @@ func rowSizeLimit(schema Schema, maxValueBytes int) int64 {
 	for id, kind := range schema {
 		var valueSize int64
 		switch kind {
-		case "NUMBER":
+		case "INTEGER":
+			valueSize = 20
+		case "BOOLEAN":
+			valueSize = 5
+		case "JSON":
+			valueSize = int64(maxValueBytes)
+		case "BLOB":
+			valueSize = 30 + int64(maxValueBytes)
+		case "REAL":
 			valueSize = 327
-		case "DATE":
+		case "DATETIME":
 			valueSize = 32
 		case "TEXT":
 			valueSize = 2 + 6*int64(maxValueBytes)

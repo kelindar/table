@@ -17,8 +17,8 @@ type Match struct {
 }
 
 // Find scans visible rows that contain field. Text uses case-sensitive substring
-// matching, or a whole-string pattern when * or ? occurs. Numbers, dates and
-// enum labels match exactly. Scalar matches stream in Each order under the
+// matching, or a whole-string pattern when * or ? occurs. Other scalar fields match exactly, including
+// BLOB bytes and normalized JSON. Scalar matches stream in Each order under the
 // same read lock. Do not call table or store operations inside a scalar scan.
 //
 // Vector queries take a nonzero, finite []float32 of the declared dimension.
@@ -29,7 +29,7 @@ type Match struct {
 // retain a row. Breaking the loop stops iteration.
 func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Match, error] {
 	d := t.fields[field]
-	if text, ok := query.(string); ok && d.kind.binary() {
+	if text, ok := query.(string); ok && d.dims > 0 {
 		return func(yield func(Match, error) bool) {
 			v, err := embedText(ctx, t.store.options.Embedder, text)
 			if err != nil {
@@ -71,7 +71,7 @@ func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Mat
 				continue
 			}
 			if match != nil {
-				value, valid := storedCell(input, d, nil)
+				value, valid := storedCell(input, d, raw.data)
 				if !valid {
 					yield(Match{}, invalidField(field))
 					return

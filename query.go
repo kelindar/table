@@ -65,7 +65,7 @@ func (r Row) MarshalJSON() ([]byte, error) {
 	// Resolve references before applying staged edits. Offsets stay internal.
 	if len(r.data) > 0 {
 		for id, d := range r.schema {
-			if _, staged := r.edits[id]; d.size == 0 || staged || id == r.editField {
+			if _, staged := r.edits[id]; !d.kind.binary() || staged || id == r.editField {
 				continue
 			}
 			ref := gjson.GetBytes(raw, jsonPath(id))
@@ -172,11 +172,12 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// Set changes one field. Text and enum fields take string, number fields take
-// numeric Go values, and date fields take time.Time. Integers must be exactly
-// representable as float64. A jsontext.Value may be used for matching JSON
-// scalars; arrays, objects, and null are not table values.
-// Set stages an edit on this Row. Only an Insert or Write callback commits it.
+// Set stages a field edit. Only an Insert or Write callback commits it.
+// TEXT and ENUM take strings, DATETIME takes time.Time and BOOLEAN takes bool.
+// INTEGER accepts integers in the int64 range. REAL takes finite numbers
+// exactly representable as float64. BLOB copies a []byte.
+// JSON parses []byte or jsontext.Value and marshals other Go values.
+// For other fields a jsontext.Value must match the public row JSON format.
 // Vectors borrow []float32 for the call.
 // Values must be finite and match the declared size. VECTOR8 and VECTOR16
 // round on write. JSON vectors are base64 strings of packed bytes.
@@ -189,7 +190,7 @@ func (r *Row) Set[T any](field string, input T) error {
 		return invalidField(field)
 	}
 	var candidate any = input
-	if text, isText := candidate.(string); isText && definition.kind.binary() && r.embed != nil {
+	if text, isText := candidate.(string); isText && definition.dims > 0 && r.embed != nil {
 		v, err := r.embed(text)
 		if err != nil {
 			return err
@@ -224,8 +225,10 @@ func (r *Row) stage(field string, value *cell) {
 
 func cellBytes(value cell) int { return len(value.Text) }
 
-// Get returns field as T. Numbers can be read as float64 or an exact built-in
-// numeric type; dates can be read as time.Time or Unix nanoseconds (int64).
+// Get returns field as T. INTEGER supports exact integer conversions, REAL
+// supports exact numeric conversions and DATETIME returns time.Time or Unix
+// nanoseconds (int64). BLOB returns an owned []byte. JSON returns owned raw
+// bytes for []byte or jsontext.Value and decodes into concrete Go types.
 // Vectors return an owned []float32. Enums return their string label.
 // Missing fields and incompatible or lossy conversions return false.
 // The first stored-field access decodes this snapshot; later accesses reuse its JSON.
@@ -288,17 +291,20 @@ func binaryField(value gjson.Result, d definition, data []byte) ([]byte, bool) {
 		c, ok := binaryJSON(value.String(), d)
 		return []byte(c.Text), ok
 	}
-	off, ok := binaryOffset(value, d.size, len(data))
+	span, ok := binaryRange(value, d.size, data)
 	if !ok {
 		return nil, false
 	}
-	return data[off : off+d.size], true
+	return data[span.off+span.header : span.off+span.size], true
 }
 
 func storedCell(value gjson.Result, d definition, data []byte) (cell, bool) {
-	if d.size > 0 {
+	if d.kind.binary() {
 		raw, ok := binaryField(value, d, data)
 		return cell{Type: d.kind, Text: string(raw)}, ok
+	}
+	if d.kind == TypeJSON {
+		return cell{Type: TypeJSON, Text: value.Raw}, value.Exists()
 	}
 	if d.kind == TypeEnum {
 		n := value.Float()
@@ -315,16 +321,29 @@ func cellFromGJSON(value gjson.Result, d definition) (cell, bool) {
 	if !value.Exists() {
 		return cell{}, false
 	}
-	if d.size > 0 && value.Type == gjson.String {
+	if d.kind.binary() && value.Type == gjson.String {
 		return binaryJSON(value.String(), d)
 	}
 	switch kind {
+	case TypeJSON:
+		return jsonCell(value.Raw)
+	case TypeInteger:
+		if value.Type == gjson.Number {
+			n, err := strconv.ParseInt(value.Raw, 10, 64)
+			return cell{Type: kind, Integer: n}, err == nil
+		}
+		return cell{}, false
+	case TypeBoolean:
+		if value.Type == gjson.True || value.Type == gjson.False {
+			return cellFrom(value.Bool(), d)
+		}
+		return cell{}, false
 	case TypeText, TypeEnum:
 		if value.Type != gjson.String {
 			return cell{}, false
 		}
 		return cellFrom(value.String(), d)
-	case TypeNumber:
+	case TypeReal:
 		if value.Type != gjson.Number {
 			return cell{}, false
 		}
@@ -333,7 +352,7 @@ func cellFromGJSON(value gjson.Result, d definition) (cell, bool) {
 			return cell{}, false
 		}
 		return cell{Type: kind, Number: number}, true
-	case TypeDate:
+	case TypeDateTime:
 		if value.Type != gjson.String {
 			return cell{}, false
 		}
@@ -349,11 +368,27 @@ func cellFromGJSON(value gjson.Result, d definition) (cell, bool) {
 
 func cellFrom(input any, d definition) (cell, bool) {
 	kind := d.kind
+	if kind == TypeJSON {
+		return jsonInput(input)
+	}
 	if raw, ok := input.(jsontext.Value); ok {
 		return cellFromJSON(raw, d)
 	}
 
 	switch kind {
+	case TypeInteger:
+		n, ok := integerValue(input)
+		return cell{Type: kind, Integer: n}, ok
+	case TypeBoolean:
+		b, ok := input.(bool)
+		var n int64
+		if b {
+			n = 1
+		}
+		return cell{Type: kind, Integer: n}, ok
+	case TypeBlob:
+		b, ok := input.([]byte)
+		return cell{Type: kind, Text: string(b)}, ok
 	case TypeEnum:
 		if label, ok := input.(string); ok {
 			index, exists := d.ids[label]
@@ -365,15 +400,15 @@ func cellFrom(input any, d definition) (cell, bool) {
 		if value, ok := input.(string); ok {
 			return cell{Type: kind, Text: value}, true
 		}
-	case TypeNumber:
+	case TypeReal:
 		if value, ok := numberValue(input); ok {
 			return cell{Type: kind, Number: value}, true
 		}
-	case TypeDate:
+	case TypeDateTime:
 		if value, ok := input.(time.Time); ok {
 			nanos := value.UnixNano()
 			if time.Unix(0, nanos).Equal(value) {
-				return cell{Type: kind, Date: nanos}, true
+				return cell{Type: kind, Integer: nanos}, true
 			}
 		}
 	}
@@ -384,7 +419,7 @@ func cellFromJSON(raw jsontext.Value, d definition) (cell, bool) {
 	switch {
 	case !raw.IsValid() || raw.Kind() == 'n':
 		return cell{}, false
-	case d.kind != TypeDate:
+	case d.kind != TypeDateTime:
 		return cellFromGJSON(gjson.ParseBytes(raw), d)
 	}
 
@@ -443,7 +478,23 @@ func exactUint(value uint64) (float64, bool) {
 
 func as[T any](value cell) (T, bool) {
 	var zero T
+	if value.Type == TypeJSON {
+		return jsonAs[T](value.Text)
+	}
+	if value.Type == TypeInteger {
+		if v, ok := integerAs[T](value.Integer); ok {
+			return v, true
+		}
+	}
 	switch any(zero).(type) {
+	case bool:
+		if value.Type == TypeBoolean {
+			return any(value.Integer == 1).(T), true
+		}
+	case []byte:
+		if value.Type == TypeBlob {
+			return any([]byte(value.Text)).(T), true
+		}
 	case string:
 		if value.Type == TypeText {
 			return any(value.Text).(T), true
@@ -454,23 +505,23 @@ func as[T any](value cell) (T, bool) {
 			return any(decodeVector(value)).(T), true
 		}
 	case float64:
-		if value.Type == TypeNumber {
+		if value.Type == TypeReal {
 			return any(value.Number).(T), true
 		}
 	case int64:
 		switch value.Type {
-		case TypeDate:
-			return any(value.Date).(T), true
-		case TypeNumber:
+		case TypeDateTime:
+			return any(value.Integer).(T), true
+		case TypeReal:
 			return numberAs[T](value.Number)
 		}
 	case int, int8, int16, int32, uint, uint8, uint16, uint32, uint64, float32:
-		if value.Type == TypeNumber {
+		if value.Type == TypeReal {
 			return numberAs[T](value.Number)
 		}
 	case time.Time:
-		if value.Type == TypeDate {
-			return any(time.Unix(0, value.Date).UTC()).(T), true
+		if value.Type == TypeDateTime {
+			return any(time.Unix(0, value.Integer).UTC()).(T), true
 		}
 	case jsontext.Value:
 		if value.Type.binary() {
@@ -544,14 +595,22 @@ func unsignedNumber(value float64, bits int) (uint64, bool) {
 
 func dynamicValue(value cell) any {
 	switch value.Type {
+	case TypeInteger:
+		return value.Integer
+	case TypeBoolean:
+		return value.Integer == 1
+	case TypeBlob:
+		return []byte(value.Text)
+	case TypeJSON:
+		return jsontext.Value(value.Text)
 	case TypeVector8, TypeVector16, TypeVector32:
 		return decodeVector(value)
 	case TypeText:
 		return value.Text
-	case TypeNumber:
+	case TypeReal:
 		return value.Number
-	case TypeDate:
-		return time.Unix(0, value.Date).UTC()
+	case TypeDateTime:
+		return time.Unix(0, value.Integer).UTC()
 	default:
 		return nil
 	}

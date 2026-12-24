@@ -8,7 +8,8 @@ import (
 	"unicode/utf8"
 )
 
-// Schema maps field IDs to TEXT, NUMBER, DATE, ENUM('a','b') or VECTOR8(n), VECTOR16(n) or VECTOR32(n).
+// Schema maps field IDs to TEXT, REAL, INTEGER, BOOLEAN, DATETIME, BLOB,
+// JSON, ENUM('a','b'), VECTOR8(n), VECTOR16(n) or VECTOR32(n).
 // Type names ignore case. Enum labels are case-sensitive and ordered.
 // Double a single quote inside a label to escape it.
 type Schema map[string]string
@@ -18,7 +19,7 @@ type definition struct {
 	labels []string
 	ids    map[string]int
 	dims   int
-	size   int  // Fixed byte width in the binary section, zero for JSON fields.
+	size   int  // Packed byte width. Variable-length binary fields use zero.
 	legacy bool // Persisted VECTOR(n) schema with the original hash.
 }
 
@@ -47,10 +48,18 @@ func parseType(decl string) (string, definition) {
 		switch name {
 		case "TEXT":
 			return name, definition{kind: TypeText}
-		case "NUMBER":
-			return name, definition{kind: TypeNumber}
-		case "DATE":
-			return name, definition{kind: TypeDate}
+		case "INTEGER":
+			return name, definition{kind: TypeInteger}
+		case "BOOLEAN":
+			return name, definition{kind: TypeBoolean}
+		case "BLOB":
+			return name, definition{kind: TypeBlob}
+		case "JSON":
+			return name, definition{kind: TypeJSON}
+		case "REAL":
+			return name, definition{kind: TypeReal}
+		case "DATETIME":
+			return name, definition{kind: TypeDateTime}
 		}
 		return "", definition{}
 	}

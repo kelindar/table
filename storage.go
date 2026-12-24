@@ -234,7 +234,7 @@ func (t *Table) validateMutation(m *mutation) error {
 func (t *Table) validateEdit(id string, value *cell) error {
 	if value.Type == legacyVector {
 		field := t.fields[id]
-		if !field.legacy || value.Number != 0 || value.Date != 0 {
+		if !field.legacy || value.Number != 0 || value.Integer != 0 {
 			return ErrInvalidSegment
 		}
 		decoded, ok := binaryJSON(value.Text, field)
@@ -253,24 +253,33 @@ func (t *Table) validateValue(id string, value cell) error {
 	}
 	switch value.Type {
 	case TypeEnum:
-		if !field.validIndex(value.Number) || value.Text != "" || value.Date != 0 {
+		if !field.validIndex(value.Number) || value.Text != "" || value.Integer != 0 {
 			return ErrInvalidSegment
 		}
-	case TypeText, TypeVector8, TypeVector16, TypeVector32:
+	case TypeText, TypeBlob, TypeJSON, TypeVector8, TypeVector16, TypeVector32:
+		if value.Type == TypeJSON {
+			normalized, ok := jsonCell(value.Text)
+			if !ok || normalized.Text != value.Text {
+				return ErrInvalidSegment
+			}
+		}
 		if field.size > 0 && !field.validBinary([]byte(value.Text)) {
 			return ErrInvalidSegment
 		}
 		switch {
-		case value.Number != 0 || value.Date != 0:
+		case value.Number != 0 || value.Integer != 0:
 			return ErrInvalidSegment
 		case t.store != nil && t.store.options.MaxValueBytes > 0 && len(value.Text) > t.store.options.MaxValueBytes:
 			return ErrInvalidSegment
 		}
-	case TypeNumber:
-		if math.IsNaN(value.Number) || math.IsInf(value.Number, 0) || value.Text != "" || value.Date != 0 {
+	case TypeReal:
+		if math.IsNaN(value.Number) || math.IsInf(value.Number, 0) || value.Text != "" || value.Integer != 0 {
 			return ErrInvalidSegment
 		}
-	case TypeDate:
+	case TypeDateTime, TypeInteger, TypeBoolean:
+		if value.Type == TypeBoolean && (value.Integer < 0 || value.Integer > 1) {
+			return ErrInvalidSegment
+		}
 		if value.Text != "" || value.Number != 0 {
 			return ErrInvalidSegment
 		}
@@ -389,10 +398,10 @@ func decodeSchemaObject(data []byte) (Schema, fields, error) {
 			switch k {
 			case TypeText:
 				schema[id] = "TEXT"
-			case TypeNumber:
-				schema[id] = "NUMBER"
-			case TypeDate:
-				schema[id] = "DATE"
+			case TypeReal:
+				schema[id] = "REAL"
+			case TypeDateTime:
+				schema[id] = "DATETIME"
 			default:
 				return nil, nil, fmt.Errorf("%w: legacy field %q requires migration", ErrInvalidSchema, id)
 			}
@@ -407,6 +416,12 @@ func decodeSchemaObject(data []byte) (Schema, fields, error) {
 	// for WAL/segment replay while exposing VECTOR32 to callers.
 	var legacy []string
 	for id, decl := range schema {
+		switch decl {
+		case "NUMBER":
+			schema[id] = "REAL"
+		case "DATE":
+			schema[id] = "DATETIME"
+		}
 		if args, ok := strings.CutPrefix(decl, "VECTOR("); ok {
 			legacy = append(legacy, id)
 			schema[id] = "VECTOR32(" + args
