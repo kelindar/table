@@ -164,7 +164,24 @@ FROM books GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 10;
 
 `JSON_GROUP_ARRAY(value)` includes missing values as JSON nulls.
 `JSON_GROUP_OBJECT(key, value)` accepts text keys and skips missing keys.
-Input order for these functions and `GROUP_CONCAT` is unspecified.
+For these functions and `GROUP_CONCAT`, specify input order inside the
+call when it matters. Ordered calls buffer their inputs per group.
+
+```sql
+SELECT JSON_GROUP_ARRAY(title ORDER BY price NULLS LAST, _id),
+       GROUP_CONCAT(title, ', ' ORDER BY price DESC, _id)
+FROM books;
+```
+
+`COUNT_IF(price < 10)` counts true values. `BOOL_AND` and `BOOL_OR`
+ignore NULLs and return NULL without a non-NULL input.
+`VARIANCE` and `STDDEV` compute population statistics in one pass.
+The `VAR_POP` and `STDDEV_POP` aliases have the same behavior.
+`VAR_SAMP` and `STDDEV_SAMP` require at least two values.
+`MEDIAN(price)`, `PERCENTILE(price, 90)` and `PERCENTILE_CONT(price, 0.9)`
+sort non-NULL samples and interpolate between adjacent values.
+The percentile must be a literal or parameter in 0–100 or 0–1 respectively.
+
 A grouped top-N query keeps one state per group and only the best
 `LIMIT + OFFSET` sort candidates.
 
@@ -178,6 +195,16 @@ them last. Use `NULLS FIRST` or `NULLS LAST` to override either default.
 ```sql
 SELECT title, price FROM books
 ORDER BY price DESC NULLS FIRST, title ASC NULLS LAST, _id LIMIT 10;
+```
+
+For keyset pagination, bind the last price and ID from the previous page.
+Use a unique final key to break ties. Row comparisons stop at the first
+difference. A NULL encountered before that difference makes the ordering
+unknown. The predicate still scans the table.
+
+```sql
+SELECT title, price, _id FROM books
+WHERE (price, _id) > (?, ?) ORDER BY price, _id LIMIT 20;
 ```
 
 ## Distinct values
@@ -265,6 +292,13 @@ SELECT datetime('now'), date('2024-02-28', '+1 day'),
 - `LIKE` is case sensitive. Use `ILIKE` for case-insensitive patterns,
   `LIKE '50!%' ESCAPE '!'` for a literal percent sign and `COLLATE NOCASE`
   for case-insensitive text comparisons or ordering.
+- `MATCH` searches for a case-sensitive substring. With `*` or `?` it
+  matches the entire string. `GLOB` also supports ranges like `[a-z]`.
+  `REGEXP` uses Go regular expressions. Bind a pattern or supply a literal.
+- `IS` and `IS NOT DISTINCT FROM` compare NULLs as equal. `IS NOT` and
+  `IS DISTINCT FROM` invert that result. `IN` accepts expressions.
+  Integer and real comparisons preserve large integer precision.
+  Division returns a real value, including for two integer operands.
 - Text functions include `length`, `upper`, `lower`, `substr`, `substring`,
   `replace`, `trim`, `ltrim` and `rtrim`. Numbers support `abs`, `round`, `floor`,
   `ceil`, `sqrt`, `power`, `exp`, `ln`, `log10` and `log` (base 10 or
@@ -272,8 +306,8 @@ SELECT datetime('now'), date('2024-02-28', '+1 day'),
 - `json_valid`, `json_type`, `json_array_length`, `json_extract`, `->`
   and `->>` support simple field and array paths. `->` returns JSON bytes.
   `->>` and `json_extract` return scalar values or text for objects and
-  arrays. Missing paths return NULL. Cast dynamic values to a common
-  numeric type before using arithmetic or `SUM`.
+  arrays. Missing paths return NULL. Numeric JSON values support arithmetic
+  directly. Cast dynamic values to a numeric type before using `SUM`.
 - `date`, `time`, `datetime`, `unixepoch`, `julianday` and `strftime`
   use UTC. Inputs include ISO dates, RFC3339 timestamps and integer
   Unix seconds. Use `CURRENT_TIMESTAMP` for a statement-wide clock.
@@ -337,3 +371,16 @@ ORDER BY distance LIMIT 5
 ```
 
 Pass the same vector for both parameters.
+
+Use `dot_product(embedding, ?)`, `l2_distance(embedding, ?)` or
+`cosine_similarity(embedding, ?)` with the same query format. The first
+argument must be a vector column. `vector_dimensions`, `vector_norm` and
+`vector_normalize` take just the column. Normalizing a zero vector returns
+NULL. To boost a text match alongside semantic similarity, combine scores
+in the query.
+
+```sql
+SELECT title, cosine_similarity(embedding, ?)
+       + CASE WHEN title MATCH 'history' THEN 0.2 ELSE 0 END AS score
+FROM books ORDER BY score DESC, _id LIMIT 5;
+```

@@ -15,6 +15,31 @@ type Cosine struct {
 	norm2  float64
 }
 
+// Norm returns the Euclidean length, using the same SIMD kernel as cosine.
+func Norm(v []float32) float64 { return math.Sqrt(dot(v, v)) }
+
+// Dot returns the inner product of equally sized vectors.
+func Dot(a, b []float32) float64 {
+	if len(a) != len(b) {
+		panic("vector dimension mismatch")
+	}
+	return dot(a, b)
+}
+
+// L2 computes Euclidean distance. Direct subtraction avoids cancellation
+// for vectors close enough that the norms and dot product round alike.
+func L2(a, b []float32) float64 {
+	if len(a) != len(b) {
+		panic("vector dimension mismatch")
+	}
+	var sum float64
+	for i, x := range a {
+		d := float64(x) - float64(b[i])
+		sum += d * d
+	}
+	return math.Sqrt(sum)
+}
+
 // NewCosine rejects zero and non-finite vectors.
 func NewCosine(v []float32) (Cosine, bool) {
 	norm2 := dot(v, v)

@@ -101,7 +101,7 @@ func (s *Statement) run(ctx context.Context, e *Engine, args []driver.NamedValue
 			state := s.pool.Get().(*execution)
 			b.execution = state
 			b.evalErr = &state.err
-			defer func() { state.err = nil; s.pool.Put(state) }()
+			defer func() { state.reset(); s.pool.Put(state) }()
 		}
 	}
 	switch n := s.node.(type) {

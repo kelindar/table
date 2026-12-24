@@ -85,6 +85,11 @@ func Parse(text string) (Statement, error) {
 			return s, err
 		}
 		list, err := ast.NewParser(strings.NewReader(text)).ParseStatements()
+		if err != nil && containsFold(text, "order") {
+			if extended := extendedCalls(text); extended != text {
+				list, err = ast.NewParser(strings.NewReader(extended)).ParseStatements()
+			}
+		}
 		if err != nil {
 			return s, err
 		}

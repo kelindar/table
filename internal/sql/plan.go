@@ -388,6 +388,16 @@ func qualify(node ast.Statement) error {
 type execution struct {
 	err     error
 	entries map[ast.Expr]cachedExpr
+	text    []*parameter
+}
+
+func (e *execution) reset() {
+	e.err = nil
+	for _, slot := range e.text {
+		slot.value = ""
+	}
+	clear(e.text)
+	e.text = e.text[:0]
 }
 
 func newExecution() any { return &execution{entries: make(map[ast.Expr]cachedExpr)} }
@@ -424,6 +434,11 @@ func (c cachedExpr) matches(b *binder) bool {
 			if i, ok := v.(int64); !ok || int64(float64(i)) != i {
 				return false
 			}
+		case string:
+			if _, ok := v.(string); !ok {
+				return false
+			}
+			b.execution.text = append(b.execution.text, slot)
 		case bool:
 			if _, ok := v.(bool); !ok {
 				return false
@@ -443,7 +458,7 @@ func (s *Statement) execute(ctx context.Context, b *binder, t *table.Table, n *a
 	b.evalErr = &state.err
 	out, err := b.selectRows(ctx, t, n, s)
 	if out.Next == nil || err != nil {
-		state.err = nil
+		state.reset()
 		s.pool.Put(state)
 	} else {
 		pool := s.pool
@@ -452,7 +467,7 @@ func (s *Statement) execute(ctx context.Context, b *binder, t *table.Table, n *a
 			if release != nil {
 				release()
 			}
-			state.err = nil
+			state.reset()
 			pool.Put(state)
 		}
 	}

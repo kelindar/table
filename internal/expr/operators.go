@@ -2,6 +2,7 @@ package expr
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -35,6 +36,9 @@ func (t *translator) logic(op sql.Token, a, b term) (term, error) {
 }
 
 func (t *translator) binary(n *sql.BinaryExpr) (term, error) {
+	if row, ok := n.X.(*sql.ExprList); ok {
+		return t.rows(n.Op, row, n.Y)
+	}
 	a, err := t.translate(n.X)
 	if err != nil {
 		return term{}, err
@@ -60,37 +64,7 @@ func (t *translator) binary(n *sql.BinaryExpr) (term, error) {
 		if !ok || len(list.Exprs) == 0 {
 			return term{}, fmt.Errorf("expected nonempty IN list")
 		}
-		values := make([]any, 0, len(list.Exprs))
-		var missing bool
-		for _, x := range list.Exprs {
-			item, err := t.translate(x)
-			if err != nil {
-				return term{}, err
-			}
-			item, err = coerce(a.kind, item)
-			if err != nil {
-				return term{}, err
-			}
-			c, ok := item.node.(*ast.ConstantNode)
-			if !ok {
-				return term{}, fmt.Errorf("IN expects literals or parameters")
-			}
-			if c.Value == nil {
-				missing = true
-				continue
-			}
-			values = append(values, c.Value)
-		}
-		if a.eval != nil && numeric(a.kind) {
-			return term{kind: "boolean", eval: membership(a, values, missing, n.Op == sql.NOTIN)}, nil
-		}
-		return term{kind: "boolean", node: t.strict(t.node(a), func(x ast.Node) ast.Node {
-			var miss any = n.Op == sql.NOTIN
-			if missing {
-				miss = nil
-			}
-			return choose(binary("in", x, constant(values)), constant(n.Op == sql.IN), constant(miss))
-		})}, nil
+		return t.inList(a, list.Exprs, n.Op == sql.NOTIN)
 	case sql.BETWEEN, sql.NOTBETWEEN:
 		bounds, ok := n.Y.(*sql.Range)
 		if !ok {
@@ -180,13 +154,19 @@ func (t *translator) operation(op sql.Token, a, b term) (term, error) {
 	if op == sql.AND || op == sql.OR {
 		return t.logic(op, a, b)
 	}
-	if op == sql.LIKE || op == sql.NOTLIKE {
+	switch op {
+	case sql.IS, sql.ISNOT, sql.ISDISTINCT, sql.ISNOTDISTINCT:
+		return t.identity(op, a, b)
+	case sql.LIKE, sql.NOTLIKE, sql.MATCH, sql.NOTMATCH, sql.GLOB, sql.NOTGLOB, sql.REGEXP, sql.NOTREGEXP:
 		return t.like(op, a, b, "")
 	}
 	kind := "boolean"
 	operator := op.String()
 	switch op {
 	case sql.PLUS, sql.MINUS, sql.STAR, sql.SLASH, sql.REM:
+		if a.kind == "scalar" || b.kind == "scalar" {
+			return t.invoke("scalar", []term{a, b}, func(args []any) (any, error) { return arithmetic(op, args[0], args[1]) }), nil
+		}
 		if (!numeric(a.kind) && a.kind != "null") || (!numeric(b.kind) && b.kind != "null") {
 			return term{}, fmt.Errorf("%s requires numeric values", op)
 		}
@@ -206,18 +186,12 @@ func (t *translator) operation(op sql.Token, a, b term) (term, error) {
 		if a.kind == "vector" || a.kind == "json" || a.kind == "blob" {
 			return term{}, fmt.Errorf("unsupported comparison for %s", a.kind)
 		}
-		var err error
-		if a.kind == "integer" && b.kind == "number" {
-			if _, ok := a.node.(*ast.ConstantNode); ok || a.parameter {
-				a, err = coerce(b.kind, a)
-			} else {
-				err = fmt.Errorf("expected integer comparison")
-			}
-		} else {
+		if !numeric(a.kind) || !numeric(b.kind) {
+			var err error
 			b, err = coerce(a.kind, b)
-		}
-		if err != nil {
-			return term{}, err
+			if err != nil {
+				return term{}, err
+			}
 		}
 		if op == sql.EQ {
 			operator = "=="
@@ -229,11 +203,23 @@ func (t *translator) operation(op sql.Token, a, b term) (term, error) {
 		return term{}, fmt.Errorf("unsupported SQL operator %s", op)
 	}
 	if eval := fuse(op, kind, a, b, false); eval != nil {
+		if a.eval == nil && b.eval == nil {
+			if v, err := (term{kind: kind, eval: eval}).boxed(nil); err == nil && v != nil {
+				return term{kind: kind, node: constant(v)}, nil
+			}
+		}
 		return term{kind: kind, eval: eval}, nil
 	}
 	node := t.strict(t.node(a), func(x ast.Node) ast.Node {
 		return t.strict(t.node(b), func(y ast.Node) ast.Node {
 			switch {
+			case kind == "boolean" && (a.kind == "scalar" || b.kind == "scalar" || numeric(a.kind) && numeric(b.kind) && a.kind != b.kind):
+				return t.call(func(args ...any) (any, error) {
+					if c, ok := numericOrder(args[0], args[1]); ok {
+						return compare(op, int64(c), 0), nil
+					}
+					return scalarOrder(op, args[0], args[1])
+				}, x, y)
 			case kind == "boolean" && (a.nocase || b.nocase) && a.kind == "text" && b.kind == "text":
 				lower := func(n ast.Node) ast.Node {
 					return t.call(func(args ...any) (any, error) { return strings.ToLower(args[0].(string)), nil }, n)
@@ -266,9 +252,32 @@ func (t *translator) like(op sql.Token, a, b term, escape string) (term, error) 
 	if !ok || (a.kind != "text" && a.kind != "scalar") || b.kind != "text" {
 		return term{}, fmt.Errorf("LIKE requires text and a constant pattern")
 	}
-	match, err := search.Pattern(c.Value.(string), escape, a.nocase || b.nocase)
+	pattern := c.Value.(string)
+	var match func(string) bool
+	var err error
+	switch op {
+	case sql.MATCH, sql.NOTMATCH:
+		match, err = search.Text(pattern)
+	case sql.GLOB, sql.NOTGLOB:
+		match, err = search.Glob(pattern)
+	case sql.REGEXP, sql.NOTREGEXP:
+		var re *regexp.Regexp
+		re, err = regexp.Compile(pattern)
+		if err == nil {
+			match = re.MatchString
+		}
+	default:
+		match, err = search.Pattern(pattern, escape, a.nocase || b.nocase)
+	}
 	if err != nil {
 		return term{}, err
+	}
+	negate := op == sql.NOTLIKE || op == sql.NOTGLOB || op == sql.NOTMATCH || op == sql.NOTREGEXP
+	if read := a.text; read != nil {
+		return term{kind: "boolean", eval: func(any) (scalar, error) {
+			text, ok := read()
+			return scalar{truth: ok && match(text) != negate, valid: ok}, nil
+		}}, nil
 	}
 	v := term{kind: "boolean", node: t.strict(t.node(a), func(x ast.Node) ast.Node {
 		return t.call(func(args ...any) (any, error) {
@@ -279,7 +288,7 @@ func (t *translator) like(op sql.Token, a, b term, escape string) (term, error) 
 			return match(text), nil
 		}, x)
 	})}
-	if op == sql.NOTLIKE {
+	if negate {
 		return t.not(v)
 	}
 	return v, nil

@@ -2,6 +2,7 @@ package sql
 
 import (
 	"database/sql/driver"
+	"strings"
 	"testing"
 
 	ast "github.com/rqlite/sql"
@@ -32,6 +33,27 @@ func TestPlanBindings(t *testing.T) {
 		out, err := s.Run(t.Context(), &Engine{}, []driver.NamedValue{{Value: i}, {Value: "hi"}}, true)
 		require.NoError(t, err)
 		assert.Equal(t, []any{i + 1, "HI"}, out.Values)
+	}
+}
+
+func TestStringSlots(t *testing.T) {
+	tree, err := Parse("SELECT lower(?)")
+	require.NoError(t, err)
+	x := tree.node.(*ast.SelectStatement).Columns[0].Expr
+	state := newExecution().(*execution)
+	var slot *parameter
+	for _, s := range []string{"A", "B", "A"} {
+		b := binder{execution: state, evalErr: &state.err, args: []driver.NamedValue{{Value: s}}}
+		f, err := b.compiled(t.Context(), x)
+		require.NoError(t, err)
+		assert.Equal(t, strings.ToLower(s), f.value(nil))
+		require.Len(t, state.text, 1)
+		if slot != nil {
+			assert.Same(t, slot, state.text[0])
+		}
+		slot = state.text[0]
+		state.reset()
+		assert.Empty(t, slot.value)
 	}
 }
 

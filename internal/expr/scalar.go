@@ -425,8 +425,17 @@ func jsonCall(name string, a []any) (any, error) {
 	}
 }
 
+// VectorFunction identifies calls bound by the row reader.
+func VectorFunction(name string) bool {
+	switch strings.ToLower(name) {
+	case "cosine_distance", "cosine_similarity", "vector_dimensions", "vector_norm", "vector_normalize", "l2_distance", "dot_product":
+		return true
+	}
+	return false
+}
+
 // Functions lists scalar calls available through SQL introspection.
-const Functions = "abs ceil ceiling coalesce cosine_distance date datetime exp floor ifnull json_array json_array_length json_extract json_object json_patch json_remove json_set json_type json_valid julianday length ln log log10 lower ltrim nullif pow power replace round rtrim sqrt strftime substr substring time trim unixepoch upper"
+const Functions = "abs ceil ceiling coalesce cosine_distance cosine_similarity vector_norm vector_dimensions vector_normalize dot_product l2_distance date datetime exp floor ifnull json_array json_array_length json_extract json_object json_patch json_remove json_set json_type json_valid julianday length ln log log10 lower ltrim nullif pow power replace round rtrim sqrt strftime substr substring time trim unixepoch upper"
 
 // Suggest handles common single-character edits and adjacent transpositions.
 func Suggest(name string, candidates []string) string {

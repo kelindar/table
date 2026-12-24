@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -32,10 +34,21 @@ func BenchmarkSQL(b *testing.B) {
 	items, id, err := seedItems(ctx, store)
 	require.NoError(b, err)
 
+	list := make([]string, 256)
+	for i := range list {
+		list[i] = fmt.Sprint(i)
+	}
 	for _, tc := range []struct {
 		name, query string
 		want        int
 	}{
+		{"in256", "SELECT COUNT(*) FROM items WHERE score IN (" + strings.Join(list, ",") + ")", 256},
+		{"fold", "SELECT SUM(score+(2+3)*(7-4)) FROM items", 514500},
+		{"strings", "SELECT length(lower(?))", 5},
+		{"keyset", "SELECT COUNT(*) FROM items WHERE (score,_id) > (899,'')", 101},
+		{"glob", "SELECT COUNT(*) FROM items WHERE name GLOB 'row-9[0-9][0-9]'", 100},
+		{"stats", "SELECT variance(score)+median(score)-499.75 FROM items", 83333},
+		{"ordered", "SELECT length(group_concat(name ORDER BY score DESC)) FROM items", 7889},
 		{"visible", "SELECT COUNT(*) FROM items", 1000},
 		{"changing", "SELECT COUNT(*) FROM items WHERE score * 2 >= ?", 100},
 		{"group-top", "SELECT score FROM items GROUP BY score ORDER BY score DESC LIMIT 1", 999},
@@ -52,13 +65,16 @@ func BenchmarkSQL(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				var row *sql.Row
-				if tc.name == "changing" {
+				if tc.name == "strings" {
+					toggle ^= 1
+					row = stmt.QueryRow([]string{"Hello", "TEST"}[toggle])
+				} else if tc.name == "changing" {
 					toggle ^= 1
 					row = stmt.QueryRow(1800 + toggle*2)
 				} else {
 					row = stmt.QueryRow()
 				}
-				if err := row.Scan(&got); err != nil || got != float64(tc.want-toggle) {
+				if err := row.Scan(&got); err != nil || math.Abs(got-float64(tc.want-toggle)) > 1e-6 {
 					b.Fatal(got, err)
 				}
 			}
@@ -474,6 +490,22 @@ func BenchmarkSQL(b *testing.B) {
 		}
 	})
 
+	b.Run("metrics", func(b *testing.B) {
+		_, err := seedVectors(ctx, store)
+		require.NoError(b, err)
+		stmt, err := db.Prepare("SELECT SUM(dot_product(embedding,?)),SUM(vector_norm(embedding)) FROM vectors")
+		require.NoError(b, err)
+		defer stmt.Close()
+		query := make([]float32, 64)
+		query[0] = 1
+		var dot, norm float64
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := stmt.QueryRow(query).Scan(&dot, &norm); err != nil || norm < 5000 || norm > 6000 {
+				b.Fatal(dot, norm, err)
+			}
+		}
+	})
 	b.Run("top10-1000", func(b *testing.B) {
 		vectors, err := seedVectors(ctx, store)
 		require.NoError(b, err)

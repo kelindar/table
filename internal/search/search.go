@@ -133,3 +133,47 @@ func Pattern(pattern, escape string, fold bool) (func(string) bool, error) {
 	}
 	return re.MatchString, nil
 }
+
+// Glob matches an entire string with SQLite wildcards and character ranges.
+func Glob(pattern string) (func(string) bool, error) {
+	if !strings.Contains(pattern, "[") {
+		return wildcard(pattern, "*", "?")
+	}
+	var buf strings.Builder
+	buf.WriteString("(?s)^")
+	for len(pattern) > 0 {
+		r, n := utf8.DecodeRuneInString(pattern)
+		pattern = pattern[n:]
+		switch r {
+		case '*':
+			buf.WriteString(".*")
+		case '?':
+			buf.WriteByte('.')
+		case '[':
+			buf.WriteByte('[')
+			if strings.HasPrefix(pattern, "^") {
+				buf.WriteByte('^')
+				pattern = pattern[1:]
+			}
+			if strings.HasPrefix(pattern, "]") {
+				buf.WriteString(`\]`)
+				pattern = pattern[1:]
+			}
+			part, rest, ok := strings.Cut(pattern, "]")
+			if !ok {
+				return func(string) bool { return false }, nil
+			}
+			buf.WriteString(regexp.QuoteMeta(part))
+			buf.WriteByte(']')
+			pattern = rest
+		default:
+			buf.WriteString(regexp.QuoteMeta(string(r)))
+		}
+	}
+	buf.WriteByte('$')
+	re, err := regexp.Compile(buf.String())
+	if err != nil {
+		return nil, err
+	}
+	return re.MatchString, nil
+}

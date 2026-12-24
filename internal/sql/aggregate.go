@@ -7,7 +7,9 @@ import (
 	"encoding/json/jsontext"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/kelindar/table"
@@ -166,14 +168,17 @@ type aggregate struct {
 	filter, key       int
 	source, separator string
 	input             int // -1 for COUNT(*)
-	distinct          bool
+	distinct, nocase  bool
+	order             int
+	quantile          float64
 }
 
 type accumulator struct {
 	count int64
 	value
-	seen map[value]struct{}
-	data []byte
+	seen   map[value]struct{}
+	data   []byte
+	buffer *aggregateBuffer
 }
 
 func (s *accumulator) add(a aggregate, v value) error {
@@ -184,13 +189,42 @@ func (s *accumulator) add(a aggregate, v value) error {
 		if s.seen == nil {
 			s.seen = make(map[value]struct{})
 		}
-		if _, ok := s.seen[v]; ok {
+		key := v
+		if a.nocase {
+			key.s = strings.ToLower(key.s)
+		}
+		if _, ok := s.seen[key]; ok {
 			return nil
 		}
-		s.seen[v] = struct{}{}
+		s.seen[key] = struct{}{}
+	}
+	if a.op == "count_if" && v.i == 0 {
+		return nil
 	}
 	s.count++
 	switch a.op {
+	case "bool_and", "bool_or":
+		if s.count == 1 || a.op == "bool_or" && v.i != 0 || a.op == "bool_and" && v.i == 0 {
+			s.value = v
+		}
+	case "variance", "var_pop", "var_samp", "stddev", "stddev_pop", "stddev_samp":
+		// Welford's online variance. The mean and squared deviations use
+		// separate slots, independent of the number of samples.
+		if s.buffer == nil {
+			s.buffer = new(aggregateBuffer)
+		}
+		x := v.f + float64(v.i)
+		d := x - s.f
+		s.f += d / float64(s.count)
+		s.buffer.m2 += d * (x - s.f)
+		if math.IsInf(s.buffer.m2, 0) || math.IsNaN(s.buffer.m2) {
+			return fmt.Errorf("non-finite %s", a.op)
+		}
+	case "median", "percentile", "percentile_cont":
+		if s.buffer == nil {
+			s.buffer = new(aggregateBuffer)
+		}
+		s.buffer.samples = append(s.buffer.samples, v.f+float64(v.i))
 	case "group_concat":
 		if s.count > 1 {
 			s.data = append(s.data, a.separator...)
@@ -238,6 +272,9 @@ func (s *accumulator) add(a aggregate, v value) error {
 			c = cmp.Compare(v.f, s.f)
 		case "text", "blob", "json":
 			c = cmp.Compare(v.s, s.s)
+			if a.nocase {
+				c = strings.Compare(strings.ToLower(v.s), strings.ToLower(s.s))
+			}
 		}
 		if s.count == 1 || a.op == "min" && c < 0 || a.op == "max" && c > 0 {
 			s.value = v
@@ -247,7 +284,7 @@ func (s *accumulator) add(a aggregate, v value) error {
 }
 
 func (s *accumulator) result(a aggregate) any {
-	if a.op == "count" {
+	if a.op == "count" || a.op == "count_if" {
 		return s.count
 	}
 	if a.op == "json_group_array" || a.op == "json_group_object" {
@@ -266,6 +303,31 @@ func (s *accumulator) result(a aggregate) any {
 	}
 	if a.op == "group_concat" {
 		return string(s.data)
+	}
+	switch a.op {
+	case "variance", "var_pop", "var_samp", "stddev", "stddev_pop", "stddev_samp":
+		n := s.count
+		if strings.HasSuffix(a.op, "_samp") {
+			n--
+		}
+		if n == 0 {
+			return nil
+		}
+		v := s.buffer.m2 / float64(n)
+		if strings.HasPrefix(a.op, "stddev") {
+			return math.Sqrt(v)
+		}
+		return v
+	case "median", "percentile", "percentile_cont":
+		samples := s.buffer.samples
+		if !s.buffer.sorted {
+			slices.Sort(samples)
+			s.buffer.sorted = true
+		}
+		index := a.quantile * float64(len(samples)-1)
+		i := int(index)
+		frac := index - float64(i)
+		return samples[i]*(1-frac) + samples[min(i+1, len(samples)-1)]*frac
 	}
 	if a.op == "avg" {
 		return s.f / float64(s.count)
@@ -292,4 +354,53 @@ func (v value) appendJSON(dst []byte, kind string) ([]byte, error) {
 	}
 	data, err := json.Marshal(v.result(kind))
 	return append(dst, data...), err
+}
+
+// Only ordered and statistical aggregates need extra storage.
+type aggregateBuffer struct {
+	samples []float64
+	sorted  bool
+	m2      float64
+	rows    []orderedValue
+	keys    []value
+}
+
+type orderedValue struct {
+	value
+	key    string
+	offset int
+}
+
+func (s *accumulator) enqueue(row *table.RowReader, order []sortField, v value, key string) {
+	if s.buffer == nil {
+		s.buffer = new(aggregateBuffer)
+	}
+	b := s.buffer
+	b.rows = append(b.rows, orderedValue{v, key, len(b.keys)})
+	for _, f := range order {
+		b.keys = append(b.keys, readValue(f.expression, row))
+	}
+}
+
+func (s *accumulator) flush(a aggregate, order []sortField) error {
+	b := s.buffer
+	if b == nil {
+		return nil
+	}
+	slices.SortFunc(b.rows, func(x, y orderedValue) int {
+		for i, f := range order {
+			if c := f.compare(b.keys[x.offset+i], b.keys[y.offset+i]); c != 0 {
+				return c
+			}
+		}
+		return cmp.Compare(x.offset, y.offset)
+	})
+	for _, r := range b.rows {
+		a.separator = r.key
+		if err := s.add(a, r.value); err != nil {
+			return err
+		}
+	}
+	s.buffer = nil
+	return nil
 }

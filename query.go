@@ -723,6 +723,24 @@ func (r *RowReader) Reset(row Row) { r.row = row }
 // ID returns the current row ID.
 func (r *RowReader) ID() string { return r.row.id }
 
+// BorrowText returns a text field valid until the next Reset. Use Get[string]
+// to keep the string beyond the current row.
+func (r *RowReader) BorrowText(field string) (string, bool) {
+	row := &r.row
+	if row.editField != "" || row.edits != nil || len(row.payload) == 0 || row.schema[field].kind != TypeText {
+		return row.Get[string](field)
+	}
+	if row.payload[0] != '{' {
+		raw, err := r.buf.unpack(row.payload, row.maxRowBytes)
+		if err != nil {
+			return "", false
+		}
+		row.payload, row.data = raw.json, raw.data
+	}
+	input := lookupJSON(row.payload, field)
+	return input.Str, input.Type == gjson.String
+}
+
 // Get reads a field like Row.Get. A returned []float32 is read-only and
 // valid only until the next Get or Reset. Other results are owned.
 func (r *RowReader) Get[T any](field string) (T, bool) {

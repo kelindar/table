@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/kelindar/table"
+	"github.com/kelindar/table/internal/expr"
 	ast "github.com/rqlite/sql"
 )
 
@@ -88,20 +89,6 @@ func (d direction) missing(aValid, bValid bool) int {
 	return 1
 }
 
-// Compare a JSON integer with a real without rounding a large integer.
-func compareReal(i int64, f float64) int {
-	if f >= 1<<63 {
-		return -1
-	}
-	if f < math.MinInt64 {
-		return 1
-	}
-	if c := cmp.Compare(i, int64(f)); c != 0 {
-		return c
-	}
-	return cmp.Compare(float64(i), f)
-}
-
 func (d direction) compare(a, b value) int {
 	if !a.valid || !b.valid {
 		return d.missing(a.valid, b.valid)
@@ -110,9 +97,9 @@ func (d direction) compare(a, b value) int {
 	var c int
 	switch {
 	case a.tag == integerTag && b.tag == realTag:
-		c = compareReal(a.i, b.f)
+		c = expr.CompareReal(a.i, b.f)
 	case b.tag == integerTag && a.tag == realTag:
-		c = -compareReal(b.i, a.f)
+		c = -expr.CompareReal(b.i, a.f)
 	default:
 		c = cmp.Or(cmp.Compare(a.tag, b.tag), cmp.Compare(a.f, b.f), cmp.Compare(a.i, b.i))
 		if c == 0 {

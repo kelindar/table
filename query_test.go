@@ -762,6 +762,9 @@ func TestRowReader(t *testing.T) {
 	var reader RowReader
 	reader.Reset(first)
 	assert.Equal(t, first.ID(), reader.ID())
+	text, ok := reader.BorrowText("name")
+	require.True(t, ok)
+	assert.Equal(t, "first", text)
 	value, ok := reader.Get[float64]("x.y")
 	assert.True(t, ok)
 	assert.Equal(t, 2.5, value)

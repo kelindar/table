@@ -167,4 +167,4 @@ func (s Statement) inspect(ctx context.Context, e *Engine) (Result, error) {
 	return out, nil
 }
 
-const aggregates = "avg count group_concat json_group_array json_group_object max min sum"
+const aggregates = "avg bool_and bool_or count count_if median percentile percentile_cont stddev stddev_pop stddev_samp variance var_pop var_samp group_concat json_group_array json_group_object max min sum"

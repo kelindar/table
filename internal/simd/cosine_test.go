@@ -87,3 +87,11 @@ func BenchmarkDistance(b *testing.B) {
 		})
 	}
 }
+
+func TestMetrics(t *testing.T) {
+	a, b := []float32{3, 4}, []float32{0, 4}
+	assert.Equal(t, 5.0, Norm(a))
+	assert.Equal(t, 16.0, Dot(a, b))
+	assert.Equal(t, 3.0, L2(a, b))
+	assert.Equal(t, 1.0, L2([]float32{1e20, 1}, []float32{1e20, 2}))
+}

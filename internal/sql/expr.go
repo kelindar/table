@@ -104,7 +104,7 @@ func (f expression) missing(r *table.RowReader) bool {
 		_, ok := f.integer(r)
 		return !ok
 	}
-	if f.kind == "vector" {
+	if f.kind == "vector" && f.name != "" {
 		_, ok := r.Get[simd.Packed](f.name)
 		return !ok
 	}
@@ -160,21 +160,29 @@ func (b *binder) expr(ctx context.Context, x ast.Expr) (expression, error) {
 	case *ast.Ident:
 		return b.field(n.Name)
 	case *ast.Call:
-		if !strings.EqualFold(n.Name.Name, "cosine_distance") {
+		if !expr.VectorFunction(n.Name.Name) {
 			break
 		}
-		if len(n.Args) != 2 || n.Filter != nil || n.Over != nil || n.Distinct.IsValid() || n.Schema != nil {
+		name := strings.ToLower(n.Name.Name)
+		unary := strings.HasPrefix(name, "vector_")
+		if unary && len(n.Args) != 1 || !unary && len(n.Args) != 2 {
+			return expression{}, fmt.Errorf("invalid arguments to %s", name)
+		}
+		if n.Filter != nil || n.Over != nil || n.Distinct.IsValid() || n.Schema != nil || n.All.IsValid() || n.Star.IsValid() {
 			return expression{}, fmt.Errorf("unsupported function %q", n.Name.Name)
 		}
 		col, ok := n.Args[0].(*ast.Ident)
 		if !ok || !strings.HasPrefix(b.schema[col.Name], "VECTOR") {
 			return expression{}, fmt.Errorf("expected vector column")
 		}
+		if unary {
+			return vectorUnary(name, col.Name), nil
+		}
 		arg, err := b.value(n.Args[1])
 		if err != nil {
 			return expression{}, err
 		}
-		if previous := b.distance; previous != nil && previous.column == col.Name && previous.equal(arg) {
+		if previous := b.distance; name == "cosine_distance" && previous != nil && previous.column == col.Name && previous.equal(arg) {
 			previous.reader.shared = true
 			return previous.reader.field(), nil
 		}
@@ -186,9 +194,38 @@ func (b *binder) expr(ctx context.Context, x ast.Expr) (expression, error) {
 			}
 		}
 		_, size, _ := strings.Cut(b.schema[col.Name], "(")
+		if size != strconv.Itoa(len(v))+")" {
+			return expression{}, fmt.Errorf("%s: %w", name, table.ErrInvalidValue)
+		}
+		if name == "dot_product" || name == "l2_distance" {
+			if norm := simd.Norm(v); math.IsInf(norm, 0) || math.IsNaN(norm) {
+				return expression{}, table.ErrInvalidValue
+			}
+			metric := simd.Dot
+			if name == "l2_distance" {
+				metric = simd.L2
+			}
+			query := slices.Clone(v)
+			return expression{kind: "number", number: func(r *table.RowReader) (float64, bool) {
+				x, ok := r.Get[[]float32](col.Name)
+				if !ok {
+					return 0, false
+				}
+				return metric(x, query), true
+			}}, nil
+		}
 		q, valid := simd.NewCosine(v)
-		if !valid || size != strconv.Itoa(len(v))+")" {
-			return expression{}, fmt.Errorf("cosine_distance: %w", table.ErrInvalidValue)
+		if !valid {
+			return expression{}, fmt.Errorf("%s: %w", name, table.ErrInvalidValue)
+		}
+		if name == "cosine_similarity" {
+			return expression{kind: "number", number: func(r *table.RowReader) (float64, bool) {
+				d, ok := readDistance(r, col.Name, q)
+				if !ok {
+					return 0, false
+				}
+				return 1 - d, true
+			}}, nil
 		}
 		if !b.shareDistance {
 			return expression{name: "cosine_distance", kind: "number", number: func(r *table.RowReader) (float64, bool) { return readDistance(r, col.Name, q) }}, nil
@@ -198,6 +235,46 @@ func (b *binder) expr(ctx context.Context, x ast.Expr) (expression, error) {
 		return reader.field(), nil
 	}
 	return b.compiled(ctx, x)
+}
+
+func vectorUnary(name, column string) expression {
+	switch name {
+	case "vector_dimensions":
+		return expression{kind: "integer", integer: func(r *table.RowReader) (int64, bool) {
+			p, ok := r.Get[simd.Packed](column)
+			if !ok {
+				return 0, false
+			}
+			if p.Width == 8 {
+				return int64(len(p.Data) - 4), true
+			}
+			return int64(len(p.Data) * 8 / p.Width), true
+		}}
+	case "vector_norm":
+		return expression{kind: "number", number: func(r *table.RowReader) (float64, bool) {
+			v, ok := r.Get[[]float32](column)
+			if !ok {
+				return 0, false
+			}
+			return simd.Norm(v), true
+		}}
+	default:
+		return expression{kind: "vector", read: func(r *table.RowReader) any {
+			v, ok := r.Get[[]float32](column)
+			if !ok {
+				return nil
+			}
+			norm := simd.Norm(v)
+			if norm == 0 {
+				return nil
+			}
+			out := make([]float32, len(v))
+			for i, x := range v {
+				out[i] = float32(float64(x) / norm)
+			}
+			return out
+		}}
+	}
 }
 
 // compare orders NULL first. Binding guarantees matching scalar types.
@@ -301,13 +378,17 @@ func (b *binder) where(ctx context.Context, x ast.Expr) (predicate, error) {
 	case "number":
 		if i, ok := value.(int64); ok {
 			if int64(float64(i)) != i {
-				return nil, table.ErrInvalidValue
+				valid = true
+				break
 			}
 			value = float64(i)
 		}
 		_, valid = value.(float64)
 	case "integer":
-		_, valid = value.(int64)
+		switch value.(type) {
+		case int64, float64:
+			valid = true
+		}
 	case "boolean":
 		_, valid = value.(bool)
 	case "blob":
@@ -344,11 +425,21 @@ func (b *binder) where(ctx context.Context, x ast.Expr) (predicate, error) {
 		}
 	}
 	if col.number != nil {
+		if target, ok := value.(int64); ok {
+			return func(r *table.RowReader) bool { v, ok := col.number(r); return ok && test(-expr.CompareReal(target, v)) }, nil
+		}
 		target := value.(float64)
 		return func(r *table.RowReader) bool {
 			v, ok := col.number(r)
 			return ok && test(cmp.Compare(v, target))
 		}, nil
+	}
+	if col.integer != nil {
+		if target, ok := value.(float64); ok {
+			return func(r *table.RowReader) bool { v, ok := col.integer(r); return ok && test(expr.CompareReal(v, target)) }, nil
+		}
+		target := value.(int64)
+		return func(r *table.RowReader) bool { v, ok := col.integer(r); return ok && test(cmp.Compare(v, target)) }, nil
 	}
 	return func(r *table.RowReader) bool {
 		v := col.value(r)
@@ -378,7 +469,11 @@ func (b *binder) bound(x ast.Expr, fallback int) (int, error) {
 // twice or invoke an embedder twice.
 func nativeComparison(n *ast.BinaryExpr) bool {
 	switch n.Op {
-	case ast.EQ, ast.NE, ast.LT, ast.LE, ast.GT, ast.GE, ast.IS, ast.ISNOT:
+	case ast.EQ, ast.NE, ast.LT, ast.LE, ast.GT, ast.GE:
+	case ast.IS, ast.ISNOT:
+		if _, ok := n.Y.(*ast.NullLit); !ok {
+			return false
+		}
 	default:
 		return false
 	}
@@ -413,10 +508,17 @@ func (b *binder) compiled(ctx context.Context, x ast.Expr) (expression, error) {
 		b.args = b.args[len(c.args):]
 		return c.field, nil
 	}
-	// Prefer typed slots. IN lists and some numeric coercions require
-	// literal constants, so fall back to specialization for those expressions.
-	c := cachedExpr{retry: true}
-	field, err := b.compile(ctx, x, &c, true)
+	// Bind long IN lists once so parameter values also get a hash lookup.
+	// Other expressions prefer reusable slots, with literal specialization
+	// for patterns and coercions that require constants.
+	dynamic := true
+	if n, ok := x.(*ast.BinaryExpr); ok && (n.Op == ast.IN || n.Op == ast.NOTIN) {
+		if list, ok := n.Y.(*ast.ExprList); ok && len(list.Exprs) >= 8 {
+			dynamic = false
+		}
+	}
+	c := cachedExpr{retry: dynamic}
+	field, err := b.compile(ctx, x, &c, dynamic)
 	if err != nil && len(c.args) > 0 && c.retry {
 		c = cachedExpr{}
 		field, err = b.compile(ctx, x, &c, false)
@@ -449,6 +551,13 @@ func (b *binder) compile(ctx context.Context, x ast.Expr, cache *cachedExpr, dyn
 					slot.dynamic = false
 				}
 				switch v.(type) {
+				case string:
+					if dynamic {
+						cache.args = append(cache.args, slot)
+						local.execution.text = append(local.execution.text, slot)
+						return expr.Input{Kind: "text", Text: func() (string, bool) { return slot.value.(string), true }, Read: func() any { return slot.value }}, nil
+					}
+					cache = nil
 				case int64, float64, bool, nil:
 					cache.args = append(cache.args, slot)
 					if slot.dynamic {
@@ -485,7 +594,17 @@ func (b *binder) compile(ctx context.Context, x ast.Expr, cache *cachedExpr, dyn
 		if f.integer != nil {
 			return expr.Input{Kind: f.kind, Integer: func() (int64, bool) { return f.integer(current) }}, nil
 		}
-		return expr.Input{Kind: f.kind, Read: func() any { return f.read(current) }}, nil
+		in := expr.Input{Kind: f.kind, Read: func() any { return f.read(current) }}
+		if local.catalog == nil && f.kind == "text" {
+			name := f.name
+			in.Text = func() (string, bool) {
+				if name == "_id" {
+					return current.ID(), true
+				}
+				return current.BorrowText(name)
+			}
+		}
+		return in, nil
 	})
 	if err != nil {
 		return expression{}, err

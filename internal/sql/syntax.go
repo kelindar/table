@@ -231,3 +231,37 @@ func (s *Statement) NumInput(query string) int {
 	}
 	return count
 }
+
+// Keep aggregate order terms in an OVER node so rqlite handles
+// expression syntax, collation, direction and NULL placement itself.
+func extendedCalls(text string) string {
+	var buf strings.Builder
+	src := []rune(text)
+	start, depth, ordered := 0, 0, 0
+	p := tokens{scanner: ast.NewScanner(strings.NewReader(text))}
+	for p.next(); p.kind != ast.EOF && p.kind != ast.ILLEGAL; p.next() {
+		pos := p.pos.Offset
+		switch p.kind {
+		case ast.LP:
+			depth++
+		case ast.ORDER:
+			if depth > 0 && ordered == 0 {
+				buf.WriteString(string(src[start:pos]))
+				buf.WriteString(", __table_order() OVER (")
+				start, ordered = pos, depth
+			}
+		case ast.RP:
+			if depth == ordered && ordered > 0 {
+				buf.WriteString(string(src[start:pos]))
+				buf.WriteByte(')')
+				start, ordered = pos, 0
+			}
+			depth--
+		}
+	}
+	if buf.Len() == 0 {
+		return text
+	}
+	buf.WriteString(string(src[start:]))
+	return buf.String()
+}

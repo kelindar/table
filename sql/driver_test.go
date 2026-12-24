@@ -916,3 +916,84 @@ func TestSubsetPlans(t *testing.T) {
 	require.NoError(t, db.QueryRow("SELECT sum(n) FROM items").Scan(&n))
 	assert.Equal(t, 6, n)
 }
+
+func TestSQLAnalytics(t *testing.T) {
+	db, _ := database(t)
+	for _, q := range []string{
+		"CREATE TABLE metrics(n INTEGER,word TEXT,active BOOLEAN)",
+		"INSERT INTO metrics(n,word,active) VALUES(1,'A',true),(2,'a',false),(3,'B',true),(4,'c',true)",
+		"INSERT INTO metrics(n) VALUES(5)",
+	} {
+		_, err := db.Exec(q)
+		require.NoError(t, err)
+	}
+	var avg, dev, med, p90, sample float64
+	var count int
+	var all, some bool
+	require.NoError(t, db.QueryRow("SELECT variance(n),stddev(n),median(n),percentile(n,?),var_samp(n),count_if(active),bool_and(active),bool_or(active) FROM metrics", 90).Scan(&avg, &dev, &med, &p90, &sample, &count, &all, &some))
+	assert.Equal(t, 2.0, avg)
+	assert.InDelta(t, math.Sqrt(2), dev, 1e-12)
+	assert.Equal(t, 3.0, med)
+	assert.InDelta(t, 4.6, p90, 1e-12)
+	assert.Equal(t, 2.5, sample)
+	assert.Equal(t, 3, count)
+	assert.False(t, all)
+	assert.True(t, some)
+	var joined, array string
+	require.NoError(t, db.QueryRow("SELECT group_concat(DISTINCT word COLLATE NOCASE ORDER BY n DESC), json_group_array(word ORDER BY n DESC) FILTER (WHERE n>?) FROM metrics", 2).Scan(&joined, &array))
+	assert.Equal(t, "c,B,a", joined)
+	assert.JSONEq(t, `[null,"c","B"]`, array)
+	var empty, single *float64
+	require.NoError(t, db.QueryRow("SELECT median(n) FILTER(WHERE n<0),stddev_samp(n) FROM metrics WHERE n=1").Scan(&empty, &single))
+	assert.Nil(t, empty)
+	assert.Nil(t, single)
+	for _, q := range []string{"SELECT percentile(n,101) FROM metrics", "SELECT bool_or(n) FROM metrics", "SELECT (n,word)>(1,2,3) FROM metrics"} {
+		require.Error(t, db.QueryRow(q).Scan(&count))
+	}
+	require.NoError(t, db.QueryRow("SELECT group_concat(word, :sep ORDER BY n*:dir,word) FILTER (WHERE n>:min) FROM metrics", sql.Named("dir", -1), sql.Named("min", 1), sql.Named("sep", "|")).Scan(&joined))
+	assert.Equal(t, "c|B|a", joined)
+	list, err := db.Prepare("SELECT count(*) FROM metrics WHERE word IN (?,?,?,?,?,?,?,?)")
+	require.NoError(t, err)
+	defer list.Close()
+	for _, word := range []string{"a", "b", "A"} {
+		require.NoError(t, list.QueryRow("B", "c", "x", "y", "z", "d", "e", word).Scan(&count))
+		if word == "b" {
+			assert.Equal(t, 2, count)
+		} else {
+			assert.Equal(t, 3, count)
+		}
+	}
+	stmt, err := db.Prepare("SELECT count(*) FROM metrics WHERE (n,word) > (?,?)")
+	require.NoError(t, err)
+	defer stmt.Close()
+	for _, v := range []string{"z", "a", "A", ""} {
+		require.NoError(t, stmt.QueryRow(1, v).Scan(&count))
+		if v == "" {
+			assert.Equal(t, 5, count)
+		} else {
+			assert.Equal(t, 4, count)
+		}
+	}
+}
+
+func TestVectorMetrics(t *testing.T) {
+	db, _ := database(t)
+	_, err := db.Exec("CREATE TABLE docs(name TEXT,vec VECTOR32(2))")
+	require.NoError(t, err)
+	_, err = db.Exec("INSERT INTO docs(name,vec) VALUES('first',?),('second',?)", []float32{3, 4}, []float32{1, 0})
+	require.NoError(t, err)
+	query := []float32{0, 4}
+	var dot, norm, l2, sim float64
+	var dims int
+	var normalized, name string
+	require.NoError(t, db.QueryRow("SELECT dot_product(vec,?),vector_norm(vec),l2_distance(vec,?),cosine_similarity(vec,?),vector_dimensions(vec),vector_normalize(vec) FROM docs WHERE name='first'", query, query, query).Scan(&dot, &norm, &l2, &sim, &dims, &normalized))
+	assert.Equal(t, 16.0, dot)
+	assert.Equal(t, 5.0, norm)
+	assert.Equal(t, 3.0, l2)
+	assert.Equal(t, 0.8, sim)
+	assert.Equal(t, 2, dims)
+	assert.JSONEq(t, "[0.6,0.8]", normalized)
+	require.NoError(t, db.QueryRow("SELECT name FROM docs ORDER BY cosine_similarity(vec,?) + CASE WHEN name MATCH 'second' THEN 1 ELSE 0 END DESC LIMIT 1", query).Scan(&name))
+	assert.Equal(t, "second", name)
+	require.Error(t, db.QueryRow("SELECT dot_product(vec,?) FROM docs", []float32{1}).Scan(&dot))
+}

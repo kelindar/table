@@ -15,7 +15,7 @@ import (
 
 func aggregateName(c *ast.Call) string {
 	switch name := strings.ToLower(c.Name.Name); name {
-	case "count", "sum", "avg", "min", "max", "group_concat", "json_group_array", "json_group_object":
+	case "bool_and", "bool_or", "count_if", "median", "percentile", "percentile_cont", "stddev", "stddev_pop", "stddev_samp", "variance", "var_pop", "var_samp", "count", "sum", "avg", "min", "max", "group_concat", "json_group_array", "json_group_object":
 		return name
 	}
 	return ""
@@ -54,6 +54,8 @@ type groupPlan struct {
 	keys, inputs         []expression
 	keyNames, inputNames []string
 	aggregates           []aggregate
+	orders               [][]sortField
+	text                 strings.Builder
 	filters              []predicate
 	loaded               []bool
 	fields               []expr.Input
@@ -323,6 +325,15 @@ func (p *groupPlan) output(ctx context.Context, source *binder, x ast.Expr, alia
 }
 
 func (p *groupPlan) aggregate(ctx context.Context, b *binder, c *ast.Call) (expr.Input, error) {
+	var terms []*ast.OrderingTerm
+	if n := len(c.Args); n > 0 {
+		if marker, ok := c.Args[n-1].(*ast.Call); ok && marker.Name.Name == "__table_order" && marker.Over != nil && marker.Over.Definition != nil {
+			terms = marker.Over.Definition.OrderingTerms
+			copyCall := *c
+			copyCall.Args = c.Args[:n-1]
+			c = &copyCall
+		}
+	}
 	a := aggregate{op: aggregateName(c), kind: "integer", input: -1, distinct: c.Distinct.IsValid()}
 	if c.Schema != nil || c.Over != nil {
 		return expr.Input{}, fmt.Errorf("unsupported aggregate clause")
@@ -351,6 +362,10 @@ func (p *groupPlan) aggregate(ctx context.Context, b *binder, c *ast.Call) (expr
 			a.key = len(p.inputs)
 			p.inputs = append(p.inputs, key)
 			p.inputNames = append(p.inputNames, "")
+		} else if a.op == "percentile" || a.op == "percentile_cont" {
+			if len(c.Args) != 2 {
+				return expr.Input{}, fmt.Errorf("%s expects a value and percentile", a.op)
+			}
 		} else if len(c.Args) != 1 {
 			return expr.Input{}, fmt.Errorf("%s expects one argument", a.op)
 		}
@@ -358,6 +373,12 @@ func (p *groupPlan) aggregate(ctx context.Context, b *binder, c *ast.Call) (expr
 		if a.op == "json_group_object" {
 			arg = c.Args[1]
 		}
+		inner, fold, err := sortExpr(arg)
+		if err != nil {
+			return expr.Input{}, err
+		}
+		a.nocase = fold
+		arg = inner
 		name := arg.String()
 		a.input = slices.Index(p.inputNames, name)
 		if a.input < 0 || strings.Contains(name, "?") {
@@ -393,15 +414,69 @@ func (p *groupPlan) aggregate(ctx context.Context, b *binder, c *ast.Call) (expr
 				return expr.Input{}, fmt.Errorf("cannot order vectors")
 			}
 			a.kind = kind
-		case "sum", "avg":
+		case "count_if", "bool_and", "bool_or":
+			if kind != "boolean" && kind != "null" {
+				return expr.Input{}, fmt.Errorf("%s expects booleans", a.op)
+			}
+			if a.op != "count_if" {
+				a.kind = "boolean"
+			}
+		case "sum", "avg", "variance", "var_pop", "var_samp", "stddev", "stddev_pop", "stddev_samp", "median", "percentile", "percentile_cont":
 			if kind != "integer" && kind != "number" && kind != "null" {
 				return expr.Input{}, fmt.Errorf("%s expects numbers", a.op)
 			}
 			a.kind = kind
-			if a.op == "avg" {
+			if a.op == "median" {
+				a.quantile = 0.5
+			}
+			if a.op == "percentile" || a.op == "percentile_cont" {
+				v, err := b.value(c.Args[1])
+				if err != nil {
+					return expr.Input{}, err
+				}
+				switch q := v.(type) {
+				case float64:
+					a.quantile = q
+				case int64:
+					a.quantile = float64(q)
+				default:
+					return expr.Input{}, fmt.Errorf("expected numeric percentile")
+				}
+				if a.op == "percentile" {
+					a.quantile /= 100
+				}
+				if a.quantile < 0 || a.quantile > 1 {
+					return expr.Input{}, fmt.Errorf("percentile out of range")
+				}
+			}
+			if a.op != "sum" {
 				a.kind = "number"
 			}
 		}
+	}
+	if len(terms) > 0 {
+		if a.op != "group_concat" && a.op != "json_group_array" && a.op != "json_group_object" {
+			return expr.Input{}, fmt.Errorf("unsupported ordered aggregate %s", a.op)
+		}
+		fields := make([]sortField, len(terms))
+		for i, term := range terms {
+			x, fold, err := sortExpr(term.X)
+			if err != nil {
+				return expr.Input{}, err
+			}
+			field, err := b.expr(ctx, x)
+			if err != nil {
+				return expr.Input{}, err
+			}
+			if field.kind == "vector" {
+				return expr.Input{}, fmt.Errorf("cannot order vectors")
+			}
+			d := ordering(term)
+			d.nocase = fold
+			fields[i] = sortField{field, d}
+		}
+		p.orders = append(p.orders, fields)
+		a.order = len(p.orders)
 	}
 	if c.Filter != nil {
 		match, err := b.where(ctx, c.Filter.X)
@@ -425,6 +500,18 @@ func (p *groupPlan) foldKey(index int) {
 		p.folded = make([]value, len(p.keys))
 	}
 	p.fold[index] = true
+}
+
+// Ordered groups retain their text inputs until sorting. Pack the strings
+// into growing blocks instead of allocating a copy for every row.
+func (p *groupPlan) input(f expression, row *table.RowReader) value {
+	if len(p.orders) == 0 || f.kind != "text" || f.name == "" || f.name == "_id" {
+		return readValue(f, row)
+	}
+	s, ok := row.BorrowText(f.name)
+	start := p.text.Len()
+	p.text.WriteString(s)
+	return value{valid: ok, s: p.text.String()[start:]}
 }
 
 func (p *groupPlan) add(row *table.RowReader) error {
@@ -454,7 +541,7 @@ func (p *groupPlan) add(row *table.RowReader) error {
 	}
 	if p.loaded == nil {
 		for i, f := range p.inputs {
-			args[i] = readValue(f, row)
+			args[i] = p.input(f, row)
 		}
 	} else {
 		clear(p.loaded)
@@ -466,7 +553,7 @@ func (p *groupPlan) add(row *table.RowReader) error {
 		v := value{valid: true}
 		if a.input >= 0 {
 			if p.loaded != nil && !p.loaded[a.input] {
-				args[a.input] = readValue(p.inputs[a.input], row)
+				args[a.input] = p.input(p.inputs[a.input], row)
 				p.loaded[a.input] = true
 			}
 			v = args[a.input]
@@ -474,13 +561,17 @@ func (p *groupPlan) add(row *table.RowReader) error {
 		state := &p.states[index*len(p.aggregates)+i]
 		if a.op == "json_group_object" {
 			if p.loaded != nil {
-				args[a.key] = readValue(p.inputs[a.key], row)
+				args[a.key] = p.input(p.inputs[a.key], row)
 			}
 			key := args[a.key]
 			if !key.valid {
 				continue
 			}
 			a.separator = key.s
+		}
+		if a.order > 0 {
+			state.enqueue(row, p.orders[a.order-1], v, a.separator)
+			continue
 		}
 		if err := state.add(a, v); err != nil {
 			return err
@@ -507,6 +598,15 @@ func (p *groupPlan) finish(ctx context.Context, out Result, offset, limit int) (
 			return Result{}, err
 		}
 		p.current = i
+		if len(p.orders) > 0 {
+			for j, a := range p.aggregates {
+				if a.order > 0 {
+					if err := p.states[i*len(p.aggregates)+j].flush(a, p.orders[a.order-1]); err != nil {
+						return Result{}, err
+					}
+				}
+			}
+		}
 		if p.having.Read != nil && p.having.Read() != true {
 			if p.err != nil {
 				return Result{}, p.err

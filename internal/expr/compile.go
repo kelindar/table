@@ -27,6 +27,7 @@ type Input struct {
 	Kind    string
 	Value   any
 	Read    func() any
+	Text    func() (string, bool) // Borrowed for a predicate only.
 	Real    func() (float64, bool)
 	Integer func() (int64, bool)
 	Env     bool
@@ -147,6 +148,7 @@ type term struct {
 	parameter bool
 	node      ast.Node
 	eval      evaluator
+	text      func() (string, bool)
 }
 
 type translator struct {
@@ -284,7 +286,7 @@ func (t *translator) translate(x sql.Expr) (term, error) {
 		if n.Schema != nil || n.Filter != nil || n.Over != nil || n.Distinct.IsValid() || n.All.IsValid() || n.Star.IsValid() {
 			return term{}, fmt.Errorf("unsupported function clause")
 		}
-		if !strings.EqualFold(n.Name.Name, "cosine_distance") {
+		if !VectorFunction(n.Name.Name) {
 			return t.function(n)
 		}
 	}
@@ -311,7 +313,7 @@ func (t *translator) translate(x sql.Expr) (term, error) {
 			_, param := x.(*sql.BindExpr)
 			return term{kind: in.Kind, parameter: param, eval: func(any) (scalar, error) { n, ok := read(); return scalar{i: n, valid: ok}, nil }}, nil
 		case in.Read != nil:
-			return term{kind: in.Kind, node: t.call(func(...any) (any, error) { return in.Read(), nil })}, nil
+			return term{kind: in.Kind, text: in.Text, node: t.call(func(...any) (any, error) { return in.Read(), nil })}, nil
 		default:
 			return term{kind: in.Kind, node: constant(in.Value)}, nil
 		}
@@ -369,7 +371,7 @@ func (t *translator) letCase(v term, body func(term) ast.Node) ast.Node {
 	if v.kind == "" {
 		return body(v)
 	}
-	return t.let(t.node(v), func(x ast.Node) ast.Node { v.node = x; v.eval = nil; v.parameter = false; return body(v) })
+	return t.let(t.node(v), func(x ast.Node) ast.Node { v.node = x; v.eval = nil; v.text = nil; v.parameter = false; return body(v) })
 }
 
 func (t *translator) caseBranches(n *sql.CaseExpr, operand term) (term, error) {

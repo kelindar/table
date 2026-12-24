@@ -36,7 +36,7 @@ func seedVectors(ctx context.Context, store *table.Store) (*table.Table, error) 
 		return nil, err
 	}
 	var v [64]float32
-	for i := range 1000 {
+	for i := vectors.Stats().Rows; i < 1000; i++ {
 		for j := range v {
 			v[j] = float32(math.Sin(float64(i*len(v) + j)))
 		}

@@ -1,6 +1,7 @@
 package expr
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"slices"
@@ -49,6 +50,8 @@ func (t *translator) node(v term) ast.Node {
 
 func number(value any) scalar {
 	switch n := value.(type) {
+	case int:
+		return scalar{i: int64(n), valid: true}
 	case int64:
 		return scalar{i: n, valid: true}
 	case float64:
@@ -90,7 +93,7 @@ func compare[T int64 | float64](op sql.Token, x, y T) bool {
 }
 
 func fuse(op sql.Token, kind string, a, b term, reuse bool) evaluator {
-	if !numeric(a.kind) || !numeric(b.kind) || (a.eval == nil && b.eval == nil) {
+	if !numeric(a.kind) || !numeric(b.kind) {
 		return nil
 	}
 	left, right := a.eval, b.eval
@@ -119,7 +122,28 @@ func fuse(op sql.Token, kind string, a, b term, reuse bool) evaluator {
 		if kind == "integer" {
 			return integer(op, x.i, y.i)
 		}
+		if kind == "ordering" {
+			var c int
+			switch {
+			case ai && bi:
+				c = cmp.Compare(x.i, y.i)
+			case ai:
+				c = CompareReal(x.i, y.f)
+			case bi:
+				c = -CompareReal(y.i, x.f)
+			default:
+				c = cmp.Compare(x.f, y.f)
+			}
+			return scalar{i: int64(c), valid: true}, nil
+		}
 		if kind == "boolean" {
+			if ai != bi {
+				c := CompareReal(x.i, y.f)
+				if bi {
+					c = -CompareReal(y.i, x.f)
+				}
+				return scalar{truth: compare(op, int64(c), 0), valid: true}, nil
+			}
 			return scalar{truth: x.compare(op, y, ai), valid: true}, nil
 		}
 		if ai {
@@ -145,20 +169,50 @@ func fuse(op sql.Token, kind string, a, b term, reuse bool) evaluator {
 	}
 }
 
-// List items were coerced to the operand type at bind time. A NULL
-// item makes a miss unknown for both IN and NOT IN.
+// CompareReal compares an integer with a real without rounding a large integer.
+func CompareReal(i int64, f float64) int {
+	if f >= 1<<63 {
+		return -1
+	}
+	if f < math.MinInt64 {
+		return 1
+	}
+	if c := cmp.Compare(i, int64(f)); c != 0 {
+		return c
+	}
+	return cmp.Compare(float64(i), f)
+}
+
+// Use a typed map for large lists so a probe never boxes its key.
+func contains[T comparable](values []T) func(T) bool {
+	if len(values) < 8 {
+		return func(x T) bool { return slices.Contains(values, x) }
+	}
+	set := make(map[T]struct{}, len(values))
+	for _, x := range values {
+		set[x] = struct{}{}
+	}
+	return func(x T) bool { _, ok := set[x]; return ok }
+}
+
 func membership(a term, values []any, missing, negate bool) evaluator {
+	keys := make([]scalar, len(values))
+	for i, v := range values {
+		keys[i] = number(v)
+	}
+	has := contains(keys)
 	return func(env any) (scalar, error) {
 		x, err := a.eval(env)
 		if err != nil || !x.valid {
 			return scalar{}, err
 		}
-		var found bool
-		if a.kind == "integer" {
-			found = slices.Contains(values, any(x.i))
+		// Ignore scratch fields left by arithmetic.
+		if a.kind == "number" {
+			x.i = 0
 		} else {
-			found = slices.Contains(values, any(x.f))
+			x.f = 0
 		}
+		found := has(x)
 		return scalar{truth: found != negate, valid: found || !missing}, nil
 	}
 }
