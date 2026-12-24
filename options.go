@@ -74,7 +74,7 @@ func WithStorePending(writes int, bytes int64) Option {
 	}
 }
 
-// WithMaxValueBytes caps each text or select value. Default 1 MiB.
+// WithMaxValueBytes caps each text or base64-encoded vector value. Default 1 MiB.
 func WithMaxValueBytes(bytes int) Option {
 	return func(o *options) { o.MaxValueBytes = bytes }
 }

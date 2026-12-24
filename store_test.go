@@ -78,7 +78,7 @@ func testStoreOpen(t *testing.T) {
 	schema := testSchema()
 	created, err := store.Open(ctx, "items", schema)
 	require.NoError(t, err)
-	schema["name"] = TypeNumber
+	schema["name"] = "NUMBER"
 	assert.Equal(t, testSchema(), created.Schema())
 	again, err := store.Open(ctx, "items", testSchema())
 	require.NoError(t, err)
@@ -90,7 +90,7 @@ func testStoreOpen(t *testing.T) {
 	reader, err := New("s3://table-test/open", WithBucket(bucket))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, reader.Close(ctx)) })
-	_, err = reader.Open(ctx, "items", Schema{"other": TypeText})
+	_, err = reader.Open(ctx, "items", Schema{"other": "TEXT"})
 	assert.ErrorIs(t, err, ErrInvalidSchema)
 	_, err = reader.Open(ctx, "items", schema)
 	assert.ErrorIs(t, err, ErrInvalidSchema)
@@ -165,7 +165,7 @@ func TestStoreValidation(t *testing.T) {
 	}
 	_, err = store.Open(ctx, "items", Schema{})
 	assert.ErrorIs(t, err, ErrInvalidSchema)
-	_, err = store.Open(ctx, "items", Schema{"name": 0})
+	_, err = store.Open(ctx, "items", Schema{"name": ""})
 	assert.ErrorIs(t, err, ErrInvalidSchema)
 	assert.Empty(t, store.tables)
 	_, err = store.Open(ctx, "items", nil)
@@ -196,9 +196,9 @@ func testStoreOpenBranches(t *testing.T) {
 	require.NoError(t, err)
 	table, err := store.Open(ctx, "items", testSchema())
 	require.NoError(t, err)
-	otherSchema := Schema{"other": TypeText}
+	otherSchema := Schema{"other": "TEXT"}
 	require.NoError(t, store.lockLifecycle(ctx))
-	_, err = store.openTableLocked(ctx, "items", otherSchema)
+	_, err = store.openTableLocked(ctx, "items", otherSchema, mustFields(otherSchema))
 	store.unlockLifecycle()
 	assert.ErrorIs(t, err, ErrInvalidSchema)
 

@@ -224,7 +224,7 @@ func TestCheckpointMerge(t *testing.T) {
 	assert.Equal(t, newerExistence, merged.Existence)
 	assert.Equal(t, newerField, merged.Fields["name"])
 	assert.Equal(t, old, merged.Fields["score"])
-	row := Row{payload: merged.Payload, schema: Schema{"name": TypeText, "score": TypeNumber}}
+	row := Row{payload: merged.Payload, schema: mustFields(Schema{"name": "TEXT", "score": "NUMBER"})}
 	name, ok := row.Get[string]("name")
 	assert.True(t, ok)
 	assert.Equal(t, "new", name)
@@ -303,7 +303,7 @@ func TestCheckpointLocalState(t *testing.T) {
 	assert.Equal(t, checkpointField, incoming["row"].Fields["score"])
 	assert.Equal(t, incomingOnlyPayload, table.records["new"].Payload)
 
-	row := Row{id: "row", payload: table.records["row"].Payload, schema: Schema{"name": TypeText, "score": TypeNumber}}
+	row := Row{id: "row", payload: table.records["row"].Payload, schema: mustFields(Schema{"name": "TEXT", "score": "NUMBER"})}
 	name, ok := row.Get[string]("name")
 	assert.True(t, ok)
 	assert.Equal(t, "local", name)
@@ -326,8 +326,8 @@ func TestCheckpointLocalState(t *testing.T) {
 func TestRowFieldNames(t *testing.T) {
 	for _, field := range []string{"plain", "a.b", "a\\b", ":name", "@this", "a|b", "#", "*", "?", "[name]"} {
 		t.Run(field, func(t *testing.T) {
-			fields := Schema{field: TypeText}
-			table := &Table{schema: fields, records: make(map[string]recordState)}
+			fields := mustFields(Schema{field: "TEXT"})
+			table := &Table{fields: fields, records: make(map[string]recordState)}
 			require.NoError(t, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, Field: field, Value: cell{Type: TypeText, Text: "original"}}))
 			row := Row{id: "row", payload: table.records["row"].Payload, schema: fields}
 			value, ok := row.Get[string](field)
@@ -345,7 +345,7 @@ func TestRowFieldNames(t *testing.T) {
 
 func TestCheckpointPayload(t *testing.T) {
 	marker := stamp{Physical: 1, Actor: "actor"}
-	table := &Table{store: &Store{options: options{MaxValueBytes: 5}}, schema: testSchema(), hash: 1, maxRowBytes: rowSizeLimit(testSchema(), 5)}
+	table := &Table{store: &Store{options: options{MaxValueBytes: 5}}, fields: mustFields(testSchema()), hash: 1, maxRowBytes: rowSizeLimit(testSchema(), 5)}
 	for _, tc := range []struct {
 		name string
 		json string

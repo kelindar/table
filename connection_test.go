@@ -53,7 +53,7 @@ func TestConnection(t *testing.T) {
 		store, err := New("s3://table-test/ambient")
 		require.NoError(t, err)
 		t.Cleanup(func() { assert.NoError(t, store.Close(ctx)) })
-		table, err := store.Open(ctx, "items", Schema{"name": TypeText})
+		table, err := store.Open(ctx, "items", Schema{"name": "TEXT"})
 		require.NoError(t, err)
 		row, receipt := table.Write(ctx, "", func(row *Row) error {
 			return row.Set("name", "notebook")

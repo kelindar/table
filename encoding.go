@@ -2,7 +2,6 @@ package table
 
 import (
 	"bytes"
-	"fmt"
 	"maps"
 	"sort"
 
@@ -20,21 +19,20 @@ func schemaHash(schema Schema) uint64 {
 	var payload bytes.Buffer
 	_ = kbinary.MarshalTo(ids, &payload)
 	for _, id := range ids {
-		_ = kbinary.MarshalTo(schema[id], &payload)
-	}
-	return xxh3.Hash(payload.Bytes())
-}
-
-func (s Schema) validate() error {
-	if len(s) == 0 {
-		return fmt.Errorf("%w: no fields", ErrInvalidSchema)
-	}
-	for id, kind := range s {
-		if id == "" || kind < TypeText || kind > TypeSelect {
-			return ErrInvalidSchema
+		// Preserve the original scalar hashes for existing segments and WALs.
+		switch decl := schema[id]; decl {
+		case "TEXT":
+			payload.WriteByte(byte(TypeText))
+		case "NUMBER":
+			payload.WriteByte(byte(TypeNumber))
+		case "DATE":
+			payload.WriteByte(byte(TypeDate))
+		default:
+			payload.WriteByte(0)
+			_ = kbinary.MarshalTo(decl, &payload)
 		}
 	}
-	return nil
+	return xxh3.Hash(payload.Bytes())
 }
 
 func validateID(id string) error {

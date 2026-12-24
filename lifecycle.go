@@ -48,7 +48,7 @@ func (t *Table) runActive(ctx context.Context, action func(context.Context) erro
 
 func (t *Table) load(ctx context.Context) (_ *Table, err error) {
 	candidate := &Table{
-		store: t.store, id: t.id, hash: t.hash, schema: t.schema,
+		store: t.store, id: t.id, hash: t.hash, schema: t.schema, fields: t.fields,
 		maxRowBytes: t.maxRowBytes,
 		records:     make(map[string]recordState), known: make(map[string]struct{}),
 	}

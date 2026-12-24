@@ -15,7 +15,8 @@ import (
 )
 
 const (
-	objectSchema            = 1
+	legacySchema            = 1
+	objectSchema            = 6
 	objectSegment           = 2
 	objectCheckpoint        = 3
 	objectCheckpointPointer = 4
@@ -75,18 +76,17 @@ const (
 	TypeNumber
 	// TypeDate accepts date values.
 	TypeDate
-	// TypeSelect accepts selection values.
-	TypeSelect
+	// TypeEnum accepts declared string labels.
+	TypeEnum
+	// TypeVector accepts fixed-length float32 slices.
+	TypeVector
 )
-
-// Schema maps stable field IDs to their accepted value types.
-type Schema map[string]Type
 
 // cell is the typed value carried by a staged edit or mutation.
 type cell struct {
 	Type   Type    // The active value type.
-	Text   string  // Set when TypeText or TypeSelect.
-	Number float64 // Set when TypeNumber.
+	Text   string  // Set when TypeText or base64 TypeVector.
+	Number float64 // Number or zero-based enum index.
 	Date   int64   // Unix nanoseconds when TypeDate.
 }
 
@@ -134,6 +134,7 @@ type Table struct {
 	id          string
 	hash        uint64
 	schema      Schema
+	fields      fields
 	maxRowBytes int64
 
 	mu          sync.RWMutex // protects the row view and refresh status

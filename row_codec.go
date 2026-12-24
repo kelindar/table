@@ -11,9 +11,12 @@ import (
 )
 
 func patchRowJSON(raw []byte, field string, value cell) ([]byte, error) {
-	if value.Type == TypeNumber {
+	if value.Type == TypeNumber || value.Type == TypeEnum {
 		number := strconv.AppendFloat(nil, value.Number, 'f', -1, 64)
 		return sjson.SetRawBytesOptions(raw, jsonPath(field), number, &sjson.Options{Optimistic: true, ReplaceInPlace: true})
+	}
+	if value.Type == TypeVector {
+		return sjson.SetBytesOptions(raw, jsonPath(field), value.Text, &sjson.Options{Optimistic: true, ReplaceInPlace: true})
 	}
 	return sjson.SetBytesOptions(raw, jsonPath(field), dynamicValue(value), &sjson.Options{Optimistic: true, ReplaceInPlace: true})
 }
@@ -43,12 +46,17 @@ func rowSizeLimit(schema Schema, maxValueBytes int) int64 {
 	}
 	size := int64(2)
 	for id, kind := range schema {
-		valueSize := int64(327)
+		var valueSize int64
 		switch kind {
-		case TypeText, TypeSelect:
-			valueSize = 2 + 6*int64(maxValueBytes)
-		case TypeDate:
+		case "NUMBER":
+			valueSize = 327
+		case "DATE":
 			valueSize = 32
+		case "TEXT":
+			valueSize = 2 + 6*int64(maxValueBytes)
+		default:
+			// Base64 vectors need no escaping. Enum indices fit in 20 digits.
+			valueSize = max(20, 2+int64(maxValueBytes))
 		}
 		if int64(len(id)) > (math.MaxInt64-4-valueSize)/6 {
 			return math.MaxInt64

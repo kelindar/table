@@ -14,7 +14,7 @@ func (t *Table) Schema() Schema { return maps.Clone(t.schema) }
 // The payload and schema are immutable. Each row stages its own edits.
 func (t *Table) row(id string, payload []byte) Row {
 	return Row{
-		id: id, payload: payload, schema: t.schema,
+		id: id, payload: payload, schema: t.fields,
 		maxValueBytes: t.store.options.MaxValueBytes,
 		maxRowBytes:   t.maxRowBytes,
 	}

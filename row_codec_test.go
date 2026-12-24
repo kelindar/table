@@ -18,7 +18,7 @@ func TestRowLimits(t *testing.T) {
 	opts := []Option{WithBucket(bucket), WithMaxObjectBytes(512), WithMaxValueBytes(100), WithFlushInterval(time.Hour)}
 	schema := Schema{}
 	for _, field := range []string{"a", "b", "c", "d", "e", "f"} {
-		schema[field] = TypeText
+		schema[field] = "TEXT"
 	}
 	writer, err := New("s3://table-test/row-limits", opts...)
 	require.NoError(t, err)
@@ -76,11 +76,11 @@ func TestRowLimits(t *testing.T) {
 func TestRowExpansion(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
-		kind  Type
+		kind  string
 		value any
 	}{
-		{"text", TypeText, strings.Repeat("\x00", 100)},
-		{"number", TypeNumber, -math.SmallestNonzeroFloat64},
+		{"text", "TEXT", strings.Repeat("\x00", 100)},
+		{"number", "NUMBER", -math.SmallestNonzeroFloat64},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, bucket := testBucket(t)

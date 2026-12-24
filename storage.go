@@ -227,12 +227,19 @@ func (t *Table) validateMutation(m mutation) error {
 }
 
 func (t *Table) validateValue(id string, value cell) error {
-	field, ok := t.schema[id]
-	if !ok || value.Type != field {
+	field, ok := t.fields[id]
+	if !ok || value.Type != field.kind {
 		return ErrInvalidSegment
 	}
 	switch value.Type {
-	case TypeText, TypeSelect:
+	case TypeEnum:
+		if !field.validIndex(value.Number) || value.Text != "" || value.Date != 0 {
+			return ErrInvalidSegment
+		}
+	case TypeText, TypeVector:
+		if value.Type == TypeVector && !validVector(value.Text, field.dims) {
+			return ErrInvalidSegment
+		}
 		switch {
 		case value.Number != 0 || value.Date != 0:
 			return ErrInvalidSegment
@@ -327,7 +334,7 @@ func (t *Table) appendBatches(batches []batch, items []queued) ([]batch, error) 
 }
 
 func (t *Table) loadSchema(ctx context.Context) error {
-	schema, err := t.store.readSchema(ctx, t.id)
+	schema, _, err := t.store.readSchema(ctx, t.id)
 	switch {
 	case err != nil:
 		return err
@@ -337,29 +344,46 @@ func (t *Table) loadSchema(ctx context.Context) error {
 	return nil
 }
 
-func (s *Store) readSchema(ctx context.Context, id string) (Schema, error) {
+func (s *Store) readSchema(ctx context.Context, id string) (Schema, fields, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	data, err := s.storage.Read(ctx, s.key(id, "schema.bin"))
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		return nil, ErrNotFound
+		return nil, nil, ErrNotFound
 	case err != nil:
-		return nil, fmt.Errorf("table: read schema: %w", err)
+		return nil, nil, fmt.Errorf("table: read schema: %w", err)
 	}
 	return decodeSchemaObject(data)
 }
 
-func decodeSchemaObject(data []byte) (Schema, error) {
+func decodeSchemaObject(data []byte) (Schema, fields, error) {
+	if len(data) > 5 && data[5] == legacySchema {
+		var old map[string]Type
+		if err := codec.Unpack(legacySchema, data, &old); err != nil {
+			return nil, nil, err
+		}
+		schema := make(Schema, len(old))
+		for id, k := range old {
+			switch k {
+			case TypeText:
+				schema[id] = "TEXT"
+			case TypeNumber:
+				schema[id] = "NUMBER"
+			case TypeDate:
+				schema[id] = "DATE"
+			default:
+				return nil, nil, fmt.Errorf("%w: legacy field %q requires migration", ErrInvalidSchema, id)
+			}
+		}
+		return schema.compile()
+	}
 	var schema Schema
 	if err := codec.Unpack(objectSchema, data, &schema); err != nil {
-		return nil, fmt.Errorf("table: decode schema: %w", err)
+		return nil, nil, fmt.Errorf("table: decode schema: %w", err)
 	}
-	if err := schema.validate(); err != nil {
-		return nil, err
-	}
-	return schema, nil
+	return schema.compile()
 }
 
 func (s *Store) key(id, suffix string) string {
