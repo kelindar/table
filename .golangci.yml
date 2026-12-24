@@ -1,0 +1,61 @@
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    - gocognit
+    - cyclop
+    - funlen
+    - nestif
+    - dupl
+    - interfacebloat
+    - maintidx
+    - revive
+    - goconst
+    - unparam
+    - iface
+    - gocritic
+    - exhaustive
+    - forcetypeassert
+    - errorlint
+    - nilerr
+    - nolintlint
+
+  settings:
+    gocognit:
+      min-complexity: 15
+    cyclop:
+      max-complexity: 12
+    funlen:
+      lines: 60
+      statements: 40
+      ignore-comments: true
+    nestif:
+      min-complexity: 4
+    dupl:
+      threshold: 100
+    interfacebloat:
+      max: 5
+    maintidx:
+      under: 20
+    goconst:
+      min-len: 4
+      min-occurrences: 3
+    revive:
+      enable-default-rules: true
+      rules:
+        - name: argument-limit
+          arguments: [5]
+        - name: function-result-limit
+          arguments: [3]
+    errcheck:
+      check-blank: true
+      check-type-assertions: true
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+      allow-unused: false
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
