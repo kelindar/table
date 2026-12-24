@@ -6,3 +6,6 @@ package cosine
 
 //go:noescape
 func dotSIMD(a []float32, b []float32) float64
+
+//go:noescape
+func fusedSIMD(a []float32, b []float32, out []float64)

@@ -51,7 +51,6 @@ func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Mat
 		}
 		var hits []search.Hit
 		var buf rowBuffer
-		var scratch []float32
 		path := jsonPath(field)
 		for row, err := range t.Each(ctx) {
 			if err != nil {
@@ -86,11 +85,7 @@ func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Mat
 				yield(Match{}, invalidField(field))
 				return
 			}
-			if scratch == nil {
-				scratch = make([]float32, d.dims)
-			}
-			unpackVector(scratch, d.kind, packed)
-			if distance, valid := vector.Distance(scratch); valid {
+			if distance, valid := vector.DistancePacked(packedVector(d.kind, packed)); valid {
 				hits = append(hits, search.Hit{ID: row.id, Payload: row.payload, Distance: distance})
 			}
 		}

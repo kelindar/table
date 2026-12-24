@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"math"
 
+	"github.com/kelindar/table/internal/cosine"
 	"github.com/x448/float16"
 )
 
@@ -104,8 +105,7 @@ func decodeVector(c cell) []float32 {
 	return v
 }
 
-// unpackVector writes validated packed components into an exact-size buffer.
-func unpackVector(v []float32, kind Type, raw []byte) {
+func unpackScalar(v []float32, kind Type, raw []byte) {
 	switch kind {
 	case TypeVector8:
 		scale := math.Float32frombits(binary.LittleEndian.Uint32(raw))
@@ -121,4 +121,17 @@ func unpackVector(v []float32, kind Type, raw []byte) {
 			v[i] = math.Float32frombits(binary.LittleEndian.Uint32(raw[4*i:]))
 		}
 	}
+}
+
+// packedVector borrows raw for scoring without materializing the components.
+func packedVector(kind Type, raw []byte) cosine.Packed {
+	switch kind {
+	case TypeVector8:
+		return cosine.Packed{Data: raw, Width: 8}
+	case TypeVector16:
+		return cosine.Packed{Data: raw, Width: 16}
+	case TypeVector32:
+		return cosine.Packed{Data: raw, Width: 32}
+	}
+	return cosine.Packed{}
 }

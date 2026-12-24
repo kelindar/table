@@ -1,6 +1,7 @@
 package cosine
 
 import (
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"testing"
@@ -17,7 +18,11 @@ func TestDot(t *testing.T) {
 		b[i] = rng.Float32()*2 - 1
 	}
 	for _, n := range []int{0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 128, 511, 1536, 1537} {
-		assert.InDelta(t, scalar(a[:n], b[:n]), dot(a[:n], b[:n]), 1e-11, n)
+		want := scalar(a[:n], b[:n])
+		assert.InDelta(t, want, dot(a[:n], b[:n]), 1e-11, n)
+		norm2, product := fused(a[:n], b[:n])
+		assert.InDelta(t, scalar(b[:n], b[:n]), norm2, 1e-11, n)
+		assert.InDelta(t, want, product, 1e-11, n)
 	}
 }
 
@@ -40,5 +45,45 @@ func TestDistance(t *testing.T) {
 		assert.False(t, ok)
 		_, ok = q.Distance(bad)
 		assert.False(t, ok)
+	}
+}
+
+func TestFusedDistance(t *testing.T) {
+	v := make([]float32, 65)
+	for _, scale := range []float32{math.SmallestNonzeroFloat32, math.MaxFloat32} {
+		for i := range v {
+			v[i] = scale
+		}
+		q, ok := New(v)
+		require.True(t, ok)
+		for _, i := range []int{0, 32, 64} {
+			v[i] = -scale
+			d, ok := q.Distance(v)
+			assert.True(t, ok)
+			assert.InDelta(t, 2.0/65, d, 1e-14)
+			for _, invalid := range []float32{float32(math.NaN()), float32(math.Inf(-1))} {
+				v[i] = invalid
+				_, ok = q.Distance(v)
+				assert.False(t, ok)
+			}
+			v[i] = scale
+		}
+	}
+}
+
+func BenchmarkDistance(b *testing.B) {
+	rng := rand.New(rand.NewPCG(17, 9))
+	for _, n := range []int{64, 768, 1536} {
+		a, v := make([]float32, n), make([]float32, n)
+		for i := range a {
+			a[i], v[i] = rng.Float32()*2-1, rng.Float32()*2-1
+		}
+		q, ok := New(a)
+		require.True(b, ok)
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			for b.Loop() {
+				q.Distance(v)
+			}
+		})
 	}
 }

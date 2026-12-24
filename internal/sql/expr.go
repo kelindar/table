@@ -80,7 +80,7 @@ func (f expression) missing(r *table.RowReader) bool {
 		return !ok
 	}
 	if f.kind == "vector" {
-		_, ok := r.Get[[]float32](f.name)
+		_, ok := r.Get[cosine.Packed](f.name)
 		return !ok
 	}
 	return f.read(r) == nil
@@ -159,8 +159,11 @@ func (b *binder) expr(ctx context.Context, x ast.Expr) (expression, error) {
 			return expression{}, fmt.Errorf("cosine_distance: %w", table.ErrInvalidValue)
 		}
 		return expression{name: "cosine_distance", kind: "number", number: func(row *table.RowReader) (float64, bool) {
-			vec, _ := row.Get[[]float32](col.Name)
-			return q.Distance(vec)
+			vec, ok := row.Get[cosine.Packed](col.Name)
+			if !ok {
+				return 0, false
+			}
+			return q.DistancePacked(vec)
 		}}, nil
 	}
 	return b.compiled(ctx, x)

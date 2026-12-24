@@ -274,6 +274,56 @@ func TestColumnChecks(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestPackedSearch(t *testing.T) {
+	db, store := database(t)
+	ctx := t.Context()
+	for _, width := range []int{8, 16, 32} {
+		name := fmt.Sprintf("items%d", width)
+		tbl, err := store.Open(ctx, name, table.Schema{"name": "TEXT", "vec": fmt.Sprintf("VECTOR%d(33)", width)})
+		require.NoError(t, err)
+		query := make([]float32, 33)
+		query[0], query[32] = 1, -1
+		for _, label := range []string{"missing", "zero", "near", "far"} {
+			v := make([]float32, 33)
+			switch label {
+			case "near":
+				v[0] = 1
+			case "far":
+				v[32] = 1
+			}
+			_, receipt := tbl.Insert(ctx, func(r *table.Row) error {
+				if err := r.Set("name", label); err != nil || label == "missing" {
+					return err
+				}
+				return r.Set("vec", v)
+			})
+			require.NoError(t, receipt.Wait())
+		}
+		var distances []float64
+		for m, err := range tbl.Find(ctx, "vec", query) {
+			require.NoError(t, err)
+			distances = append(distances, m.Distance)
+		}
+		require.InDeltaSlice(t, []float64{1 - math.Sqrt(0.5), 1 + math.Sqrt(0.5)}, distances, 1e-14)
+		rows, err := db.Query("SELECT name, cosine_distance(vec, ?) AS d FROM "+name+" WHERE vec IS NOT NULL ORDER BY d", query)
+		require.NoError(t, err)
+		var labels []string
+		var scores []float64
+		for rows.Next() {
+			var label string
+			var score sql.NullFloat64
+			require.NoError(t, rows.Scan(&label, &score))
+			labels = append(labels, label)
+			if score.Valid {
+				scores = append(scores, score.Float64)
+			}
+		}
+		require.NoError(t, rows.Err())
+		assert.Equal(t, []string{"zero", "near", "far"}, labels)
+		assert.Equal(t, distances, scores)
+	}
+}
+
 func TestSQLExpressions(t *testing.T) {
 	db, store := database(t)
 	_, err := db.Exec(`CREATE TABLE products (
