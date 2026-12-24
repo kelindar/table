@@ -8,7 +8,7 @@ import (
 	"unicode/utf8"
 )
 
-// Schema maps field IDs to TEXT, NUMBER, DATE, ENUM('a','b') or VECTOR(n).
+// Schema maps field IDs to TEXT, NUMBER, DATE, ENUM('a','b') or VECTOR8(n), VECTOR16(n) or VECTOR32(n).
 // Type names ignore case. Enum labels are case-sensitive and ordered.
 // Double a single quote inside a label to escape it.
 type Schema map[string]string
@@ -18,6 +18,8 @@ type definition struct {
 	labels []string
 	ids    map[string]int
 	dims   int
+	size   int  // Fixed byte width in the binary section, zero for JSON fields.
+	legacy bool // Persisted VECTOR(n) schema with the original hash.
 }
 
 type fields map[string]definition
@@ -57,11 +59,20 @@ func parseType(decl string) (string, definition) {
 		return "", definition{}
 	}
 	switch name {
-	case "VECTOR":
+	case "VECTOR8", "VECTOR16", "VECTOR32":
 		// Keep packed and base64 lengths representable even on 32-bit targets.
 		n, err := strconv.ParseUint(strings.TrimSpace(args), 10, 28)
 		if err == nil && n > 0 {
-			return fmt.Sprintf("VECTOR(%d)", n), definition{kind: TypeVector, dims: int(n)}
+			d := definition{dims: int(n)}
+			switch name {
+			case "VECTOR8":
+				d.kind, d.size = TypeVector8, 4+d.dims
+			case "VECTOR16":
+				d.kind, d.size = TypeVector16, 2*d.dims
+			case "VECTOR32":
+				d.kind, d.size = TypeVector32, 4*d.dims
+			}
+			return fmt.Sprintf("%s(%d)", name, n), d
 		}
 	case "ENUM":
 		return parseEnum(args)

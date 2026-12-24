@@ -1,6 +1,7 @@
 package codec
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -70,4 +71,38 @@ func Decompress(payload []byte, maxBytes int64) ([]byte, error) {
 		return nil, fmt.Errorf("table: decompress row: %w", err)
 	}
 	return raw, nil
+}
+
+// Binary rows use a tag distinct from the opening brace of a JSON object.
+// The unsigned varint gives the JSON length. Field offsets start at data[0].
+const binaryRowTag byte = 2
+
+// JoinRow frames a row for compression. Scalar rows reuse doc unchanged.
+func JoinRow(doc, data []byte) []byte {
+	if len(data) == 0 {
+		return doc
+	}
+	raw := make([]byte, 1, 1+binary.MaxVarintLen64+len(doc)+len(data))
+	raw[0] = binaryRowTag
+	raw = binary.AppendUvarint(raw, uint64(len(doc)))
+	raw = append(raw, doc...)
+	return append(raw, data...)
+}
+
+// SplitRow returns borrowed, disjoint slices of a decompressed row.
+// Callers validate the JSON and field offsets against the schema.
+func SplitRow(raw []byte) (doc, data []byte, ok bool) {
+	if len(raw) > 0 && raw[0] == '{' {
+		return raw, nil, true
+	}
+	if len(raw) == 0 || raw[0] != binaryRowTag {
+		return nil, nil, false
+	}
+	n, k := binary.Uvarint(raw[1:])
+	if k <= 0 || n == 0 || n >= uint64(len(raw)-1-k) || raw[1+k] != '{' {
+		return nil, nil, false
+	}
+	raw = raw[1+k:]
+	// Cap the JSON slice so in-place patches cannot overwrite binary bytes.
+	return raw[:n:n], raw[n:], true
 }

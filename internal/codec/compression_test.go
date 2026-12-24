@@ -80,3 +80,24 @@ func TestCompression(t *testing.T) {
 		}
 	})
 }
+
+func TestRowFraming(t *testing.T) {
+	doc := []byte(`{"name":"` + strings.Repeat("x", 256) + `","v":0}`)
+	for _, data := range [][]byte{nil, {0, 1, 2, 255}} {
+		raw := JoinRow(doc, data)
+		if data == nil {
+			assert.Equal(t, doc, raw)
+		}
+		got, tail, ok := SplitRow(raw)
+		require.True(t, ok)
+		assert.Equal(t, doc, got)
+		assert.Equal(t, data, tail)
+		if len(data) > 0 {
+			assert.Equal(t, len(got), cap(got))
+		}
+	}
+	for _, bad := range [][]byte{nil, {3}, {2, 128}, {2, 0}, {2, 5, '{'}, {2, 1, 'x', 0}} {
+		_, _, ok := SplitRow(bad)
+		assert.False(t, ok)
+	}
+}

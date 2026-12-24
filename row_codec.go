@@ -1,7 +1,7 @@
 package table
 
 import (
-	"encoding/json/jsontext"
+	"encoding/base64"
 	"errors"
 	"math"
 	"strconv"
@@ -15,23 +15,21 @@ func patchRowJSON(raw []byte, field string, value cell) ([]byte, error) {
 		number := strconv.AppendFloat(nil, value.Number, 'f', -1, 64)
 		return sjson.SetRawBytesOptions(raw, jsonPath(field), number, &sjson.Options{Optimistic: true, ReplaceInPlace: true})
 	}
-	if value.Type == TypeVector {
-		return sjson.SetBytesOptions(raw, jsonPath(field), value.Text, &sjson.Options{Optimistic: true, ReplaceInPlace: true})
+	if value.Type.binary() {
+		return sjson.SetBytesOptions(raw, jsonPath(field), base64.StdEncoding.EncodeToString([]byte(value.Text)), &sjson.Options{Optimistic: true, ReplaceInPlace: true})
 	}
 	return sjson.SetBytesOptions(raw, jsonPath(field), dynamicValue(value), &sjson.Options{Optimistic: true, ReplaceInPlace: true})
 }
 
-func decompressRowPayload(payload []byte, maxBytes int64) ([]byte, error) {
+func decompressRowPayload(payload []byte, maxBytes int64) (rowPayload, error) {
 	raw, err := codec.Decompress(payload, maxBytes)
 	switch {
 	case errors.Is(err, codec.ErrTooLarge):
-		return nil, ErrTooLarge
+		return rowPayload{}, ErrTooLarge
 	case err != nil:
-		return nil, err
-	case len(raw) == 0 || jsontext.Value(raw).Kind() != '{':
-		return nil, ErrInvalidValue
+		return rowPayload{}, err
 	}
-	return raw, nil
+	return splitRow(raw)
 }
 
 // rowSizeLimit bounds a merged row using its immutable schema and per-value cap.
@@ -44,7 +42,7 @@ func rowSizeLimit(schema Schema, maxValueBytes int) int64 {
 	case int64(maxValueBytes) > (math.MaxInt64-2)/6:
 		return math.MaxInt64
 	}
-	size := int64(2)
+	size := int64(2 + 11) // Braces plus optional binary tag and length.
 	for id, kind := range schema {
 		var valueSize int64
 		switch kind {
@@ -55,8 +53,8 @@ func rowSizeLimit(schema Schema, maxValueBytes int) int64 {
 		case "TEXT":
 			valueSize = 2 + 6*int64(maxValueBytes)
 		default:
-			// Base64 vectors need no escaping. Enum indices fit in 20 digits.
-			valueSize = max(20, 2+int64(maxValueBytes))
+			// A binary field stores its bytes plus a decimal offset.
+			valueSize = 20 + int64(maxValueBytes)
 		}
 		if int64(len(id)) > (math.MaxInt64-4-valueSize)/6 {
 			return math.MaxInt64

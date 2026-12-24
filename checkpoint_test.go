@@ -218,7 +218,7 @@ func TestCheckpointMerge(t *testing.T) {
 		Fields: map[string]stamp{"name": newerField}, Payload: codec.Compress([]byte(`{"name":"new"}`)),
 	}
 
-	merged, err := mergeRecord(current, incoming)
+	merged, err := mergeRecord(current, incoming, nil)
 	require.NoError(t, err)
 	assert.True(t, merged.Exists)
 	assert.Equal(t, newerExistence, merged.Existence)
@@ -333,7 +333,7 @@ func TestRowFieldNames(t *testing.T) {
 			value, ok := row.Get[string](field)
 			require.True(t, ok)
 			assert.Equal(t, "original", value)
-			merged, err := mergeRecord(recordState{}, table.records["row"])
+			merged, err := mergeRecord(recordState{}, table.records["row"], table.fields)
 			require.NoError(t, err)
 			mergedRow := Row{id: "row", payload: merged.Payload, schema: fields}
 			value, ok = mergedRow.Get[string](field)
@@ -382,7 +382,7 @@ func TestCheckpointPayload(t *testing.T) {
 	t.Run("failed merge", func(t *testing.T) {
 		current := recordState{Fields: map[string]stamp{"name": marker}, Payload: codec.Compress([]byte(`{"name":"old"}`))}
 		incoming := recordState{Fields: map[string]stamp{"name": {Physical: 2, Actor: "actor"}}, Payload: []byte{1, 0}}
-		_, err := mergeRecord(current, incoming)
+		_, err := mergeRecord(current, incoming, nil)
 		require.Error(t, err)
 		assert.Equal(t, marker, current.Fields["name"])
 		raw, err := codec.Decompress(current.Payload, 0)

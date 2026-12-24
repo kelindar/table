@@ -327,22 +327,15 @@ func applyMutation(records map[string]recordState, m mutation) error {
 
 // prepareMutation reports whether any field or the existence stamp advances.
 func prepareMutation(current recordState, m mutation) ([]byte, bool, error) {
-	var raw []byte
+	var raw rowPayload
 	patch := func(field string, value cell) error {
 		if old, ok := current.Fields[field]; ok && !newer(m.Stamp, old) {
 			return nil
 		}
-		var err error
-		switch {
-		case raw == nil && len(current.Payload) == 0:
-			raw = []byte("{}")
-		case raw == nil:
-			if raw, err = decompressRowPayload(current.Payload, 0); err != nil {
-				return fmt.Errorf("table: decode row payload: %w", err)
-			}
+		if err := raw.load(current.Payload); err != nil {
+			return fmt.Errorf("table: decode row payload: %w", err)
 		}
-		raw, err = patchRowJSON(raw, field, value)
-		if err != nil {
+		if err := raw.patch(field, value); err != nil {
 			return fmt.Errorf("table: patch row field %q: %w", field, err)
 		}
 		return nil
@@ -357,10 +350,10 @@ func prepareMutation(current recordState, m mutation) ([]byte, bool, error) {
 			return nil, false, err
 		}
 	}
-	if raw == nil {
+	if raw.json == nil {
 		return current.Payload, m.Existence != existenceUnchanged && newer(m.Stamp, current.Existence), nil
 	}
-	return codec.Compress(raw), true, nil
+	return raw.compress(), true, nil
 }
 
 func installMutation(records map[string]recordState, m mutation, payload []byte) {

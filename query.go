@@ -3,6 +3,7 @@ package table
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"fmt"
@@ -27,6 +28,7 @@ type Row struct {
 	editValue     cell
 	edits         map[string]cell // Staged edits; unchanged values stay in payload.
 	payload       []byte          // Immutable compressed bytes, replaced with JSON on first access.
+	data          []byte          // Immutable binary section after first access.
 	schema        fields
 	maxValueBytes int
 	maxRowBytes   int64
@@ -53,9 +55,29 @@ func (r Row) MarshalJSON() ([]byte, error) {
 	case r.payload[0] == '{':
 		raw = bytes.Clone(r.payload)
 	default:
-		raw, err = decompressRowPayload(r.payload, r.maxRowBytes)
+		raw, err = r.decode()
 		if err != nil {
 			return nil, err
+		}
+	}
+	// Resolve references before applying staged edits. Offsets stay internal.
+	if len(r.data) > 0 {
+		for id, d := range r.schema {
+			if _, staged := r.edits[id]; d.size == 0 || staged || id == r.editField {
+				continue
+			}
+			ref := gjson.GetBytes(raw, jsonPath(id))
+			if !ref.Exists() {
+				continue
+			}
+			c, ok := storedCell(ref, d, r.data)
+			if !ok {
+				return nil, ErrInvalidValue
+			}
+			raw, err = patchRowJSON(raw, id, c)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	for field, value := range r.edits {
@@ -79,7 +101,7 @@ func (r Row) MarshalJSON() ([]byte, error) {
 		if !input.Exists() {
 			continue
 		}
-		v, ok := storedCell(input, d)
+		v, ok := storedCell(input, d, nil)
 		if !ok {
 			return nil, ErrInvalidValue
 		}
@@ -133,7 +155,7 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 					return false
 				}
 			}
-			current, exists := storedCell(gjson.GetBytes(previous, jsonPath(field)), definition)
+			current, exists := storedCell(gjson.GetBytes(previous, jsonPath(field)), definition, next.data)
 			if exists && current == value {
 				return true
 			}
@@ -153,8 +175,9 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 // representable as float64. A jsontext.Value may be used for matching JSON
 // scalars; arrays, objects, and null are not table values.
 // Set stages an edit on this Row. Only an Insert or Write callback commits it.
-// Vectors take a borrowed []float32 of finite values matching the declared size.
-// JSON vectors are base64 strings of little-endian float32 values.
+// Vectors borrow []float32 for the call.
+// Values must be finite and match the declared size. VECTOR8 and VECTOR16
+// round on write. JSON vectors are base64 strings of packed bytes.
 // A jsontext.Value is borrowed only for this call.
 func (r *Row) Set[T any](field string, input T) error {
 	definition, ok := r.schema[field]
@@ -187,14 +210,7 @@ func (r *Row) stage(field string, value *cell) {
 	}
 }
 
-func cellBytes(value cell) int {
-	switch value.Type {
-	case TypeText, TypeVector:
-		return len(value.Text)
-	default:
-		return 0
-	}
-}
+func cellBytes(value cell) int { return len(value.Text) }
 
 // Get returns field as T. Numbers can be read as float64 or an exact built-in
 // numeric type; dates can be read as time.Time or Unix nanoseconds (int64).
@@ -229,7 +245,7 @@ func (r *Row) field(field string) (cell, bool) {
 			return cell{}, false
 		}
 		value := gjson.GetBytes(raw, jsonPath(field))
-		return storedCell(value, definition)
+		return storedCell(value, definition, r.data)
 	}
 	return cell{}, false
 }
@@ -241,7 +257,7 @@ func (r *Row) decode() ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		r.payload = raw
+		r.payload, r.data = raw.json, raw.data
 	}
 	return r.payload, nil
 }
@@ -255,11 +271,16 @@ func jsonPath(field string) string {
 	return path
 }
 
-func storedCell(value gjson.Result, d definition) (cell, bool) {
-	// Stored vectors have already passed segment or checkpoint validation.
-	// Leave decoding to Get so each read allocates one result slice.
-	if d.kind == TypeVector {
-		return cell{Type: TypeVector, Text: value.String()}, value.Type == gjson.String
+func storedCell(value gjson.Result, d definition, data []byte) (cell, bool) {
+	if d.size > 0 {
+		if d.legacy && value.Type == gjson.String {
+			return binaryJSON(value.String(), d)
+		}
+		off, ok := binaryOffset(value, d.size, len(data))
+		if !ok {
+			return cell{}, false
+		}
+		return cell{Type: d.kind, Text: string(data[off : off+d.size])}, true
 	}
 	if d.kind == TypeEnum {
 		n := value.Float()
@@ -276,13 +297,13 @@ func cellFromGJSON(value gjson.Result, d definition) (cell, bool) {
 	if !value.Exists() {
 		return cell{}, false
 	}
+	if d.size > 0 && value.Type == gjson.String {
+		return binaryJSON(value.String(), d)
+	}
 	switch kind {
-	case TypeText, TypeEnum, TypeVector:
+	case TypeText, TypeEnum:
 		if value.Type != gjson.String {
 			return cell{}, false
-		}
-		if kind == TypeVector {
-			return cell{Type: kind, Text: value.String()}, validVector(value.String(), d.dims)
 		}
 		return cellFrom(value.String(), d)
 	case TypeNumber:
@@ -320,10 +341,8 @@ func cellFrom(input any, d definition) (cell, bool) {
 			index, exists := d.ids[label]
 			return cell{Type: kind, Number: float64(index)}, exists
 		}
-	case TypeVector:
-		if v, ok := input.([]float32); ok && len(v) == d.dims {
-			return encodeVector(v)
-		}
+	case TypeVector8, TypeVector16, TypeVector32:
+		return encodeVector(input, d)
 	case TypeText:
 		if value, ok := input.(string); ok {
 			return cell{Type: kind, Text: value}, true
@@ -412,9 +431,9 @@ func as[T any](value cell) (T, bool) {
 			return any(value.Text).(T), true
 		}
 	case []float32:
-		if value.Type == TypeVector {
-			v, ok := decodeVector(value.Text)
-			return any(v).(T), ok
+		switch value.Type {
+		case TypeVector8, TypeVector16, TypeVector32:
+			return any(decodeVector(value)).(T), true
 		}
 	case float64:
 		if value.Type == TypeNumber {
@@ -436,8 +455,8 @@ func as[T any](value cell) (T, bool) {
 			return any(time.Unix(0, value.Date).UTC()).(T), true
 		}
 	case jsontext.Value:
-		if value.Type == TypeVector {
-			return any(jsontext.Value(strconv.Quote(value.Text))).(T), true
+		if value.Type.binary() {
+			return any(jsontext.Value(strconv.Quote(base64.StdEncoding.EncodeToString([]byte(value.Text))))).(T), true
 		}
 		if raw, err := jsonv2.Marshal(dynamicValue(value)); err == nil {
 			return any(jsontext.Value(raw)).(T), true
@@ -507,9 +526,8 @@ func unsignedNumber(value float64, bits int) (uint64, bool) {
 
 func dynamicValue(value cell) any {
 	switch value.Type {
-	case TypeVector:
-		v, _ := decodeVector(value.Text)
-		return v
+	case TypeVector8, TypeVector16, TypeVector32:
+		return decodeVector(value)
 	case TypeText:
 		return value.Text
 	case TypeNumber:
