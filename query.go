@@ -26,9 +26,10 @@ type Row struct {
 	// A single staged field stays inline until another field is set.
 	editField     string
 	editValue     cell
-	edits         map[string]cell // Staged edits; unchanged values stay in payload.
-	payload       []byte          // Immutable compressed bytes, replaced with JSON on first access.
-	data          []byte          // Immutable binary section after first access.
+	edits         map[string]cell                 // Staged edits; unchanged values stay in payload.
+	payload       []byte                          // Immutable compressed bytes, replaced with JSON on first access.
+	data          []byte                          // Immutable binary section after first access.
+	embed         func(string) ([]float32, error) // Only bound during Insert and Write callbacks.
 	schema        fields
 	maxValueBytes int
 	maxRowBytes   int64
@@ -40,6 +41,7 @@ func (r Row) ID() string { return r.id }
 // Clone returns an independent row snapshot that can outlive a scan or store.
 // It copies staged edits and shares the immutable payload and schema.
 func (r Row) Clone() Row {
+	r.embed = nil
 	r.edits = maps.Clone(r.edits)
 	return r
 }
@@ -178,13 +180,23 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 // Vectors borrow []float32 for the call.
 // Values must be finite and match the declared size. VECTOR8 and VECTOR16
 // round on write. JSON vectors are base64 strings of packed bytes.
+// WithEmbedder also accepts a string on a vector field inside Insert or Write.
+// Embedding runs synchronously under the writer lock with the write context.
 // A jsontext.Value is borrowed only for this call.
 func (r *Row) Set[T any](field string, input T) error {
 	definition, ok := r.schema[field]
 	if !ok {
 		return invalidField(field)
 	}
-	value, ok := cellFrom(any(input), definition)
+	var candidate any = input
+	if text, isText := candidate.(string); isText && definition.kind.binary() && r.embed != nil {
+		v, err := r.embed(text)
+		if err != nil {
+			return err
+		}
+		candidate = v
+	}
+	value, ok := cellFrom(candidate, definition)
 	switch {
 	case !ok:
 		return invalidField(field)
@@ -271,16 +283,22 @@ func jsonPath(field string) string {
 	return path
 }
 
+func binaryField(value gjson.Result, d definition, data []byte) ([]byte, bool) {
+	if d.legacy && value.Type == gjson.String {
+		c, ok := binaryJSON(value.String(), d)
+		return []byte(c.Text), ok
+	}
+	off, ok := binaryOffset(value, d.size, len(data))
+	if !ok {
+		return nil, false
+	}
+	return data[off : off+d.size], true
+}
+
 func storedCell(value gjson.Result, d definition, data []byte) (cell, bool) {
 	if d.size > 0 {
-		if d.legacy && value.Type == gjson.String {
-			return binaryJSON(value.String(), d)
-		}
-		off, ok := binaryOffset(value, d.size, len(data))
-		if !ok {
-			return cell{}, false
-		}
-		return cell{Type: d.kind, Text: string(data[off : off+d.size])}, true
+		raw, ok := binaryField(value, d, data)
+		return cell{Type: d.kind, Text: string(raw)}, ok
 	}
 	if d.kind == TypeEnum {
 		n := value.Float()

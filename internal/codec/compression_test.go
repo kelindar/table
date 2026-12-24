@@ -101,3 +101,21 @@ func TestRowFraming(t *testing.T) {
 		assert.False(t, ok)
 	}
 }
+
+func TestDecompressInto(t *testing.T) {
+	dst := make([]byte, 0, 1024)
+	for _, size := range []int{512, 3, 900, 2000} {
+		raw := bytes.Repeat([]byte("z"), size)
+		frame := Compress(raw)
+		_, err := DecompressInto(dst, frame, int64(size-1))
+		require.ErrorIs(t, err, ErrTooLarge)
+		got, err := DecompressInto(dst, frame, int64(size))
+		require.NoError(t, err)
+		assert.Equal(t, raw, got)
+		if size <= cap(dst) {
+			assert.Same(t, &dst[:1][0], &got[0])
+			assert.Equal(t, cap(dst), cap(got))
+		}
+		dst = got
+	}
+}

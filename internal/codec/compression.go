@@ -42,6 +42,12 @@ func Compress(raw []byte) []byte {
 // Decompress returns owned bytes, bounded before allocation and while decoding.
 // A zero bound is reserved for already validated, internally owned rows.
 func Decompress(payload []byte, maxBytes int64) ([]byte, error) {
+	return DecompressInto(nil, payload, maxBytes)
+}
+
+// DecompressInto overwrites dst and may return a slice of its backing array.
+// The limit applies even when the supplied buffer is larger than the row.
+func DecompressInto(dst, payload []byte, maxBytes int64) ([]byte, error) {
 	if len(payload) < 2 || payload[0] != rowPayloadVersion {
 		return nil, errors.New("table: unsupported row payload")
 	}
@@ -66,11 +72,14 @@ func Decompress(payload []byte, maxBytes int64) ([]byte, error) {
 	case header.FirstBlock.OK && header.FirstBlock.Last && header.FirstBlock.DecompressedSize > 0:
 		size = min(size, uint64(header.FirstBlock.DecompressedSize))
 	}
-	raw, err := rowDecoder.DecodeAll(payload[1:], make([]byte, 0, int(size)))
+	if uint64(cap(dst)) < size {
+		dst = make([]byte, 0, int(size))
+	}
+	raw, err := rowDecoder.DecodeAll(payload[1:], dst[:0:size])
 	if err != nil {
 		return nil, fmt.Errorf("table: decompress row: %w", err)
 	}
-	return raw, nil
+	return dst[:len(raw)], nil
 }
 
 // Binary rows use a tag distinct from the opening brace of a JSON object.

@@ -90,26 +90,35 @@ func (d definition) validBinary(raw []byte) bool {
 
 // decodeVector only receives validated cells and returns caller-owned slices.
 func decodeVector(c cell) []float32 {
-	raw := []byte(c.Text)
+	n := len(c.Text)
 	switch c.Type {
 	case TypeVector8:
+		n -= 4
+	case TypeVector16:
+		n /= 2
+	case TypeVector32:
+		n /= 4
+	}
+	v := make([]float32, n)
+	unpackVector(v, c.Type, []byte(c.Text))
+	return v
+}
+
+// unpackVector writes validated packed components into an exact-size buffer.
+func unpackVector(v []float32, kind Type, raw []byte) {
+	switch kind {
+	case TypeVector8:
 		scale := math.Float32frombits(binary.LittleEndian.Uint32(raw))
-		v := make([]float32, len(raw)-4)
 		for i, x := range raw[4:] {
 			v[i] = float32(int8(x)) * scale
 		}
-		return v
 	case TypeVector16:
-		v := make([]float32, len(raw)/2)
 		for i := range v {
 			v[i] = float16.Frombits(binary.LittleEndian.Uint16(raw[2*i:])).Float32()
 		}
-		return v
-	default:
-		v := make([]float32, len(raw)/4)
+	case TypeVector32:
 		for i := range v {
 			v[i] = math.Float32frombits(binary.LittleEndian.Uint32(raw[4*i:]))
 		}
-		return v
 	}
 }
