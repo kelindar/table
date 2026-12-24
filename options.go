@@ -2,7 +2,9 @@ package table
 
 import (
 	"cmp"
+	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/kelindar/s3"
@@ -15,6 +17,7 @@ type Option func(*options)
 
 type options struct {
 	Bucket                *s3.Bucket
+	Embedder              Embedder
 	FlushInterval         time.Duration
 	WALDir                string
 	MaxBatchBytes         int64
@@ -25,6 +28,33 @@ type options struct {
 	MaxValueBytes         int
 	MaxObjectBytes        int64
 	RefreshInterval       time.Duration
+}
+
+// Embedder converts text into a vector using the model that produced the
+// stored vectors. Implementations must support concurrent calls and return
+// an owned slice. The store does not close the embedder.
+type Embedder interface {
+	EmbedText(context.Context, string) ([]float32, error)
+}
+
+// WithEmbedder enables text queries on vector fields and string Set calls
+// inside Insert and Write. Nil disables embedding. Raw vectors always work.
+func WithEmbedder(model Embedder) Option {
+	return func(o *options) { o.Embedder = model }
+}
+
+func embedText(ctx context.Context, model Embedder, text string) ([]float32, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if model == nil {
+		return nil, fmt.Errorf("%w: text query on a vector field requires WithEmbedder", ErrInvalidValue)
+	}
+	v, err := model.EmbedText(ctx, text)
+	if err != nil {
+		return nil, fmt.Errorf("table: embed text: %w", err)
+	}
+	return v, ctx.Err()
 }
 
 // WithBucket supplies an existing client and bucket, borrowed by the Store.

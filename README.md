@@ -270,12 +270,91 @@ row, then ends the scan. A sleeping table yields `ErrClosed` after closing start
 An early `break` ends the scan normally.
 `Store` and `Table` support concurrent use; a `Row` does not.
 
+## Find rows
+
+`Find(ctx, field, query)` returns an iterator like `Each`. Each match embeds
+a row, so `match.ID()`, `match.Get[T](field)` and `match.Clone()` work directly.
+Missing fields and deleted rows are skipped.
+
+| Column | Query | Result order |
+| --- | --- | --- |
+| `TEXT` | Case-sensitive substring, or a whole-string pattern with `*` for any sequence and `?` for one character | Unspecified |
+| `NUMBER`, `DATE`, `ENUM` | Exact number, `time.Time`, or enum label | Unspecified |
+| Vector | Nonzero finite `[]float32` of the column dimension, or text with an embedder | Increasing cosine distance, then row ID |
+
+Scalar matches stream under the same read lock as `Each`. Their distance is
+zero. Vector search scans the local table and releases the lock before
+yielding. It skips zero vectors and keeps one distance and row reference per
+candidate. A heap lets you stop after the nearest results with `break`.
+Distance ranges from 0 for the same direction to 2 for opposite directions.
+
+```go
+for match, err := range items.Find(ctx, "name", "note*") {
+    if err != nil {
+        return err
+    }
+    fmt.Println(match.ID())
+}
+```
+
+### Use text with a vector column
+
+Pass a model implementing `EmbedText(context.Context, string) ([]float32, error)`
+to `WithEmbedder`. Use the same model and dimensions for writes and queries.
+The store borrows the model. It must support concurrent calls and stay usable
+until all embedding calls finish.
+
+```go
+store, err := table.New("s3://my-bucket/inventory", table.WithEmbedder(model))
+if err != nil {
+    return err
+}
+defer store.Close(ctx)
+items, err := store.Open(ctx, "articles", table.Schema{
+    "name": "TEXT", "embedding": "VECTOR16(1536)",
+})
+if err != nil {
+    return err
+}
+_, receipt := items.Insert(ctx, func(row *table.Row) error {
+    if err := row.Set("name", "Green tea"); err != nil {
+        return err
+    }
+    return row.Set("embedding", "Green tea")
+})
+if err := receipt.Wait(); err != nil {
+    return err
+}
+
+count := 0
+for match, err := range items.Find(ctx, "embedding", "warm drinks") {
+    if err != nil {
+        return err
+    }
+    name, _ := match.Get[string]("name")
+    fmt.Println(name, match.Distance)
+    count++
+    if count == 5 {
+        break
+    }
+}
+```
+
+`Find` embeds a string once per iteration before taking the read lock.
+`Set` embeds a string only inside `Insert` or `Write`, using the write context
+while holding the writer lock. Return its error to abort the write. For a slow
+model, compute the embedding before entering the callback. Passing a
+`[]float32` to either method bypasses the embedder. JSON vector values remain
+Base64 strings. The table only stores the embedding unless you also write
+the original text to another field.
+
 ## Limits and maintenance
 
 Pass options to `New` to change these defaults:
 
 | Option | Default |
 | --- | --- |
+| `WithEmbedder(model)` | Disabled |
 | `WithBucket(bucket)` | Construct from the URI and AWS credentials |
 | `WithFlushInterval(interval)` | 10 ms |
 | `WithRefreshInterval(interval)` | 5 s |
@@ -322,6 +401,12 @@ cannot read the new sharded pointer and manifest, and can miss a checkpoint
 object during cleanup. Formats older than v9 remain unsupported.
 
 ## Development
+
+Cosine search uses checked-in assembly on ARM64 and AVX2/FMA-capable AMD64
+machines. Other targets use Go. Run `go test -tags noasm ./internal/cosine`
+to test the portable path. Regenerate the kernels with
+`go generate ./internal/cosine` using Clang, llvm-objdump and the pinned
+`kelindar/gocc` v0.4.0 generator.
 
 `TestSimulation` runs six writer processes against the same WAL and mock
 bucket. Concurrent edits add distinct bits to each row's score. One upload

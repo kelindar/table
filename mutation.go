@@ -84,7 +84,12 @@ func (t *Table) Write(ctx context.Context, id string, edit func(*Row) error) (Ro
 			return Receipt{err: ErrNotFound}
 		}
 		row := t.row(id, state.Payload)
-		if err := edit(&row); err != nil {
+		if model := t.store.options.Embedder; model != nil {
+			row.embed = func(text string) ([]float32, error) { return embedText(ctx, model, text) }
+		}
+		err := edit(&row)
+		row.embed = nil
+		if err != nil {
 			return Receipt{err: err}
 		}
 		if err := ctx.Err(); err != nil {

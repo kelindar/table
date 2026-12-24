@@ -22,13 +22,22 @@ func patchRowJSON(raw []byte, field string, value cell) ([]byte, error) {
 }
 
 func decompressRowPayload(payload []byte, maxBytes int64) (rowPayload, error) {
-	raw, err := codec.Decompress(payload, maxBytes)
+	var buf rowBuffer
+	return buf.unpack(payload, maxBytes)
+}
+
+// rowBuffer owns scratch space. The next unpack invalidates both row sections.
+type rowBuffer []byte
+
+func (buf *rowBuffer) unpack(payload []byte, maxBytes int64) (rowPayload, error) {
+	raw, err := codec.DecompressInto(*buf, payload, maxBytes)
 	switch {
 	case errors.Is(err, codec.ErrTooLarge):
 		return rowPayload{}, ErrTooLarge
 	case err != nil:
 		return rowPayload{}, err
 	}
+	*buf = raw
 	return splitRow(raw)
 }
 
