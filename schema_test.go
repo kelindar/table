@@ -26,11 +26,11 @@ func TestSchemaTypes(t *testing.T) {
 			assert.ErrorIs(t, err, ErrInvalidSchema)
 		})
 	}
-	for _, k := range []Type{TypeText, TypeReal, TypeDateTime, TypeEnum} {
+	for _, k := range []Type{TypeText, TypeReal, TypeDateTime, dictionaryText} {
 		data, err := codec.Pack(legacySchema, map[string]Type{"a": k})
 		require.NoError(t, err)
 		s, _, err := decodeSchemaObject(data)
-		if k == TypeEnum {
+		if k == dictionaryText {
 			assert.ErrorIs(t, err, ErrInvalidSchema)
 			continue
 		}
@@ -51,14 +51,14 @@ func TestTypedRows(t *testing.T) {
 		return s
 	}
 	store := open()
-	schema := Schema{"v": " vector32 ( 02 ) ", "s": " enum ('it''s, ok', 'Done') "}
+	schema := Schema{"v": " vector32 ( 02 ) ", "s": " text check (s in ('it''s, ok', 'Done')) "}
 	tbl, err := store.Open(ctx, "items", schema)
 	require.NoError(t, err)
-	canonical := Schema{"v": "VECTOR32(2)", "s": "ENUM('it''s, ok','Done')"}
+	canonical := Schema{"v": "VECTOR32(2)", "s": "TEXT CHECK (s IN ('it''s, ok','Done'))"}
 	assert.Equal(t, canonical, tbl.Schema())
 	_, err = store.Open(ctx, "items", canonical)
 	require.NoError(t, err)
-	for _, other := range []Schema{{"s": "ENUM('Done','it''s, ok')", "v": "VECTOR32(2)"}, {"s": canonical["s"], "v": "VECTOR32(3)"}} {
+	for _, other := range []Schema{{"s": "TEXT IN ('Done','it''s, ok')", "v": "VECTOR32(2)"}, {"s": canonical["s"], "v": "VECTOR32(3)"}} {
 		_, err = store.Open(ctx, "items", other)
 		assert.ErrorIs(t, err, ErrInvalidSchema)
 		assert.NotEqual(t, schemaHash(canonical), schemaHash(other))
@@ -111,7 +111,7 @@ func TestTypedRows(t *testing.T) {
 }
 
 func TestTypedValidation(t *testing.T) {
-	defs := mustFields(Schema{"s": "ENUM('a','A')", "v": "VECTOR32(1)"})
+	defs := mustFields(Schema{"s": "TEXT IN ('a','A')", "v": "VECTOR32(1)"})
 	r := Row{schema: defs}
 	for _, v := range []any{1, "b", jsontext.Value("0")} {
 		assert.ErrorIs(t, r.Set("s", v), ErrInvalidValue)
@@ -125,7 +125,7 @@ func TestTypedValidation(t *testing.T) {
 	tbl := Table{fields: defs}
 	assert.ErrorIs(t, tbl.validateValue("v", cell{Type: TypeVector32, Text: "bad"}), ErrInvalidSegment)
 	for _, n := range []float64{-1, 0.5, 2, math.NaN()} {
-		assert.ErrorIs(t, tbl.validateValue("s", cell{Type: TypeEnum, Number: n}), ErrInvalidSegment)
+		assert.ErrorIs(t, tbl.validateValue("s", cell{Type: dictionaryText, Number: n}), ErrInvalidSegment)
 	}
 	r = Row{schema: defs, payload: []byte(`{"s":-1}`)}
 	_, err := r.MarshalJSON()

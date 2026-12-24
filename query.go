@@ -95,9 +95,9 @@ func (r Row) MarshalJSON() ([]byte, error) {
 			return nil, fmt.Errorf("table: patch row JSON: %w", err)
 		}
 	}
-	// Expose enum labels while keeping compact IDs in stored rows.
+	// Expose dictionary labels while keeping compact IDs in stored rows.
 	for id, d := range r.schema {
-		if d.kind != TypeEnum {
+		if d.kind != dictionaryText {
 			continue
 		}
 		input := gjson.GetBytes(raw, jsonPath(id))
@@ -142,7 +142,7 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 		}
 		value, ok := cellFromGJSON(input, definition)
 		switch {
-		case !ok:
+		case !ok || !definition.accepts(value):
 			err = invalidField(field)
 			return false
 		case r.maxValueBytes > 0 && cellBytes(value) > r.maxValueBytes:
@@ -174,7 +174,7 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 }
 
 // Set stages a field edit. Only an Insert or Write callback commits it.
-// TEXT and ENUM take strings, DATETIME takes time.Time and BOOLEAN takes bool.
+// TEXT takes strings, DATETIME takes time.Time and BOOLEAN takes bool.
 // INTEGER accepts integers in the int64 range. REAL takes finite numbers
 // exactly representable as float64. BLOB copies a []byte.
 // JSON parses []byte or jsontext.Value and marshals other Go values.
@@ -200,7 +200,7 @@ func (r *Row) Set[T any](field string, input T) error {
 	}
 	value, ok := cellFrom(candidate, definition)
 	switch {
-	case !ok:
+	case !ok || !definition.accepts(value):
 		return invalidField(field)
 	case r.maxValueBytes > 0 && cellBytes(value) > r.maxValueBytes:
 		return ErrTooLarge
@@ -230,7 +230,7 @@ func cellBytes(value cell) int { return len(value.Text) }
 // supports exact numeric conversions and DATETIME returns time.Time or Unix
 // nanoseconds (int64). BLOB returns an owned []byte. JSON returns owned raw
 // bytes for []byte or jsontext.Value and decodes into concrete Go types.
-// Vectors return an owned []float32. Enums return their string label.
+// Vectors return an owned []float32. Dictionary values return their string label.
 // Missing fields and incompatible or lossy conversions return false.
 // The first stored-field access decodes this snapshot; later accesses reuse its JSON.
 func (r *Row) Get[T any](field string) (T, bool) {
@@ -239,7 +239,7 @@ func (r *Row) Get[T any](field string) (T, bool) {
 		var zero T
 		return zero, false
 	}
-	if value.Type == TypeEnum {
+	if value.Type == dictionaryText {
 		value = cell{Type: TypeText, Text: r.schema[field].labels[int(value.Number)]}
 	}
 	return as[T](value)
@@ -307,12 +307,12 @@ func storedCell(value gjson.Result, d definition, data []byte) (cell, bool) {
 	if d.kind == TypeJSON {
 		return cell{Type: TypeJSON, Text: value.Raw}, value.Exists()
 	}
-	if d.kind == TypeEnum {
+	if d.kind == dictionaryText {
 		n := value.Float()
 		if value.Type != gjson.Number || !d.validIndex(n) {
 			return cell{}, false
 		}
-		return cell{Type: TypeEnum, Number: n}, true
+		return cell{Type: dictionaryText, Number: n}, true
 	}
 	return cellFromGJSON(value, d)
 }
@@ -339,7 +339,7 @@ func cellFromGJSON(value gjson.Result, d definition) (cell, bool) {
 			return cellFrom(value.Bool(), d)
 		}
 		return cell{}, false
-	case TypeText, TypeEnum:
+	case TypeText, dictionaryText:
 		if value.Type != gjson.String {
 			return cell{}, false
 		}
@@ -390,7 +390,7 @@ func cellFrom(input any, d definition) (cell, bool) {
 	case TypeBlob:
 		b, ok := input.([]byte)
 		return cell{Type: kind, Text: string(b)}, ok
-	case TypeEnum:
+	case dictionaryText:
 		if label, ok := input.(string); ok {
 			index, exists := d.ids[label]
 			return cell{Type: kind, Number: float64(index)}, exists

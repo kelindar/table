@@ -48,7 +48,7 @@ func Parse(text string) (Statement, error) {
 		}
 		s.name = p.ident()
 		var err error
-		s.schema, err = p.columns()
+		s.schema, err = p.columns([]rune(text))
 		if err != nil {
 			return s, err
 		}
@@ -109,6 +109,7 @@ func Parse(text string) (Statement, error) {
 
 type tokens struct {
 	scanner *ast.Scanner
+	pos     ast.Pos
 	kind    ast.Token
 	lit     string
 	invalid bool
@@ -116,7 +117,7 @@ type tokens struct {
 
 func (p *tokens) next() {
 	for {
-		_, p.kind, p.lit = p.scanner.Scan()
+		p.pos, p.kind, p.lit = p.scanner.Scan()
 		if p.kind != ast.COMMENT {
 			return
 		}
@@ -141,7 +142,7 @@ func (p *tokens) ident() string {
 	return name
 }
 
-func (p *tokens) columns() (table.Schema, error) {
+func (p *tokens) columns(source []rune) (table.Schema, error) {
 	if !p.take("(") {
 		return nil, fmt.Errorf("expected column list")
 	}
@@ -153,25 +154,35 @@ func (p *tokens) columns() (table.Schema, error) {
 		}
 		typ := p.ident()
 		if p.take("(") {
-			var args []string
-			for {
-				switch p.kind {
-				case ast.STRING:
-					args = append(args, "'"+strings.ReplaceAll(p.lit, "'", "''")+"'")
-				case ast.INTEGER:
-					args = append(args, p.lit)
-				default:
-					return nil, fmt.Errorf("invalid type argument for %q", name)
-				}
-				p.next()
-				if !p.take(",") {
-					break
-				}
+			if p.kind != ast.INTEGER {
+				return nil, fmt.Errorf("expected dimension for %q", name)
 			}
+			typ += "(" + p.lit + ")"
+			p.next()
 			if !p.take(")") {
-				return nil, fmt.Errorf("expected ) after type arguments")
+				return nil, fmt.Errorf("expected ) after dimension")
 			}
-			typ += "(" + strings.Join(args, ",") + ")"
+		}
+		// Preserve literals and quoted names. The native schema compiler binds
+		// the expression. Scanner offsets count runes, including inside strings.
+		if p.take("CHECK") {
+			start := p.pos.Offset
+			if !p.take("(") {
+				return nil, fmt.Errorf("expected ( after CHECK")
+			}
+			for depth := 1; depth > 0; p.next() {
+				switch p.kind {
+				case ast.LP:
+					depth++
+				case ast.RP:
+					depth--
+					if depth == 0 {
+						typ += " CHECK " + string(source[start:p.pos.Offset+1])
+					}
+				case ast.EOF, ast.ILLEGAL, ast.SEMI:
+					return nil, fmt.Errorf("invalid CHECK for %q", name)
+				}
+			}
 		}
 		schema[name] = typ
 		if !p.take(",") {

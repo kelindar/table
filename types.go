@@ -76,8 +76,8 @@ const (
 	TypeReal
 	// TypeDateTime accepts time.Time values.
 	TypeDateTime
-	// TypeEnum accepts declared string labels.
-	TypeEnum
+	// dictionaryText stores a TEXT IN label index (wire type 4).
+	dictionaryText
 	legacyVector // Original Base64 float32 mutation, read only.
 	// TypeInteger stores signed 64-bit integers.
 	TypeInteger
@@ -106,7 +106,7 @@ const (
 type cell struct {
 	Type    Type    // The active value type.
 	Text    string  // Text, compact JSON or immutable packed bytes for binary fields.
-	Number  float64 // Number or zero-based enum index.
+	Number  float64 // Number or zero-based dictionary index.
 	Integer int64   // Integer, boolean (0/1), or Unix nanoseconds.
 }
 

@@ -248,11 +248,11 @@ func (t *Table) validateEdit(id string, value *cell) error {
 
 func (t *Table) validateValue(id string, value cell) error {
 	field, ok := t.fields[id]
-	if !ok || value.Type != field.kind {
+	if !ok || value.Type != field.kind || !field.accepts(value) {
 		return ErrInvalidSegment
 	}
 	switch value.Type {
-	case TypeEnum:
+	case dictionaryText:
 		if !field.validIndex(value.Number) || value.Text != "" || value.Integer != 0 {
 			return ErrInvalidSegment
 		}
@@ -415,12 +415,17 @@ func decodeSchemaObject(data []byte) (Schema, fields, error) {
 	// Only persisted schemas can use the original spelling. Keep its hash
 	// for WAL/segment replay while exposing VECTOR32 to callers.
 	var legacy []string
+	enums := make(map[string]string)
 	for id, decl := range schema {
 		switch decl {
 		case "NUMBER":
 			schema[id] = "REAL"
 		case "DATE":
 			schema[id] = "DATETIME"
+		}
+		if args, ok := strings.CutPrefix(decl, "ENUM("); ok {
+			schema[id] = "TEXT IN (" + args
+			enums[id] = decl
 		}
 		if args, ok := strings.CutPrefix(decl, "VECTOR("); ok {
 			legacy = append(legacy, id)
@@ -430,6 +435,14 @@ func decodeSchemaObject(data []byte) (Schema, fields, error) {
 	canonical, defs, err := schema.compile()
 	if err != nil {
 		return nil, nil, err
+	}
+	for id, decl := range enums {
+		d := defs[id]
+		if d.kind != dictionaryText {
+			return nil, nil, ErrInvalidSchema
+		}
+		d.legacyEnum = decl
+		defs[id] = d
 	}
 	for _, id := range legacy {
 		d := defs[id]
