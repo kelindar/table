@@ -142,9 +142,11 @@ func result(v any, err error) (any, error) {
 }
 
 type term struct {
-	kind string
-	node ast.Node
-	eval evaluator
+	kind      string
+	nocase    bool
+	parameter bool
+	node      ast.Node
+	eval      evaluator
 }
 
 type translator struct {
@@ -228,6 +230,20 @@ func (t *translator) translate(x sql.Expr) (term, error) {
 		}
 	}
 	switch n := x.(type) {
+	case *sql.CollateExpr:
+		v, err := t.translate(n.X)
+		if err != nil {
+			return term{}, err
+		}
+		switch strings.ToLower(n.Collation.Name.Name) {
+		case "nocase":
+			v.nocase = true
+		case "binary":
+			v.nocase = false
+		default:
+			return term{}, fmt.Errorf("unsupported collation %s", n.Collation.Name.Name)
+		}
+		return v, nil
 	case *sql.CastExpr:
 		return t.cast(n)
 	case *sql.ParenExpr:
@@ -292,7 +308,8 @@ func (t *translator) translate(x sql.Expr) (term, error) {
 			return term{kind: in.Kind, eval: func(any) (scalar, error) { n, ok := read(); return scalar{f: n, valid: ok}, nil }}, nil
 		case in.Integer != nil:
 			read := in.Integer
-			return term{kind: in.Kind, eval: func(any) (scalar, error) { n, ok := read(); return scalar{i: n, valid: ok}, nil }}, nil
+			_, param := x.(*sql.BindExpr)
+			return term{kind: in.Kind, parameter: param, eval: func(any) (scalar, error) { n, ok := read(); return scalar{i: n, valid: ok}, nil }}, nil
 		case in.Read != nil:
 			return term{kind: in.Kind, node: t.call(func(...any) (any, error) { return in.Read(), nil })}, nil
 		default:
@@ -331,15 +348,43 @@ func branches(values []term) (string, error) {
 }
 
 func (t *translator) caseExpr(n *sql.CaseExpr) (term, error) {
+	var operand term
+	var err error
 	if n.Operand != nil {
-		return term{}, fmt.Errorf("use CASE WHEN with boolean conditions")
+		operand, err = t.translate(n.Operand)
+		if err != nil {
+			return term{}, err
+		}
 	}
+	var result term
+	node := t.letCase(operand, func(v term) ast.Node {
+		result, err = t.caseBranches(n, v)
+		return result.node
+	})
+	result.node = node
+	return result, err
+}
+
+func (t *translator) letCase(v term, body func(term) ast.Node) ast.Node {
+	if v.kind == "" {
+		return body(v)
+	}
+	return t.let(t.node(v), func(x ast.Node) ast.Node { v.node = x; v.eval = nil; v.parameter = false; return body(v) })
+}
+
+func (t *translator) caseBranches(n *sql.CaseExpr, operand term) (term, error) {
 	var conditions []ast.Node
 	var values []term
 	for _, block := range n.Blocks {
 		cond, err := t.translate(block.Condition)
 		if err != nil {
 			return term{}, err
+		}
+		if n.Operand != nil {
+			cond, err = t.operation(sql.EQ, operand, cond)
+			if err != nil {
+				return term{}, err
+			}
 		}
 		if cond.kind != "boolean" && cond.kind != "null" {
 			return term{}, fmt.Errorf("CASE WHEN expects a boolean")
@@ -373,7 +418,26 @@ func (t *translator) caseExpr(n *sql.CaseExpr) (term, error) {
 
 func (t *translator) function(n *sql.Call) (term, error) {
 	name := strings.ToLower(n.Name.Name)
-	if name == "coalesce" && len(n.Args) >= 2 {
+	if name == "nullif" && len(n.Args) == 2 {
+		a, err := t.translate(n.Args[0])
+		if err != nil {
+			return term{}, err
+		}
+		b, err := t.translate(n.Args[1])
+		if err != nil {
+			return term{}, err
+		}
+		node := t.letCase(a, func(x term) ast.Node {
+			var eq term
+			eq, err = t.operation(sql.EQ, x, b)
+			if err != nil {
+				return nil
+			}
+			return choose(binary("==", t.node(eq), constant(true)), constant(nil), x.node)
+		})
+		return term{kind: a.kind, node: node}, err
+	}
+	if name == "ifnull" && len(n.Args) == 2 || name == "coalesce" && len(n.Args) >= 2 {
 		values := make([]term, len(n.Args))
 		for i, arg := range n.Args {
 			v, err := t.translate(arg)

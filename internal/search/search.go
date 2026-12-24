@@ -96,3 +96,40 @@ func (h *ranking) Pop() any {
 	*h = a[:len(a)-1]
 	return last
 }
+
+// Pattern compiles LIKE with an optional escape character and case folding.
+func Pattern(pattern, escape string, fold bool) (func(string) bool, error) {
+	if !fold && escape == "" {
+		return Like(pattern)
+	}
+	var b strings.Builder
+	b.WriteString("(?s)^")
+	if fold {
+		b.WriteString("(?i)")
+	}
+	escaped := false
+	for _, r := range pattern {
+		switch {
+		case escaped:
+			b.WriteString(regexp.QuoteMeta(string(r)))
+			escaped = false
+		case string(r) == escape:
+			escaped = true
+		case r == '%':
+			b.WriteString(".*")
+		case r == '_':
+			b.WriteByte('.')
+		default:
+			b.WriteString(regexp.QuoteMeta(string(r)))
+		}
+	}
+	if escaped {
+		return func(string) bool { return false }, nil
+	}
+	b.WriteByte('$')
+	re, err := regexp.Compile(b.String())
+	if err != nil {
+		return nil, err
+	}
+	return re.MatchString, nil
+}

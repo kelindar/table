@@ -175,6 +175,8 @@ func TestSemanticSearch(t *testing.T) {
 	require.NoError(t, db.QueryRow("SELECT cosine_distance(vec, ?) AS d FROM docs WHERE vec IS NOT NULL ORDER BY d LIMIT 1", "example").Scan(&distance))
 	assert.Zero(t, distance)
 	assert.Equal(t, 1, model.calls)
+	require.NoError(t, db.QueryRow("SELECT cosine_distance(vec,?) AS d FROM docs WHERE cosine_distance(vec,?)<0.5 ORDER BY d LIMIT 1", "same", "same").Scan(&distance))
+	assert.Equal(t, 2, model.calls)
 	var title string
 	var vec []byte
 	require.NoError(t, db.QueryRow("SELECT title,vec FROM docs WHERE vec IS NULL").Scan(&title, &vec))
@@ -777,4 +779,140 @@ func TestBatchBoundary(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, int64(129), count)
 	}
+}
+
+func TestExtensions(t *testing.T) {
+	db, _ := database(t)
+	_, err := db.Exec("CREATE TABLE items (n INTEGER,name TEXT,doc JSON)")
+	require.NoError(t, err)
+	_, err = db.Exec("INSERT INTO items(n,name) VALUES(1,'Alpha'),(2,'Beta'),(3,'Gamma')")
+	require.NoError(t, err)
+	var n int
+	require.NoError(t, db.QueryRow("SELECT count(*) FROM items WHERE name ILIKE :pattern OR name ILIKE :pattern", sql.Named("pattern", "a%")).Scan(&n))
+	assert.Equal(t, 1, n)
+	require.NoError(t, db.QueryRow("SELECT count(*) FROM items WHERE name NOT ILIKE 'a%'").Scan(&n))
+	assert.Equal(t, 2, n)
+	require.NoError(t, db.QueryRow("UPDATE items SET n=n+:v WHERE TRUE ORDER BY n DESC LIMIT :max RETURNING n", sql.Named("max", 1), sql.Named("v", 10)).Scan(&n))
+	assert.Equal(t, 13, n)
+	res, err := db.Exec("DELETE FROM items WHERE TRUE ORDER BY n LIMIT ?", 1)
+	require.NoError(t, err)
+	affected, err := res.RowsAffected()
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), affected)
+	var data []byte
+	require.NoError(t, db.QueryRow("SELECT json_group_object(name,n) FROM items").Scan(&data))
+	assert.JSONEq(t, `{"Beta":2,"Gamma":13}`, string(data))
+	require.NoError(t, db.QueryRow("SELECT json_group_array(n) FROM items WHERE n<4").Scan(&data))
+	assert.JSONEq(t, "[2]", string(data))
+	require.NoError(t, db.QueryRow("UPDATE items SET doc=json_set('{}','$.n',n) WHERE n=2 RETURNING doc").Scan(&data))
+	assert.JSONEq(t, `{"n":2}`, string(data))
+	var f float64
+	require.NoError(t, db.QueryRow("SELECT floor(1.5)+ceil(1.2)+sqrt(9)+power(2,3)+log(100)").Scan(&f))
+	assert.Equal(t, 16.0, f)
+	for _, q := range []string{"SELECT n FROM items ORDER BY 2", "SELECT n FROM items GROUP BY 0", "UPDATE items SET n=1 LIMIT 1", "DELETE FROM items LIMIT 1"} {
+		assert.Error(t, db.QueryRow(q).Scan(&n), q)
+	}
+}
+
+func TestInspection(t *testing.T) {
+	db, store := database(t)
+	_, err := db.Exec("CREATE TABLE items(n INTEGER)")
+	require.NoError(t, err)
+	_, err = db.Exec("INSERT INTO items(n) VALUES(1),(2),(3)")
+	require.NoError(t, err)
+	var plan string
+	var scanned, matched, returned, elapsed int
+	require.NoError(t, db.QueryRow("EXPLAIN ANALYZE SELECT n FROM items WHERE n>=? ORDER BY n LIMIT 1", 2).Scan(&plan, &scanned, &matched, &returned, &elapsed))
+	assert.Contains(t, plan, "TOP N")
+	assert.Equal(t, 3, scanned)
+	assert.Equal(t, 2, matched)
+	assert.Equal(t, 1, returned)
+	assert.Positive(t, elapsed)
+	require.NoError(t, db.QueryRow("EXPLAIN ANALYZE SELECT n FROM items").Scan(&plan, &scanned, &matched, &returned, &elapsed))
+	assert.Equal(t, 3, returned)
+	var name string
+	require.NoError(t, db.QueryRow("SHOW TABLE STATUS").Scan(&name, &returned, &scanned, &matched, &elapsed))
+	assert.Equal(t, "items", name)
+	assert.Equal(t, 3, returned)
+	rows, err := db.Query("SHOW FUNCTIONS")
+	require.NoError(t, err)
+	assert.Contains(t, collectRows(t, rows), map[string]any{"name": "json_object", "kind": "scalar"})
+	for _, tc := range []struct {
+		q, code, part string
+		opts          tablesql.Options
+	}{
+		{"SELECT nn FROM items", "column", "Did you mean", tablesql.Options{}},
+		{"SELECT sqrtt(n) FROM items", "execution", "sqrt", tablesql.Options{}},
+		{"UPDATE items SET n=0 WHERE TRUE RETURNING n", "read_only", "read-only", tablesql.Options{ReadOnly: true}},
+		{"SELECT n FROM items", "limit", "result", tablesql.Options{MaxResultRows: 2}},
+		{"SELECT n FROM items", "limit", "bytes", tablesql.Options{MaxResultBytes: 8}},
+		{"SELECT n FROM items ORDER BY n", "limit", "buffer", tablesql.Options{MaxBufferedRows: 2}},
+		{"SELECT COUNT(*) FROM items WHERE n>0", "limit", "scan", tablesql.Options{MaxScannedRows: 2}},
+	} {
+		pool := tablesql.OpenWithOptions(store, tc.opts)
+		rows, err := pool.Query(tc.q)
+		if err == nil {
+			for rows.Next() {
+			}
+			err = rows.Err()
+			rows.Close()
+		}
+		var sqlErr *tablesql.Error
+		require.ErrorAs(t, err, &sqlErr, tc.q)
+		assert.Equal(t, tc.code, sqlErr.Code)
+		assert.ErrorContains(t, err, tc.part)
+		require.NoError(t, pool.Close())
+	}
+}
+
+func TestPreparedChanges(t *testing.T) {
+	db, _ := database(t)
+	_, err := db.Exec("CREATE TABLE items(n INTEGER,name TEXT)")
+	require.NoError(t, err)
+	var id string
+	require.NoError(t, db.QueryRow("INSERT INTO items(n,name) VALUES(1,'a') RETURNING _id").Scan(&id))
+	stmt, err := db.Prepare("UPDATE items SET n=n+? WHERE _id=? OR _id=? RETURNING n")
+	require.NoError(t, err)
+	defer stmt.Close()
+	got := 0
+	for i := 1; i < 6; i++ {
+		require.NoError(t, stmt.QueryRow(i, id, id).Scan(&got))
+		assert.Equal(t, 1+i*(i+1)/2, got)
+	}
+	sel, err := db.Prepare("SELECT COUNT(*) FROM items WHERE n*2 >= ?")
+	require.NoError(t, err)
+	defer sel.Close()
+	for _, v := range []int{32, 33, 1, 5000} {
+		require.NoError(t, sel.QueryRow(v).Scan(&got))
+		assert.Equal(t, v <= 32, got == 1)
+	}
+}
+
+func TestSubsetPlans(t *testing.T) {
+	db, _ := database(t)
+	_, err := db.Exec("CREATE TABLE items(n INTEGER,name TEXT)")
+	require.NoError(t, err)
+	rows, err := db.Query("INSERT INTO items(n,name) VALUES(1,'a'),(2,'A'),(3,'B') RETURNING _id")
+	require.NoError(t, err)
+	ids := collectRows(t, rows)
+	require.Len(t, ids, 3)
+	a, b, c := ids[0]["_id"], ids[1]["_id"], ids[2]["_id"]
+	var n int
+	require.NoError(t, db.QueryRow("SELECT n FROM items WHERE (_id=? OR _id=?) AND _id IN (?,?) AND n>?", a, b, b, c, 1).Scan(&n))
+	assert.Equal(t, 2, n)
+	require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM items WHERE _id=? AND _id=?", a, b).Scan(&n))
+	assert.Zero(t, n)
+	require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM items GROUP BY name COLLATE NOCASE ORDER BY 1 DESC LIMIT 1").Scan(&n))
+	assert.Equal(t, 2, n)
+	rows, err = db.Query("SELECT DISTINCT name COLLATE NOCASE FROM items")
+	require.NoError(t, err)
+	assert.Len(t, collectRows(t, rows), 2)
+	require.NoError(t, db.QueryRow("SELECT SUM(n+9223372036854775806) FILTER (WHERE n=1) FROM items").Scan(&n))
+	assert.Equal(t, int64(math.MaxInt64), int64(n))
+	for _, q := range []string{"UPDATE items SET n=0 LIMIT 1", "DELETE FROM items LIMIT 1", "UPDATE items SET n=0 WHERE TRUE LIMIT -1"} {
+		_, err = db.Exec(q)
+		assert.Error(t, err, q)
+	}
+	require.NoError(t, db.QueryRow("SELECT sum(n) FROM items").Scan(&n))
+	assert.Equal(t, 6, n)
 }

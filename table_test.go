@@ -498,3 +498,49 @@ func TestSnapshotCursor(t *testing.T) {
 	_, ok = next()
 	require.False(t, ok)
 }
+
+func TestCursorChanges(t *testing.T) {
+	ctx := t.Context()
+	_, bucket := testBucket(t)
+	store, err := New("s3://table-test/view", WithBucket(bucket))
+	require.NoError(t, err)
+	defer store.Close(context.Background())
+	items, err := store.Open(ctx, "items", testSchema())
+	require.NoError(t, err)
+	ids := make([]string, 150)
+	for i := range ids {
+		row, _ := writeValues(t, items, ctx, "", map[string]any{"name": "old"})
+		ids[i] = row.ID()
+	}
+	next, stop, err := items.Cursor(ctx)
+	require.NoError(t, err)
+	defer stop()
+	first, ok := next()
+	require.True(t, ok)
+	seen := map[string]bool{first.ID(): true}
+	for i, id := range ids {
+		if i%2 == 0 {
+			items.Delete(ctx, id)
+		} else {
+			writeValues(t, items, ctx, id, map[string]any{"name": "new"})
+		}
+		writeValues(t, items, ctx, "", map[string]any{"name": "inserted"})
+	}
+	for row, ok := next(); ok; row, ok = next() {
+		assert.False(t, seen[row.ID()])
+		seen[row.ID()] = true
+		v, ok := row.Get[string]("name")
+		require.True(t, ok)
+		assert.Equal(t, "old", v)
+	}
+	assert.Len(t, seen, len(ids))
+	stop()
+	stop()
+	count, err := items.Count(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 225, count)
+	require.NoError(t, items.Restore(ctx, ids[0]).Wait())
+	count, err = items.Count(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 226, count)
+}

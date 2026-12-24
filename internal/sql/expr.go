@@ -7,6 +7,7 @@ import (
 	"database/sql/driver"
 	"encoding/json/jsontext"
 	"fmt"
+	"maps"
 	"math"
 	"reflect"
 	"slices"
@@ -22,14 +23,18 @@ import (
 
 // Bind arguments in SQL text order, before entering any scan or write callback.
 type binder struct {
-	catalog   *catalog
-	execution *execution
-	store     *table.Store
-	schema    table.Schema
-	args      []driver.NamedValue
-	evalErr   *error
-	buffer    bool
-	now       time.Time
+	shareDistance bool
+	distance      *distanceInput
+	meter         *meter
+	selection     *scan
+	catalog       *catalog
+	execution     *execution
+	store         *table.Store
+	schema        table.Schema
+	args          []driver.NamedValue
+	evalErr       *error
+	buffer        bool
+	now           time.Time
 }
 
 func (b *binder) err() error {
@@ -41,7 +46,7 @@ func (b *binder) err() error {
 
 func (b *binder) done() error {
 	if len(b.args) > 0 {
-		return fmt.Errorf("too many SQL arguments")
+		return Failure("parameter", fmt.Errorf("too many SQL arguments"))
 	}
 	return nil
 }
@@ -49,7 +54,7 @@ func (b *binder) done() error {
 func (b *binder) value(x ast.Expr) (any, error) {
 	if n, ok := x.(*ast.BindExpr); ok {
 		if n.Name != "?" || len(b.args) == 0 {
-			return nil, fmt.Errorf("expected argument for positional ? placeholder")
+			return nil, Failure("parameter", fmt.Errorf("expected argument for positional ? placeholder"))
 		}
 		v := b.args[0].Value
 		if raw, ok := v.([]byte); ok {
@@ -147,7 +152,7 @@ func (b *binder) field(name string) (expression, error) {
 			return slices.Clone(v)
 		}}, nil
 	}
-	return expression{}, fmt.Errorf("unknown column %q", name)
+	return expression{}, Failure("column", fmt.Errorf("unknown column %q%s", name, expr.Suggest(name, slices.Sorted(maps.Keys(b.schema)))))
 }
 
 func (b *binder) expr(ctx context.Context, x ast.Expr) (expression, error) {
@@ -169,6 +174,10 @@ func (b *binder) expr(ctx context.Context, x ast.Expr) (expression, error) {
 		if err != nil {
 			return expression{}, err
 		}
+		if previous := b.distance; previous != nil && previous.column == col.Name && previous.equal(arg) {
+			previous.reader.shared = true
+			return previous.reader.field(), nil
+		}
 		v, _ := arg.([]float32)
 		if text, ok := arg.(string); ok {
 			v, err = b.store.EmbedText(ctx, text)
@@ -181,13 +190,12 @@ func (b *binder) expr(ctx context.Context, x ast.Expr) (expression, error) {
 		if !valid || size != strconv.Itoa(len(v))+")" {
 			return expression{}, fmt.Errorf("cosine_distance: %w", table.ErrInvalidValue)
 		}
-		return expression{name: "cosine_distance", kind: "number", number: func(row *table.RowReader) (float64, bool) {
-			vec, ok := row.Get[simd.Packed](col.Name)
-			if !ok {
-				return 0, false
-			}
-			return q.DistancePacked(vec)
-		}}, nil
+		if !b.shareDistance {
+			return expression{name: "cosine_distance", kind: "number", number: func(r *table.RowReader) (float64, bool) { return readDistance(r, col.Name, q) }}, nil
+		}
+		reader := &distanceReader{column: col.Name, query: q}
+		b.distance = &distanceInput{col.Name, arg, reader}
+		return reader.field(), nil
 	}
 	return b.compiled(ctx, x)
 }
@@ -399,23 +407,27 @@ func isValue(x ast.Expr) bool {
 
 func (b *binder) compiled(ctx context.Context, x ast.Expr) (expression, error) {
 	if b.execution == nil {
-		return b.compile(ctx, x, nil)
+		return b.compile(ctx, x, nil, false)
 	}
 	if c, ok := b.execution.entries[x]; ok && c.matches(b) {
 		b.args = b.args[len(c.args):]
 		return c.field, nil
 	}
-	// Numeric literal parameters are folded by the compiler. Rebind on a
-	// change. Never retain user strings, byte slices, vectors or the clock.
-	var c cachedExpr
-	field, err := b.compile(ctx, x, &c)
+	// Prefer typed slots. IN lists and some numeric coercions require
+	// literal constants, so fall back to specialization for those expressions.
+	c := cachedExpr{retry: true}
+	field, err := b.compile(ctx, x, &c, true)
+	if err != nil && len(c.args) > 0 && c.retry {
+		c = cachedExpr{}
+		field, err = b.compile(ctx, x, &c, false)
+	}
 	if err == nil && c.field.kind != "" {
 		b.execution.entries[x] = c
 	}
 	return field, err
 }
 
-func (b *binder) compile(ctx context.Context, x ast.Expr, cache *cachedExpr) (expression, error) {
+func (b *binder) compile(ctx context.Context, x ast.Expr, cache *cachedExpr, dynamic bool) (expression, error) {
 	// Only the compiled path needs a resolver that escapes to the heap.
 	local := *b
 	var current *table.RowReader
@@ -430,14 +442,26 @@ func (b *binder) compile(ctx context.Context, x ast.Expr, cache *cachedExpr) (ex
 				return expr.Input{}, err
 			}
 			if cache != nil {
+				slot := &parameter{value: v, dynamic: dynamic}
+				// A bound integer may be coerced to REAL. Keep non-representable
+				// values literal so the compiler can reject a lossy conversion.
+				if i, ok := v.(int64); ok && int64(float64(i)) != i {
+					slot.dynamic = false
+				}
 				switch v.(type) {
-				case int64, bool, nil:
-					cache.args = append(cache.args, v)
-				case float64:
-					if v.(float64) == 0 {
-						cache = nil
-					} else {
-						cache.args = append(cache.args, v)
+				case int64, float64, bool, nil:
+					cache.args = append(cache.args, slot)
+					if slot.dynamic {
+						switch v.(type) {
+						case int64:
+							return expr.Input{Kind: "integer", Integer: func() (int64, bool) { return slot.value.(int64), true }}, nil
+						case float64:
+							return expr.Input{Kind: "number", Real: func() (float64, bool) { return slot.value.(float64), true }}, nil
+						case bool:
+							return expr.Input{Kind: "boolean", Read: func() any { return slot.value }}, nil
+						case nil:
+							slot.dynamic = false
+						}
 					}
 				default:
 					cache = nil
@@ -446,6 +470,9 @@ func (b *binder) compile(ctx context.Context, x ast.Expr, cache *cachedExpr) (ex
 			return expr.Constant(v)
 		}
 		if _, ok := leaf.(*ast.Call); ok {
+			if cache != nil {
+				cache.retry = false
+			}
 			cache = nil
 		}
 		f, err := local.expr(ctx, leaf)
@@ -466,6 +493,7 @@ func (b *binder) compile(ctx context.Context, x ast.Expr, cache *cachedExpr) (ex
 
 	b.args = local.args
 	b.now = local.now
+	b.distance = local.distance
 	if b.evalErr == nil {
 		b.evalErr = new(error)
 	}
@@ -535,4 +563,54 @@ func (b *binder) timestamp(stamp *ast.TimestampLit) (expr.Input, error) {
 	default:
 		return expr.Constant(b.now)
 	}
+}
+
+// Keep the borrowed argument only while binding. A shared distance
+// reader owns the query vector and memoizes one row across filter and rank.
+type distanceInput struct {
+	column string
+	arg    any
+	reader *distanceReader
+}
+
+func (d *distanceInput) equal(arg any) bool {
+	switch v := arg.(type) {
+	case string:
+		return v == d.arg
+	case []float32:
+		other, ok := d.arg.([]float32)
+		return ok && slices.Equal(v, other)
+	}
+	return false
+}
+
+type distanceReader struct {
+	column string
+	query  simd.Cosine
+	shared bool
+	id     string
+	score  float64
+	valid  bool
+}
+
+func (d *distanceReader) field() expression {
+	return expression{name: "cosine_distance", kind: "number", number: d.read}
+}
+func (d *distanceReader) read(r *table.RowReader) (float64, bool) {
+	if d.shared && d.id == r.ID() {
+		return d.score, d.valid
+	}
+	score, ok := readDistance(r, d.column, d.query)
+	if d.shared {
+		d.id, d.score, d.valid = r.ID(), score, ok
+	}
+	return score, ok
+}
+
+func readDistance(r *table.RowReader, column string, q simd.Cosine) (float64, bool) {
+	vec, ok := r.Get[simd.Packed](column)
+	if !ok {
+		return 0, false
+	}
+	return q.DistancePacked(vec)
 }

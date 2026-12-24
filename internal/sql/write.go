@@ -160,21 +160,18 @@ func (b *binder) insert(ctx context.Context, t *table.Table, n *ast.InsertStatem
 	return w.finish(nil)
 }
 
+type assignments struct {
+	cols   []*ast.Ident
+	values []ast.Expr
+}
+
 var errSkip = errors.New("row no longer matches")
 
-func (b *binder) change(ctx context.Context, t *table.Table, access access, set []*ast.Assignment, returning *ast.ReturningClause) (Result, error) {
+func (b *binder) change(ctx context.Context, t *table.Table, access access, set *assignments, returning *ast.ReturningClause, window *ast.SelectStatement) (Result, error) {
 	var edit func(*table.Row) error
 	if set != nil {
-		cols := make([]*ast.Ident, len(set))
-		values := make([]ast.Expr, len(set))
-		for i, a := range set {
-			if len(a.Columns) != 1 {
-				return Result{}, fmt.Errorf("expected single column assignment")
-			}
-			cols[i], values[i] = a.Columns[0], a.Expr
-		}
 		var err error
-		edit, err = b.values(ctx, cols, values, true)
+		edit, err = b.values(ctx, set.cols, set.values, true)
 		if err != nil {
 			return Result{}, err
 		}
@@ -182,6 +179,23 @@ func (b *binder) change(ctx context.Context, t *table.Table, access access, set 
 	scan, err := access.bind(ctx, b)
 	if err != nil {
 		return Result{}, err
+	}
+	if window != nil {
+		// Reuse SELECT ranking and limits, then recheck the bound predicate under the writer lock.
+		input := *b
+		input.selection = &scan
+		input.buffer = true
+		selected, err := input.selectRows(ctx, t, window, &Statement{})
+		if err != nil {
+			return Result{}, err
+		}
+		b.args = input.args
+		scan.lookup = true
+		scan.one = ""
+		scan.ids = make([]string, len(selected.Values))
+		for i, id := range selected.Values {
+			scan.ids[i] = id.(string)
+		}
 	}
 	w, err := b.batch(ctx, returning)
 	if err != nil {

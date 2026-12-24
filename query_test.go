@@ -817,3 +817,28 @@ func BenchmarkLookupJSON(b *testing.B) {
 		})
 	}
 }
+
+func TestProject(t *testing.T) {
+	defs := mustFields(Schema{"name": "TEXT", "x.y": "REAL", "n": "INTEGER", "flag": "BOOLEAN", "doc": "JSON"})
+	first := Row{schema: defs, payload: codec.Compress([]byte(`{"name":"before","x.y":2.5,"n":9223372036854775807,"doc":[1],"flag":true}`))}
+	columns := map[string]int{"name": 0, "x.y": 1, "n": 2, "doc": 3, "flag": 4, "missing": 5, "ignored": 12}
+	var reader RowReader
+	reader.Reset(first)
+	dst := make([]any, 6)
+	reader.Project(columns, dst)
+	for name, index := range columns {
+		if index < len(dst) {
+			want, _ := first.Get[any](name)
+			assert.Equal(t, want, dst[index], name)
+		}
+	}
+	prior := dst[0]
+	reader.Reset(Row{schema: defs, payload: codec.Compress([]byte(`{"name":"after"}`))})
+	reader.Project(columns, dst)
+	assert.Equal(t, "before", prior)
+	assert.Equal(t, []any{"after", nil, nil, nil, nil, nil}, dst)
+	require.NoError(t, first.Set("n", 123))
+	reader.Reset(first)
+	reader.Project(columns, dst)
+	assert.Equal(t, int64(123), dst[2])
+}

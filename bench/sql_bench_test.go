@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"testing"
 	"time"
 
@@ -31,6 +32,110 @@ func BenchmarkSQL(b *testing.B) {
 	items, id, err := seedItems(ctx, store)
 	require.NoError(b, err)
 
+	for _, tc := range []struct {
+		name, query string
+		want        int
+	}{
+		{"visible", "SELECT COUNT(*) FROM items", 1000},
+		{"changing", "SELECT COUNT(*) FROM items WHERE score * 2 >= ?", 100},
+		{"group-top", "SELECT score FROM items GROUP BY score ORDER BY score DESC LIMIT 1", 999},
+		{"repeated", "SELECT SUM(score*score + score*score) FROM items", 665667000},
+		{"conditional", "SELECT COUNT(*) FILTER (WHERE score >= 900) FROM items", 100},
+		{"json", "SELECT json_extract(json_set('{}', '$.n', 42),'$.n')", 42},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			stmt, err := db.Prepare(tc.query)
+			require.NoError(b, err)
+			defer stmt.Close()
+			var got float64
+			toggle := 0
+			b.ReportAllocs()
+			for b.Loop() {
+				var row *sql.Row
+				if tc.name == "changing" {
+					toggle ^= 1
+					row = stmt.QueryRow(1800 + toggle*2)
+				} else {
+					row = stmt.QueryRow()
+				}
+				if err := row.Scan(&got); err != nil || got != float64(tc.want-toggle) {
+					b.Fatal(got, err)
+				}
+			}
+		})
+	}
+	b.Run("id-union", func(b *testing.B) {
+		stmt, err := db.Prepare("SELECT COUNT(*) FROM items WHERE _id=? OR _id=?")
+		require.NoError(b, err)
+		defer stmt.Close()
+		var got int
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := stmt.QueryRow(id, id).Scan(&got); err != nil || got != 1 {
+				b.Fatal(got, err)
+			}
+		}
+	})
+	// Include receipt durability in the cost. Adding zero preserves the seed.
+	b.Run("update", func(b *testing.B) {
+		stmt, err := db.Prepare("UPDATE items SET score=score+? WHERE _id=? RETURNING score")
+		require.NoError(b, err)
+		defer stmt.Close()
+		var got float64
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := stmt.QueryRow(0.0, id).Scan(&got); err != nil || got != 999 {
+				b.Fatal(got, err)
+			}
+		}
+	})
+	b.Run("wide", func(b *testing.B) {
+		schema := table.Schema{}
+		for i := range 16 {
+			schema[fmt.Sprintf("f%02d", i)] = "INTEGER"
+		}
+		wide, err := store.Open(ctx, "wide", schema)
+		require.NoError(b, err)
+		for i := wide.Stats().Rows; i < 1000; i++ {
+			row, receipt := wide.Insert(ctx, func(row *table.Row) error {
+				for field := range schema {
+					if err := row.Set(field, i%100); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			if row.ID() == "" {
+				b.Fatal(receipt.Wait())
+			}
+		}
+		require.NoError(b, store.Sync(ctx))
+		stmt, err := db.Prepare("SELECT * FROM wide")
+		require.NoError(b, err)
+		defer stmt.Close()
+		var dest [17]any
+		var vals [17]any
+		for i := range dest {
+			dest[i] = &vals[i]
+		}
+		b.ReportAllocs()
+		for b.Loop() {
+			rows, err := stmt.Query()
+			if err != nil {
+				b.Fatal(err)
+			}
+			total := int64(0)
+			for rows.Next() {
+				if err := rows.Scan(dest[:]...); err != nil {
+					b.Fatal(err)
+				}
+				total += vals[16].(int64)
+			}
+			if rows.Err() != nil || total != 49500 {
+				b.Fatal(total, rows.Err())
+			}
+		}
+	})
 	b.Run("lookup", func(b *testing.B) {
 		compareQueries(b, db, "SELECT name, score FROM items WHERE _id = ?", id,
 			func(b *testing.B) {

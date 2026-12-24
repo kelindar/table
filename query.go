@@ -788,3 +788,48 @@ func (r *RowReader) Get[T any](field string) (T, bool) {
 	}
 	return row.Get[T](field)
 }
+
+// Project reads a wide projection in one pass over the current row. Columns
+// maps field names to distinct positions in dst. Both arguments are borrowed
+// for the call. Missing fields are nil and returned values are owned, with
+// the same types as Get[any]. Positions outside dst are ignored.
+func (r *RowReader) Project(columns map[string]int, dst []any) {
+	clear(dst)
+	row := &r.row
+	if row.editField != "" || row.edits != nil || len(row.payload) == 0 {
+		for name, i := range columns {
+			if i >= 0 && i < len(dst) {
+				dst[i], _ = row.Get[any](name)
+			}
+		}
+		return
+	}
+	if row.payload[0] != '{' {
+		raw, err := r.buf.unpack(row.payload, row.maxRowBytes)
+		if err != nil {
+			return
+		}
+		row.payload, row.data = raw.json, raw.data
+	}
+	raw := unsafe.String(unsafe.SliceData(row.payload), len(row.payload))
+	gjson.Parse(raw).ForEach(func(key, val gjson.Result) bool {
+		i, ok := columns[key.Str]
+		if !ok || i < 0 || i >= len(dst) {
+			return true
+		}
+		d := row.schema[key.Str]
+		v, ok := storedCell(val, d, row.data)
+		if !ok {
+			return true
+		}
+		switch v.Type {
+		case dictionaryText:
+			dst[i] = d.labels[int(v.Number)]
+		case TypeText:
+			dst[i] = strings.Clone(v.Text)
+		default:
+			dst[i] = dynamicValue(v)
+		}
+		return true
+	})
+}

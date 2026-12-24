@@ -316,7 +316,7 @@ func (t *Table) publish(writes []stagedWrite) {
 	t.mu.Lock()
 	for i := range writes {
 		item := &writes[i]
-		installMutation(t.records, item.mutation, item.payload)
+		t.installRow(item.mutation, item.payload)
 		t.enqueue(item.queued)
 	}
 	t.mu.Unlock()
@@ -335,7 +335,23 @@ func (t *Table) enqueue(item queued) {
 	t.pendingBytes += item.size
 }
 
-func (t *Table) apply(m mutation) error { return t.fields.applyMutation(t.records, m) }
+func (t *Table) apply(m mutation) error {
+	payload, changed, err := t.fields.prepareMutation(t.records[m.ID], m)
+	if err == nil && changed {
+		t.installRow(m, payload)
+	}
+	return err
+}
+
+func (t *Table) installRow(m mutation, payload []byte) {
+	if m.Existence == existenceUnchanged && len(t.cursors) == 0 {
+		installMutation(t.records, m, payload)
+		return
+	}
+	before := t.records[m.ID]
+	installMutation(t.records, m, payload)
+	t.track(m.ID, before, t.records[m.ID].Exists)
+}
 
 func (defs fields) applyMutation(records map[string]recordState, m mutation) error {
 	payload, changed, err := defs.prepareMutation(records[m.ID], m)

@@ -89,7 +89,7 @@ func compare[T int64 | float64](op sql.Token, x, y T) bool {
 	}
 }
 
-func fuse(op sql.Token, kind string, a, b term) evaluator {
+func fuse(op sql.Token, kind string, a, b term, reuse bool) evaluator {
 	if !numeric(a.kind) || !numeric(b.kind) || (a.eval == nil && b.eval == nil) {
 		return nil
 	}
@@ -108,7 +108,9 @@ func fuse(op sql.Token, kind string, a, b term) evaluator {
 				return scalar{}, err
 			}
 		}
-		if right != nil {
+		if reuse {
+			y = x
+		} else if right != nil {
 			y, err = right(env)
 			if err != nil || !y.valid {
 				return scalar{}, err
@@ -209,4 +211,24 @@ func integer(op sql.Token, x, y int64) (scalar, error) {
 		return scalar{i: x % y, valid: true}, nil
 	}
 	return scalar{}, fmt.Errorf("integer overflow")
+}
+
+// Only share deterministic arithmetic. Positional parameters with the
+// same spelling can hold different values.
+func sameNumeric(x, y sql.Expr) bool {
+	switch a := x.(type) {
+	case *sql.Ident:
+		b, ok := y.(*sql.Ident)
+		return ok && a.Name == b.Name
+	case *sql.NumberLit:
+		b, ok := y.(*sql.NumberLit)
+		return ok && a.Value == b.Value
+	case *sql.BinaryExpr:
+		b, ok := y.(*sql.BinaryExpr)
+		return ok && a.Op == b.Op && sameNumeric(a.X, b.X) && sameNumeric(a.Y, b.Y)
+	case *sql.ParenExpr:
+		b, ok := y.(*sql.ParenExpr)
+		return ok && sameNumeric(a.X, b.X)
+	}
+	return false
 }

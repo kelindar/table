@@ -159,6 +159,8 @@ type Table struct {
 
 	mu          sync.RWMutex // protects the row view and refresh status
 	records     map[string]recordState
+	visible     int
+	cursors     map[*rowView]struct{}
 	known       map[string]struct{}
 	clock       stamp
 	lastUsed    atomic.Int64 // elapsed nanoseconds since store.started.

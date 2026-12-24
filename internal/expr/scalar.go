@@ -20,6 +20,54 @@ func (t *translator) scalar(name string, args []term) (term, error) {
 	kind := "text"
 	var fn func([]any) (any, error)
 	switch name {
+	case "json_array", "json_object", "json_set", "json_remove", "json_patch":
+		return t.document(name, args)
+	case "ceil", "ceiling", "floor", "sqrt", "power", "pow", "log", "log10", "ln", "exp":
+		if size < 1 || size > 2 || size == 2 && name != "pow" && name != "power" && name != "log" || size == 1 && (name == "pow" || name == "power") {
+			return term{}, fmt.Errorf("wrong argument count for %s", name)
+		}
+		for _, a := range args {
+			if !numeric(a.kind) && a.kind != "null" {
+				return term{}, fmt.Errorf("%s expects numbers", name)
+			}
+		}
+		kind = "number"
+		fn = func(a []any) (any, error) {
+			number := func(x any) float64 {
+				if v, ok := x.(float64); ok {
+					return v
+				}
+				return float64(asInteger(x))
+			}
+			x := number(a[0])
+			switch name {
+			case "ceil", "ceiling":
+				x = math.Ceil(x)
+			case "floor":
+				x = math.Floor(x)
+			case "sqrt":
+				x = math.Sqrt(x)
+			case "power", "pow":
+				x = math.Pow(x, number(a[1]))
+			case "ln":
+				x = math.Log(x)
+			case "exp":
+				x = math.Exp(x)
+			default:
+				if len(a) == 2 {
+					if x <= 0 || x == 1 {
+						return nil, nil
+					}
+					x = math.Log(number(a[1])) / math.Log(x)
+				} else {
+					x = math.Log10(x)
+				}
+			}
+			if math.IsNaN(x) || math.IsInf(x, 0) {
+				return nil, nil
+			}
+			return x, nil
+		}
 	case "abs":
 		if size != 1 || (!numeric(args[0].kind) && args[0].kind != "null") {
 			return term{}, fmt.Errorf("abs expects a number")
@@ -101,7 +149,7 @@ func (t *translator) scalar(name string, args []term) (term, error) {
 		}
 		fn = func(a []any) (any, error) { return dateCall(name, a) }
 	default:
-		return term{}, fmt.Errorf("unsupported function %q", name)
+		return term{}, fmt.Errorf("unsupported function %q%s", name, Suggest(name, strings.Fields(Functions)))
 	}
 	return t.invoke(kind, args, fn), nil
 }
@@ -357,4 +405,31 @@ func jsonCall(name string, a []any) (any, error) {
 	default:
 		return v.Value(), nil
 	}
+}
+
+// Functions lists scalar calls available through SQL introspection.
+const Functions = "abs ceil ceiling coalesce cosine_distance date datetime exp floor ifnull json_array json_array_length json_extract json_object json_patch json_remove json_set json_type json_valid julianday length ln log log10 lower ltrim nullif pow power replace round rtrim sqrt strftime substr substring time trim unixepoch upper"
+
+// Suggest handles common single-character edits and adjacent transpositions.
+func Suggest(name string, candidates []string) string {
+	if len(name) > 128 {
+		return ""
+	}
+	x := strings.ToLower(name)
+	for _, v := range candidates {
+		a, b := x, strings.ToLower(v)
+		if len(a) > len(b) {
+			a, b = b, a
+		}
+		if len(b)-len(a) > 1 {
+			continue
+		}
+		for len(a) > 0 && a[0] == b[0] {
+			a, b = a[1:], b[1:]
+		}
+		if a == b || len(a) < len(b) && a == b[1:] || len(a) == len(b) && len(a) > 0 && a[1:] == b[1:] || len(a) > 1 && a[0] == b[1] && a[1] == b[0] && a[2:] == b[2:] {
+			return fmt.Sprintf(". Did you mean %q?", v)
+		}
+	}
+	return ""
 }

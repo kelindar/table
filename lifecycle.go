@@ -110,6 +110,7 @@ func (t *Table) activate(ctx context.Context) error {
 func (t *Table) install(candidate *Table) {
 	t.mu.Lock()
 	t.records, t.known = candidate.records, candidate.known
+	t.visible, t.cursors = candidate.visible, nil
 	t.clock, t.checkpoint, t.shards = candidate.clock, candidate.checkpoint, candidate.shards
 	t.pollDelay, t.skipPolls = 1, 0
 	t.lastRefresh, t.refreshErr = candidate.lastRefresh, candidate.refreshErr
@@ -203,6 +204,7 @@ func (t *Table) hibernate(ctx context.Context) error {
 		}
 		t.wal = nil
 		t.records, t.known = nil, nil
+		t.visible, t.cursors = 0, nil
 		t.checkpoint, t.clock, t.shards = "", stamp{}, nil
 		return nil
 	})

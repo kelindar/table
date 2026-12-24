@@ -26,6 +26,38 @@ if err != nil {
 defer db.Close()
 ```
 
+## Read-only access and query limits
+
+Use a separate pool for an agent or reporting tool. It borrows the same store
+as `Open`. Options are fixed for the lifetime of the pool.
+
+```go
+db := tablesql.OpenWithOptions(store, tablesql.Options{
+    ReadOnly: true,
+    MaxScannedRows: 100000,
+    MaxBufferedRows: 5000,
+    MaxResultRows: 1000,
+    MaxResultBytes: 1 << 20,
+})
+defer db.Close()
+```
+
+Positive limits apply to `SELECT` and `EXPLAIN ANALYZE`. Exceeding one returns
+an error, possibly through `rows.Err()` after some rows have been read.
+Scans count candidate rows before filtering. A direct count reads the
+visible row counter and scans zero rows. The buffer limit counts retained
+sort candidates, groups or buffered rows. Result bytes count string and
+binary lengths, four bytes per vector element and eight per other non-NULL
+scalar. These are logical limits. They do not cap process memory, temporary
+expression values, aggregate contents or the storage cache. Use context
+deadlines as well. Keep `ReadOnly` enabled to prevent mutations, including
+writes with `RETURNING`.
+
+Use `errors.As(err, &sqlErr)` with `var sqlErr *tablesql.Error` to inspect
+`Code`. The driver uses `syntax`, `parameter`, `column`, `read_only`, `limit`
+and `execution`. Underlying errors remain available through `errors.Is`.
+Go's own argument-count and Scan errors are reported by `database/sql`.
+
 ## Creating a table
 
 Let's use the same catalog as the [Go example](../README.md). If `books`
@@ -44,7 +76,9 @@ if _, err := db.ExecContext(ctx, `
 
 ## Adding a book
 
-Use `?` for parameters. Each row gets a string ID, so we can ask for it
+Use `?` for positional parameters. You can also write `:price`, `@price`
+or `$price` and pass `sql.Named("price", 9.50)` once, even when the name
+occurs multiple times. Each row gets a string ID, so we can ask for it
 back with `RETURNING _id` and use it later to change the price.
 
 ```go
@@ -59,12 +93,13 @@ if err := db.QueryRowContext(ctx, `
 
 ## Finding books under $10
 
-A plain table scan captures a snapshot of row references and releases
-the read lock before returning. Each call to `Next` filters and decodes
-only as many rows as needed. Check `rows.Err()` for evaluation errors
-and close the rows early if you stop reading. A paused reader can retain
-old payloads and uses memory proportional to the table's record count.
-An unfiltered scan with a limit captures at most `LIMIT + OFFSET` rows.
+A plain scan reads a snapshot in batches of 64 row references and releases
+the lock between batches. `Next` filters and decodes rows on demand.
+Small unfiltered limits capture just the first `LIMIT + OFFSET` references.
+Concurrent writes save the original version of each changed ID for each
+active scan. A paused reader can therefore retain additional memory in
+proportion to the number of changed IDs. Check `rows.Err()` for evaluation
+errors and close the rows early if you stop reading.
 
 ID lookups, ordered results, grouping, distinct results and writes with
 `RETURNING` are buffered. For an ordinary ordered scan with `LIMIT`, the
@@ -116,6 +151,22 @@ ORDER BY total DESC;
 `WHERE` filters books before grouping. `HAVING` filters completed groups.
 You can group by multiple columns or expressions. Each selected column
 must be grouped or used in an aggregate. Missing keys form one group.
+
+Use `FILTER` to restrict the input of an individual aggregate. Positions in
+`GROUP BY` and `ORDER BY` start at one.
+
+```sql
+SELECT lower(title) AS title_key,
+       COUNT(*) FILTER (WHERE price < 10) AS cheap,
+       GROUP_CONCAT(title, ', ') AS titles
+FROM books GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 10;
+```
+
+`JSON_GROUP_ARRAY(value)` includes missing values as JSON nulls.
+`JSON_GROUP_OBJECT(key, value)` accepts text keys and skips missing keys.
+Input order for these functions and `GROUP_CONCAT` is unspecified.
+A grouped top-N query keeps one state per group and only the best
+`LIMIT + OFFSET` sort candidates.
 
 ## Sorting results
 
@@ -175,6 +226,11 @@ UPDATE books SET price = round(price * 0.9, 2)
 WHERE price >= 10 RETURNING title, price;
 
 DELETE FROM books WHERE _id IN (?, ?) RETURNING *;
+
+UPDATE books SET price = price + 1
+WHERE price < 5 ORDER BY price, _id LIMIT 10 RETURNING title;
+
+DELETE FROM books WHERE price = 0 ORDER BY _id LIMIT 100;
 ```
 
 `INSERT … SELECT` reads the complete source before inserting. Filtered
@@ -183,6 +239,11 @@ under the write lock for each row. The driver waits for durability in
 batches of up to 128 receipts. Bulk writes can partially succeed. On
 failure, earlier writes remain and the error includes the number of
 confirmed writes if any. Check the table before retrying.
+
+For bounded updates and deletes, place `ORDER BY`, `LIMIT` and `OFFSET`
+before `RETURNING`. Ordering requires a limit. The limit selects candidates
+before the write-time predicate check, so concurrent edits can reduce
+the number of affected rows.
 
 ## Expressions
 
@@ -199,8 +260,15 @@ SELECT datetime('now'), date('2024-02-28', '+1 day'),
        strftime('%Y-%m', current_timestamp);
 ```
 
+- Both `CASE title WHEN 'Emma' THEN 1 ELSE 0 END` and searched `CASE WHEN`
+  are supported, along with `IFNULL`, `NULLIF` and `COALESCE`.
+- `LIKE` is case sensitive. Use `ILIKE` for case-insensitive patterns,
+  `LIKE '50!%' ESCAPE '!'` for a literal percent sign and `COLLATE NOCASE`
+  for case-insensitive text comparisons or ordering.
 - Text functions include `length`, `upper`, `lower`, `substr`, `substring`,
-  `replace`, `trim`, `ltrim` and `rtrim`. Numbers support `abs` and `round`.
+  `replace`, `trim`, `ltrim` and `rtrim`. Numbers support `abs`, `round`, `floor`,
+  `ceil`, `sqrt`, `power`, `exp`, `ln`, `log10` and `log` (base 10 or
+  `log(base, value)`).
 - `json_valid`, `json_type`, `json_array_length`, `json_extract`, `->`
   and `->>` support simple field and array paths. `->` returns JSON bytes.
   `->>` and `json_extract` return scalar values or text for objects and
@@ -211,16 +279,32 @@ SELECT datetime('now'), date('2024-02-28', '+1 day'),
   Unix seconds. Use `CURRENT_TIMESTAMP` for a statement-wide clock.
   `datetime` returns a Go `time.Time`.
 
+Build and update JSON documents with `json_array`, `json_object`,
+`json_set`, `json_remove` and `json_patch`. Paths support simple object
+fields and zero-based array indexes. Use `[#]` to append. Patch uses JSON
+merge patch semantics, so a null object member removes its key.
+
+```sql
+UPDATE documents SET doc = json_set(doc, '$.state', 'ready')
+WHERE _id = ? RETURNING doc;
+
+SELECT json_object('title', title, 'price', price) FROM books;
+```
+
 ## Plans and metadata
 
 `db.PrepareContext` reuses the parsed statement and its access plan.
-Simple projections reuse bound column readers. Prepared selects can
-reuse compiled expressions with unchanged numeric or boolean parameters.
-Each active stream has its own evaluation state.
+Simple projections reuse bound column readers. Prepared queries and writes
+reuse compiled expressions with numeric and boolean slots. A type change,
+a literal-only operation such as an IN list or a text parameter can require
+rebinding. Each active stream has its own evaluation state.
 
 ```sql
 EXPLAIN QUERY PLAN SELECT title FROM books WHERE _id IN (?, ?) AND price < ?;
 EXPLAIN DELETE FROM books WHERE price < 0;
+EXPLAIN ANALYZE SELECT title FROM books WHERE price > 0 ORDER BY price LIMIT 5;
+SHOW FUNCTIONS;
+SHOW TABLE STATUS;
 SELECT table_name FROM information_schema.tables;
 SELECT column_name, data_type FROM information_schema.columns
 WHERE table_name = 'books' ORDER BY ordinal_position;
@@ -228,8 +312,14 @@ WHERE table_name = 'books' ORDER BY ordinal_position;
 
 `EXPLAIN` returns one text column named `plan` without executing the
 statement. It describes the access strategy before schema or argument
-validation. Equality and `IN` on `_id` use direct reads, including within
-`AND`. Catalog queries read schemas without loading table rows. Use
+validation. `EXPLAIN ANALYZE` executes a SELECT and reports the plan,
+scanned, matched and returned row counts, and elapsed nanoseconds for
+the entire query. Writes are rejected. Equality and `IN` on `_id` use direct
+reads, including unions and intersections of ID predicates.
+`SHOW FUNCTIONS` lists scalar and aggregate calls. `SHOW TABLE STATUS`
+opens each table and reports visible rows, cached records including
+tombstones, and pending writes and bytes. Catalog queries read schemas
+without loading table rows. Use
 `rows.ColumnTypes()` for result types. Dynamic expressions may have an
 unknown type until a row is read.
 

@@ -15,8 +15,9 @@ import (
 
 // Engine shares immutable table handles across pooled connections.
 type Engine struct {
-	Store  *table.Store
-	opened sync.Map
+	Store   *table.Store
+	Options Options
+	opened  sync.Map
 }
 
 type openedTable struct {
@@ -37,7 +38,7 @@ type Result struct {
 func quote(name string) string { return `"` + strings.ReplaceAll(name, `"`, `""`) + `"` }
 
 // Run borrows args until return. Reject execution mode errors before writing.
-func (s Statement) Run(ctx context.Context, e *Engine, args []driver.NamedValue, query bool) (Result, error) {
+func (s *Statement) run(ctx context.Context, e *Engine, args []driver.NamedValue, query bool, m *meter) (Result, error) {
 	var out Result
 	if err := ctx.Err(); err != nil {
 		return out, err
@@ -48,7 +49,11 @@ func (s Statement) Run(ctx context.Context, e *Engine, args []driver.NamedValue,
 	if s.explain {
 		return s.explainPlan(), nil
 	}
-	b := binder{store: e.Store, args: args}
+	args, err := s.arguments(args)
+	if err != nil {
+		return out, Failure("parameter", err)
+	}
+	b := binder{store: e.Store, args: args, meter: m}
 	if s.catalog {
 		if err := b.loadCatalog(ctx, s.name); err != nil {
 			return out, err
@@ -60,6 +65,9 @@ func (s Statement) Run(ctx context.Context, e *Engine, args []driver.NamedValue,
 	if s.node == nil {
 		if err := b.done(); err != nil {
 			return out, err
+		}
+		if s.show != "" {
+			return s.inspect(ctx, e)
 		}
 		if s.name == "" {
 			ids, err := e.Store.Tables(ctx)
@@ -88,15 +96,23 @@ func (s Statement) Run(ctx context.Context, e *Engine, args []driver.NamedValue,
 	if _, conflict := b.schema["_id"]; conflict {
 		return out, fmt.Errorf("table %q uses reserved column _id", s.name)
 	}
+	if s.pool != nil {
+		if _, ok := s.node.(*ast.SelectStatement); !ok {
+			state := s.pool.Get().(*execution)
+			b.execution = state
+			b.evalErr = &state.err
+			defer func() { state.err = nil; s.pool.Put(state) }()
+		}
+	}
 	switch n := s.node.(type) {
 	case *ast.SelectStatement:
 		return s.execute(ctx, &b, t, n)
 	case *ast.InsertStatement:
 		return b.insert(ctx, t, n, s.source)
 	case *ast.UpdateStatement:
-		return b.change(ctx, t, s.access, n.Assignments, n.ReturningClause)
+		return b.change(ctx, t, s.access, s.edits, n.ReturningClause, s.window)
 	case *ast.DeleteStatement:
-		return b.change(ctx, t, s.access, nil, n.ReturningClause)
+		return b.change(ctx, t, s.access, nil, n.ReturningClause, s.window)
 	}
 	names := slices.Sorted(maps.Keys(b.schema))
 	if s.showCreate {

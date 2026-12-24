@@ -69,7 +69,7 @@ func (out *Result) appendRow(row *table.RowReader, fields []expression) {
 // Direction applies only to non-NULL values. An explicit NULLS clause
 // overrides the default independently for every ORDER BY term.
 type direction struct {
-	desc, nullsLast bool
+	desc, nullsLast, nocase bool
 }
 
 func ordering(term *ast.OrderingTerm) direction {
@@ -116,7 +116,11 @@ func (d direction) compare(a, b value) int {
 	default:
 		c = cmp.Or(cmp.Compare(a.tag, b.tag), cmp.Compare(a.f, b.f), cmp.Compare(a.i, b.i))
 		if c == 0 {
-			c = strings.Compare(a.s, b.s)
+			if d.nocase {
+				c = strings.Compare(strings.ToLower(a.s), strings.ToLower(b.s))
+			} else {
+				c = strings.Compare(a.s, b.s)
+			}
 		}
 	}
 	if d.desc {
@@ -171,7 +175,11 @@ func (r *ranking) compare(a, b *hit) int {
 				return c
 			}
 		default:
-			c = compare(a.key, b.key)
+			if r.first.nocase {
+				c = strings.Compare(strings.ToLower(a.key.(string)), strings.ToLower(b.key.(string)))
+			} else {
+				c = compare(a.key, b.key)
+			}
 		}
 		if c != 0 {
 			if r.first.desc {
@@ -215,6 +223,7 @@ func (r *ranking) Pop() any {
 var countKinds = []string{"integer"}
 
 func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectStatement, plan *Statement) (Result, error) {
+	b.shareDistance = n.WhereExpr != nil || len(n.Columns) > 1 || len(n.OrderingTerms) > 1
 	var out Result
 	var fields []expression
 	var count int64
@@ -240,10 +249,14 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 		}
 	}
 	scan, err := plan.access.bind(ctx, b)
+	if b.selection != nil {
+		scan = *b.selection
+	}
 	if err != nil {
 		return out, err
 	}
 	match := scan.match
+	orderIndex := -1
 	var order expression
 	var ranked *ranking
 	if groups != nil {
@@ -257,24 +270,41 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 		}
 		for i, term := range n.OrderingTerms {
 			var field expression
-			if ident, ok := term.X.(*ast.Ident); ok {
-				if idx := slices.Index(out.Columns, ident.Name); idx >= 0 {
+			x, fold, err := sortExpr(term.X)
+			if err != nil {
+				return out, err
+			}
+			dir := ordering(term)
+			dir.nocase = fold
+			idx, err := position(x, len(fields))
+			if err != nil {
+				return out, err
+			}
+			if idx >= 0 {
+				field = fields[idx]
+			} else if ident, ok := x.(*ast.Ident); ok {
+				idx = slices.Index(out.Columns, ident.Name)
+				if idx >= 0 {
 					field = fields[idx]
 				}
 			}
 			if field.kind == "" {
-				field, err = b.expr(ctx, term.X)
+				field, err = b.expr(ctx, x)
 				if err != nil {
 					return out, err
 				}
+			}
+			if fold && field.kind != "text" {
+				return out, fmt.Errorf("NOCASE requires text")
 			}
 			if field.kind == "vector" {
 				return out, fmt.Errorf("cannot sort vectors directly")
 			}
 			if ranked.multi == nil {
-				order, ranked.first = field, ordering(term)
+				order, ranked.first = field, dir
+				orderIndex = idx
 			} else {
-				ranked.multi.fields[i] = sortField{field, ordering(term)}
+				ranked.multi.fields[i] = sortField{field, dir}
 			}
 		}
 	}
@@ -295,8 +325,15 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 	if err != nil || limit == 0 {
 		return out, err
 	}
+	if counting && t != nil && !scan.lookup && match == nil {
+		total, err := t.Count(ctx)
+		if offset == 0 {
+			out.Values = []any{int64(total)}
+		}
+		return out, err
+	}
 	if t != nil && !scan.lookup && groups == nil && !counting && ranked == nil && !b.buffer {
-		return b.stream(ctx, t, out, fields, match, limit, offset)
+		return b.stream(ctx, t, out, fields, match, limit, offset, plan.projection)
 	}
 	keep := offset + min(limit, math.MaxInt-offset)
 	if ranked != nil && keep <= 64 {
@@ -307,14 +344,28 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 	}
 	var reader table.RowReader
 	visit := func(row table.Row) bool {
+		if m := b.meter; m != nil {
+			err = m.scan()
+			if err != nil {
+				return false
+			}
+		}
 		reader.Reset(row)
 		if match != nil && !match(&reader) {
 			return b.err() == nil
+		}
+		if b.meter != nil {
+			b.meter.matched++
 		}
 		switch {
 		case groups != nil:
 			if err = groups.add(&reader); err != nil || (!grouped && len(groups.order) == 0 && groups.rows >= keep) {
 				return false
+			}
+			if b.meter != nil {
+				if err = b.meter.buffer(groups.rows); err != nil {
+					return false
+				}
 			}
 		case counting:
 			count++
@@ -334,6 +385,11 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 			}
 			h.row = row
 			if ranked.Len() < keep {
+				if b.meter != nil {
+					if err = b.meter.buffer(ranked.Len() + 1); err != nil {
+						return false
+					}
+				}
 				h.row = row.Clone()
 				ranked.hits = append(ranked.hits, h)
 				if ranked.Len() == keep {
@@ -354,6 +410,11 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 		case offset > 0:
 			offset--
 		default:
+			if b.meter != nil {
+				if err = b.meter.buffer(len(out.Values)/len(fields) + 1); err != nil {
+					return false
+				}
+			}
 			out.appendRow(&reader, fields)
 			limit--
 			return limit > 0 && b.err() == nil
@@ -386,7 +447,18 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 				b.catalog.current = ranked.hits[i].catalogRow
 			}
 			reader.Reset(ranked.hits[i].row)
-			out.appendRow(&reader, fields)
+			for j, field := range fields {
+				if j == orderIndex {
+					hit := &ranked.hits[i]
+					if hit.numeric {
+						out.Values = append(out.Values, hit.number)
+					} else {
+						out.Values = append(out.Values, hit.key)
+					}
+				} else {
+					out.Values = append(out.Values, field.value(&reader))
+				}
+			}
 			if b.err() != nil {
 				return Result{}, b.err()
 			}

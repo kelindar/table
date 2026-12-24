@@ -13,6 +13,9 @@ import (
 // Statement is immutable and reusable across executions.
 type Statement struct {
 	name       string
+	names      []string
+	window     *ast.SelectStatement
+	edits      *assignments
 	schema     table.Schema
 	node       ast.Statement
 	query      bool
@@ -20,6 +23,8 @@ type Statement struct {
 	catalog    bool
 	grouped    bool
 	explain    bool
+	analyze    bool
+	show       string
 	access     access
 	source     *Statement
 	projection *projection
@@ -35,7 +40,14 @@ func Parse(text string) (Statement, error) {
 	switch {
 	case p.take("SHOW"):
 		s.query = true
-		if p.take("CREATE") {
+		if p.take("FUNCTIONS") {
+			s.show = "functions"
+		} else if p.take("TABLE") {
+			if !p.take("STATUS") {
+				return s, fmt.Errorf("expected SHOW TABLE STATUS")
+			}
+			s.show = "status"
+		} else if p.take("CREATE") {
 			if !p.take("TABLE") {
 				return s, fmt.Errorf("expected SHOW CREATE TABLE")
 			}
@@ -61,6 +73,17 @@ func Parse(text string) (Statement, error) {
 			return s, err
 		}
 	default:
+		if p.take("EXPLAIN") && p.take("ANALYZE") {
+			if p.kind != ast.SELECT {
+				return s, fmt.Errorf("EXPLAIN ANALYZE requires SELECT")
+			}
+			s.analyze = true
+			text = string([]rune(text)[p.pos.Offset:])
+		}
+		text, err := s.extensions(text)
+		if err != nil {
+			return s, err
+		}
 		list, err := ast.NewParser(strings.NewReader(text)).ParseStatements()
 		if err != nil {
 			return s, err
@@ -142,11 +165,21 @@ func (s *Statement) plan() error {
 		if n.WhereExpr == nil {
 			return fmt.Errorf("UPDATE requires WHERE (use WHERE TRUE for all rows)")
 		}
+		s.edits = &assignments{cols: make([]*ast.Ident, len(n.Assignments)), values: make([]ast.Expr, len(n.Assignments))}
+		for i, a := range n.Assignments {
+			if len(a.Columns) != 1 {
+				return fmt.Errorf("expected single column assignment")
+			}
+			s.edits.cols[i], s.edits.values[i] = a.Columns[0], a.Expr
+		}
 		where = n.WhereExpr
 		s.query = n.ReturningClause != nil
 	case *ast.DeleteStatement:
 		source = n.Table
-		if n.WithClause != nil || len(n.OrderingTerms) > 0 || n.LimitExpr != nil {
+		if n.LimitExpr != nil {
+			s.window = &ast.SelectStatement{Columns: []*ast.ResultColumn{{Expr: &ast.Ident{Name: "_id"}}}, OrderingTerms: n.OrderingTerms, LimitExpr: n.LimitExpr, OffsetExpr: n.OffsetExpr, OffsetComma: n.OffsetComma}
+		}
+		if n.WithClause != nil || len(n.OrderingTerms) > 0 && n.LimitExpr == nil {
 			return fmt.Errorf("unsupported DELETE clause")
 		}
 		if n.WhereExpr == nil {

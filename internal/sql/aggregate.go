@@ -3,8 +3,11 @@ package sql
 import (
 	"cmp"
 	"encoding/binary"
+	"encoding/json"
+	"encoding/json/jsontext"
 	"fmt"
 	"math"
+	"strconv"
 	"time"
 
 	"github.com/kelindar/table"
@@ -159,19 +162,22 @@ func (m *groupIndex) find(key []value) (int, bool) {
 }
 
 type aggregate struct {
-	op, kind string
-	input    int // -1 for COUNT(*)
-	distinct bool
+	op, kind          string
+	filter, key       int
+	source, separator string
+	input             int // -1 for COUNT(*)
+	distinct          bool
 }
 
 type accumulator struct {
 	count int64
 	value
 	seen map[value]struct{}
+	data []byte
 }
 
 func (s *accumulator) add(a aggregate, v value) error {
-	if !v.valid {
+	if !v.valid && a.op != "json_group_array" && a.op != "json_group_object" {
 		return nil
 	}
 	if a.distinct {
@@ -185,6 +191,30 @@ func (s *accumulator) add(a aggregate, v value) error {
 	}
 	s.count++
 	switch a.op {
+	case "group_concat":
+		if s.count > 1 {
+			s.data = append(s.data, a.separator...)
+		}
+		if a.source == "text" {
+			s.data = append(s.data, v.s...)
+		} else {
+			s.data = fmt.Append(s.data, v.result(a.source))
+		}
+	case "json_group_array", "json_group_object":
+		if s.count > 1 {
+			s.data = append(s.data, ',')
+		}
+		if a.op == "json_group_object" {
+			var err error
+			s.data, err = jsontext.AppendQuote(s.data, a.separator)
+			if err != nil {
+				return err
+			}
+			s.data = append(s.data, ':')
+		}
+		var err error
+		s.data, err = v.appendJSON(s.data, a.source)
+		return err
 	case "sum", "avg":
 		if a.kind == "integer" {
 			z := s.i + v.i
@@ -220,11 +250,46 @@ func (s *accumulator) result(a aggregate) any {
 	if a.op == "count" {
 		return s.count
 	}
+	if a.op == "json_group_array" || a.op == "json_group_object" {
+		left, right := byte('['), byte(']')
+		if a.op == "json_group_object" {
+			left, right = '{', '}'
+		}
+		result := make([]byte, len(s.data)+2)
+		result[0] = left
+		copy(result[1:], s.data)
+		result[len(result)-1] = right
+		return result
+	}
 	if s.count == 0 {
 		return nil
+	}
+	if a.op == "group_concat" {
+		return string(s.data)
 	}
 	if a.op == "avg" {
 		return s.f / float64(s.count)
 	}
 	return s.value.result(a.kind)
+}
+
+// Append common scalar cells directly into the group's growing buffer.
+func (v value) appendJSON(dst []byte, kind string) ([]byte, error) {
+	if !v.valid {
+		return append(dst, "null"...), nil
+	}
+	switch kind {
+	case "text":
+		return jsontext.AppendQuote(dst, v.s)
+	case "integer":
+		return strconv.AppendInt(dst, v.i, 10), nil
+	case "number":
+		return strconv.AppendFloat(dst, v.f, 'g', -1, 64), nil
+	case "boolean":
+		return strconv.AppendBool(dst, v.i != 0), nil
+	case "json":
+		return append(dst, v.s...), nil
+	}
+	data, err := json.Marshal(v.result(kind))
+	return append(dst, data...), err
 }

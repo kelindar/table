@@ -4,6 +4,7 @@ import (
 	"database/sql/driver"
 	"testing"
 
+	ast "github.com/rqlite/sql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -31,5 +32,20 @@ func TestPlanBindings(t *testing.T) {
 		out, err := s.Run(t.Context(), &Engine{}, []driver.NamedValue{{Value: i}, {Value: "hi"}}, true)
 		require.NoError(t, err)
 		assert.Equal(t, []any{i + 1, "HI"}, out.Values)
+	}
+}
+
+func TestTypedSlots(t *testing.T) {
+	tree, err := Parse("SELECT 2.5*2 >= ?")
+	require.NoError(t, err)
+	state := newExecution().(*execution)
+	for _, v := range []int64{4, 8, 2} {
+		b := binder{execution: state, evalErr: &state.err, args: []driver.NamedValue{{Value: v}}}
+		x := tree.node.(*ast.SelectStatement).Columns[0].Expr
+		f, err := b.compiled(t.Context(), x)
+		require.NoError(t, err)
+		assert.Equal(t, v <= 5, f.value(nil))
+		require.Len(t, state.entries[x].args, 1)
+		assert.True(t, state.entries[x].args[0].dynamic)
 	}
 }

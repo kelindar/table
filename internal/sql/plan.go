@@ -3,6 +3,8 @@ package sql
 import (
 	"context"
 	"fmt"
+	"math"
+	"slices"
 	"strings"
 	"sync"
 
@@ -14,6 +16,7 @@ import (
 // containing parameters or VM scratch space stays local to the execution.
 type projection struct {
 	once    sync.Once
+	wide    *widePlan
 	fields  []expression
 	columns []string
 	kinds   []string
@@ -22,7 +25,14 @@ type projection struct {
 
 func (s *Statement) Prepare() {
 	n, ok := s.node.(*ast.SelectStatement)
-	if !ok || s.catalog {
+	if !ok {
+		switch s.node.(type) {
+		case *ast.UpdateStatement, *ast.DeleteStatement, *ast.InsertStatement:
+			s.pool = &sync.Pool{New: newExecution}
+		}
+		return
+	}
+	if s.catalog {
 		return
 	}
 	if !s.grouped && !n.Distinct.IsValid() && directProjection(n) {
@@ -32,7 +42,7 @@ func (s *Statement) Prepare() {
 	if (s.projection != nil || countAll(n)) && s.access.before == nil && s.access.after == nil && len(n.OrderingTerms) == 0 {
 		return
 	}
-	s.pool = &sync.Pool{New: func() any { return &execution{entries: make(map[ast.Expr]cachedExpr)} }}
+	s.pool = &sync.Pool{New: newExecution}
 }
 
 func directProjection(n *ast.SelectStatement) bool {
@@ -53,6 +63,7 @@ func (p *projection) bind(ctx context.Context, b *binder, n *ast.SelectStatement
 		p.fields, p.err = b.project(ctx, n.Columns, &result)
 		p.columns = result.Columns
 		p.kinds = result.Kinds
+		p.wide = planWide(p.fields)
 	})
 	out.Columns = p.columns
 	out.Kinds = p.kinds
@@ -64,6 +75,7 @@ func (p *projection) bind(ctx context.Context, b *binder, n *ast.SelectStatement
 type access struct {
 	before, after ast.Expr
 	ids           []ast.Expr
+	intersect     [][]ast.Expr
 }
 
 func and(x, y ast.Expr) ast.Expr {
@@ -86,8 +98,21 @@ func planAccess(x ast.Expr) access {
 	}
 	id := func(x ast.Expr) bool { v, ok := x.(*ast.Ident); return ok && v.Name == "_id" }
 	switch n.Op {
+	case ast.OR:
+		left, right := planAccess(n.X), planAccess(n.Y)
+		if left.intersect == nil && right.intersect == nil && left.ids != nil && right.ids != nil && left.before == nil && left.after == nil && right.before == nil && right.after == nil {
+			return access{ids: append(append([]ast.Expr(nil), left.ids...), right.ids...)}
+		}
 	case ast.AND:
 		if p := planAccess(n.X); p.ids != nil {
+			if p.after == nil {
+				if right := planAccess(n.Y); right.ids != nil && right.before == nil {
+					p.intersect = append(p.intersect, right.ids)
+					p.intersect = append(p.intersect, right.intersect...)
+					p.after = right.after
+					return p
+				}
+			}
 			p.after = and(p.after, n.Y)
 			return p
 		}
@@ -161,6 +186,28 @@ func (p access) bind(ctx context.Context, b *binder) (scan, error) {
 			s.ids = append(s.ids, id)
 		}
 	}
+	for _, set := range p.intersect {
+		other, err := (access{ids: set}).bind(ctx, b)
+		if err != nil {
+			return s, err
+		}
+		if s.one != "" {
+			if other.one != s.one && !slices.Contains(other.ids, s.one) {
+				s.one = ""
+			}
+		} else if other.one != "" {
+			if slices.Contains(s.ids, other.one) {
+				s.one = other.one
+			}
+			s.ids = nil
+		} else {
+			matches := make(map[string]struct{}, len(other.ids))
+			for _, id := range other.ids {
+				matches[id] = struct{}{}
+			}
+			s.ids = slices.DeleteFunc(s.ids, func(id string) bool { _, ok := matches[id]; return !ok })
+		}
+	}
 	if p.after != nil {
 		right, err := b.where(ctx, p.after)
 		if err != nil {
@@ -222,6 +269,8 @@ func (s scan) each(ctx context.Context, t *table.Table, catalog *catalog, visit 
 func (s Statement) explainPlan() Result {
 	steps := []string{}
 	switch {
+	case countPlan(s):
+		steps = append(steps, "VISIBLE COUNT "+s.name)
 	case s.catalog:
 		steps = append(steps, "CATALOG "+s.name)
 	case s.name == "":
@@ -231,8 +280,17 @@ func (s Statement) explainPlan() Result {
 	default:
 		steps = append(steps, "SCAN "+s.name)
 	}
+	if len(s.access.intersect) > 0 {
+		steps = append(steps, "INTERSECT _id")
+	}
 	if s.access.before != nil || s.access.after != nil {
 		steps = append(steps, "FILTER")
+	}
+	if s.window != nil {
+		if len(s.window.OrderingTerms) > 0 {
+			steps = append(steps, "TOP N")
+		}
+		steps = append(steps, "LIMIT")
 	}
 	switch n := s.node.(type) {
 	case *ast.SelectStatement:
@@ -273,6 +331,10 @@ func (s Statement) explainPlan() Result {
 	return Result{Columns: []string{"plan"}, Values: []any{strings.Join(steps, " -> ")}}
 }
 
+func countPlan(s Statement) bool {
+	n, ok := s.node.(*ast.SelectStatement)
+	return ok && s.name != "" && !s.catalog && n.WhereExpr == nil && !s.grouped && !n.Distinct.IsValid() && countAll(n)
+}
 func countAll(n *ast.SelectStatement) bool {
 	if len(n.Columns) != 1 {
 		return false
@@ -328,19 +390,46 @@ type execution struct {
 	entries map[ast.Expr]cachedExpr
 }
 
+func newExecution() any { return &execution{entries: make(map[ast.Expr]cachedExpr)} }
+
+type parameter struct {
+	value   any
+	dynamic bool
+}
 type cachedExpr struct {
+	retry bool
 	field expression
-	args  []any
+	args  []*parameter
 }
 
 func (c cachedExpr) matches(b *binder) bool {
 	if len(c.args) > len(b.args) {
 		return false
 	}
-	for i, v := range c.args {
-		if v != b.args[i].Value {
-			return false
+	for i, slot := range c.args {
+		v := b.args[i].Value
+		if !slot.dynamic {
+			if slot.value != v {
+				return false
+			}
+			continue
 		}
+		switch slot.value.(type) {
+		case float64:
+			f, ok := v.(float64)
+			if !ok || math.IsNaN(f) || math.IsInf(f, 0) {
+				return false
+			}
+		case int64:
+			if i, ok := v.(int64); !ok || int64(float64(i)) != i {
+				return false
+			}
+		case bool:
+			if _, ok := v.(bool); !ok {
+				return false
+			}
+		}
+		slot.value = v
 	}
 	return true
 }
@@ -358,7 +447,14 @@ func (s *Statement) execute(ctx context.Context, b *binder, t *table.Table, n *a
 		s.pool.Put(state)
 	} else {
 		pool := s.pool
-		out.Release = func() { state.err = nil; pool.Put(state) }
+		release := out.Release
+		out.Release = func() {
+			if release != nil {
+				release()
+			}
+			state.err = nil
+			pool.Put(state)
+		}
 	}
 	return out, err
 }

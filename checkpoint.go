@@ -202,6 +202,13 @@ func (t *Table) mergeCheckpoint(checkpoint diskCheckpoint) error {
 	switch len(t.records) {
 	case 0:
 		t.records = checkpoint.Records
+		t.cursors = nil // Existing cursors still own their empty map.
+		t.visible = 0
+		for _, r := range t.records {
+			if r.Exists {
+				t.visible++
+			}
+		}
 		if t.records == nil {
 			t.records = make(map[string]recordState)
 		}
@@ -209,6 +216,7 @@ func (t *Table) mergeCheckpoint(checkpoint diskCheckpoint) error {
 		for id, record := range checkpoint.Records {
 			current, found := t.records[id]
 			if !found {
+				t.track(id, current, record.Exists)
 				t.records[id] = record
 				continue
 			}
@@ -216,6 +224,7 @@ func (t *Table) mergeCheckpoint(checkpoint diskCheckpoint) error {
 			if err != nil {
 				return err
 			}
+			t.track(id, current, merged.Exists)
 			t.records[id] = merged
 		}
 	}

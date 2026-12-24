@@ -2,6 +2,7 @@ package table
 
 import (
 	"context"
+	"iter"
 	"maps"
 )
 
@@ -117,4 +118,141 @@ func (t *Table) Snapshot(ctx context.Context, limit int) (func() (Row, bool), er
 		refs = refs[1:]
 		return t.row(r.id, r.payload), true
 	}, nil
+}
+
+// Count returns the number of visible rows in the local view.
+func (t *Table) Count(ctx context.Context) (int, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		t.mu.RLock()
+		if t.records != nil {
+			t.touch()
+			n := t.visible
+			t.mu.RUnlock()
+			return n, nil
+		}
+		t.mu.RUnlock()
+		if err := t.ensureActive(ctx); err != nil {
+			return 0, err
+		}
+	}
+}
+
+type rowView struct {
+	prior map[string]viewRow
+}
+type viewRow struct {
+	id      string
+	payload []byte
+}
+
+// Rows are tombstoned, never removed from the live map. Go permits
+// synchronized insertions between range steps. Save the original version
+// on the first change, including a marker to suppress newly inserted IDs.
+func (t *Table) track(id string, before recordState, visible bool) {
+	if before.Exists != visible {
+		if visible {
+			t.visible++
+		} else {
+			t.visible--
+		}
+	}
+	for c := range t.cursors {
+		if _, ok := c.prior[id]; ok {
+			continue
+		}
+		if c.prior == nil {
+			c.prior = make(map[string]viewRow)
+		}
+		var old viewRow
+		if before.Exists {
+			old = viewRow{id, before.Payload}
+		}
+		c.prior[id] = old
+	}
+}
+
+// Cursor starts a single-consumer snapshot. Call close when finished,
+// even after exhaustion. Do not call next and close concurrently. Context
+// controls opening only. Rows are owned. Readers buffer 64 references and
+// retain the first version of each changed row while the cursor is open.
+func (t *Table) Cursor(ctx context.Context) (next func() (Row, bool), close func(), err error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		t.mu.Lock()
+		if t.records != nil {
+			break
+		}
+		t.mu.Unlock()
+		if err := t.ensureActive(ctx); err != nil {
+			return nil, nil, err
+		}
+	}
+	t.touch()
+	records := t.records
+	view := new(rowView)
+	if t.cursors == nil {
+		t.cursors = make(map[*rowView]struct{})
+	}
+	t.cursors[view] = struct{}{}
+	t.mu.Unlock()
+	var buf [64]viewRow
+	pull, stop := iter.Pull(func(yield func(int) bool) {
+		n := 0
+		for id, r := range records {
+			v, ok := view.prior[id]
+			if !ok && r.Exists {
+				v = viewRow{id, r.Payload}
+			}
+			if v.id == "" {
+				continue
+			}
+			buf[n] = v
+			n++
+			if n == len(buf) {
+				if !yield(n) {
+					return
+				}
+				n = 0
+			}
+		}
+		if n > 0 {
+			yield(n)
+		}
+	})
+	i, n := 0, 0
+	closed := false
+	return func() (Row, bool) {
+			if closed {
+				return Row{}, false
+			}
+			if i == n {
+				t.mu.RLock()
+				n, _ = pull()
+				t.mu.RUnlock()
+				i = 0
+				if n == 0 {
+					return Row{}, false
+				}
+			}
+			v := buf[i]
+			buf[i] = viewRow{}
+			i++
+			return t.row(v.id, v.payload), true
+		}, func() {
+			if closed {
+				return
+			}
+			closed = true
+			t.mu.Lock()
+			delete(t.cursors, view)
+			t.mu.Unlock()
+			stop()
+			clear(buf[:])
+			view.prior = nil
+		}, nil
 }

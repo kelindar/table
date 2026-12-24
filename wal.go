@@ -60,7 +60,7 @@ func (t *Table) replay(pos wal.Position, payload []byte) error {
 	if err := t.store.reservePending(1, size); err != nil {
 		return err
 	}
-	installMutation(t.records, m, row)
+	t.installRow(m, row)
 	t.observe(m.Stamp)
 	t.enqueue(queued{mutation: m, size: size, pos: pos})
 	return nil

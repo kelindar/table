@@ -2,6 +2,7 @@ package expr
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/expr-lang/expr/ast"
@@ -39,7 +40,19 @@ func (t *translator) binary(n *sql.BinaryExpr) (term, error) {
 		return term{}, err
 	}
 	if n.EscapeExpr != nil {
-		return term{}, fmt.Errorf("LIKE ESCAPE is unsupported")
+		pattern, err := t.translate(n.Y)
+		if err != nil {
+			return term{}, err
+		}
+		esc, err := t.translate(n.EscapeExpr)
+		if err != nil {
+			return term{}, err
+		}
+		e, ok := esc.node.(*ast.ConstantNode)
+		if !ok || esc.kind != "text" || len([]rune(e.Value.(string))) != 1 {
+			return term{}, fmt.Errorf("ESCAPE requires a single character")
+		}
+		return t.like(n.Op, a, pattern, e.Value.(string))
 	}
 	switch n.Op {
 	case sql.IN, sql.NOTIN:
@@ -119,12 +132,25 @@ func (t *translator) binary(n *sql.BinaryExpr) (term, error) {
 	if err != nil {
 		return term{}, err
 	}
+	if a.eval != nil && b.eval != nil && sameNumeric(n.X, n.Y) {
+		if eval := fuse(n.Op, a.kind, a, b, true); eval != nil && (n.Op == sql.PLUS || n.Op == sql.MINUS || n.Op == sql.STAR) {
+			return term{kind: a.kind, eval: eval}, nil
+		}
+	}
 	return t.operation(n.Op, a, b)
 }
 
 func coerce(kind string, b term) (term, error) {
 	if b.kind == "null" || kind == "null" || kind == b.kind || kind == "scalar" || b.kind == "scalar" {
 		return b, nil
+	}
+	if b.parameter && b.kind == "integer" && kind == "number" {
+		read := b.eval
+		return term{kind: "number", eval: func(env any) (scalar, error) {
+			v, err := read(env)
+			v.f = float64(v.i)
+			return v, err
+		}}, nil
 	}
 	if c, ok := b.node.(*ast.ConstantNode); ok {
 		switch {
@@ -155,21 +181,7 @@ func (t *translator) operation(op sql.Token, a, b term) (term, error) {
 		return t.logic(op, a, b)
 	}
 	if op == sql.LIKE || op == sql.NOTLIKE {
-		c, ok := b.node.(*ast.ConstantNode)
-		if !ok || (a.kind != "text" && a.kind != "scalar") || b.kind != "text" {
-			return term{}, fmt.Errorf("LIKE requires text and a constant pattern")
-		}
-		match, err := search.Like(c.Value.(string))
-		if err != nil {
-			return term{}, err
-		}
-		v := term{kind: "boolean", node: t.strict(t.node(a), func(x ast.Node) ast.Node {
-			return t.call(func(args ...any) (any, error) { return match(args[0].(string)), nil }, x)
-		})}
-		if op == sql.NOTLIKE {
-			return t.not(v)
-		}
-		return v, nil
+		return t.like(op, a, b, "")
 	}
 	kind := "boolean"
 	operator := op.String()
@@ -196,7 +208,7 @@ func (t *translator) operation(op sql.Token, a, b term) (term, error) {
 		}
 		var err error
 		if a.kind == "integer" && b.kind == "number" {
-			if _, ok := a.node.(*ast.ConstantNode); ok {
+			if _, ok := a.node.(*ast.ConstantNode); ok || a.parameter {
 				a, err = coerce(b.kind, a)
 			} else {
 				err = fmt.Errorf("expected integer comparison")
@@ -216,12 +228,17 @@ func (t *translator) operation(op sql.Token, a, b term) (term, error) {
 	default:
 		return term{}, fmt.Errorf("unsupported SQL operator %s", op)
 	}
-	if eval := fuse(op, kind, a, b); eval != nil {
+	if eval := fuse(op, kind, a, b, false); eval != nil {
 		return term{kind: kind, eval: eval}, nil
 	}
 	node := t.strict(t.node(a), func(x ast.Node) ast.Node {
 		return t.strict(t.node(b), func(y ast.Node) ast.Node {
 			switch {
+			case kind == "boolean" && (a.nocase || b.nocase) && a.kind == "text" && b.kind == "text":
+				lower := func(n ast.Node) ast.Node {
+					return t.call(func(args ...any) (any, error) { return strings.ToLower(args[0].(string)), nil }, n)
+				}
+				return binary(operator, lower(x), lower(y))
 			case kind == "integer":
 				return t.call(func(args ...any) (any, error) { return integerValue(op, args[0], args[1]) }, x, y)
 			case op == sql.SLASH:
@@ -242,4 +259,28 @@ func integerValue(op sql.Token, a, b any) (any, error) {
 		return nil, err
 	}
 	return s.i, nil
+}
+
+func (t *translator) like(op sql.Token, a, b term, escape string) (term, error) {
+	c, ok := b.node.(*ast.ConstantNode)
+	if !ok || (a.kind != "text" && a.kind != "scalar") || b.kind != "text" {
+		return term{}, fmt.Errorf("LIKE requires text and a constant pattern")
+	}
+	match, err := search.Pattern(c.Value.(string), escape, a.nocase || b.nocase)
+	if err != nil {
+		return term{}, err
+	}
+	v := term{kind: "boolean", node: t.strict(t.node(a), func(x ast.Node) ast.Node {
+		return t.call(func(args ...any) (any, error) {
+			text, ok := args[0].(string)
+			if !ok {
+				return nil, fmt.Errorf("LIKE expects text")
+			}
+			return match(text), nil
+		}, x)
+	})}
+	if op == sql.NOTLIKE {
+		return t.not(v)
+	}
+	return v, nil
 }
