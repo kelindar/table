@@ -20,7 +20,7 @@ func mustFields(s Schema) fields {
 }
 
 func TestSchemaTypes(t *testing.T) {
-	for _, decl := range []string{"ENUM", "enum()", "ENUM('a',)", "ENUM('a','a')", "ENUM('x' 'y')", "ENUM('a)", "ENUM(a)", "ENUM('a')x", "enum('a','\xff')", "vector", "vector(0)", "VECTOR(-1)", "vector(1.5)", "vector(1,2)", "TEXT()", "select"} {
+	for _, decl := range []string{"ENUM", "enum()", "ENUM('a',)", "ENUM('a','a')", "ENUM('x' 'y')", "ENUM('a)", "ENUM(a)", "ENUM('a')x", "enum('a','\xff')", "vector", "VECTOR(2)", "vector32(0)", "vector(0)", "VECTOR(-1)", "vector(1.5)", "vector(1,2)", "TEXT()", "select"} {
 		t.Run(decl, func(t *testing.T) {
 			_, _, err := Schema{"field": decl}.compile()
 			assert.ErrorIs(t, err, ErrInvalidSchema)
@@ -51,14 +51,14 @@ func TestTypedRows(t *testing.T) {
 		return s
 	}
 	store := open()
-	schema := Schema{"v": " vector ( 02 ) ", "s": " enum ('it''s, ok', 'Done') "}
+	schema := Schema{"v": " vector32 ( 02 ) ", "s": " enum ('it''s, ok', 'Done') "}
 	tbl, err := store.Open(ctx, "items", schema)
 	require.NoError(t, err)
-	canonical := Schema{"v": "VECTOR(2)", "s": "ENUM('it''s, ok','Done')"}
+	canonical := Schema{"v": "VECTOR32(2)", "s": "ENUM('it''s, ok','Done')"}
 	assert.Equal(t, canonical, tbl.Schema())
 	_, err = store.Open(ctx, "items", canonical)
 	require.NoError(t, err)
-	for _, other := range []Schema{{"s": "ENUM('Done','it''s, ok')", "v": "VECTOR(2)"}, {"s": canonical["s"], "v": "VECTOR(3)"}} {
+	for _, other := range []Schema{{"s": "ENUM('Done','it''s, ok')", "v": "VECTOR32(2)"}, {"s": canonical["s"], "v": "VECTOR32(3)"}} {
 		_, err = store.Open(ctx, "items", other)
 		assert.ErrorIs(t, err, ErrInvalidSchema)
 		assert.NotEqual(t, schemaHash(canonical), schemaHash(other))
@@ -96,7 +96,7 @@ func TestTypedRows(t *testing.T) {
 	require.NoError(t, err)
 	raw, err := row.decode()
 	require.NoError(t, err)
-	assert.JSONEq(t, `{"s":1,"v":"AACAPwAAAMA="}`, string(raw))
+	assert.JSONEq(t, `{"s":1,"v":0}`, string(raw))
 	verify(row)
 	require.NoError(t, tbl.Checkpoint(ctx))
 	require.NoError(t, tbl.Prune(ctx))
@@ -111,7 +111,7 @@ func TestTypedRows(t *testing.T) {
 }
 
 func TestTypedValidation(t *testing.T) {
-	defs := mustFields(Schema{"s": "ENUM('a','A')", "v": "VECTOR(1)"})
+	defs := mustFields(Schema{"s": "ENUM('a','A')", "v": "VECTOR32(1)"})
 	r := Row{schema: defs}
 	for _, v := range []any{1, "b", jsontext.Value("0")} {
 		assert.ErrorIs(t, r.Set("s", v), ErrInvalidValue)
@@ -120,10 +120,10 @@ func TestTypedValidation(t *testing.T) {
 		assert.ErrorIs(t, r.Set("v", v), ErrInvalidValue)
 	}
 	require.NoError(t, r.UnmarshalJSON([]byte(`{"s":"A","v":"AACAPw=="}`)))
-	r.maxValueBytes = 7
+	r.maxValueBytes = 3
 	assert.ErrorIs(t, r.Set("v", []float32{1}), ErrTooLarge)
 	tbl := Table{fields: defs}
-	assert.ErrorIs(t, tbl.validateValue("v", cell{Type: TypeVector, Text: "bad"}), ErrInvalidSegment)
+	assert.ErrorIs(t, tbl.validateValue("v", cell{Type: TypeVector32, Text: "bad"}), ErrInvalidSegment)
 	for _, n := range []float64{-1, 0.5, 2, math.NaN()} {
 		assert.ErrorIs(t, tbl.validateValue("s", cell{Type: TypeEnum, Number: n}), ErrInvalidSegment)
 	}

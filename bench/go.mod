@@ -7,6 +7,7 @@ require (
 	github.com/kelindar/s3 v0.4.3
 	github.com/kelindar/table v0.0.0
 	github.com/stretchr/testify v1.12.1
+	github.com/x448/float16 v0.8.4
 )
 
 require (

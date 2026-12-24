@@ -49,7 +49,7 @@ func (t *Table) replay(pos wal.Position, payload []byte) error {
 	if err := codec.Unpack(objectMutation, payload, &m); err != nil {
 		return fmt.Errorf("table: decode WAL record: %w", err)
 	}
-	if err := t.validateMutation(m); err != nil {
+	if err := t.validateMutation(&m); err != nil {
 		return fmt.Errorf("table: validate WAL record: %w", err)
 	}
 	row, changed, err := prepareMutation(t.records[m.ID], m)

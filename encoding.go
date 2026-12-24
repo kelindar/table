@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"maps"
 	"sort"
+	"strings"
 
 	kbinary "github.com/kelindar/binary"
 	"github.com/kelindar/table/internal/identity"
 	"github.com/zeebo/xxh3"
 )
 
-func schemaHash(schema Schema) uint64 {
+func schemaHash(schema Schema) uint64 { return fields(nil).hash(schema) }
+
+func (defs fields) hash(schema Schema) uint64 {
 	ids := make([]string, 0, len(schema))
 	for id := range schema {
 		ids = append(ids, id)
@@ -28,6 +31,9 @@ func schemaHash(schema Schema) uint64 {
 		case "DATE":
 			payload.WriteByte(byte(TypeDate))
 		default:
+			if defs[id].legacy {
+				decl = strings.Replace(decl, "VECTOR32(", "VECTOR(", 1)
+			}
 			payload.WriteByte(0)
 			_ = kbinary.MarshalTo(decl, &payload)
 		}

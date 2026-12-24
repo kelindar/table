@@ -11,6 +11,7 @@ require (
 	github.com/tidwall/gjson v1.22.0
 	github.com/tidwall/sjson v1.2.12
 	github.com/tidwall/wal v1.2.1
+	github.com/x448/float16 v0.8.4
 	github.com/zeebo/xxh3 v1.2.1
 )
 

@@ -105,7 +105,7 @@ schema := table.Schema{
     "price":     "NUMBER",
     "created":   "DATE",
     "status":    "ENUM('pending','active','archived')",
-    "embedding": "VECTOR(1536)",
+    "embedding": "VECTOR32(1536)",
 }
 ```
 
@@ -118,8 +118,30 @@ declarations. Text, numbers and dates take Go strings, numbers and `time.Time`.
   matters. Public row JSON uses the labels.
 * Use `row.Set("embedding", values)` with exactly 1536 finite `float32` values
   for this example. You can reuse the slice after the call.
-  `row.Get[[]float32]("embedding")` returns an independent slice. JSON uses
-  standard base64 over little-endian float32 bytes.
+  `row.Get[[]float32]("embedding")` returns an independent slice.
+
+| Declaration | Go value | Packed bytes | Precision |
+|---|---|---:|---|
+| `VECTOR8(n)` | `[]float32` | n + 4 | Signed int8 with one float32 scale per vector |
+| `VECTOR16(n)` | `[]float32` | 2n | IEEE binary16 |
+| `VECTOR32(n)` | `[]float32` | 4n | IEEE binary32 |
+| `VECTOR64(n)` | `[]float64` | 8n | IEEE binary64 |
+
+`VECTOR8` rounds components to the nearest integer in −127 through 127
+after dividing by the scale. `VECTOR16` rounds to half precision and rejects
+overflow. Both round at `Set`, so staged reads match persisted reads.
+`VECTOR32` and `VECTOR64` preserve finite inputs exactly.
+
+Rows with binary fields store JSON and packed bytes in one compressed
+payload. JSON holds byte offsets into the binary section. The schema supplies
+each field's width. Scalar-only rows keep their existing format. Public JSON
+uses standard Base64 of the little-endian packed bytes. For `VECTOR8`, the
+four-byte scale comes first, followed by the signed bytes.
+
+New declarations require explicit precision. Open an existing `VECTOR(n)`
+table with `nil` or `VECTOR32(n)`. Existing Base64 values remain readable.
+Upgrade all readers and writers before writing binary fields because older
+clients cannot read the new rows, mutations or checkpoints.
 
 Invalid declarations return `ErrInvalidSchema`. Unknown labels and incorrect
 vector lengths return `ErrInvalidValue`.
@@ -240,8 +262,8 @@ The row is borrowed and valid only within that loop body. The scan holds the
 table's read lock while the body runs. Keep the body short and do not call table
 or store operations there. Use `row.Clone()` to retain an independent snapshot.
 Ordinary copies can share staged edits, so use `Clone` for independent mutation too.
-`Get` lazily decodes and caches JSON on the row value. Repeated field access
-reuses that decoded document; the table retains only the compressed payload.
+`Get` lazily decompresses and caches the payload on the row. Repeated field access
+reuses that data. The table retains only the compressed payload.
 Call `Get` on a row variable, since it has a pointer receiver. JSON marshaling
 returns independent bytes, including when the row has already been decoded.
 Cancellation or a failed load of a sleeping table yields one error with a zero
@@ -262,7 +284,7 @@ Pass options to `New` to change these defaults:
 | `WithMaxBatchBytes(bytes)` | 1 MiB |
 | `WithPending(writes, bytes)` | 4,096 writes / 64 MiB per table |
 | `WithStorePending(writes, bytes)` | 16,384 writes / 256 MiB per store |
-| `WithMaxValueBytes(bytes)` | 1 MiB per text or base64-encoded vector value |
+| `WithMaxValueBytes(bytes)` | 1 MiB per text or packed vector value |
 | `WithMaxObjectBytes(bytes)` | 64 MiB per encoded object |
 
 Full pending queues report `ErrBackpressure` through the receipt; oversized

@@ -212,7 +212,7 @@ func (t *Table) mergeCheckpoint(checkpoint diskCheckpoint) error {
 				t.records[id] = record
 				continue
 			}
-			merged, err := mergeRecord(current, record)
+			merged, err := mergeRecord(current, record, t.fields)
 			if err != nil {
 				return err
 			}
@@ -302,15 +302,20 @@ func (t *Table) validateCheckpoint(checkpoint diskCheckpoint) error {
 			continue
 		}
 		raw, err := decompressRowPayload(record.Payload, t.maxRowBytes)
-		if err != nil || !jsontext.Value(raw).IsValid() {
+		if err != nil || !jsontext.Value(raw.json).IsValid() {
 			return ErrInvalidSegment
 		}
 		valid, count := true, 0
-		gjson.ParseBytes(raw).ForEach(func(key, input gjson.Result) bool {
+		var spans []binarySpan
+		gjson.ParseBytes(raw.json).ForEach(func(key, input gjson.Result) bool {
 			field := key.String()
 			marker, exists := record.Fields[field]
 			definition, defined := t.fields[field]
-			value, ok := storedCell(input, definition)
+			value, ok := storedCell(input, definition, raw.data)
+			if ok && definition.size > 0 && input.Type == gjson.Number {
+				off, _ := binaryOffset(input, definition.size, len(raw.data))
+				spans = append(spans, binarySpan{off, definition.size})
+			}
 			if !exists || !defined || !ok || !validStamp(marker) || newer(marker, checkpoint.MaxClock) || t.validateValue(field, value) != nil {
 				valid = false
 				return false
@@ -318,46 +323,49 @@ func (t *Table) validateCheckpoint(checkpoint diskCheckpoint) error {
 			count++
 			return true
 		})
-		if !valid || count != len(record.Fields) {
+		if !valid || count != len(record.Fields) || !coversBinary(spans, len(raw.data)) {
 			return ErrInvalidSegment
 		}
 	}
 	return nil
 }
 
-// mergeRecord patches JSON only for winning fields. Incoming payloads are
+// mergeRecord patches the destination only for winning fields. Incoming payloads are
 // immutable; current field stamps change only after the replacement is prepared.
-func mergeRecord(current, incoming recordState) (recordState, error) {
-	var raw, source []byte
+func mergeRecord(current, incoming recordState, defs fields) (recordState, error) {
+	var raw, source rowPayload
 	for field, marker := range incoming.Fields {
 		if old, ok := current.Fields[field]; ok && !newer(marker, old) {
 			continue
 		}
 		var err error
-		if source == nil {
+		if source.json == nil {
 			if source, err = decompressRowPayload(incoming.Payload, 0); err != nil {
 				return recordState{}, err
 			}
 		}
-		switch {
-		case raw == nil && len(current.Payload) == 0:
-			raw = []byte("{}")
-		case raw == nil:
-			if raw, err = decompressRowPayload(current.Payload, 0); err != nil {
-				return recordState{}, err
-			}
+		if err = raw.load(current.Payload); err != nil {
+			return recordState{}, err
 		}
-		value := gjson.GetBytes(source, jsonPath(field))
+		value := gjson.GetBytes(source.json, jsonPath(field))
 		if !value.Exists() {
 			return recordState{}, ErrInvalidSegment
 		}
-		raw, err = sjson.SetRawBytesOptions(raw, jsonPath(field), []byte(value.Raw), &sjson.Options{Optimistic: true, ReplaceInPlace: true})
+		if d := defs[field]; d.size > 0 {
+			c, ok := storedCell(value, d, source.data)
+			if !ok {
+				return recordState{}, ErrInvalidSegment
+			}
+			err = raw.patch(field, c)
+		} else {
+			raw.json, err = sjson.SetRawBytesOptions(raw.json, jsonPath(field), []byte(value.Raw), &sjson.Options{Optimistic: true, ReplaceInPlace: true})
+		}
 		if err != nil {
 			return recordState{}, err
 		}
 	}
-	if raw != nil {
-		current.Payload = codec.Compress(raw)
+	if raw.json != nil {
+		current.Payload = raw.compress()
 	}
 	if newer(incoming.Existence, current.Existence) {
 		current.Exists, current.Existence = incoming.Exists, incoming.Existence

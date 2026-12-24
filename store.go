@@ -139,13 +139,13 @@ func (s *Store) unlockLifecycle() { <-s.lifecycle }
 func (s *Store) openTableLocked(ctx context.Context, id string, schema Schema, defs fields) (_ *Table, err error) {
 	t := s.tables[id]
 	switch {
-	case t != nil && !maps.Equal(schema, t.schema):
+	case t != nil && (!maps.Equal(schema, t.schema) || defs.hash(schema) != t.hash):
 		return nil, ErrInvalidSchema
 	case t != nil:
 		return t, nil
 	}
 
-	t = &Table{fields: defs, store: s, id: id, hash: schemaHash(schema), schema: schema, maxRowBytes: rowSizeLimit(schema, s.options.MaxValueBytes)}
+	t = &Table{fields: defs, store: s, id: id, hash: defs.hash(schema), schema: schema, maxRowBytes: rowSizeLimit(schema, s.options.MaxValueBytes)}
 	candidate, err := t.load(ctx)
 	if err != nil {
 		return nil, err

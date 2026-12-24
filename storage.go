@@ -199,31 +199,51 @@ func (t *Table) validateSegment(seg segment) error {
 	if !identity.Valid(seg.ID) || len(seg.Mutations) == 0 {
 		return ErrInvalidSegment
 	}
-	for _, m := range seg.Mutations {
-		if err := t.validateMutation(m); err != nil {
+	for i := range seg.Mutations {
+		if err := t.validateMutation(&seg.Mutations[i]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (t *Table) validateMutation(m mutation) error {
+// Normalize old Base64 cells in the owned segment or WAL entry before replay.
+func (t *Table) validateMutation(m *mutation) error {
 	switch {
 	case validateID(m.ID) != nil || !validStamp(m.Stamp) || m.Existence > existenceDeleted,
 		m.Field != "" && len(m.Values) != 0 || m.Existence == existenceUnchanged && m.Field == "" && len(m.Values) == 0,
 		m.Field == "" && m.Value != (cell{}):
 		return ErrInvalidSegment
 	case m.Field != "":
-		if err := t.validateValue(m.Field, m.Value); err != nil {
+		if err := t.validateEdit(m.Field, &m.Value); err != nil {
 			return err
 		}
 	}
 	for field, value := range m.Values {
-		if err := t.validateValue(field, value); err != nil {
+		legacy := value.Type == legacyVector
+		if err := t.validateEdit(field, &value); err != nil {
 			return err
+		}
+		if legacy {
+			m.Values[field] = value
 		}
 	}
 	return nil
+}
+
+func (t *Table) validateEdit(id string, value *cell) error {
+	if value.Type == legacyVector {
+		field := t.fields[id]
+		if !field.legacy || value.Number != 0 || value.Date != 0 {
+			return ErrInvalidSegment
+		}
+		decoded, ok := binaryJSON(value.Text, field)
+		if !ok {
+			return ErrInvalidSegment
+		}
+		*value = decoded
+	}
+	return t.validateValue(id, *value)
 }
 
 func (t *Table) validateValue(id string, value cell) error {
@@ -236,8 +256,8 @@ func (t *Table) validateValue(id string, value cell) error {
 		if !field.validIndex(value.Number) || value.Text != "" || value.Date != 0 {
 			return ErrInvalidSegment
 		}
-	case TypeText, TypeVector:
-		if value.Type == TypeVector && !validVector(value.Text, field.dims) {
+	case TypeText, TypeVector8, TypeVector16, TypeVector32, TypeVector64:
+		if field.size > 0 && !field.validBinary([]byte(value.Text)) {
 			return ErrInvalidSegment
 		}
 		switch {
@@ -334,11 +354,11 @@ func (t *Table) appendBatches(batches []batch, items []queued) ([]batch, error) 
 }
 
 func (t *Table) loadSchema(ctx context.Context) error {
-	schema, _, err := t.store.readSchema(ctx, t.id)
+	schema, defs, err := t.store.readSchema(ctx, t.id)
 	switch {
 	case err != nil:
 		return err
-	case !maps.Equal(schema, t.schema):
+	case !maps.Equal(schema, t.schema) || defs.hash(schema) != t.hash:
 		return ErrInvalidSchema
 	}
 	return nil
@@ -383,7 +403,25 @@ func decodeSchemaObject(data []byte) (Schema, fields, error) {
 	if err := codec.Unpack(objectSchema, data, &schema); err != nil {
 		return nil, nil, fmt.Errorf("table: decode schema: %w", err)
 	}
-	return schema.compile()
+	// Only persisted schemas can use the original spelling. Keep its hash
+	// for WAL/segment replay while exposing VECTOR32 to callers.
+	var legacy []string
+	for id, decl := range schema {
+		if args, ok := strings.CutPrefix(decl, "VECTOR("); ok {
+			legacy = append(legacy, id)
+			schema[id] = "VECTOR32(" + args
+		}
+	}
+	canonical, defs, err := schema.compile()
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, id := range legacy {
+		d := defs[id]
+		d.legacy = true
+		defs[id] = d
+	}
+	return canonical, defs, nil
 }
 
 func (s *Store) key(id, suffix string) string {

@@ -78,14 +78,28 @@ const (
 	TypeDate
 	// TypeEnum accepts declared string labels.
 	TypeEnum
-	// TypeVector accepts fixed-length float32 slices.
-	TypeVector
+	legacyVector // Original Base64 float32 mutation, read only.
+)
+
+// Packed field kinds reserve the high bit. The row codec only needs
+// this flag and the fixed byte width from the compiled definition.
+const binaryType Type = 0x80
+
+const (
+	// TypeVector8 stores signed bytes and a per-vector float32 scale.
+	TypeVector8 Type = binaryType + iota
+	// TypeVector16 stores IEEE binary16 components.
+	TypeVector16
+	// TypeVector32 stores IEEE binary32 components.
+	TypeVector32
+	// TypeVector64 stores IEEE binary64 components.
+	TypeVector64
 )
 
 // cell is the typed value carried by a staged edit or mutation.
 type cell struct {
 	Type   Type    // The active value type.
-	Text   string  // Set when TypeText or base64 TypeVector.
+	Text   string  // Text or immutable packed bytes for binary fields.
 	Number float64 // Number or zero-based enum index.
 	Date   int64   // Unix nanoseconds when TypeDate.
 }

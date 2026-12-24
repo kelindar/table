@@ -78,8 +78,8 @@ func TestRowClone(t *testing.T) {
 		assert.JSONEq(t, `{"name":"clone","score":2}`, string(data))
 		original, err := decompressRowPayload(payload, 0)
 		require.NoError(t, err)
-		assert.JSONEq(t, `{"name":"before","score":1}`, string(original))
-		assert.JSONEq(t, string(original), string(row.payload))
+		assert.JSONEq(t, `{"name":"before","score":1}`, string(original.json))
+		assert.JSONEq(t, string(original.json), string(row.payload))
 	})
 
 	t.Run("scan", func(t *testing.T) {
