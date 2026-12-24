@@ -111,11 +111,11 @@ func read[T any](name, kind string) expression {
 }
 
 func (b *binder) field(name string) (expression, error) {
-	typ := b.schema[name]
+	typ, _, _ := strings.Cut(b.schema[name], " CHECK (")
 	switch {
 	case name == "_id":
 		return expression{name: name, kind: "text", read: func(r *table.RowReader) any { return r.ID() }}, nil
-	case typ == "TEXT" || strings.HasPrefix(typ, "ENUM("):
+	case typ == "TEXT":
 		return read[string](name, "text"), nil
 	case typ == "INTEGER":
 		return read[int64](name, "integer"), nil
@@ -213,7 +213,7 @@ func compare(a, b any) int {
 type predicate func(*table.RowReader) bool
 
 func (b *binder) where(ctx context.Context, x ast.Expr) (predicate, error) {
-	if col, ok := x.(*ast.Ident); ok && b.schema[col.Name] == "BOOLEAN" {
+	if col, ok := x.(*ast.Ident); ok && strings.HasPrefix(b.schema[col.Name], "BOOLEAN") {
 		return func(r *table.RowReader) bool { v, _ := r.Get[bool](col.Name); return v }, nil
 	}
 	if paren, ok := x.(*ast.ParenExpr); ok {

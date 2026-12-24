@@ -109,7 +109,7 @@ defer db.Close()
 
 _, err := db.ExecContext(ctx, `
     CREATE TABLE products (
-        name TEXT, price REAL, status ENUM('active','archived'),
+        name TEXT, price REAL, status TEXT CHECK (status IN ('active','archived')),
         embedding VECTOR32(3)
     )`)
 if err != nil {

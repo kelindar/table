@@ -33,7 +33,7 @@ func database(t *testing.T, options ...table.Option) (*sql.DB, *table.Store) {
 func TestCatalog(t *testing.T) {
 	db, store := database(t)
 	ctx := t.Context()
-	_, err := db.Exec("CREATE TABLE products (name TEXT, status ENUM('active','it''s here'), embedding VECTOR8(2))")
+	_, err := db.Exec("CREATE TABLE products (name TEXT, status TEXT CHECK (status IN ('active','it''s here')), embedding VECTOR8(2))")
 	require.NoError(t, err)
 	var name, ddl string
 	require.NoError(t, db.QueryRow("SHOW TABLES;").Scan(&name))
@@ -51,7 +51,7 @@ func TestCatalog(t *testing.T) {
 		fields[field] = typ
 	}
 	assert.NoError(t, rows.Err())
-	assert.Equal(t, map[string]string{"_id": "TEXT", "name": "TEXT", "status": "ENUM('active','it''s here')", "embedding": "VECTOR8(2)"}, fields)
+	assert.Equal(t, map[string]string{"_id": "TEXT", "name": "TEXT", "status": "TEXT CHECK (status IN ('active','it''s here'))", "embedding": "VECTOR8(2)"}, fields)
 	_, err = db.Exec("INSERT INTO products(status) VALUES ('unknown')")
 	assert.ErrorIs(t, err, table.ErrInvalidValue)
 	assert.NoError(t, db.Close())
@@ -62,7 +62,7 @@ func TestCatalog(t *testing.T) {
 func TestQueries(t *testing.T) {
 	db, _ := database(t)
 	ctx := t.Context()
-	_, err := db.Exec("CREATE TABLE products(name TEXT, status ENUM('active','old'), price REAL, embedding VECTOR32(2), created DATETIME)")
+	_, err := db.Exec("CREATE TABLE products(name TEXT, status TEXT CHECK (status IN ('active','old')), price REAL CHECK (price >= 0), embedding VECTOR32(2), created DATETIME)")
 	require.NoError(t, err)
 	insert, err := db.PrepareContext(ctx, "INSERT INTO products(name,status,price,embedding,created) VALUES (?, 'active', ?, ?, ?) RETURNING _id")
 	require.NoError(t, err)
@@ -257,4 +257,19 @@ func TestBufferedValues(t *testing.T) {
 	}
 	assert.False(t, rows.Next())
 	assert.NoError(t, rows.Err())
+}
+
+func TestColumnChecks(t *testing.T) {
+	db, store := database(t)
+	_, err := db.Exec(`CREATE TABLE items (name TEXT CHECK (length(name) BETWEEN 1 AND 4), qty INTEGER CHECK (qty >= -2 AND qty < 5), ok BOOLEAN CHECK (ok = TRUE))`)
+	require.NoError(t, err)
+	var id string
+	require.NoError(t, db.QueryRow("INSERT INTO items(name,qty,ok) VALUES ('café',1,true) RETURNING _id").Scan(&id))
+	_, err = db.Exec("UPDATE items SET qty = 5 WHERE _id = ?", id)
+	assert.ErrorIs(t, err, table.ErrInvalidValue)
+	var n int64
+	require.NoError(t, db.QueryRow("SELECT qty FROM items WHERE ok").Scan(&n))
+	assert.Equal(t, int64(1), n)
+	_, err = store.Open(t.Context(), "items", table.Schema{"name": "TEXT CHECK (length(name) BETWEEN 1 AND 4)", "qty": "INTEGER CHECK (qty >= -2 AND qty < 5)", "ok": "BOOLEAN = TRUE"})
+	assert.NoError(t, err)
 }
