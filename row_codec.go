@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"strconv"
+	"strings"
 
 	"github.com/kelindar/table/internal/codec"
 	"github.com/tidwall/sjson"
@@ -14,7 +15,7 @@ func patchRowJSON(raw []byte, field string, value cell) ([]byte, error) {
 	if value.Type == TypeJSON {
 		return sjson.SetRawBytesOptions(raw, jsonPath(field), []byte(value.Text), &sjson.Options{Optimistic: true, ReplaceInPlace: true})
 	}
-	if value.Type == TypeReal || value.Type == TypeEnum {
+	if value.Type == TypeReal || value.Type == dictionaryText {
 		number := strconv.AppendFloat(nil, value.Number, 'f', -1, 64)
 		return sjson.SetRawBytesOptions(raw, jsonPath(field), number, &sjson.Options{Optimistic: true, ReplaceInPlace: true})
 	}
@@ -57,7 +58,8 @@ func rowSizeLimit(schema Schema, maxValueBytes int) int64 {
 	size := int64(2 + 11) // Braces plus optional binary tag and length.
 	for id, kind := range schema {
 		var valueSize int64
-		switch kind {
+		base, _, _ := strings.Cut(kind, " CHECK (")
+		switch base {
 		case "INTEGER":
 			valueSize = 20
 		case "BOOLEAN":

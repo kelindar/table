@@ -102,13 +102,13 @@ callback.
 ```go
 schema := table.Schema{
     "name":      "TEXT",
-    "quantity":  "INTEGER",
+    "quantity":  "INTEGER BETWEEN 0 AND 500",
     "available": "BOOLEAN",
     "photo":     "BLOB",
     "metadata":  "JSON",
-    "price":     "REAL",
+    "price":     "REAL >= 0",
     "created":   "DATETIME",
-    "status":    "ENUM('pending','active','archived')",
+    "status":    "TEXT IN ('pending','active','archived')",
     "embedding": "VECTOR32(1536)",
 }
 ```
@@ -129,9 +129,9 @@ to `TypeReal` and `TypeDateTime`.
   are marshaled, so a Go string becomes a JSON string. Use
   `row.Get[jsontext.Value]("metadata")` for raw JSON or read into a Go
   type such as a struct. JSON `null` is a present value.
-* Use `row.Set("status", "active")` and `row.Get[string]("status")`. Enum
+* Use `row.Set("status", "active")` and `row.Get[string]("status")`. Dictionary
   labels are unique and case-sensitive. Double a quote inside a label, as in
-  `ENUM('it''s ready','waiting')`. Stored rows use zero-based IDs, so order
+  `TEXT IN ('it''s ready','waiting')`. Stored rows use zero-based IDs, so order
   matters. Public row JSON uses the labels.
 * Use `row.Set("embedding", values)` with exactly 1536 finite `float32` values
   for this example. You can reuse the slice after the call.
@@ -162,6 +162,39 @@ clients cannot read the new rows, mutations or checkpoints.
 
 Invalid declarations return `ErrInvalidSchema`. Unknown labels and incorrect
 vector lengths return `ErrInvalidValue`.
+
+### Column checks
+
+For a single comparison, put the operator after the type. For example,
+`"price": "REAL >= 0"` expands to `REAL CHECK (price >= 0)`. Use the full
+form for compound expressions and lengths.
+
+```go
+schema := table.Schema{
+    "status": "TEXT CHECK (status IN ('open','done'))",
+    "name":   "TEXT CHECK (length(name) BETWEEN 1 AND 80 AND name LIKE 'A%')",
+    "photo":  "BLOB CHECK (length(photo) <= 65536)",
+    "score":  "INTEGER CHECK (score = -1 OR score BETWEEN 0 AND 100)",
+}
+```
+
+Checks can reference only their own column. Use double quotes around unusual
+field names. Missing fields are allowed. `Set` and `UnmarshalJSON` reject
+violations with `ErrInvalidValue`. Replay and checkpoint loading enforce
+the same rules.
+
+* Compare text, integers, reals, booleans and quoted RFC3339 datetimes with
+  `=`, `!=`, `<`, `<=`, `>`, `>=`, `IN` or inclusive `BETWEEN`.
+* `length` counts Unicode code points in text and bytes in a BLOB.
+  `LIKE` matches the entire string, case-sensitively. `%` matches any
+  sequence and `_` matches one code point.
+* `AND` binds more tightly than `OR`. Group with parentheses. A check can
+  have up to 256 terms and 64 levels of nested parentheses.
+
+A standalone `TEXT IN (...)` check stores compact label IDs and keeps exact
+label matching in `Find`. Existing `ENUM` tables reopen with their original
+IDs and schema hashes. Use `TEXT IN (...)` for new declarations. The Go
+constant `TypeEnum` has been removed.
 
 ## Connection
 
@@ -297,7 +330,7 @@ Missing fields and deleted rows are skipped.
 | Column | Query | Result order |
 | --- | --- | --- |
 | `TEXT` | Case-sensitive substring, or a whole-string pattern with `*` for any sequence and `?` for one character | Unspecified |
-| `REAL`, `INTEGER`, `BOOLEAN`, `DATETIME`, `ENUM` | Exact value of the declared type | Unspecified |
+| `REAL`, `INTEGER`, `BOOLEAN`, `DATETIME`, `TEXT IN (...)` | Exact value of the declared type | Unspecified |
 | `BLOB` | Identical bytes | Unspecified |
 | `JSON` | Whole value after compaction and object key sorting. Numeric spelling matters | Unspecified |
 | Vector | Nonzero finite `[]float32` of the column dimension, or text with an embedder | Increasing cosine distance, then row ID |
@@ -415,7 +448,7 @@ successful publication. Retrying `Checkpoint` is safe. Keep the table's
 release.** Existing KTBL v9 tables and WALs with only text, number and date
 fields remain readable. Replace Go schema constants with string declarations.
 Legacy select fields have no declared options. Export those tables with the
-previous release and import into a new table using `TEXT` or an explicit `ENUM`.
+previous release and import into a new table using `TEXT` or a `TEXT IN (...)` check.
 Older clients cannot open newly created schemas. They also
 cannot read the new sharded pointer and manifest, and can miss a checkpoint
 object during cleanup. Formats older than v9 remain unsupported.

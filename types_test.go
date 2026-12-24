@@ -35,5 +35,5 @@ func TestStableFieldTypes(t *testing.T) {
 	assert.Equal(t, Type(1), TypeText)
 	assert.Equal(t, Type(2), TypeReal)
 	assert.Equal(t, Type(3), TypeDateTime)
-	assert.Equal(t, Type(4), TypeEnum)
+	assert.Equal(t, Type(4), dictionaryText)
 }

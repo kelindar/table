@@ -116,7 +116,7 @@ func TestRowSetGet(t *testing.T) {
 		"text":   "TEXT",
 		"number": "REAL",
 		"date":   "DATETIME",
-		"status": "ENUM('first','choice')",
+		"status": "TEXT IN ('first','choice')",
 	})}
 	wantTime := time.Unix(12, 34)
 	require.NoError(t, row.Set("text", "discarded"))
@@ -173,7 +173,7 @@ func TestRowSetJSON(t *testing.T) {
 		"escaped": "TEXT",
 		"number":  "REAL",
 		"date":    "DATETIME",
-		"status":  "ENUM('first','choice')",
+		"status":  "TEXT IN ('first','choice')",
 	})}
 	date := jsontext.Value(`"2024-01-02T03:04:05.000000006Z"`)
 	for field, value := range map[string]jsontext.Value{

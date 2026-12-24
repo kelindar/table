@@ -31,6 +31,9 @@ func (defs fields) hash(schema Schema) uint64 {
 		case "DATETIME":
 			payload.WriteByte(byte(TypeDateTime))
 		default:
+			if old := defs[id].legacyEnum; old != "" {
+				decl = old
+			}
 			if defs[id].legacy {
 				decl = strings.Replace(decl, "VECTOR32(", "VECTOR(", 1)
 			}
