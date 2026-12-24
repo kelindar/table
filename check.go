@@ -2,12 +2,17 @@ package table
 
 import (
 	"cmp"
+	"fmt"
 	"math"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/kelindar/table/internal/expr"
+	sql "github.com/rqlite/sql"
 )
 
 type predicate func(cell) bool
@@ -61,13 +66,15 @@ func parseColumn(id, decl string) (string, definition) {
 	}
 	p.kind = d.kind
 	var c condition
+	var source string
 	if p.take("CHECK") {
+		source = p.rest
 		if !p.take("(") {
 			return "", definition{}
 		}
 		c = p.expression(0, 0)
-		if !p.take(")") {
-			return "", definition{}
+		if c.test == nil || !p.take(")") || p.rest != "" {
+			return compiledCheck(id, name, d, source)
 		}
 	} else {
 		c = p.comparison(d.kind, p.column)
@@ -275,4 +282,85 @@ func literal(kind Type, s string) (cell, bool) {
 		return c, strings.EqualFold(s, "false")
 	}
 	return cell{}, false
+}
+
+// compiledCheck extends the native predicate fast paths without changing
+// their canonical declarations, schema hashes, or compact TEXT IN encoding.
+func compiledCheck(id, name string, d definition, source string) (string, definition) {
+	kind := map[Type]string{TypeInteger: "integer", TypeReal: "number", TypeBoolean: "boolean", TypeDateTime: "date", TypeText: "text", TypeBlob: "blob"}[d.kind]
+	if kind == "" || !validCheck(source) {
+		return "", definition{}
+	}
+	tree, err := sql.ParseExprString(source)
+	outer, ok := tree.(*sql.ParenExpr)
+	if err != nil || !ok {
+		return "", definition{}
+	}
+	// A direct IN list must have passed native validation, including the
+	// duplicate-label check. Do not downgrade malformed dictionaries.
+	if bin, ok := outer.X.(*sql.BinaryExpr); ok && bin.Op == sql.IN {
+		if _, direct := bin.X.(*sql.Ident); direct {
+			return "", definition{}
+		}
+	}
+	referenced := false
+	program, err := expr.Compile(outer.X, func(x sql.Expr) (expr.Input, error) {
+		field, ok := x.(*sql.Ident)
+		if !ok || field.Name != id {
+			return expr.Input{}, fmt.Errorf("CHECK may reference only %q", id)
+		}
+		referenced = true
+		return expr.Input{Kind: kind, Env: true}, nil
+	})
+	if err != nil || !referenced || program.Kind != "boolean" {
+		return "", definition{}
+	}
+	// Definitions are shared by writers and replay. Each evaluation needs
+	// independent VM scratch space, but the bytecode is immutable.
+	runners := sync.Pool{New: func() any { return program.Runner() }}
+	d.check = func(c cell) bool {
+		run := runners.Get().(func(any) (any, error))
+		v, err := run(dynamicValue(c))
+		runners.Put(run)
+		return err == nil && v == true
+	}
+	return name + " CHECK " + source, d
+}
+
+// ParseExprString accepts a prefix. Require one balanced parenthesized
+// expression and bound nesting before passing it to the parser.
+func validCheck(source string) bool {
+	scanner := sql.NewScanner(strings.NewReader(source))
+	var prev sql.Token
+	depth, terms := 0, 1
+	for {
+		_, tok, _ := scanner.Scan()
+		switch tok {
+		case sql.EOF:
+			return depth == 0 && prev == sql.RP
+		case sql.ILLEGAL, sql.SEMI, sql.COMMENT, sql.BIND:
+			return false
+		}
+		if prev != 0 && depth == 0 {
+			return false
+		}
+		switch tok {
+		case sql.LP:
+			depth++
+			if depth > 65 {
+				return false
+			}
+		case sql.RP:
+			if prev == sql.COMMA || depth == 0 {
+				return false
+			}
+			depth--
+		case sql.AND, sql.OR:
+			terms++
+			if terms > 256 {
+				return false
+			}
+		}
+		prev = tok
+	}
 }

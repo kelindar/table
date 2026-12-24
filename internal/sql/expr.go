@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/hex"
+	"database/sql/driver"
 	"encoding/json/jsontext"
 	"fmt"
 	"math"
@@ -15,14 +15,23 @@ import (
 
 	"github.com/kelindar/table"
 	"github.com/kelindar/table/internal/cosine"
+	"github.com/kelindar/table/internal/expr"
 	ast "github.com/rqlite/sql"
 )
 
 // Bind arguments in SQL text order, before entering any scan or write callback.
 type binder struct {
-	store  *table.Store
-	schema table.Schema
-	args   []any
+	store   *table.Store
+	schema  table.Schema
+	args    []driver.NamedValue
+	evalErr *error
+}
+
+func (b *binder) err() error {
+	if b.evalErr != nil {
+		return *b.evalErr
+	}
+	return nil
 }
 
 func (b *binder) done() error {
@@ -32,42 +41,19 @@ func (b *binder) done() error {
 	return nil
 }
 
-// Preserve the full int64 range until the destination type is known.
-func numberLiteral(lit string) (any, error) {
-	if strings.ContainsAny(lit, ".eE") {
-		return strconv.ParseFloat(lit, 64)
-	}
-	return strconv.ParseInt(lit, 10, 64)
-}
-
 func (b *binder) value(x ast.Expr) (any, error) {
-	switch n := x.(type) {
-	case *ast.BoolLit:
-		return n.Value, nil
-	case *ast.BlobLit:
-		return hex.DecodeString(n.Value)
-	case *ast.StringLit:
-		return n.Value, nil
-	case *ast.NullLit:
-		return nil, nil
-	case *ast.NumberLit:
-		return numberLiteral(n.Value)
-	case *ast.UnaryExpr:
-		if lit, ok := n.X.(*ast.NumberLit); ok && (n.Op == ast.MINUS || n.Op == ast.PLUS) {
-			return numberLiteral(n.Op.String() + lit.Value)
-		}
-	case *ast.BindExpr:
+	if n, ok := x.(*ast.BindExpr); ok {
 		if n.Name != "?" || len(b.args) == 0 {
 			return nil, fmt.Errorf("expected argument for positional ? placeholder")
 		}
-		v := b.args[0]
+		v := b.args[0].Value
 		b.args = b.args[1:]
 		if a, ok := v.(float64); ok && (math.IsNaN(a) || math.IsInf(a, 0)) {
 			return nil, table.ErrInvalidValue
 		}
 		return v, nil
 	}
-	return nil, fmt.Errorf("expected literal or ?")
+	return expr.Literal(x)
 }
 
 type expression struct {
@@ -146,7 +132,10 @@ func (b *binder) expr(ctx context.Context, x ast.Expr) (expression, error) {
 	case *ast.Ident:
 		return b.field(n.Name)
 	case *ast.Call:
-		if !strings.EqualFold(n.Name.Name, "cosine_distance") || len(n.Args) != 2 || n.Filter != nil || n.Over != nil || n.Distinct.IsValid() || n.Schema != nil {
+		if !strings.EqualFold(n.Name.Name, "cosine_distance") {
+			break
+		}
+		if len(n.Args) != 2 || n.Filter != nil || n.Over != nil || n.Distinct.IsValid() || n.Schema != nil {
 			return expression{}, fmt.Errorf("unsupported function %q", n.Name.Name)
 		}
 		col, ok := n.Args[0].(*ast.Ident)
@@ -174,7 +163,7 @@ func (b *binder) expr(ctx context.Context, x ast.Expr) (expression, error) {
 			return q.Distance(vec)
 		}}, nil
 	}
-	return expression{}, fmt.Errorf("expected column or cosine_distance")
+	return b.compiled(ctx, x)
 }
 
 // compare orders NULL first. Binding guarantees matching scalar types.
@@ -228,7 +217,7 @@ func (b *binder) where(ctx context.Context, x ast.Expr) (predicate, error) {
 	}
 	n, ok := x.(*ast.BinaryExpr)
 	if !ok {
-		return nil, fmt.Errorf("expected comparison")
+		return b.compiledPredicate(ctx, x)
 	}
 	if n.Op == ast.AND || n.Op == ast.OR {
 		left, err := b.where(ctx, n.X)
@@ -243,6 +232,9 @@ func (b *binder) where(ctx context.Context, x ast.Expr) (predicate, error) {
 			return func(r *table.RowReader) bool { return left(r) && right(r) }, nil
 		}
 		return func(r *table.RowReader) bool { return left(r) || right(r) }, nil
+	}
+	if !nativeComparison(n) {
+		return b.compiledPredicate(ctx, n)
 	}
 	col, err := b.expr(ctx, n.X)
 	if err != nil {
@@ -343,4 +335,88 @@ func (b *binder) bound(x ast.Expr, fallback int) (int, error) {
 		return 0, fmt.Errorf("expected nonnegative integer limit or offset")
 	}
 	return int(f), nil
+}
+
+// Decide before binding: trying a native plan first could consume parameters
+// twice or invoke an embedder twice.
+func nativeComparison(n *ast.BinaryExpr) bool {
+	switch n.Op {
+	case ast.EQ, ast.NE, ast.LT, ast.LE, ast.GT, ast.GE, ast.IS, ast.ISNOT:
+	default:
+		return false
+	}
+	switch left := n.X.(type) {
+	case *ast.Ident:
+	case *ast.Call:
+		if !strings.EqualFold(left.Name.Name, "cosine_distance") {
+			return false
+		}
+	default:
+		return false
+	}
+	return isValue(n.Y)
+}
+
+func isValue(x ast.Expr) bool {
+	switch right := x.(type) {
+	case *ast.UnaryExpr:
+		_, ok := right.X.(*ast.NumberLit)
+		return ok && (right.Op == ast.PLUS || right.Op == ast.MINUS)
+	case *ast.NumberLit, *ast.StringLit, *ast.BoolLit, *ast.BlobLit, *ast.NullLit, *ast.BindExpr:
+		return true
+	}
+	return false
+}
+
+func (b *binder) compiled(ctx context.Context, x ast.Expr) (expression, error) {
+	// Only the compiled path needs a resolver that escapes to the heap.
+	local := *b
+	var current *table.RowReader
+	program, err := expr.Compile(x, func(leaf ast.Expr) (expr.Input, error) {
+		if _, ok := leaf.(*ast.BindExpr); ok {
+			v, err := local.value(leaf)
+			if err != nil {
+				return expr.Input{}, err
+			}
+			return expr.Constant(v)
+		}
+		f, err := local.expr(ctx, leaf)
+		if err != nil {
+			return expr.Input{}, err
+		}
+		return expr.Input{Kind: f.kind, Read: func() any { return f.value(current) }}, nil
+	})
+	if err != nil {
+		return expression{}, err
+	}
+
+	b.args = local.args
+	if b.evalErr == nil {
+		b.evalErr = new(error)
+	}
+	failure := b.evalErr
+	run := program.Runner()
+	return expression{name: x.String(), kind: program.Kind, read: func(row *table.RowReader) any {
+		if *failure != nil {
+			return nil
+		}
+		current = row
+		v, err := run(nil)
+		current = nil
+		if err != nil {
+			*failure = fmt.Errorf("evaluate SQL expression: %w", err)
+		}
+		return v
+	}}, nil
+}
+
+func (b *binder) compiledPredicate(ctx context.Context, x ast.Expr) (predicate, error) {
+	f, err := b.compiled(ctx, x)
+	if err != nil {
+		return nil, err
+	}
+	if f.kind != "boolean" && f.kind != "null" {
+		return nil, fmt.Errorf("WHERE requires a boolean expression")
+	}
+	return func(r *table.RowReader) bool { return f.read(r) == true }, nil
 }

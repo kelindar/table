@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"database/sql/driver"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -18,7 +19,7 @@ func TestExecutionMode(t *testing.T) {
 	require.NoError(t, err)
 	_, err = s.Run(t.Context(), &Engine{}, nil, true)
 	assert.ErrorContains(t, err, "Exec")
-	_, err = s.Run(t.Context(), &Engine{}, []any{1}, false)
+	_, err = s.Run(t.Context(), &Engine{}, []driver.NamedValue{{Value: 1}}, false)
 	assert.ErrorContains(t, err, "too many")
 	assert.Equal(t, `"a""b"`, quote(`a"b`))
 }

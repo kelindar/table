@@ -2,6 +2,7 @@ package sql
 
 import (
 	"context"
+	"database/sql/driver"
 	"fmt"
 	"maps"
 	"slices"
@@ -33,7 +34,7 @@ type Result struct {
 func quote(name string) string { return `"` + strings.ReplaceAll(name, `"`, `""`) + `"` }
 
 // Run borrows args until return. Reject execution mode errors before writing.
-func (s Statement) Run(ctx context.Context, e *Engine, args []any, query bool) (Result, error) {
+func (s Statement) Run(ctx context.Context, e *Engine, args []driver.NamedValue, query bool) (Result, error) {
 	var out Result
 	if err := ctx.Err(); err != nil {
 		return out, err
@@ -100,32 +101,68 @@ func (s Statement) Run(ctx context.Context, e *Engine, args []any, query bool) (
 	return out, nil
 }
 
-func (b *binder) values(cols []*ast.Ident, xs []ast.Expr) (func(*table.Row) error, error) {
+func (b *binder) values(ctx context.Context, cols []*ast.Ident, xs []ast.Expr, update bool) (func(*table.Row) error, error) {
 	if len(cols) != len(xs) {
 		return nil, fmt.Errorf("column and value counts differ")
 	}
 	vals := make([]any, len(xs))
+	var computed []expression
+	schema := b.schema
+	assign := func(i int, v any) error {
+		name := cols[i].Name
+		if v == nil {
+			return fmt.Errorf("cannot store SQL NULL in %q: %w", name, table.ErrInvalidValue)
+		}
+		if text, ok := v.(string); ok && schema[name] == "JSON" {
+			v = []byte(text)
+		}
+		vals[i] = v
+		return nil
+	}
 	seen := make(map[string]bool, len(cols))
 	for i, col := range cols {
 		if b.schema[col.Name] == "" || seen[col.Name] {
 			return nil, fmt.Errorf("invalid or duplicate column %q", col.Name)
 		}
 		seen[col.Name] = true
+		if update && !isValue(xs[i]) {
+			f, err := b.expr(ctx, xs[i])
+			if err != nil {
+				return nil, err
+			}
+			if computed == nil {
+				computed = make([]expression, len(xs))
+			}
+			computed[i] = f
+			continue
+		}
 		v, err := b.value(xs[i])
 		if err != nil {
 			return nil, err
 		}
-		if v == nil {
-			return nil, fmt.Errorf("cannot store SQL NULL in %q: %w", col.Name, table.ErrInvalidValue)
+		if err := assign(i, v); err != nil {
+			return nil, err
 		}
-		if b.schema[col.Name] == "JSON" {
-			if text, ok := v.(string); ok {
-				v = []byte(text)
+	}
+	failure := b.evalErr
+	return func(row *table.Row) error {
+		// Every assignment reads the same pre-update row.
+		if computed != nil {
+			var reader table.RowReader
+			reader.Reset(*row)
+			for i, f := range computed {
+				if f.kind == "" {
+					continue
+				}
+				v := f.value(&reader)
+				if failure != nil && *failure != nil {
+					return *failure
+				}
+				if err := assign(i, v); err != nil {
+					return err
+				}
 			}
 		}
-		vals[i] = v
-	}
-	return func(row *table.Row) error {
 		for i, col := range cols {
 			if err := row.Set(col.Name, vals[i]); err != nil {
 				return err
@@ -137,12 +174,27 @@ func (b *binder) values(cols []*ast.Ident, xs []ast.Expr) (func(*table.Row) erro
 
 func (b *binder) insert(ctx context.Context, t *table.Table, n *ast.InsertStatement) (Result, error) {
 	var out Result
-	edit, err := b.values(n.Columns, n.ValueLists[0].Exprs)
+	edit, err := b.values(ctx, n.Columns, n.ValueLists[0].Exprs, false)
 	if err != nil {
 		return out, err
 	}
 	var returning []expression
 	if n.ReturningClause != nil {
+		// Do not introduce a new evaluation failure after a write is durable.
+		for _, col := range n.ReturningClause.Columns {
+			if col.Star.IsValid() {
+				continue
+			}
+			switch x := col.Expr.(type) {
+			case *ast.Ident:
+				continue
+			case *ast.Call:
+				if strings.EqualFold(x.Name.Name, "cosine_distance") {
+					continue
+				}
+			}
+			return out, fmt.Errorf("RETURNING requires columns or cosine_distance")
+		}
 		returning, err = b.project(ctx, n.ReturningClause.Columns, &out)
 		if err != nil {
 			return out, err
@@ -190,7 +242,7 @@ func (b *binder) change(ctx context.Context, t *table.Table, where ast.Expr, set
 			cols = append(cols, a.Columns[0])
 			values = append(values, a.Expr)
 		}
-		edit, err = b.values(cols, values)
+		edit, err = b.values(ctx, cols, values, true)
 		if err != nil {
 			return out, err
 		}

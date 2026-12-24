@@ -273,3 +273,92 @@ func TestColumnChecks(t *testing.T) {
 	_, err = store.Open(t.Context(), "items", table.Schema{"name": "TEXT CHECK (length(name) BETWEEN 1 AND 4)", "qty": "INTEGER CHECK (qty >= -2 AND qty < 5)", "ok": "BOOLEAN = TRUE"})
 	assert.NoError(t, err)
 }
+
+func TestSQLExpressions(t *testing.T) {
+	db, store := database(t)
+	_, err := db.Exec(`CREATE TABLE products (
+ name TEXT CHECK (lower(name) = name), price REAL, qty INTEGER CHECK (qty % 2 = 0), active BOOLEAN, cost REAL, vec VECTOR32(2))`)
+	require.NoError(t, err)
+	_, err = db.Exec("INSERT INTO products (name,qty) VALUES ('Ada',2)")
+	assert.ErrorIs(t, err, table.ErrInvalidValue)
+	_, err = db.Exec("INSERT INTO products (name,qty) VALUES ('ada',3)")
+	assert.ErrorIs(t, err, table.ErrInvalidValue)
+	for i, name := range []string{"apple", "almond", "pear"} {
+		_, err = db.Exec("INSERT INTO products(name,price,qty,active,cost,vec) VALUES(?,?,?,?,?,?)", name, 2.5+float64(i), 2*(i+1), true, 1, []float32{1, 0})
+		require.NoError(t, err)
+	}
+	_, err = db.Exec("INSERT INTO products(name) VALUES('absent')")
+	require.NoError(t, err)
+	stmt, err := db.Prepare(`SELECT upper(name), price * qty + ? AS total, CASE WHEN qty >= ? THEN 'bulk' ELSE 'small' END
+ FROM products WHERE active AND price > cost AND qty IN (?,?) AND price BETWEEN ? AND ? AND lower(name) LIKE ?
+ ORDER BY total DESC LIMIT ?`)
+	require.NoError(t, err)
+	defer stmt.Close()
+	for i := range 2 {
+		var name, label string
+		var total float64
+		require.NoError(t, stmt.QueryRow(i, 4, 2, 4, 2, 5, "a%", 1).Scan(&name, &total, &label))
+		assert.Equal(t, "ALMOND", name)
+		assert.Equal(t, "bulk", label)
+		assert.Equal(t, 14.0+float64(i), total)
+	}
+	var count int
+	require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM products WHERE NOT (price >= ?) OR qty NOT IN (2,4)", 3).Scan(&count))
+	assert.Equal(t, 2, count)
+	var value sql.NullFloat64
+	var flag sql.NullBool
+	var fallback string
+	require.NoError(t, db.QueryRow("SELECT price*qty, NOT active, coalesce(upper(name),?) FROM products WHERE price IS NULL", "none").Scan(&value, &flag, &fallback))
+	assert.False(t, value.Valid)
+	assert.False(t, flag.Valid)
+	assert.Equal(t, "ABSENT", fallback)
+	var score float64
+	require.NoError(t, db.QueryRow("SELECT 1 - cosine_distance(vec, ?) AS similarity FROM products WHERE qty >= 2 ORDER BY similarity DESC LIMIT 1", []float32{1, 0}).Scan(&score))
+	assert.Equal(t, 1.0, score)
+	var text string
+	input := "a' OR TRUE --"
+	require.NoError(t, db.QueryRow("SELECT lower(?) FROM products LIMIT 1", input).Scan(&text))
+	assert.Equal(t, "a' or true --", text)
+	var ddl string
+	require.NoError(t, db.QueryRow("SHOW CREATE TABLE products").Scan(&text, &ddl))
+	_, err = db.Exec(ddl)
+	require.NoError(t, err)
+	tbl, err := store.Open(t.Context(), "products", nil)
+	require.NoError(t, err)
+	_, receipt := tbl.Insert(t.Context(), func(r *table.Row) error { return r.Set("qty", 5) })
+	assert.ErrorIs(t, receipt.Wait(), table.ErrInvalidValue)
+}
+
+func TestExpressionErrors(t *testing.T) {
+	db, _ := database(t)
+	_, err := db.Exec("CREATE TABLE facts (n INTEGER, name TEXT)")
+	require.NoError(t, err)
+	_, err = db.Exec("INSERT INTO facts (n,name) VALUES (?,'x')", int64(math.MaxInt64))
+	require.NoError(t, err)
+	for _, query := range []string{
+		"SELECT n + 1 FROM facts", "SELECT n FROM facts WHERE n + 1 > 0", "SELECT n FROM facts ORDER BY n + 1",
+		"SELECT lower(n) FROM facts", "SELECT n + name FROM facts", "SELECT unknown(name) FROM facts",
+		"SELECT missing + 1 FROM facts", "SELECT n FROM facts WHERE name LIKE ?", "SELECT n FROM facts WHERE n IN (SELECT n FROM facts)",
+	} {
+		t.Run(query, func(t *testing.T) { var v any; err := db.QueryRow(query).Scan(&v); assert.Error(t, err, fmt.Sprint(v)) })
+	}
+}
+
+func TestExpressionUpdate(t *testing.T) {
+	db, _ := database(t)
+	_, err := db.Exec("CREATE TABLE items (qty INTEGER CHECK (qty % 2 = 0), price REAL)")
+	require.NoError(t, err)
+	var id string
+	require.NoError(t, db.QueryRow("INSERT INTO items(qty,price) VALUES (2, 1.5) RETURNING _id").Scan(&id))
+	_, err = db.Exec("UPDATE items SET qty=qty+?, price=price*qty WHERE _id=?", 2, id)
+	require.NoError(t, err)
+	for _, q := range []string{"price=0,qty=qty+1", "qty=qty+9223372036854775807", "price=price/0"} {
+		_, err = db.Exec("UPDATE items SET "+q+" WHERE _id=?", id)
+		require.Error(t, err, q)
+	}
+	var qty int
+	var price float64
+	require.NoError(t, db.QueryRow("SELECT qty,price FROM items WHERE _id=?", id).Scan(&qty, &price))
+	assert.Equal(t, 4, qty)
+	assert.Equal(t, 3.0, price)
+}

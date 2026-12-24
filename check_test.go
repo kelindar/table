@@ -16,6 +16,10 @@ func TestColumnChecks(t *testing.T) {
 		yes, no any
 	}{
 		{"INTEGER BETWEEN -1 AND 5", 5, 6},
+		{"INTEGER CHECK (10 / x > 1)", 2, 0},
+		{"INTEGER CHECK (x + 1 > 0)", 2, int64(9223372036854775807)},
+		{"BLOB CHECK (length(x) % 2 = 0)", []byte{1, 2}, []byte{1}},
+		{"TEXT CHECK (lower(x) IN ('one','two'))", "ONE", "three"},
 		{"INTEGER CHECK (x > 9007199254740992)", int64(9007199254740993), int64(9007199254740992)},
 		{"INTEGER IN (-2,4,6)", -2, 5},
 		{"REAL >= -1.5e1", -15, -15.1},
@@ -100,4 +104,60 @@ func TestEnumUpgrade(t *testing.T) {
 	_, receipt := writeValues(t, tbl, ctx, "row", map[string]any{"status": "new"})
 	require.NoError(t, receipt.Wait())
 	require.NoError(t, tbl.Checkpoint(ctx))
+}
+
+func TestExpressionCheck(t *testing.T) {
+	schema := Schema{"x": "INTEGER CHECK (x % 2 = 0 AND x * 2 < 100)", "name": "TEXT CHECK (lower(name) = name AND length(name) > 0)"}
+	canonical, defs, err := schema.compile()
+	require.NoError(t, err)
+	again, _, err := canonical.compile()
+	require.NoError(t, err)
+	assert.Equal(t, canonical, again)
+	for i := range 4 {
+		t.Run(string(rune('a'+i)), func(t *testing.T) {
+			t.Parallel()
+			row := Row{schema: defs}
+			for range 50 {
+				assert.NoError(t, row.Set("x", 42))
+				assert.ErrorIs(t, row.Set("x", 43), ErrInvalidValue)
+				assert.NoError(t, row.Set("name", "abc"))
+				assert.ErrorIs(t, row.Set("name", "Abc"), ErrInvalidValue)
+			}
+		})
+	}
+}
+
+func TestExpressionBounds(t *testing.T) {
+	for _, decl := range []string{"INTEGER CHECK (x+1>0) OR TRUE", "INTEGER CHECK (x * ? > 0)", "INTEGER CHECK (x+y>1)", "INTEGER CHECK (x + 1)", "INTEGER CHECK (x + 1>0);", "TEXT CHECK (lower(name)=x)"} {
+		_, _, err := Schema{"x": decl}.compile()
+		assert.ErrorIs(t, err, ErrInvalidSchema, decl)
+	}
+}
+
+func BenchmarkColumnCheck(b *testing.B) {
+	for _, tc := range []struct {
+		name, decl string
+		input      any
+	}{
+		{"range", "INTEGER BETWEEN 1 AND 100", int64(42)},
+		{"compound", "INTEGER CHECK (x = -1 OR x BETWEEN 1 AND 100 AND x != 50)", int64(42)},
+		{"text", "TEXT CHECK (length(x) BETWEEN 1 AND 12 AND x LIKE 'A%')", "Ada"},
+		{"expr-range", "INTEGER CHECK (x + 0 BETWEEN 1 AND 100)", int64(42)},
+		{"expr-text", "TEXT CHECK (lower(x) LIKE 'a%')", "Ada"},
+		{"dictionary", "TEXT IN ('Ada','Bob')", "Ada"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			_, defs, err := Schema{"x": tc.decl}.compile()
+			if err != nil {
+				b.Fatal(err)
+			}
+			row := Row{schema: defs}
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := row.Set("x", tc.input); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

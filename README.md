@@ -141,11 +141,14 @@ DESCRIBE products;
 SHOW CREATE TABLE products;
 SELECT * FROM products WHERE _id = ?;
 SELECT COUNT(*) FROM products WHERE status = 'active';
+SELECT upper(name), coalesce(price, 0) * ? AS total
+FROM products WHERE lower(name) LIKE ? AND price BETWEEN ? AND ?
+ORDER BY total DESC LIMIT 10;
 SELECT name, cosine_distance(embedding, ?) AS distance
 FROM products
 WHERE status = 'active' AND price < ? AND embedding IS NOT NULL
 ORDER BY distance LIMIT 10;
-UPDATE products SET price = ? WHERE _id = ?;
+UPDATE products SET price = price * ? WHERE _id = ?;
 DELETE FROM products WHERE _id = ?;
 ```
 
@@ -156,11 +159,17 @@ DELETE FROM products WHERE _id = ?;
 - Names are case-sensitive. SQL reserves `_id` for the generated string ID.
   `SELECT *` returns it first, followed by fields in name order. Missing
   values read as SQL NULL. Use `IS NULL` or `IS NOT NULL` to test them.
-- Single-table queries support scalar comparisons against literals or
-  parameters, parentheses, `AND`, `OR`, aliases, one `ORDER BY` expression,
+- Single-table queries support parentheses, `AND`, `OR`, `NOT`, aliases, one `ORDER BY` expression,
   `LIMIT` and `OFFSET`. Results are buffered before returning to the caller.
   Use a limit for large queries. Ordered queries with a limit retain at most
   the requested limit plus offset in candidate rows.
+- Use SQL expressions in the select list, `WHERE` and `ORDER BY`. These include
+  arithmetic, column comparisons, `||`, `IN` lists, `BETWEEN`, `LIKE`, `lower`,
+  `upper`, `length`, `COALESCE` and `CASE WHEN`. Division returns a real value.
+  Division or remainder by zero returns NULL. Only true predicates match.
+  Direct field reads, simple filters and cosine distance keep their native
+  paths. The driver translates other supported expressions from the SQL
+  syntax tree to Expr bytecode once per execution and reuses it across rows.
 - Bind `INTEGER` as `int64`, `REAL` as `float64`, `BOOLEAN` as `bool`, and
   `DATETIME` as `time.Time`. Integer literals and parameters retain all 64 bits.
   Boolean literals are `TRUE` and `FALSE`.
@@ -175,7 +184,8 @@ DELETE FROM products WHERE _id = ?;
   NULL sorts first in ascending order.
 - Writes affect one row and wait for its receipt. Use `QueryRowContext` for
   `INSERT ... RETURNING` and `ExecContext` for writes without results.
-  Updates and deletes require equality on `_id`. Cancellation after admission
+  Updates and deletes require equality on `_id`. All `SET` expressions read
+  the original row. Cancellation after admission
   can leave durability uncertain. Transactions, joins and grouping are
   unsupported.
 
@@ -257,6 +267,7 @@ schema := table.Schema{
     "name":   "TEXT CHECK (length(name) BETWEEN 1 AND 80 AND name LIKE 'A%')",
     "photo":  "BLOB CHECK (length(photo) <= 65536)",
     "score":  "INTEGER CHECK (score = -1 OR score BETWEEN 0 AND 100)",
+    "qty":    "INTEGER CHECK (qty > 0 AND qty % 2 = 0)",
 }
 ```
 
@@ -264,6 +275,12 @@ Checks can reference only their own column. Use double quotes around unusual
 field names. Missing fields are allowed. `Set` and `UnmarshalJSON` reject
 violations with `ErrInvalidValue`. Replay and checkpoint loading enforce
 the same rules.
+
+Simple checks use native predicates. Extended `CHECK (...)` expressions
+use the same SQL compiler as queries. They compile when the schema opens
+and must return true for each supplied value. Parameters and references
+to other columns are invalid. Extended checks preserve the spelling inside
+the parentheses, so use the stored declaration when reopening a table.
 
 * Compare text, integers, reals, booleans and quoted RFC3339 datetimes with
   `=`, `!=`, `<`, `<=`, `>`, `>=`, `IN` or inclusive `BETWEEN`.
@@ -573,6 +590,7 @@ go test -race ./...
 go vet ./...
 go test -run '^$' -bench 'Benchmark(Sustained|Recovery|Trim)$' -benchmem . ./internal/wal
 go test -run '^$' -bench '^BenchmarkOutage$' -benchtime=30s .
+go test -run '^$' -bench '^BenchmarkColumnCheck$' -benchmem -benchtime=300ms -count=5 .
 cd bench
 go test -race ./...
 go vet ./...
@@ -587,7 +605,9 @@ the prepared case happen before timing. SQL timings include scanning results
 and closing the cursor.
 
 The lookup reads two fields by ID. The count and filter both scan 1,000
-rows and match 100. The filter reads both fields for every match. The vector
+rows and match 100. Compare `count-1000` (`score >= 900`) with `expr-1000`
+(`score * 2 >= 1800`) to measure the cost of evaluating an equivalent
+predicate in Expr. The filter reads both fields for every match. The vector
 case returns the ten smallest cosine distances across 1,000 64-dimensional
 vectors. Native `Find` ranks all matches while SQL uses a bounded heap, so
 this case compares the full search implementations.

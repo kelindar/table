@@ -181,7 +181,7 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 	visit := func(row table.Row) bool {
 		reader.Reset(row)
 		if match != nil && !match(&reader) {
-			return true
+			return b.err() == nil
 		}
 		switch {
 		case counting:
@@ -211,9 +211,9 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 		default:
 			out.appendRow(&reader, fields)
 			limit--
-			return limit > 0
+			return limit > 0 && b.err() == nil
 		}
-		return true
+		return b.err() == nil
 	}
 	if id != "" {
 		row, err := t.Read(ctx, id)
@@ -232,6 +232,9 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 			}
 		}
 	}
+	if b.err() != nil {
+		return Result{}, b.err()
+	}
 	if counting && offset == 0 {
 		out.Values = []any{count}
 	}
@@ -244,6 +247,9 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 			}
 			reader.Reset(ranked.hits[i].row)
 			out.appendRow(&reader, fields)
+			if b.err() != nil {
+				return Result{}, b.err()
+			}
 		}
 	}
 	return out, ctx.Err()

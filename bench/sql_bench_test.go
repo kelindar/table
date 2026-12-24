@@ -59,35 +59,46 @@ func BenchmarkSQL(b *testing.B) {
 			})
 	})
 
-	b.Run("count-1000", func(b *testing.B) {
-		compareQueries(b, db, "SELECT COUNT(*) FROM items WHERE score >= ?", 900,
-			func(b *testing.B) {
-				count := 0
-				for row, err := range items.Each(ctx) {
-					if err != nil {
+	// Both predicates select the same 100 rows. The second forces the
+	// arithmetic expression through the VM while scanning the same data.
+	for _, tc := range []struct {
+		name, query string
+		threshold   int
+	}{
+		{"count-1000", "SELECT COUNT(*) FROM items WHERE score >= ?", 900},
+		{"expr-1000", "SELECT COUNT(*) FROM items WHERE score * 2 >= ?", 1800},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			compareQueries(b, db, tc.query, tc.threshold,
+				func(b *testing.B) {
+					count := 0
+					for row, err := range items.Each(ctx) {
+						if err != nil {
+							b.Fatal(err)
+						}
+						if score, ok := row.Get[float64]("score"); ok && score >= 900 {
+							count++
+						}
+					}
+					if count != 100 {
+						b.Fatal(count)
+					}
+				},
+				func(b *testing.B, rows *sql.Rows) {
+					var count int
+					if !rows.Next() {
+						b.Fatal("missing count", rows.Err())
+					}
+					if err := rows.Scan(&count); err != nil {
 						b.Fatal(err)
 					}
-					if score, ok := row.Get[float64]("score"); ok && score >= 900 {
-						count++
+					if count != 100 {
+						b.Fatal(count)
 					}
-				}
-				if count != 100 {
-					b.Fatal(count)
-				}
-			},
-			func(b *testing.B, rows *sql.Rows) {
-				var count int
-				if !rows.Next() {
-					b.Fatal("missing count", rows.Err())
-				}
-				if err := rows.Scan(&count); err != nil {
-					b.Fatal(err)
-				}
-				if count != 100 {
-					b.Fatal(count)
-				}
-			})
-	})
+				})
+		})
+
+	}
 
 	b.Run("filter-1000", func(b *testing.B) {
 		const wantSum = float64((900+999)*100/2 + 100*len("row-900"))
