@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"math"
 	"regexp"
@@ -31,6 +32,8 @@ type checkpointPointer struct {
 type manifest struct {
 	Meta   diskCheckpoint // Only single-object snapshots carry rows here.
 	Shards []shard
+	// Appended so earlier readers can still decode the original fields.
+	ParentID string
 }
 
 type shard struct {
@@ -89,7 +92,15 @@ func (t *Table) readManifest(ctx context.Context, head checkpointPointer) (manif
 	}
 	var m manifest
 	if err := codec.Unpack(objectManifest, data, &m); err != nil {
-		return manifest{}, fmt.Errorf("table: decode checkpoint manifest: %w", err)
+		// Original v9 manifests end immediately after the shard list.
+		var legacy struct {
+			Meta   diskCheckpoint
+			Shards []shard
+		}
+		if !errors.Is(err, io.EOF) || codec.Unpack(objectManifest, data, &legacy) != nil {
+			return manifest{}, fmt.Errorf("table: decode checkpoint manifest: %w", err)
+		}
+		m = manifest{Meta: legacy.Meta, Shards: legacy.Shards}
 	}
 	if len(m.Meta.Records) != 0 || len(m.Shards) == 0 || m.Shards[len(m.Shards)-1].End != math.MaxUint64 {
 		return manifest{}, ErrInvalidSegment

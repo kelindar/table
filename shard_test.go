@@ -6,9 +6,11 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/kelindar/table/internal/codec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -104,13 +106,12 @@ func TestShardRefresh(t *testing.T) {
 type pausedShard struct {
 	objectStore
 	entered, release chan struct{}
+	paused           atomic.Bool
 }
 
 func (s *pausedShard) Read(ctx context.Context, key string) ([]byte, error) {
 	if strings.Contains(key, "/checkpoints/") && strings.Count(key, ".") == 1 {
-		select {
-		case <-s.entered:
-		default:
+		if s.paused.CompareAndSwap(false, true) {
 			close(s.entered)
 			select {
 			case <-s.release:
@@ -131,7 +132,7 @@ func TestShardWriters(t *testing.T) {
 	first := openShards(t, server.URL())
 	scores := seedShards(t, first)
 	second := openShards(t, server.URL())
-	pause := &pausedShard{reader.store.storage, make(chan struct{}), make(chan struct{})}
+	pause := &pausedShard{objectStore: reader.store.storage, entered: make(chan struct{}), release: make(chan struct{})}
 	reader.store.storage = pause
 	refreshed := make(chan error, 1)
 	go func() { refreshed <- reader.Refresh(ctx) }()
@@ -292,4 +293,115 @@ func TestShardUpgrade(t *testing.T) {
 	assert.Len(t, server.ListObjects("sharded/tables/items/checkpoints/"), len(m.Shards)+int(head.Parts))
 	require.NoError(t, reader.Refresh(ctx))
 	checkScores(t, ctx, reader, scores)
+}
+
+func TestShardCoverage(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	writer := openShards(t, server.URL())
+	scores := seedShards(t, writer)
+	reader := openShards(t, server.URL())
+	behind := openShards(t, server.URL())
+
+	for i := range 2 {
+		row, r := writeValues(t, writer, ctx, "", map[string]any{"score": i})
+		require.NoError(t, r.err)
+		scores[row.ID()] = int64(i)
+		require.NoError(t, writer.store.Sync(ctx))
+		require.NoError(t, reader.Refresh(ctx))
+		require.NoError(t, writer.Checkpoint(ctx))
+		require.NoError(t, writer.Prune(ctx))
+		head, _, _, err := writer.readCheckpointPointer(ctx)
+		require.NoError(t, err)
+		calls := new(objectCalls)
+		original := reader.store.storage
+		reader.store.storage = countedStore{original, calls}
+		require.NoError(t, reader.Refresh(ctx))
+		reader.store.storage = original
+		assert.EqualValues(t, 2+head.Parts, calls.requests.Load(), "only list, pointer and manifest")
+		assert.Equal(t, head.ID, reader.checkpoint)
+		checkScores(t, ctx, reader, scores)
+	}
+	require.NoError(t, behind.Refresh(ctx))
+	checkScores(t, ctx, behind, scores)
+}
+
+type blockedShards struct {
+	objectStore
+	started      chan struct{}
+	release      chan struct{}
+	active, peak atomic.Int32
+}
+
+func (s *blockedShards) Read(ctx context.Context, key string) ([]byte, error) {
+	if strings.Contains(key, "/checkpoints/") && strings.Count(key, ".") == 1 {
+		n := s.active.Add(1)
+		defer s.active.Add(-1)
+		for peak := s.peak.Load(); n > peak && !s.peak.CompareAndSwap(peak, n); peak = s.peak.Load() {
+		}
+		select {
+		case s.started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-s.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return s.objectStore.Read(ctx, key)
+}
+
+func TestShardParallelism(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	reader := openShards(t, server.URL())
+	scores := seedShards(t, openShards(t, server.URL()))
+	gate := &blockedShards{objectStore: reader.store.storage, started: make(chan struct{}, maxShardReads), release: make(chan struct{})}
+	reader.store.storage = gate
+	done := make(chan error, 1)
+	go func() { done <- reader.Refresh(ctx) }()
+	for range maxShardReads {
+		select {
+		case <-gate.started:
+		case err := <-done:
+			t.Fatalf("refresh ended before parallel reads: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	close(gate.release)
+	require.NoError(t, <-done)
+	assert.EqualValues(t, maxShardReads, gate.peak.Load())
+	checkScores(t, ctx, reader, scores)
+}
+
+func TestManifestCompatibility(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	items := openShards(t, server.URL())
+	type legacy struct {
+		Meta   diskCheckpoint
+		Shards []shard
+	}
+	original := legacy{Meta: diskCheckpoint{SchemaHash: items.hash}, Shards: []shard{{End: ^uint64(0), ID: "range"}}}
+	data, err := codec.Pack(objectManifest, original)
+	require.NoError(t, err)
+	head := checkpointPointer{ID: "old", Parts: 1}
+	require.NoError(t, items.createPart(ctx, head.part(0), data))
+	m, err := items.readManifest(ctx, head)
+	require.NoError(t, err)
+	assert.False(t, items.coversCheckpoint(m))
+	assert.Equal(t, original.Shards, m.Shards)
+	m.ParentID = head.ID
+	data, err = codec.Pack(objectManifest, m)
+	require.NoError(t, err)
+	var decoded legacy
+	require.NoError(t, codec.Unpack(objectManifest, data, &decoded))
+	assert.Equal(t, original.Shards, decoded.Shards)
+	assert.Equal(t, items.hash, decoded.Meta.SchemaHash)
 }

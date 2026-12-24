@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/kelindar/table/internal/upload"
 	"github.com/kelindar/table/internal/wal"
 )
 
@@ -167,12 +168,25 @@ func (t *Table) maintain(ctx context.Context) {
 			t.pollDelay = 1
 		}
 		if checkpoint {
-			if err := t.compact(ctx); err != nil {
+			if err := t.compactBacklog(ctx); err != nil {
 				return err
 			}
 		}
 		return t.hibernate(ctx)
 	})
+}
+
+// Stagger automatic compaction after refresh. A peer that published in the
+// meantime has already done the work. CAS still arbitrates concurrent builds.
+func (t *Table) compactBacklog(ctx context.Context) error {
+	if !upload.Wait(ctx, upload.Delay(5)) {
+		return ctx.Err()
+	}
+	head, _, _, err := t.readCheckpointPointer(ctx)
+	if err != nil || head.ID != t.checkpoint {
+		return err
+	}
+	return t.compact(ctx)
 }
 
 func (t *Table) idle() bool {

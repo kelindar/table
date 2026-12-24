@@ -13,6 +13,7 @@ import (
 
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/identity"
+	"golang.org/x/sync/errgroup"
 )
 
 type objectStore interface {
@@ -145,18 +146,11 @@ func (t *Table) refreshCheckpoint(ctx context.Context, head checkpointPointer) e
 	if len(m.Shards) > 0 {
 		merged = make(map[string]struct{}, len(m.Shards))
 	}
-	for i, s := range m.Shards {
+	for _, s := range m.Shards {
 		merged[s.ID] = struct{}{}
-		if _, ok := t.shards[s.ID]; ok {
-			continue
-		}
-		records, err := t.readShard(ctx, m, i)
-		if err != nil {
-			return err
-		}
-		if err := t.call(ctx, func() error {
-			return t.mergeCheckpoint(diskCheckpoint{Records: records, MaxClock: m.Meta.MaxClock})
-		}); err != nil {
+	}
+	if len(m.Shards) > 0 && !t.coversCheckpoint(m) {
+		if err := t.mergeShards(ctx, m); err != nil {
 			return err
 		}
 	}
@@ -166,6 +160,50 @@ func (t *Table) refreshCheckpoint(ctx context.Context, head checkpointPointer) e
 	// Serialized by the storage gate. Only cache a fully merged generation.
 	t.checkpoint, t.shards = head.ID, merged
 	return nil
+}
+
+// Coverage includes every segment added to the parent. A skipped generation
+// or a forgotten segment after pruning requires the normal shard merge.
+func (t *Table) coversCheckpoint(m manifest) bool {
+	if m.ParentID == "" || m.ParentID != t.checkpoint {
+		return false
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	for _, name := range m.Meta.Coverage {
+		if _, ok := t.known[name]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+const maxShardReads = 4
+
+func (t *Table) mergeShards(ctx context.Context, m manifest) error {
+	group, ctx := errgroup.WithContext(ctx)
+	group.SetLimit(maxShardReads)
+	for i, s := range m.Shards {
+		if ctx.Err() != nil {
+			break
+		}
+		if _, ok := t.shards[s.ID]; ok {
+			continue
+		}
+		group.Go(func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			records, err := t.readShard(ctx, m, i)
+			if err != nil {
+				return err
+			}
+			return t.call(ctx, func() error {
+				return t.mergeCheckpoint(diskCheckpoint{Records: records, MaxClock: m.Meta.MaxClock})
+			})
+		})
+	}
+	return group.Wait()
 }
 
 // RefreshStatus reports the last successful load or refresh time and the latest
