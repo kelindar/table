@@ -1,0 +1,212 @@
+package expr
+
+import (
+	"fmt"
+	"math"
+	"slices"
+
+	"github.com/expr-lang/expr/ast"
+	sql "github.com/rqlite/sql"
+)
+
+// Keep numeric subtrees unboxed until they cross into the VM or a result
+// column. A missing value short-circuits its right operand just like strict.
+type scalar struct {
+	i     int64
+	f     float64
+	truth bool
+	valid bool
+}
+
+type evaluator func(any) (scalar, error)
+
+func (v term) boxed(env any) (any, error) {
+	s, err := v.eval(env)
+	if err != nil || !s.valid {
+		return nil, err
+	}
+	switch v.kind {
+	case "integer":
+		return s.i, nil
+	case "number":
+		return s.f, nil
+	default:
+		return s.truth, nil
+	}
+}
+
+// A mixed tree calls the typed subtree as one Expr function.
+// Keep this lazy so CASE and COALESCE evaluate only the selected branch.
+func (t *translator) node(v term) ast.Node {
+	if v.eval == nil {
+		return v.node
+	}
+	if t.env {
+		return t.call(func(args ...any) (any, error) { return v.boxed(args[0]) }, &ast.IdentifierNode{Value: "$env"})
+	}
+	return t.call(func(...any) (any, error) { return v.boxed(nil) })
+}
+
+func number(value any) scalar {
+	switch n := value.(type) {
+	case int64:
+		return scalar{i: n, valid: true}
+	case float64:
+		return scalar{f: n, valid: true}
+	default:
+		return scalar{}
+	}
+}
+
+func literalNumber(v term) scalar {
+	if c, ok := v.node.(*ast.ConstantNode); ok {
+		return number(c.Value)
+	}
+	return scalar{}
+}
+
+func (x scalar) compare(op sql.Token, y scalar, integer bool) bool {
+	if integer {
+		return compare(op, x.i, y.i)
+	}
+	return compare(op, x.f, y.f)
+}
+
+func compare[T int64 | float64](op sql.Token, x, y T) bool {
+	switch op {
+	case sql.EQ:
+		return x == y
+	case sql.NE:
+		return x != y
+	case sql.LT:
+		return x < y
+	case sql.LE:
+		return x <= y
+	case sql.GT:
+		return x > y
+	default:
+		return x >= y
+	}
+}
+
+func fuse(op sql.Token, kind string, a, b term) evaluator {
+	if !numeric(a.kind) || !numeric(b.kind) || (a.eval == nil && b.eval == nil) {
+		return nil
+	}
+	left, right := a.eval, b.eval
+	l, r := literalNumber(a), literalNumber(b)
+	if left == nil && !l.valid || right == nil && !r.valid {
+		return nil
+	}
+	ai, bi := a.kind == "integer", b.kind == "integer"
+	return func(env any) (scalar, error) {
+		x, y := l, r
+		var err error
+		if left != nil {
+			x, err = left(env)
+			if err != nil || !x.valid {
+				return scalar{}, err
+			}
+		}
+		if right != nil {
+			y, err = right(env)
+			if err != nil || !y.valid {
+				return scalar{}, err
+			}
+		}
+		if kind == "integer" {
+			return integer(op, x.i, y.i)
+		}
+		if kind == "boolean" {
+			return scalar{truth: x.compare(op, y, ai), valid: true}, nil
+		}
+		if ai {
+			x.f = float64(x.i)
+		}
+		if bi {
+			y.f = float64(y.i)
+		}
+		switch op {
+		case sql.PLUS:
+			x.f += y.f
+		case sql.MINUS:
+			x.f -= y.f
+		case sql.STAR:
+			x.f *= y.f
+		case sql.SLASH:
+			if y.f == 0 {
+				return scalar{}, nil
+			}
+			x.f /= y.f
+		}
+		return x, nil
+	}
+}
+
+// List items were coerced to the operand type at bind time. A NULL
+// item makes a miss unknown for both IN and NOT IN.
+func membership(a term, values []any, missing, negate bool) evaluator {
+	return func(env any) (scalar, error) {
+		x, err := a.eval(env)
+		if err != nil || !x.valid {
+			return scalar{}, err
+		}
+		var found bool
+		if a.kind == "integer" {
+			found = slices.Contains(values, any(x.i))
+		} else {
+			found = slices.Contains(values, any(x.f))
+		}
+		return scalar{truth: found != negate, valid: found || !missing}, nil
+	}
+}
+
+// A constant range needs only one evaluation of its input. Dynamic and
+// NULL bounds keep the VM's three-valued AND semantics.
+func between(a, lo, hi term, negate bool) evaluator {
+	if a.eval == nil || !numeric(a.kind) {
+		return nil
+	}
+	lo, _ = coerce(a.kind, lo)
+	hi, _ = coerce(a.kind, hi)
+	l, h := literalNumber(lo), literalNumber(hi)
+	if !l.valid || !h.valid {
+		return nil
+	}
+	integer := a.kind == "integer"
+	return func(env any) (scalar, error) {
+		x, err := a.eval(env)
+		if err != nil || !x.valid {
+			return scalar{}, err
+		}
+		ok := x.compare(sql.GE, l, integer) && x.compare(sql.LE, h, integer)
+		return scalar{truth: ok != negate, valid: true}, nil
+	}
+}
+
+// INTEGER math is signed and checked even for intermediate results.
+func integer(op sql.Token, x, y int64) (scalar, error) {
+	switch op {
+	case sql.PLUS:
+		if z := x + y; (y >= 0) == (z >= x) {
+			return scalar{i: z, valid: true}, nil
+		}
+	case sql.MINUS:
+		if z := x - y; (y >= 0) == (z <= x) {
+			return scalar{i: z, valid: true}, nil
+		}
+	case sql.STAR:
+		if x == 0 || y == 0 {
+			return scalar{valid: true}, nil
+		}
+		if z := x * y; !(x == -1 && y == math.MinInt64) && z/x == y {
+			return scalar{i: z, valid: true}, nil
+		}
+	case sql.REM:
+		if y == 0 {
+			return scalar{}, nil
+		}
+		return scalar{i: x % y, valid: true}, nil
+	}
+	return scalar{}, fmt.Errorf("integer overflow")
+}

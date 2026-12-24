@@ -1,4 +1,4 @@
-// Package expr translates the supported SQL expression tree directly to
+// Package expr compiles SQL expressions to typed numeric operations and
 // Expr bytecode. SQL identifiers never become arbitrary Expr source or calls.
 package expr
 
@@ -19,13 +19,15 @@ import (
 	sql "github.com/rqlite/sql"
 )
 
-// Input is a bound SQL leaf. Read is used for row access, Env for the
+// Input is a bound SQL leaf. Read, Real and Integer read row values. Env selects the
 // single scalar supplied to a column check. Otherwise Value is a constant.
 type Input struct {
-	Kind  string
-	Value any
-	Read  func() any
-	Env   bool
+	Kind    string
+	Value   any
+	Read    func() any
+	Real    func() (float64, bool)
+	Integer func() (int64, bool)
+	Env     bool
 }
 
 // Constant preserves SQL driver types, including signed 64-bit integers.
@@ -84,12 +86,16 @@ func Literal(x sql.Expr) (any, error) {
 // Program owns the compiled code. SQL creates a runner per execution.
 // A check's program has no mutable bindings and can be shared by writers.
 type Program struct {
-	Kind string
-	code *vm.Program
+	Kind   string
+	code   *vm.Program
+	direct func(any) (any, error)
 }
 
 // Runner returns a reusable, single-goroutine evaluator.
 func (p *Program) Runner() func(any) (any, error) {
+	if p.direct != nil {
+		return p.direct
+	}
 	var machine vm.VM
 	return func(env any) (any, error) {
 		v, err := machine.Run(p.code, env)
@@ -98,39 +104,52 @@ func (p *Program) Runner() func(any) (any, error) {
 			clear(machine.Variables)
 			clear(machine.Stack[:cap(machine.Stack)])
 		}
-		if err != nil {
-			return nil, err
-		}
-		switch n := v.(type) {
-		case int:
-			return int64(n), nil
-		case float64:
-			if math.IsNaN(n) || math.IsInf(n, 0) {
-				return nil, fmt.Errorf("non-finite result")
-			}
-		}
-		return v, nil
+		return result(v, err)
 	}
+}
+
+// Validate only the final result. Intermediate values can still be used
+// by comparisons, even when a real operation overflowed.
+func result(v any, err error) (any, error) {
+	if err != nil {
+		return nil, err
+	}
+	switch n := v.(type) {
+	case int:
+		return int64(n), nil
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) {
+			return nil, fmt.Errorf("non-finite result")
+		}
+	}
+	return v, nil
 }
 
 type term struct {
 	kind string
 	node ast.Node
+	eval evaluator
 }
 
 type translator struct {
 	bind   func(sql.Expr) (Input, error)
 	config conf.Config
 	next   int
+	env    bool
 }
 
 // Compile binds leaves once in source order. The caller supplies only
 // columns, placeholders, and specialized native calls such as cosine_distance.
 func Compile(x sql.Expr, bind func(sql.Expr) (Input, error)) (*Program, error) {
-	t := translator{bind: bind, config: conf.Config{ShortCircuit: true, Optimize: true, Functions: make(map[string]*builtin.Function)}}
+	t := translator{bind: bind, config: conf.Config{ShortCircuit: true, Optimize: true}}
 	v, err := t.translate(x)
 	if err != nil {
 		return nil, err
+	}
+	if v.eval != nil {
+		return &Program{Kind: v.kind, direct: func(env any) (any, error) {
+			return result(v.boxed(env))
+		}}, nil
 	}
 	code, err := compiler.Compile(&parser.Tree{Node: v.node}, &t.config)
 	if err != nil {
@@ -148,6 +167,9 @@ func choose(test, yes, no ast.Node) ast.Node {
 }
 func isNull(x ast.Node) ast.Node { return binary("==", x, constant(nil)) }
 func (t *translator) call(fn func(...any) (any, error), args ...ast.Node) ast.Node {
+	if t.config.Functions == nil {
+		t.config.Functions = make(map[string]*builtin.Function)
+	}
 	name := "fn" + strconv.Itoa(len(t.config.Functions))
 	t.config.Functions[name] = &builtin.Function{Name: name, Func: fn}
 	return &ast.CallNode{Callee: &ast.IdentifierNode{Value: name}, Arguments: args}
@@ -191,7 +213,7 @@ func (t *translator) translate(x sql.Expr) (term, error) {
 		if n.Op == sql.NOTNULL {
 			op = "!="
 		}
-		return term{"boolean", binary(op, a.node, constant(nil))}, nil
+		return term{kind: "boolean", node: binary(op, t.node(a), constant(nil))}, nil
 	case *sql.UnaryExpr:
 		if _, literal := n.X.(*sql.NumberLit); !literal || n.Op == sql.NOT {
 			a, err := t.translate(n.X)
@@ -205,7 +227,7 @@ func (t *translator) translate(x sql.Expr) (term, error) {
 				if n.Op == sql.PLUS {
 					return a, nil
 				}
-				return t.operation(sql.MINUS, term{"integer", constant(int64(0))}, a)
+				return t.operation(sql.MINUS, term{kind: "integer", node: constant(int64(0))}, a)
 			default:
 				return term{}, fmt.Errorf("unsupported unary %s on %s", n.Op, a.kind)
 			}
@@ -225,12 +247,21 @@ func (t *translator) translate(x sql.Expr) (term, error) {
 			return term{}, err
 		}
 		switch {
+		case in.Env && numeric(in.Kind):
+			t.env = true
+			return term{kind: in.Kind, eval: func(env any) (scalar, error) { return number(env), nil }}, nil
 		case in.Env:
-			return term{in.Kind, &ast.IdentifierNode{Value: "$env"}}, nil
+			return term{kind: in.Kind, node: &ast.IdentifierNode{Value: "$env"}}, nil
+		case in.Real != nil:
+			read := in.Real
+			return term{kind: in.Kind, eval: func(any) (scalar, error) { n, ok := read(); return scalar{f: n, valid: ok}, nil }}, nil
+		case in.Integer != nil:
+			read := in.Integer
+			return term{kind: in.Kind, eval: func(any) (scalar, error) { n, ok := read(); return scalar{i: n, valid: ok}, nil }}, nil
 		case in.Read != nil:
-			return term{in.Kind, t.call(func(...any) (any, error) { return in.Read(), nil })}, nil
+			return term{kind: in.Kind, node: t.call(func(...any) (any, error) { return in.Read(), nil })}, nil
 		default:
-			return term{in.Kind, constant(in.Value)}, nil
+			return term{kind: in.Kind, node: constant(in.Value)}, nil
 		}
 	}
 	value, err := Literal(x)
@@ -238,7 +269,7 @@ func (t *translator) translate(x sql.Expr) (term, error) {
 		return term{}, err
 	}
 	in, err := Constant(value)
-	return term{in.Kind, constant(value)}, err
+	return term{kind: in.Kind, node: constant(value)}, err
 }
 
 // Keep CASE and COALESCE branches lazy. Mixed output types would make
@@ -278,10 +309,10 @@ func (t *translator) caseExpr(n *sql.CaseExpr) (term, error) {
 		if err != nil {
 			return term{}, err
 		}
-		conditions = append(conditions, cond.node)
+		conditions = append(conditions, t.node(cond))
 		values = append(values, v)
 	}
-	fallback := term{"null", constant(nil)}
+	fallback := term{kind: "null", node: constant(nil)}
 	if n.ElseExpr != nil {
 		v, err := t.translate(n.ElseExpr)
 		if err != nil {
@@ -294,11 +325,11 @@ func (t *translator) caseExpr(n *sql.CaseExpr) (term, error) {
 	if err != nil {
 		return term{}, err
 	}
-	result := values[len(values)-1].node
+	result := t.node(values[len(values)-1])
 	for i := len(conditions) - 1; i >= 0; i-- {
-		result = choose(binary("==", conditions[i], constant(true)), values[i].node, result)
+		result = choose(binary("==", conditions[i], constant(true)), t.node(values[i]), result)
 	}
-	return term{kind, result}, nil
+	return term{kind: kind, node: result}, nil
 }
 
 func (t *translator) function(n *sql.Call) (term, error) {
@@ -316,11 +347,11 @@ func (t *translator) function(n *sql.Call) (term, error) {
 		if err != nil {
 			return term{}, err
 		}
-		result := values[0].node
+		result := t.node(values[0])
 		for _, v := range values[1:] {
-			result = binary("??", result, v.node)
+			result = binary("??", result, t.node(v))
 		}
-		return term{kind, result}, nil
+		return term{kind: kind, node: result}, nil
 	}
 	if len(n.Args) != 1 {
 		return term{}, fmt.Errorf("unsupported function or arity: %s", name)
@@ -344,7 +375,7 @@ func (t *translator) function(n *sql.Call) (term, error) {
 	default:
 		return term{}, fmt.Errorf("unsupported function %q", name)
 	}
-	return term{kind, t.strict(a.node, func(x ast.Node) ast.Node {
+	return term{kind: kind, node: t.strict(t.node(a), func(x ast.Node) ast.Node {
 		return &ast.BuiltinNode{Name: name, Arguments: []ast.Node{x}}
 	})}, nil
 }

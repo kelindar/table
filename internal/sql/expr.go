@@ -387,7 +387,13 @@ func (b *binder) compiled(ctx context.Context, x ast.Expr) (expression, error) {
 		if err != nil {
 			return expr.Input{}, err
 		}
-		return expr.Input{Kind: f.kind, Read: func() any { return f.value(current) }}, nil
+		if f.number != nil {
+			return expr.Input{Kind: f.kind, Real: func() (float64, bool) { return f.number(current) }}, nil
+		}
+		if f.kind == "integer" {
+			return expr.Input{Kind: f.kind, Integer: func() (int64, bool) { return current.Get[int64](f.name) }}, nil
+		}
+		return expr.Input{Kind: f.kind, Read: func() any { return f.read(current) }}, nil
 	})
 	if err != nil {
 		return expression{}, err
@@ -399,7 +405,7 @@ func (b *binder) compiled(ctx context.Context, x ast.Expr) (expression, error) {
 	}
 	failure := b.evalErr
 	run := program.Runner()
-	return expression{name: x.String(), kind: program.Kind, read: func(row *table.RowReader) any {
+	return expression{kind: program.Kind, read: func(row *table.RowReader) any {
 		if *failure != nil {
 			return nil
 		}

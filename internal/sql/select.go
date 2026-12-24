@@ -36,6 +36,8 @@ func (b *binder) project(ctx context.Context, cols []*ast.ResultColumn, out *Res
 		name := f.name
 		if col.Alias != nil {
 			name = col.Alias.Name
+		} else if name == "" {
+			name = col.Expr.String()
 		}
 		out.Columns = append(out.Columns, name)
 		fields = append(fields, f)

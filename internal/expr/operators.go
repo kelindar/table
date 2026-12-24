@@ -2,7 +2,6 @@ package expr
 
 import (
 	"fmt"
-	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -17,7 +16,7 @@ func (t *translator) not(a term) (term, error) {
 	if a.kind != "boolean" && a.kind != "null" {
 		return term{}, fmt.Errorf("NOT requires a boolean")
 	}
-	return term{"boolean", t.strict(a.node, func(x ast.Node) ast.Node { return &ast.UnaryNode{Operator: "!", Node: x} })}, nil
+	return term{kind: "boolean", node: t.strict(t.node(a), func(x ast.Node) ast.Node { return &ast.UnaryNode{Operator: "!", Node: x} })}, nil
 }
 
 // AND stops on false, OR on true. With a NULL operand only the decisive
@@ -27,12 +26,12 @@ func (t *translator) logic(op sql.Token, a, b term) (term, error) {
 		return term{}, fmt.Errorf("%s expects booleans", op)
 	}
 	decisive := constant(op == sql.OR)
-	node := t.let(a.node, func(x ast.Node) ast.Node {
-		return choose(binary("==", x, decisive), decisive, t.let(b.node, func(y ast.Node) ast.Node {
+	node := t.let(t.node(a), func(x ast.Node) ast.Node {
+		return choose(binary("==", x, decisive), decisive, t.let(t.node(b), func(y ast.Node) ast.Node {
 			return choose(binary("==", y, decisive), decisive, choose(isNull(x), constant(nil), y))
 		}))
 	})
-	return term{"boolean", node}, nil
+	return term{kind: "boolean", node: node}, nil
 }
 
 func (t *translator) binary(n *sql.BinaryExpr) (term, error) {
@@ -70,7 +69,10 @@ func (t *translator) binary(n *sql.BinaryExpr) (term, error) {
 			}
 			values = append(values, c.Value)
 		}
-		return term{"boolean", t.strict(a.node, func(x ast.Node) ast.Node {
+		if a.eval != nil && numeric(a.kind) {
+			return term{kind: "boolean", eval: membership(a, values, missing, n.Op == sql.NOTIN)}, nil
+		}
+		return term{kind: "boolean", node: t.strict(t.node(a), func(x ast.Node) ast.Node {
 			var miss any = n.Op == sql.NOTIN
 			if missing {
 				miss = nil
@@ -90,9 +92,12 @@ func (t *translator) binary(n *sql.BinaryExpr) (term, error) {
 		if err != nil {
 			return term{}, err
 		}
+		if eval := between(a, lo, hi, n.Op == sql.NOTBETWEEN); eval != nil {
+			return term{kind: "boolean", eval: eval}, nil
+		}
 		var bindErr error
-		node := t.let(a.node, func(x ast.Node) ast.Node {
-			v := term{a.kind, x}
+		node := t.let(t.node(a), func(x ast.Node) ast.Node {
+			v := term{kind: a.kind, node: x}
 			left, e := t.operation(sql.GE, v, lo)
 			if e != nil {
 				bindErr = e
@@ -107,9 +112,9 @@ func (t *translator) binary(n *sql.BinaryExpr) (term, error) {
 			if n.Op == sql.NOTBETWEEN {
 				result, _ = t.not(result)
 			}
-			return result.node
+			return t.node(result)
 		})
-		return term{"boolean", node}, bindErr
+		return term{kind: "boolean", node: node}, bindErr
 	}
 	b, err := t.translate(n.Y)
 	if err != nil {
@@ -127,12 +132,12 @@ func coerce(kind string, b term) (term, error) {
 		case kind == "number" && b.kind == "integer":
 			i := c.Value.(int64)
 			if int64(float64(i)) == i {
-				return term{kind, constant(float64(i))}, nil
+				return term{kind: kind, node: constant(float64(i))}, nil
 			}
 		case kind == "date" && b.kind == "text":
 			date, err := time.Parse(time.RFC3339Nano, c.Value.(string))
 			if err == nil && time.Unix(0, date.UnixNano()).Equal(date) {
-				return term{kind, constant(date.UTC())}, nil
+				return term{kind: kind, node: constant(date.UTC())}, nil
 			}
 		}
 	}
@@ -149,7 +154,7 @@ func (t *translator) operation(op sql.Token, a, b term) (term, error) {
 			return term{}, fmt.Errorf("LIKE requires text and a constant pattern")
 		}
 		pattern := strings.NewReplacer("%", ".*", "_", ".").Replace(regexp.QuoteMeta(c.Value.(string)))
-		v := term{"boolean", t.strict(a.node, func(x ast.Node) ast.Node {
+		v := term{kind: "boolean", node: t.strict(t.node(a), func(x ast.Node) ast.Node {
 			return binary("matches", x, &ast.StringNode{Value: "(?s)^" + pattern + "$"})
 		})}
 		if op == sql.NOTLIKE {
@@ -202,11 +207,14 @@ func (t *translator) operation(op sql.Token, a, b term) (term, error) {
 	default:
 		return term{}, fmt.Errorf("unsupported SQL operator %s", op)
 	}
-	node := t.strict(a.node, func(x ast.Node) ast.Node {
-		return t.strict(b.node, func(y ast.Node) ast.Node {
+	if eval := fuse(op, kind, a, b); eval != nil {
+		return term{kind: kind, eval: eval}, nil
+	}
+	node := t.strict(t.node(a), func(x ast.Node) ast.Node {
+		return t.strict(t.node(b), func(y ast.Node) ast.Node {
 			switch {
 			case kind == "integer":
-				return t.call(func(args ...any) (any, error) { return integer(op, args[0], args[1]) }, x, y)
+				return t.call(func(args ...any) (any, error) { return integerValue(op, args[0], args[1]) }, x, y)
 			case op == sql.SLASH:
 				return choose(binary("==", y, constant(int64(0))), constant(nil), binary("/", x, y))
 			case a.kind == "boolean" && op != sql.EQ && op != sql.NE:
@@ -216,40 +224,19 @@ func (t *translator) operation(op sql.Token, a, b term) (term, error) {
 			}
 		})
 	})
-	return term{kind, node}, nil
+	return term{kind: kind, node: node}, nil
 }
 
-// Expr normally uses machine-sized ints. Keep INTEGER math signed and
-// checked on every platform, including intermediate results.
-func integer(op sql.Token, a, b any) (any, error) {
+func integerValue(op sql.Token, a, b any) (any, error) {
 	asInt := func(v any) int64 {
 		if n, ok := v.(int); ok {
 			return int64(n)
 		}
 		return v.(int64)
 	}
-	x, y := asInt(a), asInt(b)
-	switch op {
-	case sql.PLUS:
-		if z := x + y; (y >= 0) == (z >= x) {
-			return z, nil
-		}
-	case sql.MINUS:
-		if z := x - y; (y >= 0) == (z <= x) {
-			return z, nil
-		}
-	case sql.STAR:
-		if x == 0 || y == 0 {
-			return int64(0), nil
-		}
-		if z := x * y; !(x == -1 && y == math.MinInt64) && z/x == y {
-			return z, nil
-		}
-	case sql.REM:
-		if y == 0 {
-			return nil, nil
-		}
-		return x % y, nil
+	s, err := integer(op, asInt(a), asInt(b))
+	if err != nil || !s.valid {
+		return nil, err
 	}
-	return nil, fmt.Errorf("integer overflow")
+	return s.i, nil
 }

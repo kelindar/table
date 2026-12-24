@@ -59,16 +59,38 @@ func BenchmarkSQL(b *testing.B) {
 			})
 	})
 
-	// Both predicates select the same 100 rows. The second forces the
-	// arithmetic expression through the VM while scanning the same data.
+	// These predicates select the same 100 rows. CASE keeps the VM in
+	// the loop even when the arithmetic predicate can run directly.
 	for _, tc := range []struct {
-		name, query string
-		threshold   int
+		name, query      string
+		scale, threshold int
 	}{
-		{"count-1000", "SELECT COUNT(*) FROM items WHERE score >= ?", 900},
-		{"expr-1000", "SELECT COUNT(*) FROM items WHERE score * 2 >= ?", 1800},
+		{"count-1000", "SELECT COUNT(*) FROM items WHERE score >= ?", 1, 900},
+		{"expr-1000", "SELECT COUNT(*) FROM items WHERE score * 2 >= ?", 2, 1800},
+		{"case-1000", "SELECT COUNT(*) FROM items WHERE CASE WHEN score * 2 >= ? THEN TRUE ELSE FALSE END", 2, 1800},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
+			// RowReader reuses the decompression buffer just as SQL does.
+			b.Run("reader", func(b *testing.B) {
+				var reader table.RowReader
+				b.ReportAllocs()
+				for b.Loop() {
+					count := 0
+					for row, err := range items.Each(ctx) {
+						if err != nil {
+							b.Fatal(err)
+						}
+						reader.Reset(row)
+						score, ok := reader.Get[float64]("score")
+						if ok && score*float64(tc.scale) >= float64(tc.threshold) {
+							count++
+						}
+					}
+					if count != 100 {
+						b.Fatal(count)
+					}
+				}
+			})
 			compareQueries(b, db, tc.query, tc.threshold,
 				func(b *testing.B) {
 					count := 0
@@ -76,7 +98,8 @@ func BenchmarkSQL(b *testing.B) {
 						if err != nil {
 							b.Fatal(err)
 						}
-						if score, ok := row.Get[float64]("score"); ok && score >= 900 {
+						score, ok := row.Get[float64]("score")
+						if ok && score*float64(tc.scale) >= float64(tc.threshold) {
 							count++
 						}
 					}
@@ -97,7 +120,6 @@ func BenchmarkSQL(b *testing.B) {
 					}
 				})
 		})
-
 	}
 
 	b.Run("filter-1000", func(b *testing.B) {
