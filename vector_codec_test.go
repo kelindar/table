@@ -164,3 +164,82 @@ func TestPackedReader(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, v, got)
 }
+
+func TestEncodeVector(t *testing.T) {
+	check := func(t *testing.T, width int, v []float32) {
+		t.Helper()
+		name, d := parseType(fmt.Sprintf("VECTOR%d(%d)", width, len(v)))
+		want := make([]byte, d.size)
+		valid := packScalar(v, d.kind, want)
+		c, ok := encodeVector(v, d)
+		require.Equal(t, valid, ok, name)
+		if !valid {
+			assert.Empty(t, c, name)
+			return
+		}
+		assert.Equal(t, d.kind, c.Type, name)
+		assert.Equal(t, want, []byte(c.Text), name)
+	}
+	for _, width := range []int{8, 16, 32} {
+		t.Run(fmt.Sprintf("vector%d", width), func(t *testing.T) {
+			for _, n := range []int{1, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 96, 127, 768, 1537} {
+				v := make([]float32, n)
+				check(t, width, v)
+				for i := range v {
+					v[i] = float32(math.Sin(float64(i)))
+				}
+				check(t, width, v)
+				for _, x := range []float32{math.Float32frombits(1 << 31), math.SmallestNonzeroFloat32, math.Nextafter32(65520, 0), 65520, -65520, math.MaxFloat32, float32(math.Inf(-1)), float32(math.NaN())} {
+					for _, i := range []int{0, n / 2, n - 1} {
+						old := v[i]
+						v[i] = x
+						check(t, width, v)
+						v[i] = old
+					}
+				}
+			}
+		})
+	}
+	t.Run("rounding", func(t *testing.T) {
+		for _, scale := range []float32{math.SmallestNonzeroFloat32, 0x1p-126, 0.123, 1, 49, 1e36} {
+			v := []float32{127 * scale}
+			for i := -127; i < 127; i++ {
+				x := (float32(i) + 0.5) * scale
+				v = append(v, math.Nextafter32(x, 0), x, math.Nextafter32(x, float32(math.Inf(1))))
+			}
+			check(t, 8, v)
+		}
+		// The rounded subnormal scale would yield +/-190 without clamping.
+		tiny := 190 * float32(math.SmallestNonzeroFloat32)
+		check(t, 8, []float32{tiny, -tiny})
+	})
+	t.Run("ownership", func(t *testing.T) {
+		for _, width := range []int{8, 16, 32} {
+			_, d := parseType(fmt.Sprintf("VECTOR%d(3)", width))
+			v := []float32{-1, 0, 1}
+			c, ok := encodeVector(v, d)
+			require.True(t, ok)
+			assert.Equal(t, []float32{-1, 0, 1}, v)
+			clear(v)
+			assert.Equal(t, []float32{-1, 0, 1}, decodeVector(c))
+		}
+	})
+}
+
+func BenchmarkEncodeVector(b *testing.B) {
+	for _, width := range []int{8, 16, 32} {
+		for _, n := range []int{64, 768, 1536} {
+			name, d := parseType(fmt.Sprintf("VECTOR%d(%d)", width, n))
+			v := make([]float32, n)
+			for i := range v {
+				v[i] = float32(math.Sin(float64(i)))
+			}
+			b.Run(name, func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					encodeVector(v, d)
+				}
+			})
+		}
+	}
+}

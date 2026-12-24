@@ -14,14 +14,14 @@ import (
 //go:generate go run github.com/kelindar/gocc/cmd/gocc@v0.4.0 csrc/unpack.c -p table -o . -a avx2 -m f16c -O3 -l -s _amd64
 
 var (
-	simdInt8 = cpu.ARM64.HasASIMD || cpu.X86.HasAVX2
-	simdHalf = cpu.ARM64.HasASIMD || (cpu.X86.HasAVX2 && cpu.X86.HasF16C)
+	simdVector = cpu.ARM64.HasASIMD || cpu.X86.HasAVX2
+	simdHalf   = cpu.ARM64.HasASIMD || (cpu.X86.HasAVX2 && cpu.X86.HasF16C)
 )
 
 // unpackVector writes validated packed components into an exact-size buffer.
 func unpackVector(v []float32, kind Type, raw []byte) {
 	switch {
-	case kind == TypeVector8 && simdInt8:
+	case kind == TypeVector8 && simdVector:
 		scale := math.Float32frombits(binary.LittleEndian.Uint32(raw))
 		unpackInt8(v, raw[4:4+len(v):len(raw)], scale)
 	case kind == TypeVector16 && simdHalf:

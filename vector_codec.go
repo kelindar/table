@@ -3,6 +3,7 @@ package table
 import (
 	"encoding/binary"
 	"math"
+	"unsafe"
 
 	"github.com/kelindar/table/internal/cosine"
 	"github.com/x448/float16"
@@ -13,47 +14,65 @@ func encodeVector(input any, d definition) (cell, bool) {
 	if !ok || len(v) != d.dims {
 		return cell{}, false
 	}
-	raw := make([]byte, 0, d.size)
-	if d.kind == TypeVector8 {
-		return quantize(v, raw)
-	}
-	for _, x := range v {
-		if d.kind == TypeVector16 {
-			h := float16.Fromfloat32(x)
-			if !h.IsFinite() {
-				return cell{}, false
-			}
-			raw = binary.LittleEndian.AppendUint16(raw, h.Bits())
-		} else {
-			if _, ok := finite(float64(x)); !ok {
-				return cell{}, false
-			}
-			raw = binary.LittleEndian.AppendUint32(raw, math.Float32bits(x))
-		}
-	}
-	return cell{Type: d.kind, Text: string(raw)}, true
-}
-
-// Symmetric quantization reserves -128. Keep the scale positive even for
-// subnormals and ensure multiplying it by 127 cannot overflow float32.
-func quantize(v []float32, raw []byte) (cell, bool) {
-	var peak float64
-	for _, x := range v {
-		peak = max(peak, math.Abs(float64(x)))
-	}
-	if _, ok := finite(peak); !ok {
+	raw := make([]byte, d.size)
+	if !packVector(v, d.kind, raw) {
 		return cell{}, false
 	}
-	scale := max(float32(peak/127), float32(math.SmallestNonzeroFloat32))
+	// Only the cell retains this fresh buffer. Neither the caller's vector
+	// nor a mutable alias of raw escapes the encoder.
+	return cell{Type: d.kind, Text: unsafe.String(unsafe.SliceData(raw), len(raw))}, true
+}
+
+func packScalar(v []float32, kind Type, raw []byte) bool {
+	switch kind {
+	case TypeVector8:
+		var peak float64
+		for _, x := range v {
+			peak = max(peak, math.Abs(float64(x)))
+		}
+		if _, ok := finite(peak); !ok {
+			return false
+		}
+		scale := vectorScale(float32(peak))
+		binary.LittleEndian.PutUint32(raw, math.Float32bits(scale))
+		quantize(v, raw[4:], scale)
+	case TypeVector16:
+		for i, x := range v {
+			h := float16.Fromfloat32(x)
+			if !h.IsFinite() {
+				return false
+			}
+			binary.LittleEndian.PutUint16(raw[2*i:], h.Bits())
+		}
+	case TypeVector32:
+		for i, x := range v {
+			if _, ok := finite(float64(x)); !ok {
+				return false
+			}
+			binary.LittleEndian.PutUint32(raw[4*i:], math.Float32bits(x))
+		}
+	default:
+		return false
+	}
+	return true
+}
+
+// Keep the scale positive even for subnormals and ensure multiplying
+// it by 127 cannot overflow float32.
+func vectorScale(peak float32) float32 {
+	scale := max(float32(float64(peak)/127), float32(math.SmallestNonzeroFloat32))
 	if math.IsInf(float64(scale*127), 0) {
-		scale = math.Nextafter32(scale, 0)
+		return math.Nextafter32(scale, 0)
 	}
-	raw = binary.LittleEndian.AppendUint32(raw, math.Float32bits(scale))
-	for _, x := range v {
+	return scale
+}
+
+// Symmetric quantization reserves -128.
+func quantize(v []float32, dst []byte, scale float32) {
+	for i, x := range v {
 		q := math.Round(float64(x) / float64(scale))
-		raw = append(raw, byte(int8(max(-127, min(127, q)))))
+		dst[i] = byte(int8(max(-127, min(127, q))))
 	}
-	return cell{Type: TypeVector8, Text: string(raw)}, true
 }
 
 func (d definition) validBinary(raw []byte) bool {
