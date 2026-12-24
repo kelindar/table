@@ -111,25 +111,23 @@ TEXT ·fieldSIMD(SB), NOSPLIT, $0-40
 	NOP                       // (skipped)                            // stp	x29, x30, [sp, #-16]!
 	VMOVI $34, V0.B16         // <--                                  // movi	v0.16b, #34
 	VMOVI $92, V1.B16         // <--                                  // movi	v1.16b, #92
-	ADD   $3, R0, R9          // <--                                  // add	x9, x0, #3
-	MOVW  $1, R11             // <--                                  // mov	w11, #1
-	MOVD  $-3, R10            // <--                                  // mov	x10, #-3
+	MOVW  $1, R9              // <--                                  // mov	w9, #1
 	NOP                       // (skipped)                            // mov	x29, sp
 
 LBB1_4:
-	MOVBU (R0)(R11), R8 // <--                                  // ldrb	w8, [x0, x11]
-	CMPW  $34, R8       // <--                                  // cmp	w8, #34
-	BNE   LBB1_47       // <--                                  // b.ne	.LBB1_47
-	ADD   $1, R11, R11  // <--                                  // add	x11, x11, #1
-	MOVD  R11, R8       // <--                                  // mov	x8, x11
-	CMP   R1, R11       // <--                                  // cmp	x11, x1
-	BCS   LBB1_10       // <--                                  // b.hs	.LBB1_10
+	MOVBU (R0)(R9), R8 // <--                                  // ldrb	w8, [x0, x9]
+	CMPW  $34, R8      // <--                                  // cmp	w8, #34
+	BNE   LBB1_45      // <--                                  // b.ne	.LBB1_45
+	ADD   $1, R9, R9   // <--                                  // add	x9, x9, #1
+	MOVD  R9, R8       // <--                                  // mov	x8, x9
+	CMP   R1, R9       // <--                                  // cmp	x9, x1
+	BCS   LBB1_10      // <--                                  // b.hs	.LBB1_10
 
 LBB1_6:
-	MOVBU (R0)(R8), R12 // <--                                  // ldrb	w12, [x0, x8]
-	CMPW  $34, R12      // <--                                  // cmp	w12, #34
+	MOVBU (R0)(R8), R10 // <--                                  // ldrb	w10, [x0, x8]
+	CMPW  $34, R10      // <--                                  // cmp	w10, #34
 	BEQ   LBB1_10       // <--                                  // b.eq	.LBB1_10
-	CMPW  $92, R12      // <--                                  // cmp	w12, #92
+	CMPW  $92, R10      // <--                                  // cmp	w10, #92
 	BEQ   LBB1_10       // <--                                  // b.eq	.LBB1_10
 	ADD   $1, R8, R8    // <--                                  // add	x8, x8, #1
 	CMP   R8, R1        // <--                                  // cmp	x1, x8
@@ -137,132 +135,128 @@ LBB1_6:
 	MOVD  R1, R8        // <--                                  // mov	x8, x1
 
 LBB1_10:
-	SUB   R8, R1, R12  // <--                                  // sub	x12, x1, x8
-	CMP   $3, R12      // <--                                  // cmp	x12, #3
-	BCC   LBB1_47      // <--                                  // b.lo	.LBB1_47
-	ADD   R8, R0, R12  // <--                                  // add	x12, x0, x8
-	MOVBU (R12), R13   // <--                                  // ldrb	w13, [x12]
-	CMPW  $34, R13     // <--                                  // cmp	w13, #34
-	BNE   LBB1_47      // <--                                  // b.ne	.LBB1_47
-	MOVBU 1(R12), R12  // <--                                  // ldrb	w12, [x12, #1]
-	CMPW  $58, R12     // <--                                  // cmp	w12, #58
-	BNE   LBB1_47      // <--                                  // b.ne	.LBB1_47
-	SUB   R11, R8, R12 // <--                                  // sub	x12, x8, x11
-	CMP   R3, R12      // <--                                  // cmp	x12, x3
-	BNE   LBB1_19      // <--                                  // b.ne	.LBB1_19
-	CBZ   R3, LBB1_45  // <--                                  // cbz	x3, .LBB1_45
-	ADD   R11, R0, R11 // <--                                  // add	x11, x0, x11
-	MOVD  R2, R13      // <--                                  // mov	x13, x2
-	MOVD  R3, R12      // <--                                  // mov	x12, x3
+	SUB   R8, R1, R10 // <--                                  // sub	x10, x1, x8
+	CMP   $3, R10     // <--                                  // cmp	x10, #3
+	BCC   LBB1_45     // <--                                  // b.lo	.LBB1_45
+	ADD   R8, R0, R10 // <--                                  // add	x10, x0, x8
+	MOVBU (R10), R11  // <--                                  // ldrb	w11, [x10]
+	CMPW  $34, R11    // <--                                  // cmp	w11, #34
+	BNE   LBB1_45     // <--                                  // b.ne	.LBB1_45
+	MOVBU 1(R10), R10 // <--                                  // ldrb	w10, [x10, #1]
+	CMPW  $58, R10    // <--                                  // cmp	w10, #58
+	BNE   LBB1_45     // <--                                  // b.ne	.LBB1_45
+	SUB   R9, R8, R10 // <--                                  // sub	x10, x8, x9
+	CMP   R3, R10     // <--                                  // cmp	x10, x3
+	BNE   LBB1_19     // <--                                  // b.ne	.LBB1_19
+	CBZ   R3, LBB1_46 // <--                                  // cbz	x3, .LBB1_46
+	ADD   R9, R0, R9  // <--                                  // add	x9, x0, x9
+	MOVD  R2, R11     // <--                                  // mov	x11, x2
+	MOVD  R3, R10     // <--                                  // mov	x10, x3
 
 LBB1_16:
-	MOVBU.P 1(R11), R14  // <--                                  // ldrb	w14, [x11], #1
-	MOVBU.P 1(R13), R15  // <--                                  // ldrb	w15, [x13], #1
-	CMPW    R15, R14     // <--                                  // cmp	w14, w15
+	MOVBU.P 1(R9), R12   // <--                                  // ldrb	w12, [x9], #1
+	MOVBU.P 1(R11), R13  // <--                                  // ldrb	w13, [x11], #1
+	CMPW    R13, R12     // <--                                  // cmp	w12, w13
 	BNE     LBB1_18      // <--                                  // b.ne	.LBB1_18
-	SUBS    $1, R12, R12 // <--                                  // subs	x12, x12, #1
+	SUBS    $1, R10, R10 // <--                                  // subs	x10, x10, #1
 	BNE     LBB1_16      // <--                                  // b.ne	.LBB1_16
-	JMP     LBB1_45      // <--                                  // b	.LBB1_45
+	JMP     LBB1_46      // <--                                  // b	.LBB1_46
 
 LBB1_18:
-	CBZ R12, LBB1_45 // <--                                  // cbz	x12, .LBB1_45
+	CBZ R10, LBB1_46 // <--                                  // cbz	x10, .LBB1_46
 
 LBB1_19:
-	ADD   $2, R8, R11    // <--                                  // add	x11, x8, #2
-	MOVBU (R0)(R11), R12 // <--                                  // ldrb	w12, [x0, x11]
-	CMPW  $34, R12       // <--                                  // cmp	w12, #34
-	BNE   LBB1_28        // <--                                  // b.ne	.LBB1_28
-	SUB   R8, R10, R13   // <--                                  // sub	x13, x10, x8
-	ADD   R8, R9, R8     // <--                                  // add	x8, x9, x8
+	ADD   $2, R8, R9    // <--                                  // add	x9, x8, #2
+	MOVBU (R0)(R9), R10 // <--                                  // ldrb	w10, [x0, x9]
+	CMPW  $34, R10      // <--                                  // cmp	w10, #34
+	BNE   LBB1_31       // <--                                  // b.ne	.LBB1_31
+	ADD   $3, R8, R9    // <--                                  // add	x9, x8, #3
 
 LBB1_21:
-	ADD     R13, R1, R12           // <--                                  // add	x12, x1, x13
-	MOVD    R13, R11               // <--                                  // mov	x11, x13
-	CMP     $16, R12               // <--                                  // cmp	x12, #16
-	MOVD    R8, R12                // <--                                  // mov	x12, x8
-	BCC     LBB1_23                // <--                                  // b.lo	.LBB1_23
-	MOVD    R12, R8                // <--                                  // mov	x8, x12
-	SUB     $16, R11, R13          // <--                                  // sub	x13, x11, #16
-	FMOVQ.P 16(R8), F2             // <--                                  // ldr	q2, [x8], #16
-	VCMEQ   V0.B16, V2.B16, V3.B16 // <--                                  // cmeq	v3.16b, v2.16b, v0.16b
-	VCMEQ   V1.B16, V2.B16, V2.B16 // <--                                  // cmeq	v2.16b, v2.16b, v1.16b
-	VORR    V2.B16, V3.B16, V2.B16 // <--                                  // orr	v2.16b, v3.16b, v2.16b
-	VUMAXV  V2.B16, V2             // <--                                  // umaxv	b2, v2.16b
-	FMOVS   F2, R14                // <--                                  // fmov	w14, s2
-	TBZ     $0, R14, LBB1_21       // <--                                  // tbz	w14, #0, .LBB1_21
+	MOVD   R9, R8                 // <--                                  // mov	x8, x9
+	SUB    R9, R1, R9             // <--                                  // sub	x9, x1, x9
+	CMP    $16, R9                // <--                                  // cmp	x9, #16
+	BCC    LBB1_23                // <--                                  // b.lo	.LBB1_23
+	WORD   $0x3ce86802            // FMOVQ (R0)(R8), F2                   // ldr	q2, [x0, x8]
+	ADD    $16, R8, R9            // <--                                  // add	x9, x8, #16
+	VCMEQ  V0.B16, V2.B16, V3.B16 // <--                                  // cmeq	v3.16b, v2.16b, v0.16b
+	VCMEQ  V1.B16, V2.B16, V2.B16 // <--                                  // cmeq	v2.16b, v2.16b, v1.16b
+	VORR   V2.B16, V3.B16, V2.B16 // <--                                  // orr	v2.16b, v3.16b, v2.16b
+	VUMAXV V2.B16, V2             // <--                                  // umaxv	b2, v2.16b
+	FMOVS  F2, R10                // <--                                  // fmov	w10, s2
+	TBZ    $0, R10, LBB1_21       // <--                                  // tbz	w10, #0, .LBB1_21
 
 LBB1_23:
-	NEG  R11, R8      // <--                                  // neg	x8, x11
-	CMP  R1, R8       // <--                                  // cmp	x8, x1
-	BCS  LBB1_37      // <--                                  // b.hs	.LBB1_37
-	MOVD ZR, R13      // <--                                  // mov	x13, xzr
-	ADD  R11, R1, R14 // <--                                  // add	x14, x1, x11
+	CMP R8, R1  // <--                                  // cmp	x1, x8
+	BLS LBB1_27 // <--                                  // b.ls	.LBB1_27
 
-LBB1_25:
-	MOVBU (R12)(R13), R8 // <--                                  // ldrb	w8, [x12, x13]
-	CMPW  $34, R8        // <--                                  // cmp	w8, #34
-	BEQ   LBB1_36        // <--                                  // b.eq	.LBB1_36
-	CMPW  $92, R8        // <--                                  // cmp	w8, #92
-	BEQ   LBB1_36        // <--                                  // b.eq	.LBB1_36
-	ADD   $1, R13, R13   // <--                                  // add	x13, x13, #1
-	MOVD  ZR, R8         // <--                                  // mov	x8, xzr
-	CMP   R13, R14       // <--                                  // cmp	x14, x13
-	BNE   LBB1_25        // <--                                  // b.ne	.LBB1_25
-	JMP   LBB1_46        // <--                                  // b	.LBB1_46
+LBB1_24:
+	MOVBU (R0)(R8), R9 // <--                                  // ldrb	w9, [x0, x8]
+	CMPW  $34, R9      // <--                                  // cmp	w9, #34
+	BEQ   LBB1_27      // <--                                  // b.eq	.LBB1_27
+	CMPW  $92, R9      // <--                                  // cmp	w9, #92
+	BEQ   LBB1_27      // <--                                  // b.eq	.LBB1_27
+	ADD   $1, R8, R8   // <--                                  // add	x8, x8, #1
+	CMP   R8, R1       // <--                                  // cmp	x1, x8
+	BNE   LBB1_24      // <--                                  // b.ne	.LBB1_24
+	JMP   LBB1_45      // <--                                  // b	.LBB1_45
 
-LBB1_28:
-	CMP R1, R11 // <--                                  // cmp	x11, x1
-	BCC LBB1_30 // <--                                  // b.lo	.LBB1_30
-	JMP LBB1_40 // <--                                  // b	.LBB1_40
+LBB1_27:
+	SUBS  R8, R1, R9    // <--                                  // subs	x9, x1, x8
+	BEQ   LBB1_45       // <--                                  // b.eq	.LBB1_45
+	MOVBU (R0)(R8), R10 // <--                                  // ldrb	w10, [x0, x8]
+	CMPW  $34, R10      // <--                                  // cmp	w10, #34
+	BEQ   LBB1_42       // <--                                  // b.eq	.LBB1_42
+	CMP   $2, R9        // <--                                  // cmp	x9, #2
+	BCC   LBB1_45       // <--                                  // b.lo	.LBB1_45
+	ADD   $2, R8, R9    // <--                                  // add	x9, x8, #2
+	JMP   LBB1_21       // <--                                  // b	.LBB1_21
 
-LBB1_29:
-	ADD  $1, R11, R11 // <--                                  // add	x11, x11, #1
-	MOVD ZR, R8       // <--                                  // mov	x8, xzr
-	CMP  R11, R1      // <--                                  // cmp	x1, x11
-	BEQ  LBB1_46      // <--                                  // b.eq	.LBB1_46
+LBB1_31:
+	CMP R1, R9  // <--                                  // cmp	x9, x1
+	BCC LBB1_36 // <--                                  // b.lo	.LBB1_36
 
-LBB1_30:
-	MOVBU (R0)(R11), R12 // <--                                  // ldrb	w12, [x0, x11]
-	MOVD  ZR, R8         // <--                                  // mov	x8, xzr
-	CMPW  $90, R12       // <--                                  // cmp	w12, #90
-	BLE   LBB1_34        // <--                                  // b.le	.LBB1_34
-	CMPW  $91, R12       // <--                                  // cmp	w12, #91
-	BEQ   LBB1_46        // <--                                  // b.eq	.LBB1_46
-	CMPW  $123, R12      // <--                                  // cmp	w12, #123
-	BEQ   LBB1_46        // <--                                  // b.eq	.LBB1_46
-	CMPW  $125, R12      // <--                                  // cmp	w12, #125
-	BNE   LBB1_29        // <--                                  // b.ne	.LBB1_29
-	JMP   LBB1_46        // <--                                  // b	.LBB1_46
+LBB1_32:
+	CMP   R1, R9       // <--                                  // cmp	x9, x1
+	BEQ   LBB1_45      // <--                                  // b.eq	.LBB1_45
+	MOVBU (R0)(R9), R8 // <--                                  // ldrb	w8, [x0, x9]
+	CMPW  $44, R8      // <--                                  // cmp	w8, #44
+	MOVD  ZR, R8       // <--                                  // mov	x8, xzr
+	BNE   LBB1_47      // <--                                  // b.ne	.LBB1_47
+	ADD   $1, R9, R9   // <--                                  // add	x9, x9, #1
+	CMP   R1, R9       // <--                                  // cmp	x9, x1
+	BCC   LBB1_4       // <--                                  // b.lo	.LBB1_4
+	JMP   LBB1_47      // <--                                  // b	.LBB1_47
 
-LBB1_34:
-	CMPW $34, R12 // <--                                  // cmp	w12, #34
-	BEQ  LBB1_46  // <--                                  // b.eq	.LBB1_46
-	CMPW $44, R12 // <--                                  // cmp	w12, #44
-	BNE  LBB1_29  // <--                                  // b.ne	.LBB1_29
-	JMP  LBB1_40  // <--                                  // b	.LBB1_40
+LBB1_35:
+	ADD  $1, R9, R9 // <--                                  // add	x9, x9, #1
+	MOVD ZR, R8     // <--                                  // mov	x8, xzr
+	CMP  R9, R1     // <--                                  // cmp	x1, x9
+	BEQ  LBB1_47    // <--                                  // b.eq	.LBB1_47
 
 LBB1_36:
-	SUB R11, R13, R8 // <--                                  // sub	x8, x13, x11
-
-LBB1_37:
-	CMP   R1, R8        // <--                                  // cmp	x8, x1
+	MOVBU (R0)(R9), R10 // <--                                  // ldrb	w10, [x0, x9]
+	MOVD  ZR, R8        // <--                                  // mov	x8, xzr
+	CMPW  $90, R10      // <--                                  // cmp	w10, #90
+	BLE   LBB1_40       // <--                                  // b.le	.LBB1_40
+	CMPW  $91, R10      // <--                                  // cmp	w10, #91
 	BEQ   LBB1_47       // <--                                  // b.eq	.LBB1_47
-	MOVBU (R0)(R8), R11 // <--                                  // ldrb	w11, [x0, x8]
-	CMPW  $34, R11      // <--                                  // cmp	w11, #34
-	BNE   LBB1_47       // <--                                  // b.ne	.LBB1_47
-	ADD   $1, R8, R11   // <--                                  // add	x11, x8, #1
+	CMPW  $123, R10     // <--                                  // cmp	w10, #123
+	BEQ   LBB1_47       // <--                                  // b.eq	.LBB1_47
+	CMPW  $125, R10     // <--                                  // cmp	w10, #125
+	BNE   LBB1_35       // <--                                  // b.ne	.LBB1_35
+	JMP   LBB1_47       // <--                                  // b	.LBB1_47
 
 LBB1_40:
-	CMP   R1, R11       // <--                                  // cmp	x11, x1
-	BEQ   LBB1_47       // <--                                  // b.eq	.LBB1_47
-	MOVBU (R0)(R11), R8 // <--                                  // ldrb	w8, [x0, x11]
-	CMPW  $44, R8       // <--                                  // cmp	w8, #44
-	MOVD  ZR, R8        // <--                                  // mov	x8, xzr
-	BNE   LBB1_46       // <--                                  // b.ne	.LBB1_46
-	ADD   $1, R11, R11  // <--                                  // add	x11, x11, #1
-	CMP   R1, R11       // <--                                  // cmp	x11, x1
-	BCC   LBB1_4        // <--                                  // b.lo	.LBB1_4
-	JMP   LBB1_46       // <--                                  // b	.LBB1_46
+	CMPW $34, R10 // <--                                  // cmp	w10, #34
+	BEQ  LBB1_47  // <--                                  // b.eq	.LBB1_47
+	CMPW $44, R10 // <--                                  // cmp	w10, #44
+	BNE  LBB1_35  // <--                                  // b.ne	.LBB1_35
+	JMP  LBB1_32  // <--                                  // b	.LBB1_32
+
+LBB1_42:
+	ADD $1, R8, R9 // <--                                  // add	x9, x8, #1
+	JMP LBB1_32    // <--                                  // b	.LBB1_32
 
 LBB1_43:
 	MOVD ZR, R8 // <--                                  // mov	x8, xzr
@@ -273,17 +267,368 @@ LBB1_44:
 	RET                 // <--                                  // ret
 
 LBB1_45:
-	ADD $2, R8, R8 // <--                                  // add	x8, x8, #2
-
-LBB1_46:
+	MOVD ZR, R8         // <--                                  // mov	x8, xzr
 	NOP                 // (skipped)                            // ldp	x29, x30, [sp], #16
 	MOVD R8, R0         // <--                                  // mov	x0, x8
 	MOVD R0, ret+32(FP) // <--
 	RET                 // <--                                  // ret
 
+LBB1_46:
+	ADD $2, R8, R8 // <--                                  // add	x8, x8, #2
+
 LBB1_47:
-	MOVD ZR, R8         // <--                                  // mov	x8, xzr
 	NOP                 // (skipped)                            // ldp	x29, x30, [sp], #16
 	MOVD R8, R0         // <--                                  // mov	x0, x8
 	MOVD R0, ret+32(FP) // <--
+	RET                 // <--                                  // ret
+
+TEXT ·caseFlags(SB), NOSPLIT, $0-20
+	MOVD  s_base+0(FP), R0
+	MOVD  s_len+8(FP), R1
+	CBZ   R1, LBB2_3       // <--                                  // cbz	x1, .LBB2_3
+	NOP                    // (skipped)                            // stp	x29, x30, [sp, #-16]!
+	CMP   $8, R1           // <--                                  // cmp	x1, #8
+	NOP                    // (skipped)                            // mov	x29, sp
+	BCS   LBB2_4           // <--                                  // b.hs	.LBB2_4
+	MOVWU ZR, R9           // <--                                  // mov	w9, wzr
+	MOVD  ZR, R8           // <--                                  // mov	x8, xzr
+	JMP   LBB2_13          // <--                                  // b	.LBB2_13
+
+LBB2_3:
+	MOVWU ZR, R0         // <--                                  // mov	w0, wzr
+	MOVW  R0, ret+16(FP) // <--
+	RET                  // <--                                  // ret
+
+LBB2_4:
+	CMP   $32, R1 // <--                                  // cmp	x1, #32
+	BCS   LBB2_6  // <--                                  // b.hs	.LBB2_6
+	MOVD  ZR, R8  // <--                                  // mov	x8, xzr
+	MOVWU ZR, R9  // <--                                  // mov	w9, wzr
+	JMP   LBB2_10 // <--                                  // b	.LBB2_10
+
+LBB2_6:
+	WORD  $0x6f00e403   // VMOVI $0, V3.D2                      // movi	v3.2d, #0000000000000000
+	VMOVI $128, V0.B16  // <--                                  // movi	v0.16b, #128
+	AND   $24, R1, R10  // <--                                  // and	x10, x1, #0x18
+	VMOVI $191, V1.B16  // <--                                  // movi	v1.16b, #191
+	VMOVI $26, V2.B16   // <--                                  // movi	v2.16b, #26
+	AND   $-32, R1, R8  // <--                                  // and	x8, x1, #0xffffffffffffffe0
+	VMOVI $1, V4.B16    // <--                                  // movi	v4.16b, #1
+	VMOVI $159, V5.B16  // <--                                  // movi	v5.16b, #159
+	ADD   $16, R0, R9   // <--                                  // add	x9, x0, #16
+	VMOVI $2, V6.B16    // <--                                  // movi	v6.16b, #2
+	WORD  $0x6f00e407   // VMOVI $0, V7.D2                      // movi	v7.2d, #0000000000000000
+	AND   $-32, R1, R11 // <--                                  // and	x11, x1, #0xffffffffffffffe0
+
+LBB2_7:
+	FLDPQ -16(R9), (F16, F17)        // <--                                  // ldp	q16, q17, [x9, #-16]
+	SUBS  $32, R11, R11              // <--                                  // subs	x11, x11, #32
+	ADD   $32, R9, R9                // <--                                  // add	x9, x9, #32
+	VADD  V1.B16, V16.B16, V18.B16   // <--                                  // add	v18.16b, v16.16b, v1.16b
+	VADD  V1.B16, V17.B16, V19.B16   // <--                                  // add	v19.16b, v17.16b, v1.16b
+	VADD  V5.B16, V16.B16, V20.B16   // <--                                  // add	v20.16b, v16.16b, v5.16b
+	VAND  V0.B16, V16.B16, V16.B16   // <--                                  // and	v16.16b, v16.16b, v0.16b
+	VAND  V0.B16, V17.B16, V21.B16   // <--                                  // and	v21.16b, v17.16b, v0.16b
+	VADD  V5.B16, V17.B16, V17.B16   // <--                                  // add	v17.16b, v17.16b, v5.16b
+	VCMHI V18.B16, V2.B16, V18.B16   // <--                                  // cmhi	v18.16b, v2.16b, v18.16b
+	VCMHI V19.B16, V2.B16, V19.B16   // <--                                  // cmhi	v19.16b, v2.16b, v19.16b
+	VCMHI V20.B16, V2.B16, V20.B16   // <--                                  // cmhi	v20.16b, v2.16b, v20.16b
+	VCMHI V17.B16, V2.B16, V17.B16   // <--                                  // cmhi	v17.16b, v2.16b, v17.16b
+	VORR  V3.B16, V16.B16, V3.B16    // <--                                  // orr	v3.16b, v16.16b, v3.16b
+	VORR  V7.B16, V21.B16, V7.B16    // <--                                  // orr	v7.16b, v21.16b, v7.16b
+	VAND  V4.B16, V18.B16, V18.B16   // <--                                  // and	v18.16b, v18.16b, v4.16b
+	VAND  V4.B16, V19.B16, V19.B16   // <--                                  // and	v19.16b, v19.16b, v4.16b
+	VAND  V6.B16, V20.B16, V16.B16   // <--                                  // and	v16.16b, v20.16b, v6.16b
+	VAND  V6.B16, V17.B16, V17.B16   // <--                                  // and	v17.16b, v17.16b, v6.16b
+	VORR  V18.B16, V3.B16, V3.B16    // <--                                  // orr	v3.16b, v3.16b, v18.16b
+	VORR  V19.B16, V7.B16, V7.B16    // <--                                  // orr	v7.16b, v7.16b, v19.16b
+	VORR  V16.B16, V3.B16, V3.B16    // <--                                  // orr	v3.16b, v3.16b, v16.16b
+	VORR  V17.B16, V7.B16, V7.B16    // <--                                  // orr	v7.16b, v7.16b, v17.16b
+	BNE   LBB2_7                     // <--                                  // b.ne	.LBB2_7
+	VORR  V3.B16, V7.B16, V0.B16     // <--                                  // orr	v0.16b, v7.16b, v3.16b
+	CMP   R8, R1                     // <--                                  // cmp	x1, x8
+	VEXT  $8, V0.B16, V0.B16, V1.B16 // <--                                  // ext	v1.16b, v0.16b, v0.16b, #8
+	VORR  V1.B8, V0.B8, V0.B8        // <--                                  // orr	v0.8b, v0.8b, v1.8b
+	FMOVD F0, R9                     // <--                                  // fmov	x9, d0
+	ORR   R9>>32, R9, R9             // <--                                  // orr	x9, x9, x9, lsr #32
+	ORR   R9>>16, R9, R9             // <--                                  // orr	x9, x9, x9, lsr #16
+	LSR   $8, R9, R11                // <--                                  // lsr	x11, x9, #8
+	ORRW  R11, R9, R9                // <--                                  // orr	w9, w9, w11
+	BEQ   LBB2_15                    // <--                                  // b.eq	.LBB2_15
+	CBZ   R10, LBB2_13               // <--                                  // cbz	x10, .LBB2_13
+
+LBB2_10:
+	WORD  $0x6f00e400  // VMOVI $0, V0.D2                      // movi	v0.2d, #0000000000000000
+	VMOVI $128, V1.B8  // <--                                  // movi	v1.8b, #128
+	MOVD  R8, R10      // <--                                  // mov	x10, x8
+	VMOVI $191, V2.B8  // <--                                  // movi	v2.8b, #191
+	VMOVI $26, V3.B8   // <--                                  // movi	v3.8b, #26
+	AND   $-8, R1, R8  // <--                                  // and	x8, x1, #0xfffffffffffffff8
+	VMOVI $1, V4.B8    // <--                                  // movi	v4.8b, #1
+	VMOVI $159, V5.B8  // <--                                  // movi	v5.8b, #159
+	VMOVI $2, V6.B8    // <--                                  // movi	v6.8b, #2
+	VMOV  R9, V0.B[0]  // <--                                  // mov	v0.b[0], w9
+	SUB   R8, R10, R9  // <--                                  // sub	x9, x10, x8
+	ADD   R10, R0, R10 // <--                                  // add	x10, x0, x10
+
+LBB2_11:
+	FMOVD.P 8(R10), F7            // <--                                  // ldr	d7, [x10], #8
+	ADDS    $8, R9, R9            // <--                                  // adds	x9, x9, #8
+	VADD    V2.B8, V7.B8, V16.B8  // <--                                  // add	v16.8b, v7.8b, v2.8b
+	VAND    V1.B8, V7.B8, V17.B8  // <--                                  // and	v17.8b, v7.8b, v1.8b
+	VADD    V5.B8, V7.B8, V7.B8   // <--                                  // add	v7.8b, v7.8b, v5.8b
+	VCMHI   V16.B8, V3.B8, V16.B8 // <--                                  // cmhi	v16.8b, v3.8b, v16.8b
+	VCMHI   V7.B8, V3.B8, V7.B8   // <--                                  // cmhi	v7.8b, v3.8b, v7.8b
+	VORR    V0.B8, V17.B8, V0.B8  // <--                                  // orr	v0.8b, v17.8b, v0.8b
+	VAND    V4.B8, V16.B8, V16.B8 // <--                                  // and	v16.8b, v16.8b, v4.8b
+	VAND    V6.B8, V7.B8, V7.B8   // <--                                  // and	v7.8b, v7.8b, v6.8b
+	VORR    V16.B8, V0.B8, V0.B8  // <--                                  // orr	v0.8b, v0.8b, v16.8b
+	VORR    V7.B8, V0.B8, V0.B8   // <--                                  // orr	v0.8b, v0.8b, v7.8b
+	BNE     LBB2_11               // <--                                  // b.ne	.LBB2_11
+	FMOVD   F0, R9                // <--                                  // fmov	x9, d0
+	CMP     R8, R1                // <--                                  // cmp	x1, x8
+	ORR     R9>>32, R9, R9        // <--                                  // orr	x9, x9, x9, lsr #32
+	ORR     R9>>16, R9, R9        // <--                                  // orr	x9, x9, x9, lsr #16
+	LSR     $8, R9, R10           // <--                                  // lsr	x10, x9, #8
+	ORRW    R10, R9, R9           // <--                                  // orr	w9, w9, w10
+	BEQ     LBB2_15               // <--                                  // b.eq	.LBB2_15
+
+LBB2_13:
+	SUB  R8, R1, R10 // <--                                  // sub	x10, x1, x8
+	ADD  R8, R0, R8  // <--                                  // add	x8, x0, x8
+	MOVW $2, R11     // <--                                  // mov	w11, #2
+
+LBB2_14:
+	MOVBU.P 1(R8), R12            // <--                                  // ldrb	w12, [x8], #1
+	SUBW    $65, R12, R13         // <--                                  // sub	w13, w12, #65
+	ANDW    $4294967168, R12, R14 // <--                                  // and	w14, w12, #0xffffff80
+	SUBW    $97, R12, R12         // <--                                  // sub	w12, w12, #97
+	CMPW    $26, R13              // <--                                  // cmp	w13, #26
+	ORRW    R9, R14, R9           // <--                                  // orr	w9, w14, w9
+	CSETW   LO, R13               // <--                                  // cset	w13, lo
+	CMPW    $26, R12              // <--                                  // cmp	w12, #26
+	CSELW   LO, R11, ZR, R12      // <--                                  // csel	w12, w11, wzr, lo
+	ORRW    R13, R9, R9           // <--                                  // orr	w9, w9, w13
+	SUBS    $1, R10, R10          // <--                                  // subs	x10, x10, #1
+	ORRW    R12, R9, R9           // <--                                  // orr	w9, w9, w12
+	BNE     LBB2_14               // <--                                  // b.ne	.LBB2_14
+
+LBB2_15:
+	ANDW $255, R9, R0   // <--                                  // and	w0, w9, #0xff
+	NOP                 // (skipped)                            // ldp	x29, x30, [sp], #16
+	MOVW R0, ret+16(FP) // <--
+	RET                 // <--                                  // ret
+
+TEXT ·convertASCII(SB), NOSPLIT, $0-28
+	MOVD s_base+0(FP), R0
+	MOVD s_len+8(FP), R1
+	MOVD dst+16(FP), R2
+	MOVW start+24(FP), R3
+	CBZ  R1, LBB3_15      // <--                                  // cbz	x1, .LBB3_15
+	NOP                   // (skipped)                            // stp	x29, x30, [sp, #-16]!
+	CMP  $8, R1           // <--                                  // cmp	x1, #8
+	NOP                   // (skipped)                            // mov	x29, sp
+	BCS  LBB3_3           // <--                                  // b.hs	.LBB3_3
+	MOVD ZR, R8           // <--                                  // mov	x8, xzr
+	JMP  LBB3_12          // <--                                  // b	.LBB3_12
+
+LBB3_3:
+	CMP  $32, R1 // <--                                  // cmp	x1, #32
+	BCS  LBB3_5  // <--                                  // b.hs	.LBB3_5
+	MOVD ZR, R8  // <--                                  // mov	x8, xzr
+	JMP  LBB3_9  // <--                                  // b	.LBB3_9
+
+LBB3_5:
+	VMOVI $26, V0.B16   // <--                                  // movi	v0.16b, #26
+	VMOVI $32, V1.B16   // <--                                  // movi	v1.16b, #32
+	AND   $24, R1, R9   // <--                                  // and	x9, x1, #0x18
+	VDUP  R3, V2.B16    // <--                                  // dup	v2.16b, w3
+	AND   $-32, R1, R8  // <--                                  // and	x8, x1, #0xffffffffffffffe0
+	ADD   $16, R2, R10  // <--                                  // add	x10, x2, #16
+	ADD   $16, R0, R11  // <--                                  // add	x11, x0, #16
+	AND   $-32, R1, R12 // <--                                  // and	x12, x1, #0xffffffffffffffe0
+
+LBB3_6:
+	FLDPQ -16(R11), (F3, F4)     // <--                                  // ldp	q3, q4, [x11, #-16]
+	SUBS  $32, R12, R12          // <--                                  // subs	x12, x12, #32
+	ADD   $32, R11, R11          // <--                                  // add	x11, x11, #32
+	VSUB  V2.B16, V3.B16, V5.B16 // <--                                  // sub	v5.16b, v3.16b, v2.16b
+	VSUB  V2.B16, V4.B16, V6.B16 // <--                                  // sub	v6.16b, v4.16b, v2.16b
+	VCMHI V5.B16, V0.B16, V5.B16 // <--                                  // cmhi	v5.16b, v0.16b, v5.16b
+	VCMHI V6.B16, V0.B16, V6.B16 // <--                                  // cmhi	v6.16b, v0.16b, v6.16b
+	VAND  V1.B16, V5.B16, V5.B16 // <--                                  // and	v5.16b, v5.16b, v1.16b
+	VAND  V1.B16, V6.B16, V6.B16 // <--                                  // and	v6.16b, v6.16b, v1.16b
+	VEOR  V3.B16, V5.B16, V3.B16 // <--                                  // eor	v3.16b, v5.16b, v3.16b
+	VEOR  V4.B16, V6.B16, V4.B16 // <--                                  // eor	v4.16b, v6.16b, v4.16b
+	FSTPQ (F3, F4), -16(R10)     // <--                                  // stp	q3, q4, [x10, #-16]
+	ADD   $32, R10, R10          // <--                                  // add	x10, x10, #32
+	BNE   LBB3_6                 // <--                                  // b.ne	.LBB3_6
+	CMP   R8, R1                 // <--                                  // cmp	x1, x8
+	BEQ   LBB3_14                // <--                                  // b.eq	.LBB3_14
+	CBZ   R9, LBB3_12            // <--                                  // cbz	x9, .LBB3_12
+
+LBB3_9:
+	VDUP  R3, V0.B8    // <--                                  // dup	v0.8b, w3
+	VMOVI $26, V1.B8   // <--                                  // movi	v1.8b, #26
+	MOVD  R8, R11      // <--                                  // mov	x11, x8
+	VMOVI $32, V2.B8   // <--                                  // movi	v2.8b, #32
+	AND   $-8, R1, R8  // <--                                  // and	x8, x1, #0xfffffffffffffff8
+	ADD   R11, R2, R10 // <--                                  // add	x10, x2, x11
+	SUB   R8, R11, R9  // <--                                  // sub	x9, x11, x8
+	ADD   R11, R0, R11 // <--                                  // add	x11, x0, x11
+
+LBB3_10:
+	FMOVD.P 8(R11), F3          // <--                                  // ldr	d3, [x11], #8
+	ADDS    $8, R9, R9          // <--                                  // adds	x9, x9, #8
+	VSUB    V0.B8, V3.B8, V4.B8 // <--                                  // sub	v4.8b, v3.8b, v0.8b
+	VCMHI   V4.B8, V1.B8, V4.B8 // <--                                  // cmhi	v4.8b, v1.8b, v4.8b
+	VAND    V2.B8, V4.B8, V4.B8 // <--                                  // and	v4.8b, v4.8b, v2.8b
+	VEOR    V3.B8, V4.B8, V3.B8 // <--                                  // eor	v3.8b, v4.8b, v3.8b
+	FMOVD.P F3, 8(R10)          // <--                                  // str	d3, [x10], #8
+	BNE     LBB3_10             // <--                                  // b.ne	.LBB3_10
+	CMP     R8, R1              // <--                                  // cmp	x1, x8
+	BEQ     LBB3_14             // <--                                  // b.eq	.LBB3_14
+
+LBB3_12:
+	SUB  R8, R1, R9  // <--                                  // sub	x9, x1, x8
+	ADD  R8, R2, R10 // <--                                  // add	x10, x2, x8
+	ADD  R8, R0, R8  // <--                                  // add	x8, x0, x8
+	MOVW $32, R11    // <--                                  // mov	w11, #32
+
+LBB3_13:
+	MOVBU.P 1(R8), R12       // <--                                  // ldrb	w12, [x8], #1
+	SUBW    R3, R12, R13     // <--                                  // sub	w13, w12, w3
+	ANDW    $255, R13, R13   // <--                                  // and	w13, w13, #0xff
+	CMPW    $26, R13         // <--                                  // cmp	w13, #26
+	CSELW   LO, R11, ZR, R13 // <--                                  // csel	w13, w11, wzr, lo
+	SUBS    $1, R9, R9       // <--                                  // subs	x9, x9, #1
+	EORW    R12, R13, R12    // <--                                  // eor	w12, w13, w12
+	MOVB.P  R12, 1(R10)      // <--                                  // strb	w12, [x10], #1
+	BNE     LBB3_13          // <--                                  // b.ne	.LBB3_13
+
+LBB3_14:
+	NOP // (skipped)                            // ldp	x29, x30, [sp], #16
+
+LBB3_15:
+	RET // <--                                  // ret
+
+TEXT ·needsEscape(SB), NOSPLIT, $0-20
+	MOVD  s_base+0(FP), R0
+	MOVD  s_len+8(FP), R1
+	CBZ   R1, LBB4_3       // <--                                  // cbz	x1, .LBB4_3
+	NOP                    // (skipped)                            // stp	x29, x30, [sp, #-16]!
+	CMP   $8, R1           // <--                                  // cmp	x1, #8
+	NOP                    // (skipped)                            // mov	x29, sp
+	BCS   LBB4_4           // <--                                  // b.hs	.LBB4_4
+	MOVWU ZR, R9           // <--                                  // mov	w9, wzr
+	MOVD  ZR, R8           // <--                                  // mov	x8, xzr
+	JMP   LBB4_13          // <--                                  // b	.LBB4_13
+
+LBB4_3:
+	MOVWU ZR, R0         // <--                                  // mov	w0, wzr
+	MOVW  R0, ret+16(FP) // <--
+	RET                  // <--                                  // ret
+
+LBB4_4:
+	CMP   $32, R1 // <--                                  // cmp	x1, #32
+	BCS   LBB4_6  // <--                                  // b.hs	.LBB4_6
+	MOVD  ZR, R8  // <--                                  // mov	x8, xzr
+	MOVWU ZR, R9  // <--                                  // mov	w9, wzr
+	JMP   LBB4_10 // <--                                  // b	.LBB4_10
+
+LBB4_6:
+	WORD  $0x6f00e400   // VMOVI $0, V0.D2                      // movi	v0.2d, #0000000000000000
+	VMOVI $32, V1.B16   // <--                                  // movi	v1.16b, #32
+	AND   $24, R1, R10  // <--                                  // and	x10, x1, #0x18
+	VMOVI $34, V2.B16   // <--                                  // movi	v2.16b, #34
+	VMOVI $92, V3.B16   // <--                                  // movi	v3.16b, #92
+	AND   $-32, R1, R8  // <--                                  // and	x8, x1, #0xffffffffffffffe0
+	VMOVI $1, V4.B16    // <--                                  // movi	v4.16b, #1
+	WORD  $0x6f00e405   // VMOVI $0, V5.D2                      // movi	v5.2d, #0000000000000000
+	ADD   $16, R0, R9   // <--                                  // add	x9, x0, #16
+	AND   $-32, R1, R11 // <--                                  // and	x11, x1, #0xffffffffffffffe0
+
+LBB4_7:
+	FLDPQ -16(R9), (F6, F7)          // <--                                  // ldp	q6, q7, [x9, #-16]
+	SUBS  $32, R11, R11              // <--                                  // subs	x11, x11, #32
+	ADD   $32, R9, R9                // <--                                  // add	x9, x9, #32
+	VCMEQ V2.B16, V6.B16, V16.B16    // <--                                  // cmeq	v16.16b, v6.16b, v2.16b
+	VCMEQ V2.B16, V7.B16, V17.B16    // <--                                  // cmeq	v17.16b, v7.16b, v2.16b
+	VCMEQ V3.B16, V6.B16, V18.B16    // <--                                  // cmeq	v18.16b, v6.16b, v3.16b
+	VCMEQ V3.B16, V7.B16, V19.B16    // <--                                  // cmeq	v19.16b, v7.16b, v3.16b
+	VCMGT V6.B16, V1.B16, V6.B16     // <--                                  // cmgt	v6.16b, v1.16b, v6.16b
+	VCMGT V7.B16, V1.B16, V7.B16     // <--                                  // cmgt	v7.16b, v1.16b, v7.16b
+	VORR  V18.B16, V16.B16, V16.B16  // <--                                  // orr	v16.16b, v16.16b, v18.16b
+	VORR  V19.B16, V17.B16, V17.B16  // <--                                  // orr	v17.16b, v17.16b, v19.16b
+	VORR  V6.B16, V16.B16, V6.B16    // <--                                  // orr	v6.16b, v16.16b, v6.16b
+	VORR  V7.B16, V17.B16, V7.B16    // <--                                  // orr	v7.16b, v17.16b, v7.16b
+	VAND  V4.B16, V6.B16, V6.B16     // <--                                  // and	v6.16b, v6.16b, v4.16b
+	VAND  V4.B16, V7.B16, V7.B16     // <--                                  // and	v7.16b, v7.16b, v4.16b
+	VORR  V6.B16, V0.B16, V0.B16     // <--                                  // orr	v0.16b, v0.16b, v6.16b
+	VORR  V7.B16, V5.B16, V5.B16     // <--                                  // orr	v5.16b, v5.16b, v7.16b
+	BNE   LBB4_7                     // <--                                  // b.ne	.LBB4_7
+	VORR  V0.B16, V5.B16, V0.B16     // <--                                  // orr	v0.16b, v5.16b, v0.16b
+	CMP   R8, R1                     // <--                                  // cmp	x1, x8
+	VEXT  $8, V0.B16, V0.B16, V1.B16 // <--                                  // ext	v1.16b, v0.16b, v0.16b, #8
+	VORR  V1.B8, V0.B8, V0.B8        // <--                                  // orr	v0.8b, v0.8b, v1.8b
+	FMOVD F0, R9                     // <--                                  // fmov	x9, d0
+	ORR   R9>>32, R9, R9             // <--                                  // orr	x9, x9, x9, lsr #32
+	ORR   R9>>16, R9, R9             // <--                                  // orr	x9, x9, x9, lsr #16
+	LSR   $8, R9, R11                // <--                                  // lsr	x11, x9, #8
+	ORRW  R11, R9, R9                // <--                                  // orr	w9, w9, w11
+	BEQ   LBB4_15                    // <--                                  // b.eq	.LBB4_15
+	CBZ   R10, LBB4_13               // <--                                  // cbz	x10, .LBB4_13
+
+LBB4_10:
+	WORD  $0x6f00e400  // VMOVI $0, V0.D2                      // movi	v0.2d, #0000000000000000
+	VMOVI $32, V1.B8   // <--                                  // movi	v1.8b, #32
+	MOVD  R8, R10      // <--                                  // mov	x10, x8
+	VMOVI $34, V2.B8   // <--                                  // movi	v2.8b, #34
+	VMOVI $92, V3.B8   // <--                                  // movi	v3.8b, #92
+	AND   $-8, R1, R8  // <--                                  // and	x8, x1, #0xfffffffffffffff8
+	VMOVI $1, V4.B8    // <--                                  // movi	v4.8b, #1
+	VMOV  R9, V0.B[0]  // <--                                  // mov	v0.b[0], w9
+	SUB   R8, R10, R9  // <--                                  // sub	x9, x10, x8
+	ADD   R10, R0, R10 // <--                                  // add	x10, x0, x10
+
+LBB4_11:
+	FMOVD.P 8(R10), F5          // <--                                  // ldr	d5, [x10], #8
+	ADDS    $8, R9, R9          // <--                                  // adds	x9, x9, #8
+	VCMEQ   V2.B8, V5.B8, V6.B8 // <--                                  // cmeq	v6.8b, v5.8b, v2.8b
+	VCMEQ   V3.B8, V5.B8, V7.B8 // <--                                  // cmeq	v7.8b, v5.8b, v3.8b
+	VCMGT   V5.B8, V1.B8, V5.B8 // <--                                  // cmgt	v5.8b, v1.8b, v5.8b
+	VORR    V7.B8, V6.B8, V6.B8 // <--                                  // orr	v6.8b, v6.8b, v7.8b
+	VORR    V5.B8, V6.B8, V5.B8 // <--                                  // orr	v5.8b, v6.8b, v5.8b
+	VAND    V4.B8, V5.B8, V5.B8 // <--                                  // and	v5.8b, v5.8b, v4.8b
+	VORR    V5.B8, V0.B8, V0.B8 // <--                                  // orr	v0.8b, v0.8b, v5.8b
+	BNE     LBB4_11             // <--                                  // b.ne	.LBB4_11
+	FMOVD   F0, R9              // <--                                  // fmov	x9, d0
+	CMP     R8, R1              // <--                                  // cmp	x1, x8
+	ORR     R9>>32, R9, R9      // <--                                  // orr	x9, x9, x9, lsr #32
+	ORR     R9>>16, R9, R9      // <--                                  // orr	x9, x9, x9, lsr #16
+	LSR     $8, R9, R10         // <--                                  // lsr	x10, x9, #8
+	ORRW    R10, R9, R9         // <--                                  // orr	w9, w9, w10
+	BEQ     LBB4_15             // <--                                  // b.eq	.LBB4_15
+
+LBB4_13:
+	SUB  R8, R1, R10 // <--                                  // sub	x10, x1, x8
+	ADD  R8, R0, R8  // <--                                  // add	x8, x0, x8
+	MOVW $92, R11    // <--                                  // mov	w11, #92
+	MOVW $32, R12    // <--                                  // mov	w12, #32
+
+LBB4_14:
+	MOVBU.P 1(R8), R13       // <--                                  // ldrb	w13, [x8], #1
+	SXTBW   R13, R14         // <--                                  // sxtb	w14, w13
+	CMPW    $34, R13         // <--                                  // cmp	w13, #34
+	CCMPW   NE, R13, R11, $4 // <--                                  // ccmp	w13, w11, #4, ne
+	CCMPW   NE, R14, R12, $8 // <--                                  // ccmp	w14, w12, #8, ne
+	CSETW   LT, R13          // <--                                  // cset	w13, lt
+	SUBS    $1, R10, R10     // <--                                  // subs	x10, x10, #1
+	ORRW    R13, R9, R9      // <--                                  // orr	w9, w9, w13
+	BNE     LBB4_14          // <--                                  // b.ne	.LBB4_14
+
+LBB4_15:
+	ANDW $255, R9, R0   // <--                                  // and	w0, w9, #0xff
+	NOP                 // (skipped)                            // ldp	x29, x30, [sp], #16
+	MOVW R0, ret+16(FP) // <--
 	RET                 // <--                                  // ret

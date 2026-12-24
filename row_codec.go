@@ -4,14 +4,21 @@ import (
 	"encoding/base64"
 	"errors"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/kelindar/table/internal/codec"
+	"github.com/kelindar/table/internal/simd"
 	"github.com/tidwall/sjson"
 )
 
 func patchRowJSON(raw []byte, field string, value cell) ([]byte, error) {
+	if value.Type == TypeText {
+		if out := patchPlainText(raw, field, value.Text); out != nil {
+			return out, nil
+		}
+	}
 	if value.Type == TypeJSON {
 		return sjson.SetRawBytesOptions(raw, jsonPath(field), []byte(value.Text), &sjson.Options{Optimistic: true, ReplaceInPlace: true})
 	}
@@ -23,6 +30,43 @@ func patchRowJSON(raw []byte, field string, value cell) ([]byte, error) {
 		return sjson.SetBytesOptions(raw, jsonPath(field), base64.StdEncoding.EncodeToString([]byte(value.Text)), &sjson.Options{Optimistic: true, ReplaceInPlace: true})
 	}
 	return sjson.SetBytesOptions(raw, jsonPath(field), dynamicValue(value), &sjson.Options{Optimistic: true, ReplaceInPlace: true})
+}
+
+// patchPlainText writes directly into an owned compact object. A nil result
+// leaves raw untouched for SJSON to handle escaping or other layouts.
+func patchPlainText(raw []byte, field, text string) []byte {
+	if len(raw) < 2 || raw[0] != '{' || raw[len(raw)-1] != '}' || (len(raw) > 2 && raw[1] != '"') ||
+		field == "" || !simd.PlainJSON(field) || !simd.PlainJSON(text) {
+		return nil
+	}
+	if len(raw) > 2 {
+		if old := lookupJSON(raw, field); old.Exists() {
+			start, end := old.Index, old.Index+len(old.Raw)
+			if start <= 0 || end >= len(raw) {
+				return nil
+			}
+			// Move the suffix before writing the new value. The ranges may overlap.
+			delta := len(text) + 2 - len(old.Raw)
+			size := len(raw) + delta
+			if delta > 0 {
+				raw = slices.Grow(raw, delta)[:size]
+			}
+			copy(raw[end+delta:], raw[end:])
+			raw[start] = '"'
+			copy(raw[start+1:], text)
+			raw[start+1+len(text)] = '"'
+			return raw[:size]
+		}
+		raw[len(raw)-1] = ','
+	} else {
+		raw = raw[:1]
+	}
+	out := slices.Grow(raw, len(field)+len(text)+6)
+	out = append(out, '"')
+	out = append(out, field...)
+	out = append(out, `":"`...)
+	out = append(out, text...)
+	return append(out, `"}`...)
 }
 
 func decompressRowPayload(payload []byte, maxBytes int64) (rowPayload, error) {

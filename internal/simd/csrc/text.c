@@ -9,17 +9,22 @@ unsigned int highbit(const unsigned char *s, unsigned long long n) {
 
 enum { QUOTE = 34, ESCAPE = 92, OBJECT = 123, END_OBJECT = 125, ARRAY = 91, COMMA = 44, COLON = 58 };
 
-// Find an unescaped closing quote. Leave escapes to the JSON parser.
+// Find the closing quote of a string value in an already validated row.
 typedef unsigned char chunk __attribute__((vector_size(16)));
 static inline unsigned long long endquote(const unsigned char *s, unsigned long long n, unsigned long long i) {
-    while (n - i >= 16) {
-        chunk x;
-        __builtin_memcpy(&x, s + i, 16);
-        if (__builtin_reduce_max((chunk)((x == QUOTE) | (x == ESCAPE)))) break;
-        i += 16;
+    for (;;) {
+        while (n - i >= 16) {
+            chunk x;
+            __builtin_memcpy(&x, s + i, 16);
+            if (__builtin_reduce_max((chunk)((x == QUOTE) | (x == ESCAPE)))) break;
+            i += 16;
+        }
+        while (i < n && s[i] != QUOTE && s[i] != ESCAPE) i++;
+        if (i == n || s[i] == QUOTE) return i;
+        // Skip the escape pair. Unicode escape digits contain no delimiters.
+        if (n - i < 2) return n;
+        i += 2;
     }
-    while (i < n && s[i] != QUOTE && s[i] != ESCAPE) i++;
-    return i;
 }
 
 // Only walk compact top-level fields. Zero requests a full parser fallback.
@@ -39,7 +44,7 @@ long long field(const unsigned char *doc, unsigned long long n, const unsigned c
         i += 2;
         if (doc[i] == QUOTE) {
             i = endquote(doc, n, i + 1);
-            if (i == n || doc[i] != QUOTE) return 0;
+            if (i == n) return 0;
             i++;
         } else {
             // Skip only primitive values. Stop at a nested object or array.
@@ -52,4 +57,35 @@ long long field(const unsigned char *doc, unsigned long long n, const unsigned c
         i++;
     }
     return 0;
+}
+
+// Bit 0 marks uppercase, bit 1 lowercase, and bit 7 non-ASCII.
+// gocc: caseFlags(s string) uint32
+unsigned int caseflags(const unsigned char *s, unsigned long long n) {
+    unsigned char flags = 0;
+    for (unsigned long long i = 0; i < n; i++) {
+        unsigned char x = s[i];
+        flags |= (x & 128) | ((x >= 'A' && x <= 'Z') ? 1 : 0) | ((x >= 'a' && x <= 'z') ? 2 : 0);
+    }
+    return flags;
+}
+
+// Toggle the ASCII case bit only for letters in the source range.
+// gocc: convertASCII(s string, dst *byte, start uint32)
+void convertascii(const unsigned char *s, unsigned long long n, unsigned char *__restrict dst, unsigned int start) {
+    for (unsigned long long i = 0; i < n; i++) {
+        unsigned char x = s[i];
+        dst[i] = x ^ ((unsigned char)(x - start) < 26 ? 32 : 0);
+    }
+}
+
+// Match SJSON's unescaped byte range, including DEL.
+// gocc: needsEscape(s string) uint32
+unsigned int needsescape(const unsigned char *s, unsigned long long n) {
+    unsigned char escape = 0;
+    for (unsigned long long i = 0; i < n; i++) {
+        unsigned char x = s[i];
+        escape |= (unsigned char)(x - 32) >= 96 || x == QUOTE || x == ESCAPE;
+    }
+    return escape;
 }

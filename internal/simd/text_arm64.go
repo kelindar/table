@@ -9,3 +9,12 @@ func highBit(s string) uint32
 
 //go:noescape
 func fieldSIMD(doc string, key string) int64
+
+//go:noescape
+func caseFlags(s string) uint32
+
+//go:noescape
+func convertASCII(s string, dst *byte, start uint32)
+
+//go:noescape
+func needsEscape(s string) uint32

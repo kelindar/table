@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -407,7 +408,16 @@ func (t *translator) function(n *sql.Call) (term, error) {
 		if a.kind != "text" && a.kind != "null" {
 			return term{}, fmt.Errorf("%s expects text", name)
 		}
-		kind = "text"
+		fn := simd.ToLower
+		if name == "upper" {
+			fn = simd.ToUpper
+		}
+		return term{kind: "text", node: t.strict(t.node(a), func(x ast.Node) ast.Node {
+			// A typed call avoids the VM's variadic argument allocation.
+			callee := constant(fn)
+			callee.SetType(reflect.TypeOf(fn))
+			return &ast.CallNode{Callee: callee, Arguments: []ast.Node{x}}
+		})}, nil
 	default:
 		return term{}, fmt.Errorf("unsupported function %q", name)
 	}

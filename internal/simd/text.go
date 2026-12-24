@@ -1,6 +1,9 @@
 package simd
 
-import "unicode/utf8"
+import (
+	"strings"
+	"unicode/utf8"
+)
 
 // IsASCII reports whether every byte is below 0x80.
 func IsASCII(s string) bool { return ascii(s) }
@@ -27,3 +30,33 @@ func RuneCount(s string) int {
 // offset requests a full parser lookup, including on unsupported CPUs.
 // The caller supplies valid JSON. Neither string is retained.
 func FieldOffset(doc, key string) int { return fieldOffset(doc, key) }
+
+// ToLower matches strings.ToLower and reuses unchanged ASCII strings.
+func ToLower(s string) string { return changeCase(s, false) }
+
+// ToUpper matches strings.ToUpper and reuses unchanged ASCII strings.
+func ToUpper(s string) string { return changeCase(s, true) }
+
+func scalarCase(s string, upper bool) string {
+	if upper {
+		return strings.ToUpper(s)
+	}
+	return strings.ToLower(s)
+}
+
+// PlainJSON reports whether SJSON can quote s without escaping any bytes.
+func PlainJSON(s string) bool {
+	if len(s) >= 32 {
+		return plainJSON(s)
+	}
+	return plainScalar(s)
+}
+
+func plainScalar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < ' ' || s[i] > 127 || s[i] == '"' || s[i] == '\\' {
+			return false
+		}
+	}
+	return true
+}

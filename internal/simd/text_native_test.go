@@ -24,3 +24,18 @@ func TestFieldOffset(t *testing.T) {
 		}
 	}
 }
+
+func TestEscapedField(t *testing.T) {
+	if !simdVector {
+		t.Skip("SIMD unavailable")
+	}
+	for n := 0; n < 128; n++ {
+		prefix := `{"x":"` + strings.Repeat("x", n)
+		assert.Zero(t, FieldOffset(prefix+`\`, "key"))
+		for _, escape := range []string{`\n`, `\\`, `\"`, `\u0022`, `\\\",\"key\":123`, strings.Repeat(`\n`, 32)} {
+			doc := prefix + escape + `","key":42}`
+			assert.Equal(t, len(doc)-3, FieldOffset(doc, "key"))
+		}
+	}
+	assert.Zero(t, FieldOffset(`{"\u0061":0,"a":1}`, "a"))
+}

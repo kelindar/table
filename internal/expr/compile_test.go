@@ -1,6 +1,8 @@
 package expr
 
 import (
+	"strconv"
+	"strings"
 	"testing"
 
 	sql "github.com/rqlite/sql"
@@ -29,5 +31,50 @@ func TestCompile(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, v)
 		})
+	}
+}
+
+func TestCaseCalls(t *testing.T) {
+	for _, fn := range []string{"lower", "upper"} {
+		p, err := Compile(sql.MustParseExprString(fn+"(x)"), func(sql.Expr) (Input, error) { return Input{Kind: "text", Env: true}, nil })
+		require.NoError(t, err)
+		run := p.Runner()
+		convert := strings.ToLower
+		if fn == "upper" {
+			convert = strings.ToUpper
+		}
+		for _, s := range []string{"", strings.Repeat("MiXeD", 128), "Straße 界 É"} {
+			got, err := run(s)
+			require.NoError(t, err)
+			assert.Equal(t, convert(s), got)
+		}
+		got, err := run(nil)
+		require.NoError(t, err)
+		assert.Nil(t, got)
+		// With a preboxed argument the VM only boxes the result and allocates
+		// the changed string, exactly as for the original built-in.
+		var mixed any = strings.Repeat("Ab", 128)
+		var same any = convert(mixed.(string))
+		assert.LessOrEqual(t, testing.AllocsPerRun(100, func() { run(mixed) }), 2.0)
+		assert.LessOrEqual(t, testing.AllocsPerRun(100, func() { run(same) }), 1.0)
+	}
+}
+
+func BenchmarkCase(b *testing.B) {
+	for _, name := range []string{"lower", "upper"} {
+		p, err := Compile(sql.MustParseExprString(name+"(x)"), func(sql.Expr) (Input, error) { return Input{Kind: "text", Env: true}, nil })
+		require.NoError(b, err)
+		run := p.Runner()
+		for _, n := range []int{16, 256, 4096} {
+			var input any = strings.Repeat("Hello World 123 ", n/16)
+			b.Run(name+"/"+strconv.Itoa(n), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := run(input); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
 	}
 }
