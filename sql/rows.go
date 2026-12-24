@@ -10,7 +10,10 @@ import (
 	engine "github.com/kelindar/table/internal/sql"
 )
 
-type rows struct{ result engine.Result }
+type rows struct {
+	result    engine.Result
+	statement *engine.Statement
+}
 
 func (r *rows) Columns() []string { return r.result.Columns }
 func (r *rows) Close() error {
@@ -73,6 +76,14 @@ func (r *rows) ColumnTypeDatabaseTypeName(i int) string {
 		return "VECTOR"
 	}
 	return ""
+}
+
+// Expressions and optional fields may return NULL.
+func (r *rows) ColumnTypeNullable(i int) (bool, bool) {
+	if i < 0 || i >= len(r.result.Columns) || len(r.result.Kinds) == 0 {
+		return false, false
+	}
+	return r.statement.Nullable(i, len(r.result.Columns))
 }
 
 func (r *rows) ColumnTypeScanType(i int) reflect.Type {

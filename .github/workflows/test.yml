@@ -15,6 +15,18 @@ env:
   COVER_FAIL_UNDER: "90"
 
 jobs:
+  sql-reference:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+          cache-dependency-path: internal/sql/test/go.sum
+      - name: Run SQLite differential tests
+        working-directory: internal/sql/test
+        run: go test -count=1 ./...
+
   test:
     name: Test with Coverage
     runs-on: ubuntu-latest

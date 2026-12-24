@@ -265,12 +265,17 @@ func (t *translator) translate(x sql.Expr) (term, error) {
 		}
 		return term{kind: "boolean", node: binary(op, t.node(a), constant(nil))}, nil
 	case *sql.UnaryExpr:
-		if _, literal := n.X.(*sql.NumberLit); !literal || n.Op == sql.NOT {
+		if _, literal := n.X.(*sql.NumberLit); !literal || n.Op == sql.NOT || n.Op == sql.BITNOT {
 			a, err := t.translate(n.X)
 			if err != nil {
 				return term{}, err
 			}
 			switch {
+			case n.Op == sql.BITNOT:
+				if a.kind != "integer" && a.kind != "null" {
+					return term{}, fmt.Errorf("bitwise NOT requires integer")
+				}
+				return t.operation(sql.MINUS, term{kind: "integer", node: constant(int64(-1))}, a)
 			case n.Op == sql.NOT:
 				return t.not(a)
 			case (n.Op == sql.MINUS || n.Op == sql.PLUS) && numeric(a.kind):
@@ -418,8 +423,16 @@ func (t *translator) caseBranches(n *sql.CaseExpr, operand term) (term, error) {
 	return term{kind: kind, node: result}, nil
 }
 
-func (t *translator) function(n *sql.Call) (term, error) {
+func (t *translator) special(n *sql.Call) (term, error) {
 	name := strings.ToLower(n.Name.Name)
+	if (name == "try_cast" || name == "__try_cast") && len(n.Args) == 1 {
+		if c, ok := n.Args[0].(*sql.CastExpr); ok {
+			return t.convert(c, true)
+		}
+	}
+	if (name == "if" || name == "iif") && len(n.Args) == 3 {
+		return t.caseExpr(&sql.CaseExpr{Blocks: []*sql.CaseBlock{{Condition: n.Args[0], Body: n.Args[1]}}, ElseExpr: n.Args[2]})
+	}
 	if name == "nullif" && len(n.Args) == 2 {
 		a, err := t.translate(n.Args[0])
 		if err != nil {
@@ -457,23 +470,6 @@ func (t *translator) function(n *sql.Call) (term, error) {
 			result = binary("??", result, t.node(v))
 		}
 		return term{kind: kind, node: result}, nil
-	}
-	if name != "length" && name != "upper" && name != "lower" {
-		args := make([]term, len(n.Args))
-		for i, x := range n.Args {
-			switch name {
-			case "date", "time", "datetime", "strftime", "unixepoch", "julianday":
-				if lit, ok := x.(*sql.StringLit); ok && strings.EqualFold(lit.Value, "now") && (name == "strftime" && i == 1 || name != "strftime" && i == 0) {
-					x = &sql.TimestampLit{Value: "CURRENT_TIMESTAMP"}
-				}
-			}
-			v, err := t.translate(x)
-			if err != nil {
-				return term{}, err
-			}
-			args[i] = v
-		}
-		return t.scalar(name, args)
 	}
 	if len(n.Args) != 1 {
 		return term{}, fmt.Errorf("unsupported function or arity: %s", name)

@@ -14,61 +14,11 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// Bind the function and check its arity once. SQL NULL propagates through
-// these scalar calls. CASE and COALESCE keep their separate lazy lowering.
-func (t *translator) scalar(name string, args []term) (term, error) {
+func bindMath(t *translator, name string, args []term) (term, error) {
 	size := len(args)
-	kind := "text"
-	var fn func([]any) (any, error)
+	kind := "number"
+	var fn evaluatorFunc
 	switch name {
-	case "json_array", "json_object", "json_set", "json_remove", "json_patch":
-		return t.document(name, args)
-	case "ceil", "ceiling", "floor", "sqrt", "power", "pow", "log", "log10", "ln", "exp":
-		if size < 1 || size > 2 || size == 2 && name != "pow" && name != "power" && name != "log" || size == 1 && (name == "pow" || name == "power") {
-			return term{}, fmt.Errorf("wrong argument count for %s", name)
-		}
-		for _, a := range args {
-			if !numeric(a.kind) && a.kind != "null" {
-				return term{}, fmt.Errorf("%s expects numbers", name)
-			}
-		}
-		kind = "number"
-		fn = func(a []any) (any, error) {
-			number := func(x any) float64 {
-				if v, ok := x.(float64); ok {
-					return v
-				}
-				return float64(asInteger(x))
-			}
-			x := number(a[0])
-			switch name {
-			case "ceil", "ceiling":
-				x = math.Ceil(x)
-			case "floor":
-				x = math.Floor(x)
-			case "sqrt":
-				x = math.Sqrt(x)
-			case "power", "pow":
-				x = math.Pow(x, number(a[1]))
-			case "ln":
-				x = math.Log(x)
-			case "exp":
-				x = math.Exp(x)
-			default:
-				if len(a) == 2 {
-					if x <= 0 || x == 1 {
-						return nil, nil
-					}
-					x = math.Log(number(a[1])) / math.Log(x)
-				} else {
-					x = math.Log10(x)
-				}
-			}
-			if math.IsNaN(x) || math.IsInf(x, 0) {
-				return nil, nil
-			}
-			return x, nil
-		}
 	case "abs":
 		if size != 1 || (!numeric(args[0].kind) && args[0].kind != "null") {
 			return term{}, fmt.Errorf("abs expects a number")
@@ -107,52 +57,20 @@ func (t *translator) scalar(name string, args []term) (term, error) {
 			}
 			return math.Round(v*scale) / scale, nil
 		}
-	case "substr", "substring", "trim", "ltrim", "rtrim", "replace":
-		if size < 1 || size > 3 || (name == "substr" || name == "substring") && size < 2 || strings.HasSuffix(name, "trim") && size > 2 || name == "replace" && size != 3 {
-			return term{}, fmt.Errorf("wrong argument count for %s", name)
-		}
-		for i, a := range args {
-			want := "text"
-			if i > 0 && (name == "substr" || name == "substring") {
-				want = "integer"
-			}
-			if a.kind != want && a.kind != "null" && a.kind != "scalar" {
-				return term{}, fmt.Errorf("%s expects %s at argument %d", name, want, i+1)
-			}
-		}
-		fn = func(a []any) (any, error) { return textCall(name, a) }
-	case "json_extract", "json_type", "json_array_length", "json_valid", "->", "->>":
-		if size < 1 || size > 2 || name == "json_valid" && size != 1 || (name == "json_extract" || name == "->" || name == "->>") && size != 2 {
-			return term{}, fmt.Errorf("wrong argument count for %s", name)
-		}
-		switch name {
-		case "json_valid":
-			kind = "boolean"
-		case "json_array_length":
-			kind = "integer"
-		case "json_extract", "->>":
-			kind = "scalar"
-		case "->":
-			kind = "json"
-		}
-		fn = func(a []any) (any, error) { return jsonCall(name, a) }
-	case "date", "time", "datetime", "unixepoch", "strftime", "julianday":
-		if size < 1 || name == "strftime" && size < 2 {
-			return term{}, fmt.Errorf("missing arguments for %s", name)
-		}
-		switch name {
-		case "datetime":
-			kind = "date"
-		case "unixepoch":
-			kind = "integer"
-		case "julianday":
-			kind = "number"
-		}
-		fn = func(a []any) (any, error) { return dateCall(name, a) }
-	default:
-		return term{}, fmt.Errorf("unsupported function %q%s", name, Suggest(name, strings.Fields(Functions)))
 	}
 	return t.invoke(kind, args, fn), nil
+}
+func bindText(t *translator, name string, args []term) (term, error) {
+	for i, a := range args {
+		want := "text"
+		if i > 0 && (name == "substr" || name == "substring") {
+			want = "integer"
+		}
+		if a.kind != want && a.kind != "null" && a.kind != "scalar" {
+			return term{}, fmt.Errorf("%s expects %s at argument %d", name, want, i+1)
+		}
+	}
+	return t.invoke("text", args, named(name, textCall)), nil
 }
 
 func (t *translator) invoke(kind string, args []term, fn func([]any) (any, error)) term {
@@ -255,6 +173,9 @@ func textCall(name string, a []any) (any, error) {
 }
 
 func (t *translator) cast(c *sql.CastExpr) (term, error) {
+	return t.convert(c, false)
+}
+func (t *translator) convert(c *sql.CastExpr, try bool) (term, error) {
 	v, err := t.translate(c.X)
 	if err != nil {
 		return term{}, err
@@ -278,7 +199,35 @@ func (t *translator) cast(c *sql.CastExpr) (term, error) {
 	default:
 		return term{}, fmt.Errorf("unsupported cast to %s", c.Type.Name.Name)
 	}
-	return t.invoke(kind, []term{v}, func(a []any) (any, error) {
+	if v.eval != nil && numeric(v.kind) && numeric(kind) {
+		if kind == v.kind {
+			return v, nil
+		}
+		return term{kind: kind, eval: func(env any) (scalar, error) {
+			n, err := v.eval(env)
+			if err != nil || !n.valid {
+				return scalar{}, err
+			}
+			if kind == "number" {
+				return scalar{f: float64(n.i), valid: true}, nil
+			}
+			if math.IsNaN(n.f) || n.f < math.MinInt64 || n.f >= 1<<63 {
+				if try {
+					return scalar{}, nil
+				}
+				return scalar{}, fmt.Errorf("integer overflow")
+			}
+			return scalar{i: int64(n.f), valid: true}, nil
+		}}, nil
+	}
+	return t.invoke(kind, []term{v}, func(a []any) (result any, err error) {
+		if try {
+			defer func() {
+				if err != nil {
+					result, err = nil, nil
+				}
+			}()
+		}
 		x := a[0]
 		if kind == "date" {
 			return dateValue(x)
@@ -310,7 +259,11 @@ func (t *translator) cast(c *sql.CastExpr) (term, error) {
 		case "integer":
 			return strconv.ParseInt(strings.TrimSpace(s), 10, 64)
 		case "number":
-			return strconv.ParseFloat(strings.TrimSpace(s), 64)
+			n, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+			if err == nil && (math.IsInf(n, 0) || math.IsNaN(n)) {
+				err = fmt.Errorf("non-finite result")
+			}
+			return n, err
 		case "boolean":
 			return strconv.ParseBool(s)
 		case "json":
@@ -373,6 +326,9 @@ func jsonCall(name string, a []any) (any, error) {
 					return nil, fmt.Errorf("invalid JSON array index")
 				}
 				if !v.IsArray() {
+					if name == "json_exists" {
+						return false, nil
+					}
 					return nil, nil
 				}
 			default:
@@ -380,6 +336,9 @@ func jsonCall(name string, a []any) (any, error) {
 			}
 			v = v.Get(key)
 		}
+	}
+	if name == "json_exists" {
+		return v.Exists(), nil
 	}
 	if !v.Exists() {
 		return nil, nil
@@ -424,18 +383,6 @@ func jsonCall(name string, a []any) (any, error) {
 		return v.Value(), nil
 	}
 }
-
-// VectorFunction identifies calls bound by the row reader.
-func VectorFunction(name string) bool {
-	switch strings.ToLower(name) {
-	case "cosine_distance", "cosine_similarity", "vector_dimensions", "vector_norm", "vector_normalize", "l2_distance", "dot_product":
-		return true
-	}
-	return false
-}
-
-// Functions lists scalar calls available through SQL introspection.
-const Functions = "abs ceil ceiling coalesce cosine_distance cosine_similarity vector_norm vector_dimensions vector_normalize dot_product l2_distance date datetime exp floor ifnull json_array json_array_length json_extract json_object json_patch json_remove json_set json_type json_valid julianday length ln log log10 lower ltrim nullif pow power replace round rtrim sqrt strftime substr substring time trim unixepoch upper"
 
 // Suggest handles common single-character edits and adjacent transpositions.
 func Suggest(name string, candidates []string) string {

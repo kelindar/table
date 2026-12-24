@@ -42,6 +42,12 @@ func BenchmarkSQL(b *testing.B) {
 		name, query string
 		want        int
 	}{
+		{"percentiles", "SELECT round(median(score)+percentile(score,90)+percentile(score,99)) FROM items", 2388},
+		{"pattern", "SELECT COUNT(*) FROM items WHERE name REGEXP ?", 100},
+		{"texteq", "SELECT COUNT(*) FROM items WHERE name='row-42'", 1},
+		{"intgroup", "SELECT CAST(score AS INTEGER) FROM items GROUP BY 1 ORDER BY 1 DESC LIMIT 1", 999},
+		{"topname", "SELECT score FROM items ORDER BY name DESC LIMIT 1", 999},
+		{"analytics", "SELECT round(weighted_avg(score,score)+corr(score,score)) FROM items", 667},
 		{"in256", "SELECT COUNT(*) FROM items WHERE score IN (" + strings.Join(list, ",") + ")", 256},
 		{"fold", "SELECT SUM(score+(2+3)*(7-4)) FROM items", 514500},
 		{"strings", "SELECT length(lower(?))", 5},
@@ -65,7 +71,9 @@ func BenchmarkSQL(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				var row *sql.Row
-				if tc.name == "strings" {
+				if tc.name == "pattern" {
+					row = stmt.QueryRow("^row-9[0-9]{2}$")
+				} else if tc.name == "strings" {
 					toggle ^= 1
 					row = stmt.QueryRow([]string{"Hello", "TEST"}[toggle])
 				} else if tc.name == "changing" {

@@ -39,14 +39,14 @@ func TestPlanBindings(t *testing.T) {
 func TestStringSlots(t *testing.T) {
 	tree, err := Parse("SELECT lower(?)")
 	require.NoError(t, err)
-	x := tree.node.(*ast.SelectStatement).Columns[0].Expr
+	x := tree.Node.(*ast.SelectStatement).Columns[0].Expr
 	state := newExecution().(*execution)
 	var slot *parameter
 	for _, s := range []string{"A", "B", "A"} {
 		b := binder{execution: state, evalErr: &state.err, args: []driver.NamedValue{{Value: s}}}
 		f, err := b.compiled(t.Context(), x)
 		require.NoError(t, err)
-		assert.Equal(t, strings.ToLower(s), f.value(nil))
+		assert.Equal(t, strings.ToLower(s), f.Value(nil))
 		require.Len(t, state.text, 1)
 		if slot != nil {
 			assert.Same(t, slot, state.text[0])
@@ -63,10 +63,10 @@ func TestTypedSlots(t *testing.T) {
 	state := newExecution().(*execution)
 	for _, v := range []int64{4, 8, 2} {
 		b := binder{execution: state, evalErr: &state.err, args: []driver.NamedValue{{Value: v}}}
-		x := tree.node.(*ast.SelectStatement).Columns[0].Expr
+		x := tree.Node.(*ast.SelectStatement).Columns[0].Expr
 		f, err := b.compiled(t.Context(), x)
 		require.NoError(t, err)
-		assert.Equal(t, v <= 5, f.value(nil))
+		assert.Equal(t, v <= 5, f.Value(nil))
 		require.Len(t, state.entries[x].args, 1)
 		assert.True(t, state.entries[x].args[0].dynamic)
 	}

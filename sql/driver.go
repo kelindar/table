@@ -152,5 +152,5 @@ func (s *stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driv
 	if err != nil {
 		return nil, engine.Failure("execution", err)
 	}
-	return &rows{result: r}, nil
+	return &rows{result: r, statement: &s.sql}, nil
 }

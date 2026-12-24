@@ -177,6 +177,14 @@ func TestSemanticSearch(t *testing.T) {
 	assert.Equal(t, 1, model.calls)
 	require.NoError(t, db.QueryRow("SELECT cosine_distance(vec,?) AS d FROM docs WHERE cosine_distance(vec,?)<0.5 ORDER BY d LIMIT 1", "same", "same").Scan(&distance))
 	assert.Equal(t, 2, model.calls)
+	var plan string
+	require.NoError(t, db.QueryRow("EXPLAIN VALIDATE SELECT cosine_similarity(vec,?) FROM docs", "probe").Scan(&plan))
+	assert.Equal(t, 2, model.calls)
+	for i, fn := range []string{"cosine_similarity", "dot_product", "l2_distance"} {
+		q := fmt.Sprintf("SELECT %s(vec,?) AS d FROM docs WHERE %s(vec,?) IS NOT NULL ORDER BY d LIMIT 1", fn, fn)
+		require.NoError(t, db.QueryRow(q, "same", "same").Scan(&distance))
+		assert.Equal(t, 3+i, model.calls)
+	}
 	var title string
 	var vec []byte
 	require.NoError(t, db.QueryRow("SELECT title,vec FROM docs WHERE vec IS NULL").Scan(&title, &vec))
@@ -996,4 +1004,123 @@ func TestVectorMetrics(t *testing.T) {
 	require.NoError(t, db.QueryRow("SELECT name FROM docs ORDER BY cosine_similarity(vec,?) + CASE WHEN name MATCH 'second' THEN 1 ELSE 0 END DESC LIMIT 1", query).Scan(&name))
 	assert.Equal(t, "second", name)
 	require.Error(t, db.QueryRow("SELECT dot_product(vec,?) FROM docs", []float32{1}).Scan(&dot))
+}
+
+func TestAgentControls(t *testing.T) {
+	db, store := database(t)
+	_, err := db.Exec("CREATE TABLE facts(n INTEGER,word TEXT)")
+	require.NoError(t, err)
+	_, err = db.Exec("INSERT INTO facts(n,word) VALUES(1,'A'),(2,'b'),(3,'c'),(4,'b')")
+	require.NoError(t, err)
+	var plan string
+	require.NoError(t, db.QueryRow("EXPLAIN VALIDATE SELECT word FROM facts WHERE n>?", 1).Scan(&plan))
+	assert.Contains(t, plan, "SCAN")
+	var e *tablesql.Error
+	err = db.QueryRow("EXPLAIN VALIDATE SELECT missing FROM facts").Scan(&plan)
+	require.ErrorAs(t, err, &e)
+	assert.Positive(t, e.Column)
+	err = db.QueryRow("SELECT 1 +").Scan(&plan)
+	require.ErrorAs(t, err, &e)
+	assert.Equal(t, 1, e.Line)
+	assert.Positive(t, e.Column)
+	rows, err := db.Query("SHOW STATS FROM facts")
+	require.NoError(t, err)
+	stats := collectRows(t, rows)
+	require.Len(t, stats, 2)
+	assert.Equal(t, 3.0, stats[1]["distinct_values"])
+	rows, err = db.Query("SHOW FUNCTIONS FULL")
+	require.NoError(t, err)
+	assert.Contains(t, collectRows(t, rows), map[string]any{"name": "corr", "kind": "aggregate", "signature": "corr(number, number)", "returns": "real"})
+	rows, err = db.Query("EXPLAIN ANALYZE VERBOSE SELECT word,sum(n) FROM facts GROUP BY word ORDER BY 2")
+	require.NoError(t, err)
+	details := collectRows(t, rows)
+	require.Len(t, details, 1)
+	assert.Equal(t, 3.0, details[0]["groups"])
+	assert.Equal(t, 3.0, details[0]["sorted"])
+	assert.Positive(t, details[0]["peak_buffered_bytes"])
+	rows, err = db.Query("SELECT word,_id AS id FROM facts")
+	require.NoError(t, err)
+	types, err := rows.ColumnTypes()
+	require.NoError(t, err)
+	nullable, ok := types[0].Nullable()
+	assert.True(t, nullable && ok)
+	nullable, ok = types[1].Nullable()
+	assert.True(t, ok && !nullable)
+	rows.Close()
+	for _, tc := range []struct {
+		q    string
+		opts tablesql.Options
+	}{
+		{"SELECT word,count(*) FROM facts GROUP BY word", tablesql.Options{MaxGroups: 2}},
+		{"SELECT median(n) FROM facts", tablesql.Options{MaxBufferedBytes: 112}},
+		{"SELECT group_concat(word ORDER BY n) FROM facts", tablesql.Options{MaxBufferedBytes: 170}},
+		{"SELECT n FROM facts ORDER BY n", tablesql.Options{MaxBufferedBytes: 100}},
+		{"SHOW STATS FROM facts", tablesql.Options{MaxScannedRows: 1}},
+	} {
+		limited := tablesql.OpenWithOptions(store, tc.opts)
+		err := limited.QueryRow(tc.q).Scan(&plan)
+		require.ErrorAs(t, err, &e, tc.q)
+		assert.Equal(t, "limit", e.Code)
+		limited.Close()
+	}
+	var val *int
+	require.NoError(t, db.QueryRow("SELECT try_cast('x' AS INTEGER)").Scan(&val))
+	assert.Nil(t, val)
+	require.NoError(t, db.QueryRow("SELECT try_cast(try_cast('42' AS TEXT) AS INTEGER)").Scan(&val))
+	require.NotNil(t, val)
+	assert.Equal(t, 42, *val)
+}
+
+func TestMoreAggregates(t *testing.T) {
+	db, _ := database(t)
+	_, err := db.Exec("CREATE TABLE facts(n INTEGER,word TEXT)")
+	require.NoError(t, err)
+	_, err = db.Exec("INSERT INTO facts(n,word) VALUES(1,'A'),(2,'b'),(3,'c'),(4,'b')")
+	require.NoError(t, err)
+	stmt, err := db.Prepare("SELECT total(n),arg_min(word,n),arg_max(word,n),mode(word),percentile_disc(n,0.5),median(n),percentile(n,100),corr(n,n),covar_pop(n,n),covar_samp(n,n),weighted_avg(n,n),string_agg(word,',' ORDER BY n) FROM facts")
+	require.NoError(t, err)
+	defer stmt.Close()
+	for range 3 {
+		var total, disc, median, high, corr, pop, samp, avg float64
+		var low, maxWord, mode, joined string
+		require.NoError(t, stmt.QueryRow().Scan(&total, &low, &maxWord, &mode, &disc, &median, &high, &corr, &pop, &samp, &avg, &joined))
+		assert.Equal(t, []string{"A", "b", "b", "A,b,c,b"}, []string{low, maxWord, mode, joined})
+		assert.InDeltaSlice(t, []float64{10, 2, 2.5, 4, 1, 1.25, 5.0 / 3, 3}, []float64{total, disc, median, high, corr, pop, samp, avg}, 1e-8)
+	}
+}
+
+func TestGroupReuse(t *testing.T) {
+	db, _ := database(t)
+	_, err := db.Exec("CREATE TABLE scores(n INTEGER, label TEXT)")
+	require.NoError(t, err)
+	stmt, err := db.Prepare("SELECT median(n),percentile(n,100),group_concat(label ORDER BY n),mode(n) FROM scores")
+	require.NoError(t, err)
+	defer stmt.Close()
+	for i := 1; i <= 5; i++ {
+		_, err = db.Exec("INSERT INTO scores(n,label) VALUES (?,?)", i, fmt.Sprint(i))
+		require.NoError(t, err)
+		var median, high float64
+		var joined string
+		var mode int
+		require.NoError(t, stmt.QueryRow().Scan(&median, &high, &joined, &mode))
+		assert.Equal(t, float64(i+1)/2, median)
+		assert.Equal(t, float64(i), high)
+		assert.Equal(t, "1,2,3,4,5"[:2*i-1], joined)
+	}
+	done := make(chan error, 8)
+	for range 8 {
+		go func() {
+			var median, high float64
+			var joined string
+			var mode int
+			err := stmt.QueryRow().Scan(&median, &high, &joined, &mode)
+			if err == nil && (median != 3 || high != 5 || joined != "1,2,3,4,5") {
+				err = fmt.Errorf("unexpected prepared results %v %v %s", median, high, joined)
+			}
+			done <- err
+		}()
+	}
+	for range 8 {
+		assert.NoError(t, <-done)
+	}
 }

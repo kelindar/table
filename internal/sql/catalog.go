@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/kelindar/table"
+	"github.com/kelindar/table/internal/sql/record"
 )
 
 // Catalog rows are small and rebuilt on each query, so prepared statements
@@ -53,12 +54,12 @@ func (b *binder) loadCatalog(ctx context.Context, name string) error {
 	return nil
 }
 
-func (c *catalog) field(name, typ string) (expression, error) {
+func (c *catalog) field(name, typ string) (record.Expression, error) {
 	switch typ {
 	case "INTEGER":
-		return expression{kind: "integer", integer: func(*table.RowReader) (int64, bool) { return c.rows[c.current][name].(int64), true }}, nil
+		return record.Expression{Kind: "integer", Integer: func(*table.RowReader) (int64, bool) { return c.rows[c.current][name].(int64), true }}, nil
 	case "TEXT":
-		return expression{kind: "text", read: func(*table.RowReader) any { return c.rows[c.current][name] }}, nil
+		return record.Expression{Kind: "text", Read: func(*table.RowReader) any { return c.rows[c.current][name] }}, nil
 	}
-	return expression{}, fmt.Errorf("unknown catalog column %q", name)
+	return record.Expression{}, fmt.Errorf("unknown catalog column %q", name)
 }

@@ -9,14 +9,18 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/kelindar/table"
-	"github.com/kelindar/table/internal/expr"
+	"github.com/kelindar/table/internal/sql/aggregate"
+	budget "github.com/kelindar/table/internal/sql/limit"
+	"github.com/kelindar/table/internal/sql/plan"
+	"github.com/kelindar/table/internal/sql/record"
 	ast "github.com/rqlite/sql"
 )
 
-func (b *binder) project(ctx context.Context, cols []*ast.ResultColumn, out *Result) ([]expression, error) {
-	fields := make([]expression, 0, len(cols))
+func (b *binder) Project(ctx context.Context, cols []*ast.ResultColumn, out *Result) ([]record.Expression, error) {
+	fields := make([]record.Expression, 0, len(cols))
 	width := len(cols)
 	for _, col := range cols {
 		if col.Star.IsValid() {
@@ -39,15 +43,15 @@ func (b *binder) project(ctx context.Context, cols []*ast.ResultColumn, out *Res
 				}
 				fields = append(fields, f)
 				out.Columns = append(out.Columns, name)
-				out.Kinds = append(out.Kinds, f.kind)
+				out.Kinds = append(out.Kinds, f.Kind)
 			}
 			continue
 		}
-		f, err := b.expr(ctx, col.Expr)
+		f, err := b.Expr(ctx, col.Expr)
 		if err != nil {
 			return nil, err
 		}
-		name := f.name
+		name := f.Name
 		if col.Alias != nil {
 			name = col.Alias.Name
 		} else if name == "" {
@@ -55,65 +59,9 @@ func (b *binder) project(ctx context.Context, cols []*ast.ResultColumn, out *Res
 		}
 		out.Columns = append(out.Columns, name)
 		fields = append(fields, f)
-		out.Kinds = append(out.Kinds, f.kind)
+		out.Kinds = append(out.Kinds, f.Kind)
 	}
 	return fields, nil
-}
-
-func (out *Result) appendRow(row *table.RowReader, fields []expression) {
-	out.Values = slices.Grow(out.Values, len(fields))
-	for _, f := range fields {
-		out.Values = append(out.Values, f.value(row))
-	}
-}
-
-// Direction applies only to non-NULL values. An explicit NULLS clause
-// overrides the default independently for every ORDER BY term.
-type direction struct {
-	desc, nullsLast, nocase bool
-}
-
-func ordering(term *ast.OrderingTerm) direction {
-	desc := term.Desc.IsValid()
-	return direction{desc: desc, nullsLast: term.NullsLast.IsValid() || desc && !term.NullsFirst.IsValid()}
-}
-
-// missing compares a pair with at least one NULL.
-func (d direction) missing(aValid, bValid bool) int {
-	if aValid == bValid {
-		return 0
-	}
-	if aValid == d.nullsLast {
-		return -1
-	}
-	return 1
-}
-
-func (d direction) compare(a, b value) int {
-	if !a.valid || !b.valid {
-		return d.missing(a.valid, b.valid)
-	}
-	// JSON scalar expressions can mix types within one column.
-	var c int
-	switch {
-	case a.tag == integerTag && b.tag == realTag:
-		c = expr.CompareReal(a.i, b.f)
-	case b.tag == integerTag && a.tag == realTag:
-		c = -expr.CompareReal(b.i, a.f)
-	default:
-		c = cmp.Or(cmp.Compare(a.tag, b.tag), cmp.Compare(a.f, b.f), cmp.Compare(a.i, b.i))
-		if c == 0 {
-			if d.nocase {
-				c = strings.Compare(strings.ToLower(a.s), strings.ToLower(b.s))
-			} else {
-				c = strings.Compare(a.s, b.s)
-			}
-		}
-	}
-	if d.desc {
-		return -c
-	}
-	return c
 }
 
 type hit struct {
@@ -125,22 +73,17 @@ type hit struct {
 	slot       int
 }
 
-type sortField struct {
-	expression
-	direction
-}
-
 // A single sort key stays inline. Multiple keys use one flat buffer
 // indexed by slot so heap swaps never have to move tuples.
 type ranking struct {
 	hits  []hit
-	first direction
+	first record.Direction
 	multi *tupleOrder
 }
 
 type tupleOrder struct {
-	fields []sortField
-	keys   []value
+	fields []record.SortField
+	keys   []record.Value
 }
 
 func (r *ranking) order(a, b hit) int { return r.compare(&a, &b) }
@@ -148,7 +91,7 @@ func (r *ranking) order(a, b hit) int { return r.compare(&a, &b) }
 func (r *ranking) compare(a, b *hit) int {
 	if r.multi != nil {
 		for i := range r.multi.fields {
-			if c := r.multi.fields[i].compare(r.multi.keys[a.slot+i], r.multi.keys[b.slot+i]); c != 0 {
+			if c := r.multi.fields[i].Compare(r.multi.keys[a.slot+i], r.multi.keys[b.slot+i]); c != 0 {
 				return c
 			}
 		}
@@ -158,18 +101,18 @@ func (r *ranking) compare(a, b *hit) int {
 		case a.numeric && b.numeric:
 			c = cmp.Compare(a.number, b.number)
 		case a.key == nil || b.key == nil:
-			if c := r.first.missing(a.numeric || a.key != nil, b.numeric || b.key != nil); c != 0 {
+			if c := r.first.Missing(a.numeric || a.key != nil, b.numeric || b.key != nil); c != 0 {
 				return c
 			}
 		default:
-			if r.first.nocase {
+			if r.first.NoCase {
 				c = strings.Compare(strings.ToLower(a.key.(string)), strings.ToLower(b.key.(string)))
 			} else {
 				c = compare(a.key, b.key)
 			}
 		}
 		if c != 0 {
-			if r.first.desc {
+			if r.first.Desc {
 				return -c
 			}
 			return c
@@ -183,7 +126,7 @@ func (m *tupleOrder) read(reader *table.RowReader) int {
 	slot := len(m.keys)
 	m.keys = slices.Grow(m.keys, len(m.fields))[:slot+len(m.fields)]
 	for i := range m.fields {
-		m.keys[slot+i] = readValue(m.fields[i].expression, reader)
+		m.keys[slot+i] = record.ReadValue(m.fields[i].Expression, reader)
 	}
 	return slot
 }
@@ -209,17 +152,21 @@ func (r *ranking) Pop() any {
 
 var countKinds = []string{"integer"}
 
-func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectStatement, plan *Statement) (Result, error) {
+func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectStatement, stmt *Statement) (Result, error) {
 	b.shareDistance = n.WhereExpr != nil || len(n.Columns) > 1 || len(n.OrderingTerms) > 1
 	var out Result
-	var fields []expression
+	var fields []record.Expression
 	var count int64
 	var err error
-	var groups *groupPlan
-	grouped := plan.grouped
-	counting := !grouped && !n.Distinct.IsValid() && countAll(n)
-	if grouped || n.Distinct.IsValid() {
-		groups, err = b.groupPlan(ctx, n, grouped, &out)
+	var groups *aggregate.Plan
+	grouped := stmt.Grouped
+	counting := !grouped && !n.Distinct.IsValid() && plan.CountAll(n)
+	reuse := grouped && b.execution != nil && b.catalog == nil && len(b.args) == 0 && stmt.cacheGroup
+	cached := reuse && b.execution.group != nil
+	if cached {
+		groups = b.execution.group
+	} else if grouped || n.Distinct.IsValid() {
+		groups, err = aggregate.New(ctx, b, n, grouped)
 		if err != nil {
 			return out, err
 		}
@@ -230,12 +177,12 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 			out.Columns[0] = alias.Name
 		}
 	} else {
-		fields, err = plan.projection.bind(ctx, b, n, &out)
+		fields, err = stmt.projection.bind(ctx, b, n, &out)
 		if err != nil {
 			return out, err
 		}
 	}
-	scan, err := plan.access.bind(ctx, b)
+	scan, err := b.bindAccess(ctx, stmt.Access)
 	if b.selection != nil {
 		scan = *b.selection
 	}
@@ -244,26 +191,35 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 	}
 	match := scan.match
 	orderIndex := -1
-	var order expression
+	var order record.Expression
 	var ranked *ranking
 	if groups != nil {
-		if err := groups.bind(ctx, b, n); err != nil {
+		out.Columns, out.Kinds = groups.Columns, groups.Kinds
+		if !cached {
+			if err := groups.Bind(ctx, b, n); err != nil {
+				return out, err
+			}
+			if reuse {
+				b.execution.group = groups
+			}
+		}
+		if err := groups.Init(b.meter); err != nil {
 			return out, err
 		}
 	} else if len(n.OrderingTerms) > 0 {
 		ranked = &ranking{}
 		if len(n.OrderingTerms) > 1 {
-			ranked.multi = &tupleOrder{fields: make([]sortField, len(n.OrderingTerms))}
+			ranked.multi = &tupleOrder{fields: make([]record.SortField, len(n.OrderingTerms))}
 		}
 		for i, term := range n.OrderingTerms {
-			var field expression
-			x, fold, err := sortExpr(term.X)
+			var field record.Expression
+			x, fold, err := record.SortExpr(term.X)
 			if err != nil {
 				return out, err
 			}
-			dir := ordering(term)
-			dir.nocase = fold
-			idx, err := position(x, len(fields))
+			dir := record.Ordering(term)
+			dir.NoCase = fold
+			idx, err := record.Position(x, len(fields))
 			if err != nil {
 				return out, err
 			}
@@ -275,23 +231,23 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 					field = fields[idx]
 				}
 			}
-			if field.kind == "" {
-				field, err = b.expr(ctx, x)
+			if field.Kind == "" {
+				field, err = b.Expr(ctx, x)
 				if err != nil {
 					return out, err
 				}
 			}
-			if fold && field.kind != "text" {
+			if fold && field.Kind != "text" {
 				return out, fmt.Errorf("NOCASE requires text")
 			}
-			if field.kind == "vector" {
+			if field.Kind == "vector" {
 				return out, fmt.Errorf("cannot sort vectors directly")
 			}
 			if ranked.multi == nil {
 				order, ranked.first = field, dir
 				orderIndex = idx
 			} else {
-				ranked.multi.fields[i] = sortField{field, dir}
+				ranked.multi.fields[i] = record.SortField{Expression: field, Direction: dir}
 			}
 		}
 	}
@@ -309,6 +265,9 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 	if !b.buffer {
 		err = b.done()
 	}
+	if err == nil && stmt.Validate {
+		return stmt.explainPlan(), nil
+	}
 	if err != nil || limit == 0 {
 		return out, err
 	}
@@ -320,19 +279,20 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 		return out, err
 	}
 	if t != nil && !scan.lookup && groups == nil && !counting && ranked == nil && !b.buffer {
-		return b.stream(ctx, t, out, fields, match, limit, offset, plan.projection)
+		return b.stream(ctx, t, out, fields, match, limit, offset, stmt.projection)
 	}
 	keep := offset + min(limit, math.MaxInt-offset)
 	if ranked != nil && keep <= 64 {
 		ranked.hits = make([]hit, 0, keep)
 		if m := ranked.multi; m != nil {
-			m.keys = make([]value, 0, (keep+1)*len(m.fields))
+			m.keys = make([]record.Value, 0, (keep+1)*len(m.fields))
 		}
 	}
+	borrow := order.Kind == "text" && order.Name != "" && order.Name != "_id" && b.catalog == nil && ranked != nil && ranked.multi == nil && !ranked.first.NoCase
 	var reader table.RowReader
 	visit := func(row table.Row) bool {
 		if m := b.meter; m != nil {
-			err = m.scan()
+			err = m.Scan()
 			if err != nil {
 				return false
 			}
@@ -342,17 +302,28 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 			return b.err() == nil
 		}
 		if b.meter != nil {
-			b.meter.matched++
+			b.meter.Matched++
 		}
 		switch {
 		case groups != nil:
-			if err = groups.add(&reader); err != nil || (!grouped && len(groups.order) == 0 && groups.rows >= keep) {
+			var start time.Time
+			if b.meter != nil && b.meter.Verbose {
+				start = time.Now()
+			}
+			err = groups.Add(&reader)
+			if !start.IsZero() {
+				b.meter.GroupTime += time.Since(start)
+			}
+			if err != nil {
 				return false
 			}
 			if b.meter != nil {
-				if err = b.meter.buffer(groups.rows); err != nil {
+				if err = b.meter.Buffer(groups.Rows); err != nil {
 					return false
 				}
+			}
+			if !grouped && !groups.Ordered() && groups.Rows >= keep {
+				return false
 			}
 		case counting:
 			count++
@@ -365,15 +336,33 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 			switch {
 			case m != nil:
 				h.slot = m.read(&reader)
-			case order.number != nil:
-				h.number, h.numeric = order.number(&reader)
+			case borrow:
+				if text, ok := reader.BorrowText(order.Name); ok {
+					if ranked.Len() == keep {
+						if root, ok := ranked.hits[0].key.(string); ok {
+							c := strings.Compare(text, root)
+							if ranked.first.Desc {
+								c = -c
+							}
+							if c > 0 || c == 0 && row.ID() >= ranked.hits[0].row.ID() {
+								return true
+							}
+						}
+					}
+					h.key = strings.Clone(text)
+				}
+			case order.Number != nil:
+				h.number, h.numeric = order.Number(&reader)
 			default:
-				h.key = order.value(&reader)
+				h.key = order.Value(&reader)
 			}
 			h.row = row
 			if ranked.Len() < keep {
 				if b.meter != nil {
-					if err = b.meter.buffer(ranked.Len() + 1); err != nil {
+					if err = b.meter.Reserve(ranked.cost(h)); err != nil {
+						return false
+					}
+					if err = b.meter.Buffer(ranked.Len() + 1); err != nil {
 						return false
 					}
 				}
@@ -384,6 +373,11 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 				}
 			} else {
 				better := ranked.compare(&h, &ranked.hits[0]) < 0
+				if better && b.meter != nil {
+					if err = b.meter.Reserve(ranked.cost(h) - ranked.cost(ranked.hits[0])); err != nil {
+						return false
+					}
+				}
 				if m != nil {
 					m.finish(h.slot, ranked.hits[0].slot, better)
 					h.slot = ranked.hits[0].slot
@@ -398,18 +392,30 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 			offset--
 		default:
 			if b.meter != nil {
-				if err = b.meter.buffer(len(out.Values)/len(fields) + 1); err != nil {
+				if err = b.meter.Buffer(len(out.Values)/len(fields) + 1); err != nil {
 					return false
 				}
 			}
-			out.appendRow(&reader, fields)
+			out.AppendRow(&reader, fields)
+			if b.meter != nil {
+				if err = b.meter.Reserve(budget.RowBytes(out.Values[len(out.Values)-len(fields):])); err != nil {
+					return false
+				}
+			}
 			limit--
 			return limit > 0 && b.err() == nil
 		}
 		return b.err() == nil
 	}
+	var started time.Time
+	if b.meter != nil && b.meter.Verbose {
+		started = time.Now()
+	}
 	if scanErr := scan.each(ctx, t, b.catalog, visit); scanErr != nil {
 		return out, scanErr
+	}
+	if !started.IsZero() {
+		b.meter.ScanTime = time.Since(started)
 	}
 	if b.err() != nil {
 		return Result{}, b.err()
@@ -418,14 +424,21 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 		return Result{}, err
 	}
 	if groups != nil {
-		return groups.finish(ctx, out, offset, limit)
+		return groups.Finish(ctx, out, offset, limit)
 	}
 	if counting && offset == 0 {
 		out.Values = []any{count}
 	}
 	if ranked != nil && ranked.Len() > offset {
 		out.Values = make([]any, 0, (ranked.Len()-offset)*len(fields))
+		if !started.IsZero() {
+			started = time.Now()
+			b.meter.Sorted = len(ranked.hits)
+		}
 		slices.SortFunc(ranked.hits, ranked.order)
+		if !started.IsZero() {
+			b.meter.SortTime += time.Since(started)
+		}
 		for i := offset; i < ranked.Len(); i++ {
 			if err := ctx.Err(); err != nil {
 				return out, err
@@ -443,7 +456,12 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 						out.Values = append(out.Values, hit.key)
 					}
 				} else {
-					out.Values = append(out.Values, field.value(&reader))
+					out.Values = append(out.Values, field.Value(&reader))
+				}
+			}
+			if b.meter != nil {
+				if err = b.meter.Reserve(budget.RowBytes(out.Values[len(out.Values)-len(fields):])); err != nil {
+					return Result{}, err
 				}
 			}
 			if b.err() != nil {

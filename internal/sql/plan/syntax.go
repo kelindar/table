@@ -1,9 +1,8 @@
-package sql
+package plan
 
 import (
 	"database/sql/driver"
 	"fmt"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -99,8 +98,8 @@ func (s *Statement) extensions(text string) (string, error) {
 		if len(list) != 1 {
 			return "", fmt.Errorf("expected a single UPDATE")
 		}
-		s.window = list[0].(*ast.SelectStatement)
-		if s.window.LimitExpr == nil || s.window.Compound != nil {
+		s.Window = list[0].(*ast.SelectStatement)
+		if s.Window.LimitExpr == nil || s.Window.Compound != nil {
 			return "", fmt.Errorf("UPDATE ORDER BY requires LIMIT")
 		}
 		text = string(src[:tail]) + " " + string(src[end:])
@@ -108,7 +107,7 @@ func (s *Statement) extensions(text string) (string, error) {
 	return text, nil
 }
 
-func (s *Statement) arguments(args []driver.NamedValue) ([]driver.NamedValue, error) {
+func (s *Statement) Arguments(args []driver.NamedValue) ([]driver.NamedValue, error) {
 	if len(s.names) == 0 {
 		for _, a := range args {
 			if a.Name != "" {
@@ -157,42 +156,6 @@ func (s *Statement) arguments(args []driver.NamedValue) ([]driver.NamedValue, er
 	return ordered, nil
 }
 
-func position(x ast.Expr, width int) (int, error) {
-	if unary, ok := x.(*ast.UnaryExpr); ok {
-		if _, literal := unary.X.(*ast.NumberLit); literal {
-			switch unary.Op {
-			case ast.PLUS:
-				x = unary.X
-			case ast.MINUS:
-				return -1, fmt.Errorf("negative column position")
-			}
-		}
-	}
-	n, ok := x.(*ast.NumberLit)
-	if !ok || strings.ContainsAny(n.Value, ".eE") {
-		return -1, nil
-	}
-	v, err := strconv.Atoi(n.Value)
-	if err != nil || v < 1 || v > width {
-		return -1, fmt.Errorf("column position %s outside 1..%d", n.Value, width)
-	}
-	return v - 1, nil
-}
-
-func sortExpr(x ast.Expr) (ast.Expr, bool, error) {
-	if c, ok := x.(*ast.CollateExpr); ok {
-		switch strings.ToLower(c.Collation.Name.Name) {
-		case "nocase":
-			return c.X, true, nil
-		case "binary":
-			return c.X, false, nil
-		default:
-			return nil, false, fmt.Errorf("unsupported collation %q", c.Collation.Name.Name)
-		}
-	}
-	return x, false, nil
-}
-
 func containsFold(text, word string) bool {
 	for len(text) >= len(word) {
 		if strings.EqualFold(text[:len(word)], word) {
@@ -206,10 +169,10 @@ func containsFold(text, word string) bool {
 // NumInput counts distinct named arguments and positional slots. EXPLAIN
 // describes parameterized statements without requiring actual bindings.
 func (s *Statement) NumInput(query string) int {
-	if s.explain {
+	if s.Explain {
 		return -1
 	}
-	if s.node == nil {
+	if s.Node == nil {
 		return 0
 	}
 	count := 0
@@ -238,10 +201,18 @@ func extendedCalls(text string) string {
 	var buf strings.Builder
 	src := []rune(text)
 	start, depth, ordered := 0, 0, 0
+	var casts []int
 	p := tokens{scanner: ast.NewScanner(strings.NewReader(text))}
 	for p.next(); p.kind != ast.EOF && p.kind != ast.ILLEGAL; p.next() {
 		pos := p.pos.Offset
 		switch p.kind {
+		case ast.IDENT:
+			if strings.EqualFold(p.lit, "try_cast") {
+				buf.WriteString(string(src[start:pos]))
+				buf.WriteString("__try_cast(CAST")
+				start = pos + 8
+				casts = append(casts, depth+1)
+			}
 		case ast.LP:
 			depth++
 		case ast.ORDER:
@@ -251,6 +222,12 @@ func extendedCalls(text string) string {
 				start, ordered = pos, depth
 			}
 		case ast.RP:
+			if n := len(casts); n > 0 && depth == casts[n-1] {
+				buf.WriteString(string(src[start:pos]))
+				buf.WriteByte(')')
+				start = pos
+				casts = casts[:n-1]
+			}
 			if depth == ordered && ordered > 0 {
 				buf.WriteString(string(src[start:pos]))
 				buf.WriteByte(')')

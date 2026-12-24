@@ -243,6 +243,20 @@ func between(a, lo, hi term, negate bool) evaluator {
 // INTEGER math is signed and checked even for intermediate results.
 func integer(op sql.Token, x, y int64) (scalar, error) {
 	switch op {
+	case sql.BITAND:
+		return scalar{i: x & y, valid: true}, nil
+	case sql.BITOR:
+		return scalar{i: x | y, valid: true}, nil
+	case sql.LSHIFT, sql.RSHIFT:
+		left := op == sql.LSHIFT
+		if y < 0 {
+			left = !left
+			y = -max(y, -64)
+		}
+		if left {
+			return scalar{i: x << y, valid: true}, nil
+		}
+		return scalar{i: x >> y, valid: true}, nil
 	case sql.PLUS:
 		if z := x + y; (y >= 0) == (z >= x) {
 			return scalar{i: z, valid: true}, nil

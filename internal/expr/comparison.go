@@ -11,6 +11,9 @@ import (
 
 // Bind all arguments in source order. Constant lists share a lookup across rows.
 func (t *translator) inList(a term, list []sql.Expr, negate bool) (term, error) {
+	if len(list) == 0 {
+		return term{kind: "boolean", node: constant(negate)}, nil
+	}
 	items := make([]term, len(list))
 	values := make([]any, 0, len(list))
 	missing, dynamic := false, false
@@ -161,9 +164,20 @@ func scalarOrder(op sql.Token, x, y any) (any, error) {
 	if op == sql.EQ || op == sql.NE {
 		return (x == y) == (op == sql.EQ), nil
 	}
+	_, xs := x.(string)
+	_, ys := y.(string)
+	if xs != ys {
+		return compare(op, int64(cmp.Compare(boolInt(xs), boolInt(ys))), 0), nil
+	}
 	return nil, fmt.Errorf("incompatible comparison %T and %T", x, y)
 }
 
+func boolInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}
 func arithmetic(op sql.Token, x, y any) (any, error) {
 	a, b := number(x), number(y)
 	if !a.valid || !b.valid {
@@ -201,20 +215,54 @@ func arithmetic(op sql.Token, x, y any) (any, error) {
 // makes an ordering unknown. Equality can still be disproved by a later pair.
 func (t *translator) rows(op sql.Token, left *sql.ExprList, right sql.Expr) (term, error) {
 	r, ok := right.(*sql.ExprList)
-	if !ok || len(left.Exprs) < 2 || len(left.Exprs) != len(r.Exprs) {
+	if !ok || len(left.Exprs) < 2 {
 		return term{}, fmt.Errorf("expected equal row widths")
 	}
-	parts := make([]term, 0, len(left.Exprs)*2)
-	for _, row := range []*sql.ExprList{left, r} {
-		for _, arg := range row.Exprs {
+	n := len(left.Exprs)
+	parts := make([]term, n*2)
+	bind := func(row *sql.ExprList, dst []term) error {
+		if len(row.Exprs) != n {
+			return fmt.Errorf("expected equal row widths")
+		}
+		for i, arg := range row.Exprs {
 			v, err := t.translate(arg)
+			if err != nil {
+				return err
+			}
+			dst[i] = v
+		}
+		return nil
+	}
+	if err := bind(left, parts[:n]); err != nil {
+		return term{}, err
+	}
+	if op == sql.IN || op == sql.NOTIN {
+		result := term{kind: "boolean", node: constant(false)}
+		for _, arg := range r.Exprs {
+			row, ok := arg.(*sql.ExprList)
+			if !ok {
+				return term{}, fmt.Errorf("expected row in IN list")
+			}
+			if err := bind(row, parts[n:]); err != nil {
+				return term{}, err
+			}
+			eq, err := t.rowComparison(sql.EQ, parts, n)
 			if err != nil {
 				return term{}, err
 			}
-			parts = append(parts, v)
+			result, _ = t.logic(sql.OR, result, eq)
 		}
+		if op == sql.NOTIN {
+			return t.not(result)
+		}
+		return result, nil
 	}
-	n := len(left.Exprs)
+	if err := bind(r, parts[n:]); err != nil {
+		return term{}, err
+	}
+	return t.rowComparison(op, parts, n)
+}
+func (t *translator) rowComparison(op sql.Token, parts []term, n int) (term, error) {
 	if op == sql.EQ || op == sql.NE {
 		var result term
 		for i := range n {

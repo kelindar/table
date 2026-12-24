@@ -1,10 +1,9 @@
-// Package sql binds a single SQL statement to native table operations.
-package sql
+// Package plan parses and plans a single SQL statement to native table operations.
+package plan
 
 import (
 	"fmt"
 	"strings"
-	"sync"
 
 	"github.com/kelindar/table"
 	ast "github.com/rqlite/sql"
@@ -12,23 +11,23 @@ import (
 
 // Statement is immutable and reusable across executions.
 type Statement struct {
-	name       string
+	Name       string
 	names      []string
-	window     *ast.SelectStatement
-	edits      *assignments
-	schema     table.Schema
-	node       ast.Statement
-	query      bool
-	showCreate bool
-	catalog    bool
-	grouped    bool
-	explain    bool
-	analyze    bool
-	show       string
-	access     access
-	source     *Statement
-	projection *projection
-	pool       *sync.Pool
+	Window     *ast.SelectStatement
+	Edits      *Assignments
+	Schema     table.Schema
+	Node       ast.Statement
+	Query      bool
+	ShowCreate bool
+	Catalog    bool
+	Grouped    bool
+
+	Explain           bool
+	Analyze           bool
+	Verbose, Validate bool
+	Show              string
+	Access            Access
+	Source            *Statement
 }
 
 // Parse accepts one statement. Metadata commands and native type declarations
@@ -39,26 +38,37 @@ func Parse(text string) (Statement, error) {
 	var s Statement
 	switch {
 	case p.take("SHOW"):
-		s.query = true
+		s.Query = true
 		if p.take("FUNCTIONS") {
-			s.show = "functions"
+			s.Show = "functions"
+			if p.take("FULL") {
+				s.Show = "signatures"
+			}
+		} else if p.take("CAPABILITIES") {
+			s.Show = "capabilities"
+		} else if p.take("STATS") {
+			if !p.take("FROM") {
+				return s, fmt.Errorf("expected SHOW STATS FROM table")
+			}
+			s.Name = p.ident()
+			s.Show = "stats"
 		} else if p.take("TABLE") {
 			if !p.take("STATUS") {
 				return s, fmt.Errorf("expected SHOW TABLE STATUS")
 			}
-			s.show = "status"
+			s.Show = "status"
 		} else if p.take("CREATE") {
 			if !p.take("TABLE") {
 				return s, fmt.Errorf("expected SHOW CREATE TABLE")
 			}
-			s.showCreate = true
-			s.name = p.ident()
+			s.ShowCreate = true
+			s.Name = p.ident()
 		} else if !p.take("TABLES") {
 			return s, fmt.Errorf("expected SHOW TABLES")
 		}
 	case p.take("DESCRIBE") || p.take("DESC"):
-		s.query = true
-		s.name = p.ident()
+		s.Query = true
+		s.Name = p.ident()
 	case p.take("CREATE"):
 		if !p.take("TABLE") {
 			return s, fmt.Errorf("expected CREATE TABLE")
@@ -66,18 +76,21 @@ func Parse(text string) (Statement, error) {
 		if p.take("IF") && !(p.take("NOT") && p.take("EXISTS")) {
 			return s, fmt.Errorf("expected IF NOT EXISTS")
 		}
-		s.name = p.ident()
+		s.Name = p.ident()
 		var err error
-		s.schema, err = p.columns([]rune(text))
+		s.Schema, err = p.columns([]rune(text))
 		if err != nil {
 			return s, err
 		}
 	default:
-		if p.take("EXPLAIN") && p.take("ANALYZE") {
+		explain := p.take("EXPLAIN")
+		s.Validate = explain && p.take("VALIDATE")
+		if s.Validate || explain && p.take("ANALYZE") {
+			s.Verbose = !s.Validate && p.take("VERBOSE")
 			if p.kind != ast.SELECT {
 				return s, fmt.Errorf("EXPLAIN ANALYZE requires SELECT")
 			}
-			s.analyze = true
+			s.Analyze = !s.Validate
 			text = string([]rune(text)[p.pos.Offset:])
 		}
 		text, err := s.extensions(text)
@@ -85,7 +98,7 @@ func Parse(text string) (Statement, error) {
 			return s, err
 		}
 		list, err := ast.NewParser(strings.NewReader(text)).ParseStatements()
-		if err != nil && containsFold(text, "order") {
+		if err != nil && (containsFold(text, "try_cast") || containsFold(text, "order")) {
 			if extended := extendedCalls(text); extended != text {
 				list, err = ast.NewParser(strings.NewReader(extended)).ParseStatements()
 			}
@@ -96,20 +109,20 @@ func Parse(text string) (Statement, error) {
 		if len(list) != 1 {
 			return s, fmt.Errorf("expected one SQL statement")
 		}
-		s.node = list[0]
-		if ex, ok := s.node.(*ast.ExplainStatement); ok {
-			s.explain = true
-			s.node = ex.Stmt
+		s.Node = list[0]
+		if ex, ok := s.Node.(*ast.ExplainStatement); ok {
+			s.Explain = true
+			s.Node = ex.Stmt
 		}
 		if strings.Contains(text, ".") {
 			// Resolve qualified names once, before sharing a prepared AST.
-			if err = qualify(s.node); err != nil {
+			if err = qualify(s.Node); err != nil {
 				return s, err
 			}
 		}
 		err = s.plan()
-		if s.explain {
-			s.query = true
+		if s.Explain {
+			s.Query = true
 		}
 		return s, err
 	}
@@ -129,10 +142,10 @@ func Parse(text string) (Statement, error) {
 func (s *Statement) plan() error {
 	var source *ast.QualifiedTableName
 	var where ast.Expr
-	switch n := s.node.(type) {
+	switch n := s.Node.(type) {
 	case *ast.SelectStatement:
 		source, _ = n.Source.(*ast.QualifiedTableName)
-		s.query = true
+		s.Query = true
 		if len(n.Columns) == 0 || n.WithClause != nil || n.Compound != nil || len(n.Windows) > 0 || n.Values.IsValid() {
 			return fmt.Errorf("unsupported SELECT clause")
 		}
@@ -151,16 +164,16 @@ func (s *Statement) plan() error {
 			return fmt.Errorf("expected INSERT INTO table (columns) VALUES or SELECT")
 		}
 		if n.Select != nil {
-			s.source = &Statement{node: n.Select}
-			if err := s.source.plan(); err != nil {
+			s.Source = &Statement{Node: n.Select}
+			if err := s.Source.plan(); err != nil {
 				return err
 			}
 		}
-		s.name = n.Table.Name
-		if s.name == "" {
+		s.Name = n.Table.Name
+		if s.Name == "" {
 			return fmt.Errorf("empty table name")
 		}
-		s.query = n.ReturningClause != nil
+		s.Query = n.ReturningClause != nil
 		return nil
 	case *ast.UpdateStatement:
 		source = n.Table
@@ -170,19 +183,19 @@ func (s *Statement) plan() error {
 		if n.WhereExpr == nil {
 			return fmt.Errorf("UPDATE requires WHERE (use WHERE TRUE for all rows)")
 		}
-		s.edits = &assignments{cols: make([]*ast.Ident, len(n.Assignments)), values: make([]ast.Expr, len(n.Assignments))}
+		s.Edits = &Assignments{Cols: make([]*ast.Ident, len(n.Assignments)), Values: make([]ast.Expr, len(n.Assignments))}
 		for i, a := range n.Assignments {
 			if len(a.Columns) != 1 {
 				return fmt.Errorf("expected single column assignment")
 			}
-			s.edits.cols[i], s.edits.values[i] = a.Columns[0], a.Expr
+			s.Edits.Cols[i], s.Edits.Values[i] = a.Columns[0], a.Expr
 		}
 		where = n.WhereExpr
-		s.query = n.ReturningClause != nil
+		s.Query = n.ReturningClause != nil
 	case *ast.DeleteStatement:
 		source = n.Table
 		if n.LimitExpr != nil {
-			s.window = &ast.SelectStatement{Columns: []*ast.ResultColumn{{Expr: &ast.Ident{Name: "_id"}}}, OrderingTerms: n.OrderingTerms, LimitExpr: n.LimitExpr, OffsetExpr: n.OffsetExpr, OffsetComma: n.OffsetComma}
+			s.Window = &ast.SelectStatement{Columns: []*ast.ResultColumn{{Expr: &ast.Ident{Name: "_id"}}}, OrderingTerms: n.OrderingTerms, LimitExpr: n.LimitExpr, OffsetExpr: n.OffsetExpr, OffsetComma: n.OffsetComma}
 		}
 		if n.WithClause != nil || len(n.OrderingTerms) > 0 && n.LimitExpr == nil {
 			return fmt.Errorf("unsupported DELETE clause")
@@ -191,36 +204,36 @@ func (s *Statement) plan() error {
 			return fmt.Errorf("DELETE requires WHERE (use WHERE TRUE for all rows)")
 		}
 		where = n.WhereExpr
-		s.query = n.ReturningClause != nil
+		s.Query = n.ReturningClause != nil
 	default:
-		return fmt.Errorf("unsupported SQL statement %T", s.node)
+		return fmt.Errorf("unsupported SQL statement %T", s.Node)
 	}
 	if source != nil {
-		if source.Schema != nil && s.query && strings.EqualFold(source.Schema.Name, "information_schema") {
-			if _, ok := s.node.(*ast.SelectStatement); !ok {
+		if source.Schema != nil && s.Query && strings.EqualFold(source.Schema.Name, "information_schema") {
+			if _, ok := s.Node.(*ast.SelectStatement); !ok {
 				return fmt.Errorf("read-only catalog")
 			}
-			s.catalog = true
+			s.Catalog = true
 		}
-		if source.Schema != nil && !s.catalog || source.Index != nil || source.NotIndexed.IsValid() {
+		if source.Schema != nil && !s.Catalog || source.Index != nil || source.NotIndexed.IsValid() {
 			return fmt.Errorf("expected one table")
 		}
-		s.name = source.Name.Name
-		if s.name == "" {
+		s.Name = source.Name.Name
+		if s.Name == "" {
 			return fmt.Errorf("empty table name")
 		}
-		if s.catalog {
-			s.name = strings.ToLower(s.name)
-			if s.name != "tables" && s.name != "columns" {
-				return fmt.Errorf("unknown catalog table %q", s.name)
+		if s.Catalog {
+			s.Name = strings.ToLower(s.Name)
+			if s.Name != "tables" && s.Name != "columns" {
+				return fmt.Errorf("unknown catalog table %q", s.Name)
 			}
 		}
 	}
-	if n, ok := s.node.(*ast.SelectStatement); ok {
-		s.grouped = grouped(n)
+	if n, ok := s.Node.(*ast.SelectStatement); ok {
+		s.Grouped = grouped(n)
 	}
-	s.access = planAccess(where)
-	if s.catalog && s.access.ids != nil {
+	s.Access = planAccess(where)
+	if s.Catalog && s.Access.IDs != nil {
 		return fmt.Errorf("unknown catalog column _id")
 	}
 	return nil

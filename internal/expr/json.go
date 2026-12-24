@@ -19,7 +19,7 @@ func (t *translator) document(name string, args []term) (term, error) {
 		if n%2 != 0 {
 			return term{}, fmt.Errorf("json_object requires key/value pairs")
 		}
-	case "json_set":
+	case "json_set", "json_insert", "json_replace":
 		if n < 3 || n%2 == 0 {
 			return term{}, fmt.Errorf("json_set requires a document and path/value pairs")
 		}
@@ -100,7 +100,9 @@ func (t *translator) document(name string, args []term) (term, error) {
 					return nil, nil
 				}
 				i++
-				doc, err = json.Marshal(a[i])
+				if name != "json_insert" {
+					doc, err = json.Marshal(a[i])
+				}
 			} else {
 				key, errPath := mutationPath(path, doc, name == "json_remove")
 				if errPath != nil {
@@ -112,6 +114,12 @@ func (t *translator) document(name string, args []term) (term, error) {
 					}
 				} else {
 					i++
+					if name == "json_insert" || name == "json_replace" {
+						exists := gjson.GetBytes(doc, key).Exists()
+						if exists == (name == "json_insert") {
+							continue
+						}
+					}
 					if key != "" {
 						doc, err = sjson.SetBytes(doc, key, a[i])
 					}
@@ -219,4 +227,53 @@ func mutationPath(path string, doc []byte, remove bool) (string, error) {
 		return "", nil
 	}
 	return b.String(), nil
+}
+
+func jsonQuery(name string, a []any) (any, error) {
+	if name == "json_exists" {
+		return jsonCall(name, a)
+	}
+	data, err := documentBytes(a[0])
+	if err != nil {
+		return nil, err
+	}
+	v := gjson.ParseBytes(data)
+	if name == "json_keys" {
+		if !v.IsObject() {
+			return nil, nil
+		}
+		keys := []string{}
+		v.ForEach(func(k, _ gjson.Result) bool { keys = append(keys, k.Str); return true })
+		return json.Marshal(keys)
+	}
+	target, err := documentBytes(a[1])
+	if err != nil {
+		return nil, err
+	}
+	return containsJSON(v, gjson.ParseBytes(target)), nil
+}
+
+// Object containment is recursive. An array contains a value if one
+// element contains it, or a candidate array if it contains each item.
+func containsJSON(v, w gjson.Result) bool {
+	if v.IsArray() {
+		if w.IsArray() {
+			all := true
+			w.ForEach(func(_, x gjson.Result) bool { all = containsJSON(v, x); return all })
+			return all
+		}
+		found := false
+		v.ForEach(func(_, x gjson.Result) bool { found = containsJSON(x, w); return !found })
+		return found
+	}
+	if v.IsObject() && w.IsObject() {
+		all := true
+		w.ForEach(func(k, x gjson.Result) bool {
+			child := v.Get(gjson.Escape(k.Str))
+			all = child.Exists() && containsJSON(child, x)
+			return all
+		})
+		return all
+	}
+	return v.Type == w.Type && v.String() == w.String()
 }

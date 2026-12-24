@@ -61,7 +61,7 @@ func (t *translator) binary(n *sql.BinaryExpr) (term, error) {
 	switch n.Op {
 	case sql.IN, sql.NOTIN:
 		list, ok := n.Y.(*sql.ExprList)
-		if !ok || len(list.Exprs) == 0 {
+		if !ok {
 			return term{}, fmt.Errorf("expected nonempty IN list")
 		}
 		return t.inList(a, list.Exprs, n.Op == sql.NOTIN)
@@ -149,7 +149,11 @@ func (t *translator) operation(op sql.Token, a, b term) (term, error) {
 		if op == sql.JSON_EXTRACT_SQL {
 			name = "->>"
 		}
-		return t.scalar(name, []term{a, b})
+		kind := "json"
+		if name == "->>" {
+			kind = "scalar"
+		}
+		return t.invoke(kind, []term{a, b}, named(name, jsonCall)), nil
 	}
 	if op == sql.AND || op == sql.OR {
 		return t.logic(op, a, b)
@@ -163,6 +167,11 @@ func (t *translator) operation(op sql.Token, a, b term) (term, error) {
 	kind := "boolean"
 	operator := op.String()
 	switch op {
+	case sql.BITAND, sql.BITOR, sql.LSHIFT, sql.RSHIFT:
+		if a.kind != "integer" && a.kind != "null" || b.kind != "integer" && b.kind != "null" {
+			return term{}, fmt.Errorf("bitwise operators require integers")
+		}
+		kind = "integer"
 	case sql.PLUS, sql.MINUS, sql.STAR, sql.SLASH, sql.REM:
 		if a.kind == "scalar" || b.kind == "scalar" {
 			return t.invoke("scalar", []term{a, b}, func(args []any) (any, error) { return arithmetic(op, args[0], args[1]) }), nil
@@ -178,6 +187,9 @@ func (t *translator) operation(op sql.Token, a, b term) (term, error) {
 			return term{}, fmt.Errorf("remainder requires integers")
 		}
 	case sql.CONCAT:
+		if a.kind == "null" || b.kind == "null" {
+			return term{kind: "null", node: constant(nil)}, nil
+		}
 		if a.kind != "text" || b.kind != "text" {
 			return term{}, fmt.Errorf("concatenation requires text")
 		}
@@ -218,6 +230,13 @@ func (t *translator) operation(op sql.Token, a, b term) (term, error) {
 					if c, ok := numericOrder(args[0], args[1]); ok {
 						return compare(op, int64(c), 0), nil
 					}
+					if a.nocase || b.nocase {
+						for i, v := range args {
+							if s, ok := v.(string); ok {
+								args[i] = strings.ToLower(s)
+							}
+						}
+					}
 					return scalarOrder(op, args[0], args[1])
 				}, x, y)
 			case kind == "boolean" && (a.nocase || b.nocase) && a.kind == "text" && b.kind == "text":
@@ -248,9 +267,12 @@ func integerValue(op sql.Token, a, b any) (any, error) {
 }
 
 func (t *translator) like(op sql.Token, a, b term, escape string) (term, error) {
+	if a.kind == "null" || b.kind == "null" {
+		return term{kind: "boolean", node: constant(nil)}, nil
+	}
 	c, ok := b.node.(*ast.ConstantNode)
 	if !ok || (a.kind != "text" && a.kind != "scalar") || b.kind != "text" {
-		return term{}, fmt.Errorf("LIKE requires text and a constant pattern")
+		return term{}, fmt.Errorf("%s requires text and a constant pattern", op)
 	}
 	pattern := c.Value.(string)
 	var match func(string) bool

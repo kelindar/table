@@ -10,6 +10,9 @@ import (
 	"sync"
 
 	"github.com/kelindar/table"
+	"github.com/kelindar/table/internal/sql/limit"
+	"github.com/kelindar/table/internal/sql/plan"
+	"github.com/kelindar/table/internal/sql/record"
 	ast "github.com/rqlite/sql"
 )
 
@@ -25,51 +28,41 @@ type openedTable struct {
 	schema table.Schema
 }
 
-// Result owns all values and holds no locks.
-type Result struct {
-	Columns  []string
-	Kinds    []string
-	Values   []any // Row-major, with len(Columns) entries per row.
-	Affected int64
-	Next     func([]driver.Value) error
-	Release  func()
-}
-
 func quote(name string) string { return `"` + strings.ReplaceAll(name, `"`, `""`) + `"` }
 
 // Run borrows args until return. Reject execution mode errors before writing.
-func (s *Statement) run(ctx context.Context, e *Engine, args []driver.NamedValue, query bool, m *meter) (Result, error) {
+func (s *Statement) run(ctx context.Context, e *Engine, args []driver.NamedValue, query bool, m *limit.Meter) (Result, error) {
 	var out Result
 	if err := ctx.Err(); err != nil {
 		return out, err
 	}
-	if query != s.query {
+	if query != s.Query {
 		return out, fmt.Errorf("use Query for statements returning rows and Exec otherwise")
 	}
-	if s.explain {
+	if s.Explain {
 		return s.explainPlan(), nil
 	}
-	args, err := s.arguments(args)
+	args, err := s.Arguments(args)
 	if err != nil {
 		return out, Failure("parameter", err)
 	}
-	b := binder{store: e.Store, args: args, meter: m}
-	if s.catalog {
-		if err := b.loadCatalog(ctx, s.name); err != nil {
+	b := binder{store: e.Store, args: args, meter: m, validate: s.Validate}
+	if s.Catalog {
+		if err := b.loadCatalog(ctx, s.Name); err != nil {
 			return out, err
 		}
 	}
-	if (s.catalog || s.name == "") && s.node != nil {
-		return s.execute(ctx, &b, nil, s.node.(*ast.SelectStatement))
+	if (s.Catalog || s.Name == "") && s.Node != nil {
+		return s.execute(ctx, b, nil, s.Node.(*ast.SelectStatement))
 	}
-	if s.node == nil {
+	if s.Node == nil {
 		if err := b.done(); err != nil {
 			return out, err
 		}
-		if s.show != "" {
+		if s.Show != "" {
 			return s.inspect(ctx, e)
 		}
-		if s.name == "" {
+		if s.Name == "" {
 			ids, err := e.Store.Tables(ctx)
 			out.Columns = []string{"table"}
 			for _, id := range ids {
@@ -78,50 +71,50 @@ func (s *Statement) run(ctx context.Context, e *Engine, args []driver.NamedValue
 			return out, err
 		}
 	}
-	cached, ok := e.opened.Load(s.name)
+	cached, ok := e.opened.Load(s.Name)
 	handle, _ := cached.(*openedTable)
-	if !ok || s.schema != nil {
-		t, err := e.Store.Open(ctx, s.name, s.schema)
+	if !ok || s.Schema != nil {
+		t, err := e.Store.Open(ctx, s.Name, s.Schema)
 		if err != nil {
-			return out, fmt.Errorf("open %q: %w", s.name, err)
+			return out, fmt.Errorf("open %q: %w", s.Name, err)
 		}
 		handle = &openedTable{t, t.Schema()}
-		e.opened.Store(s.name, handle)
+		e.opened.Store(s.Name, handle)
 	}
-	if s.schema != nil {
+	if s.Schema != nil {
 		return out, nil
 	}
 	t := handle.table
 	b.schema = handle.schema
 	if _, conflict := b.schema["_id"]; conflict {
-		return out, fmt.Errorf("table %q uses reserved column _id", s.name)
+		return out, fmt.Errorf("table %q uses reserved column _id", s.Name)
 	}
 	if s.pool != nil {
-		if _, ok := s.node.(*ast.SelectStatement); !ok {
+		if _, ok := s.Node.(*ast.SelectStatement); !ok {
 			state := s.pool.Get().(*execution)
 			b.execution = state
 			b.evalErr = &state.err
 			defer func() { state.reset(); s.pool.Put(state) }()
 		}
 	}
-	switch n := s.node.(type) {
+	switch n := s.Node.(type) {
 	case *ast.SelectStatement:
-		return s.execute(ctx, &b, t, n)
+		return s.execute(ctx, b, t, n)
 	case *ast.InsertStatement:
-		return b.insert(ctx, t, n, s.source)
+		return b.insert(ctx, t, n, s.Source)
 	case *ast.UpdateStatement:
-		return b.change(ctx, t, s.access, s.edits, n.ReturningClause, s.window)
+		return b.change(ctx, t, s.Access, s.Edits, n.ReturningClause, s.Window)
 	case *ast.DeleteStatement:
-		return b.change(ctx, t, s.access, nil, n.ReturningClause, s.window)
+		return b.change(ctx, t, s.Access, nil, n.ReturningClause, s.Window)
 	}
 	names := slices.Sorted(maps.Keys(b.schema))
-	if s.showCreate {
+	if s.ShowCreate {
 		var fields []string
 		for _, name := range names {
 			fields = append(fields, quote(name)+" "+b.schema[name])
 		}
-		ddl := "CREATE TABLE " + quote(s.name) + " (" + strings.Join(fields, ", ") + ")"
-		return Result{Columns: []string{"table", "sql"}, Values: []any{s.name, ddl}}, nil
+		ddl := "CREATE TABLE " + quote(s.Name) + " (" + strings.Join(fields, ", ") + ")"
+		return Result{Columns: []string{"table", "sql"}, Values: []any{s.Name, ddl}}, nil
 	}
 	out.Columns = []string{"field", "type"}
 	out.Values = append(out.Values, "_id", "TEXT")
@@ -136,7 +129,7 @@ func (b *binder) values(ctx context.Context, cols []*ast.Ident, xs []ast.Expr, u
 		return nil, fmt.Errorf("column and value counts differ")
 	}
 	vals := make([]any, len(xs))
-	var computed []expression
+	var computed []record.Expression
 	schema := b.schema
 	assign := func(i int, v any) error {
 		name := cols[i].Name
@@ -155,22 +148,22 @@ func (b *binder) values(ctx context.Context, cols []*ast.Ident, xs []ast.Expr, u
 			return nil, fmt.Errorf("invalid or duplicate column %q", col.Name)
 		}
 		seen[col.Name] = true
-		if !isValue(xs[i]) {
+		if !plan.IsValue(xs[i]) {
 			if !update {
 				b.schema = nil
 			}
-			f, err := b.expr(ctx, xs[i])
+			f, err := b.Expr(ctx, xs[i])
 			b.schema = schema
 			if err != nil {
 				return nil, err
 			}
 			if computed == nil {
-				computed = make([]expression, len(xs))
+				computed = make([]record.Expression, len(xs))
 			}
 			computed[i] = f
 			continue
 		}
-		v, err := b.value(xs[i])
+		v, err := b.Value(xs[i])
 		if err != nil {
 			return nil, err
 		}
@@ -185,10 +178,10 @@ func (b *binder) values(ctx context.Context, cols []*ast.Ident, xs []ast.Expr, u
 			var reader table.RowReader
 			reader.Reset(*row)
 			for i, f := range computed {
-				if f.kind == "" {
+				if f.Kind == "" {
 					continue
 				}
-				v := f.value(&reader)
+				v := f.Value(&reader)
 				if failure != nil && *failure != nil {
 					return *failure
 				}
@@ -205,3 +198,34 @@ func (b *binder) values(ctx context.Context, cols []*ast.Ident, xs []ast.Expr, u
 		return nil
 	}, nil
 }
+
+// Statement combines an immutable plan with execution-local caches.
+type Statement struct {
+	plan.Statement
+	projection *projection
+	pool       *sync.Pool
+	cacheGroup bool
+}
+
+func Parse(sql string) (Statement, error) {
+	p, err := plan.Parse(sql)
+	return Statement{Statement: p}, err
+}
+func (s *Statement) explainPlan() Result {
+	return Result{Columns: []string{"plan"}, Values: []any{s.Description()}}
+}
+
+type Result = record.Result
+type Options = limit.Options
+type Error = limit.Error
+
+func Failure(code string, err error) error { return limit.Failure(code, err) }
+
+func (b *binder) Width() int {
+	n := len(b.schema)
+	if b.catalog == nil {
+		n++
+	}
+	return n
+}
+func (b *binder) Has(name string) bool { return b.schema[name] != "" || name == "_id" }

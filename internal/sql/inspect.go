@@ -4,105 +4,30 @@ import (
 	"context"
 	"database/sql/driver"
 	"errors"
-	"fmt"
 	"io"
-	"strings"
 	"time"
 
 	"github.com/kelindar/table/internal/expr"
+	"github.com/kelindar/table/internal/sql/aggregate"
+	"github.com/kelindar/table/internal/sql/function"
+	"github.com/kelindar/table/internal/sql/limit"
 	ast "github.com/rqlite/sql"
 )
 
-// Options applies to a pool. Nonpositive limits are disabled. Limits apply
-// to SELECT, including EXPLAIN ANALYZE. They never truncate a result.
-type Options struct {
-	ReadOnly        bool
-	MaxScannedRows  int
-	MaxResultRows   int
-	MaxBufferedRows int
-	MaxResultBytes  int64
-}
-
-// Error identifies the failure stage and preserves the underlying cause.
-type Error struct {
-	Code string
-	Err  error
-}
-
-func (e *Error) Error() string { return e.Err.Error() }
-func (e *Error) Unwrap() error { return e.Err }
-
-func Failure(code string, err error) error {
-	if err == nil || err == io.EOF {
-		return err
-	}
-	var known *Error
-	if errors.As(err, &known) {
-		return err
-	}
-	return &Error{code, err}
-}
-
-type meter struct {
-	options                    Options
-	scanned, matched, returned int
-	bytes                      int64
-}
-
-func (m *meter) scan() error {
-	m.scanned++
-	if n := m.options.MaxScannedRows; n > 0 && m.scanned > n {
-		return Failure("limit", fmt.Errorf("scan exceeds %d rows", n))
-	}
-	return nil
-}
-func (m *meter) buffer(rows int) error {
-	if n := m.options.MaxBufferedRows; n > 0 && rows > n {
-		return Failure("limit", fmt.Errorf("buffer exceeds %d rows", n))
-	}
-	return nil
-}
-
-func measure[T any](m *meter, row []T) error {
-	m.returned++
-	if n := m.options.MaxResultRows; n > 0 && m.returned > n {
-		return Failure("limit", fmt.Errorf("result exceeds %d rows", n))
-	}
-	if n := m.options.MaxResultBytes; n > 0 {
-		for _, item := range row {
-			switch v := any(item).(type) {
-			case nil:
-			case string:
-				m.bytes += int64(len(v))
-			case []byte:
-				m.bytes += int64(len(v))
-			case []float32:
-				m.bytes += int64(len(v)) * 4
-			default:
-				m.bytes += 8
-			}
-		}
-		if m.bytes > n {
-			return Failure("limit", fmt.Errorf("result exceeds %d bytes", n))
-		}
-	}
-	return nil
-}
-
 func (s *Statement) Run(ctx context.Context, e *Engine, args []driver.NamedValue, query bool) (Result, error) {
-	_, selecting := s.node.(*ast.SelectStatement)
-	if s.analyze && !selecting {
+	_, selecting := s.Node.(*ast.SelectStatement)
+	if s.Analyze && !selecting {
 		return Result{}, Failure("read_only", errors.New("EXPLAIN ANALYZE requires SELECT"))
 	}
-	if e.Options.ReadOnly && !s.explain && (s.schema != nil || s.node != nil && !selecting) {
+	if e.Options.ReadOnly && !s.Explain && (s.Schema != nil || s.Node != nil && !selecting) {
 		return Result{}, Failure("read_only", errors.New("read-only SQL connection"))
 	}
 	limits := e.Options
 	limits.ReadOnly = false
-	if !s.analyze && (!selecting || s.explain || limits == (Options{})) {
+	if !s.Analyze && ((!selecting && s.Show != "stats") || s.Explain || limits == (Options{})) {
 		return s.run(ctx, e, args, query, nil)
 	}
-	m := &meter{options: e.Options}
+	m := &limit.Meter{Options: e.Options, Verbose: s.Verbose}
 	start := time.Now()
 	out, err := s.run(ctx, e, args, query, m)
 	if err != nil {
@@ -110,18 +35,19 @@ func (s *Statement) Run(ctx context.Context, e *Engine, args []driver.NamedValue
 	}
 	if out.Next == nil {
 		for row := out.Values; len(row) > 0; row = row[len(out.Columns):] {
-			if err := measure(m, row[:len(out.Columns)]); err != nil {
+			if err := limit.Measure(m, row[:len(out.Columns)]); err != nil {
 				return Result{}, err
 			}
 		}
 	}
-	if !s.analyze {
+	if !s.Analyze {
 		return out, nil
 	}
 	if out.Release != nil {
 		defer out.Release()
 	}
 	if out.Next != nil {
+		scanStart := time.Now()
 		row := make([]driver.Value, len(out.Columns))
 		for {
 			err := out.Next(row)
@@ -132,18 +58,41 @@ func (s *Statement) Run(ctx context.Context, e *Engine, args []driver.NamedValue
 				return Result{}, err
 			}
 		}
+		m.ScanTime = time.Since(scanStart)
 	}
-	return Result{Columns: []string{"plan", "scanned", "matched", "returned", "elapsed_ns"}, Kinds: []string{"text", "integer", "integer", "integer", "integer"}, Values: []any{s.explainPlan().Values[0], int64(m.scanned), int64(m.matched), int64(m.returned), time.Since(start).Nanoseconds()}}, nil
+	report := Result{Columns: []string{"plan", "scanned", "matched", "returned", "elapsed_ns"}, Kinds: []string{"text", "integer", "integer", "integer", "integer"}, Values: []any{s.explainPlan().Values[0], int64(m.Scanned), int64(m.Matched), int64(m.Returned), time.Since(start).Nanoseconds()}}
+	if s.Verbose {
+		report.Columns = append(report.Columns, "groups", "sorted", "buffered_rows", "peak_buffered_bytes", "result_bytes", "scan_ns", "group_ns", "sort_ns")
+		report.Values = append(report.Values, int64(m.Groups), int64(m.Sorted), int64(m.Buffered), m.Peak, m.Bytes, m.ScanTime.Nanoseconds(), m.GroupTime.Nanoseconds(), m.SortTime.Nanoseconds())
+		for len(report.Kinds) < len(report.Columns) {
+			report.Kinds = append(report.Kinds, "integer")
+		}
+	}
+	return report, nil
 }
 
 func (s Statement) inspect(ctx context.Context, e *Engine) (Result, error) {
-	if s.show == "functions" {
+	switch s.Show {
+	case "stats":
+		return columnStats(ctx, e, s.Name)
+	case "capabilities":
+		return Result{Columns: []string{"feature", "supported"}, Kinds: []string{"text", "boolean"}, Values: []any{"single_table", true, "group_by", true, "ordered_aggregates", true, "vector_search", true, "json", true, "returning", true, "writes", !e.Options.ReadOnly, "joins", false, "transactions", false, "windows", false, "subqueries", false, "null_writes", false}}, nil
+	case "functions", "signatures":
 		out := Result{Columns: []string{"name", "kind"}}
-		for _, name := range strings.Fields(expr.Functions) {
-			out.Values = append(out.Values, name, "scalar")
+		if s.Show == "signatures" {
+			out.Columns = append(out.Columns, "signature", "returns")
 		}
-		for _, name := range strings.Fields(aggregates) {
-			out.Values = append(out.Values, name, "aggregate")
+		add := func(f function.Signature, kind string) {
+			out.Values = append(out.Values, f.Name, kind)
+			if s.Show == "signatures" {
+				out.Values = append(out.Values, f.Name+"("+f.Args+")", f.Returns)
+			}
+		}
+		for f := range expr.ScalarFunctions() {
+			add(f, "scalar")
+		}
+		for f := range aggregate.Functions() {
+			add(f, "aggregate")
 		}
 		return out, nil
 	}
@@ -167,4 +116,16 @@ func (s Statement) inspect(ctx context.Context, e *Engine) (Result, error) {
 	return out, nil
 }
 
-const aggregates = "avg bool_and bool_or count count_if median percentile percentile_cont stddev stddev_pop stddev_samp variance var_pop var_samp group_concat json_group_array json_group_object max min sum"
+// Hits share immutable storage payloads. Charge the retained row reference
+// and the comparison keys, independently of storage cache residency.
+func (r *ranking) cost(h hit) int64 {
+	size := int64(160)
+	if m := r.multi; m != nil {
+		for _, v := range m.keys[h.slot : h.slot+len(m.fields)] {
+			size += 40 + int64(len(v.Text))
+		}
+	} else {
+		size += limit.RowBytes([]any{h.key})
+	}
+	return size
+}

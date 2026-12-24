@@ -7,11 +7,13 @@ import (
 	"math"
 
 	"github.com/kelindar/table"
+	budget "github.com/kelindar/table/internal/sql/limit"
+	"github.com/kelindar/table/internal/sql/record"
 )
 
 // Pull exactly one projected row at a time. Never suspend Table.Each
 // across a driver call, since that would hold a read lock on the table.
-func (b *binder) stream(ctx context.Context, t *table.Table, out Result, fields []expression, match predicate, limit, offset int, p *projection) (Result, error) {
+func (b *binder) stream(ctx context.Context, t *table.Table, out Result, fields []record.Expression, match record.Predicate, limit, offset int, p *projection) (Result, error) {
 	var wide *widePlan
 	if p != nil {
 		wide = p.wide
@@ -37,7 +39,7 @@ func (b *binder) stream(ctx context.Context, t *table.Table, out Result, fields 
 	return streamRows(ctx, next, out, fields, match, limit, offset, b.evalErr, b.meter, wide), nil
 }
 
-func streamRows(ctx context.Context, next func() (table.Row, bool), out Result, fields []expression, match predicate, limit, offset int, failure *error, m *meter, wide *widePlan) Result {
+func streamRows(ctx context.Context, next func() (table.Row, bool), out Result, fields []record.Expression, match record.Predicate, limit, offset int, failure *error, m *budget.Meter, wide *widePlan) Result {
 	var reader table.RowReader
 	var values []any
 	if wide != nil {
@@ -53,7 +55,7 @@ func streamRows(ctx context.Context, next func() (table.Row, bool), out Result, 
 				break
 			}
 			if m != nil {
-				if err := m.scan(); err != nil {
+				if err := m.Scan(); err != nil {
 					return err
 				}
 			}
@@ -66,7 +68,7 @@ func streamRows(ctx context.Context, next func() (table.Row, bool), out Result, 
 				continue
 			}
 			if m != nil {
-				m.matched++
+				m.Matched++
 			}
 			if offset > 0 {
 				offset--
@@ -82,7 +84,7 @@ func streamRows(ctx context.Context, next func() (table.Row, bool), out Result, 
 				}
 			} else {
 				for i, f := range fields {
-					dest[i] = f.value(&reader)
+					dest[i] = f.Value(&reader)
 				}
 			}
 			if failure != nil && *failure != nil {
@@ -90,7 +92,7 @@ func streamRows(ctx context.Context, next func() (table.Row, bool), out Result, 
 			}
 			limit--
 			if m != nil {
-				return measure(m, dest)
+				return budget.Measure(m, dest)
 			}
 			return nil
 		}
@@ -106,23 +108,23 @@ type widePlan struct {
 	id      int
 }
 
-func planWide(fields []expression) *widePlan {
+func planWide(fields []record.Expression) *widePlan {
 	if len(fields) < 8 {
 		return nil
 	}
 	p := &widePlan{columns: make(map[string]int, len(fields)), id: -1}
 	for i, f := range fields {
-		if f.name == "_id" {
+		if f.Name == "_id" {
 			if p.id >= 0 {
 				return nil
 			}
 			p.id = i
 			continue
 		}
-		if _, dup := p.columns[f.name]; dup || f.name == "" || f.name == "cosine_distance" || f.kind == "json" {
+		if _, dup := p.columns[f.Name]; dup || f.Name == "" || f.Name == "cosine_distance" || f.Kind == "json" {
 			return nil
 		}
-		p.columns[f.name] = i
+		p.columns[f.Name] = i
 	}
 	return p
 }

@@ -15,6 +15,7 @@ func TestDateFunctions(t *testing.T) {
 		want any
 	}{
 		{"datetime", []any{int64(0), "unixepoch"}, time.Unix(0, 0).UTC()},
+		{"date", []any{"23:59", "+1 minute"}, "2000-01-02"},
 		{"time", []any{"2000-01-01", "-2 hours"}, "22:00:00"},
 		{"date", []any{"2024-02-28", "+1 day"}, "2024-02-29"},
 		{"strftime", []any{"%Y-%m-%d %H:%M:%S", "2024-02-28T10:00:00+02:00"}, "2024-02-28 08:00:00"},

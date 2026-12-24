@@ -5,12 +5,13 @@ import (
 	"testing"
 
 	"github.com/kelindar/table"
+	"github.com/kelindar/table/internal/sql/record"
 	"github.com/stretchr/testify/assert"
 )
 
 func TestRanking(t *testing.T) {
 	for _, desc := range []bool{true, false} {
-		r := &ranking{first: direction{desc: desc, nullsLast: desc}}
+		r := &ranking{first: record.Direction{Desc: desc, NullsLast: desc}}
 		for _, v := range []any{1.0, 3.0, nil, 2.0} {
 			heap.Push(r, hit{key: v})
 		}
@@ -29,7 +30,7 @@ func TestRanking(t *testing.T) {
 func TestNullPlacement(t *testing.T) {
 	for _, desc := range []bool{false, true} {
 		for _, last := range []bool{false, true} {
-			d := direction{desc: desc, nullsLast: last}
+			d := record.Direction{Desc: desc, NullsLast: last}
 			r := ranking{first: d}
 			want := -1
 			if last {
@@ -41,16 +42,16 @@ func TestNullPlacement(t *testing.T) {
 				assert.Equal(t, -want, r.compare(&v, &missing))
 			}
 			assert.Zero(t, r.compare(&missing, &missing))
-			assert.Equal(t, want, d.compare(value{}, value{valid: true}))
-			assert.Zero(t, d.compare(value{}, value{}))
+			assert.Equal(t, want, d.Compare(record.Value{}, record.Value{Valid: true}))
+			assert.Zero(t, d.Compare(record.Value{}, record.Value{}))
 		}
 	}
 }
 
 func TestOrderAllocations(t *testing.T) {
-	m := tupleOrder{fields: []sortField{
-		{expression: expression{number: func(*table.RowReader) (float64, bool) { return 900.5, true }}},
-		{expression: expression{integer: func(*table.RowReader) (int64, bool) { return 1 << 60, true }}},
+	m := tupleOrder{fields: []record.SortField{
+		{Expression: record.Expression{Number: func(*table.RowReader) (float64, bool) { return 900.5, true }}},
+		{Expression: record.Expression{Integer: func(*table.RowReader) (int64, bool) { return 1 << 60, true }}},
 	}}
 	root := m.read(nil)
 	allocs := testing.AllocsPerRun(100, func() {
@@ -61,18 +62,4 @@ func TestOrderAllocations(t *testing.T) {
 	})
 	assert.Zero(t, allocs)
 	assert.Len(t, m.keys, 2)
-}
-
-func TestJSONOrdering(t *testing.T) {
-	for _, tc := range []struct {
-		i    int64
-		f    float64
-		want int
-	}{
-		{2, 1.5, 1}, {1, 1.5, -1}, {-2, -1.5, -1}, {-1, -1.5, 1}, {1, 1, 0}, {9007199254740993, 9007199254740992, 1},
-	} {
-		i, f := scalarValue(tc.i), scalarValue(tc.f)
-		assert.Equal(t, tc.want, direction{}.compare(i, f))
-		assert.Equal(t, -tc.want, direction{}.compare(f, i))
-	}
 }

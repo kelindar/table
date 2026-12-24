@@ -36,27 +36,35 @@ db := tablesql.OpenWithOptions(store, tablesql.Options{
     ReadOnly: true,
     MaxScannedRows: 100000,
     MaxBufferedRows: 5000,
+    MaxBufferedBytes: 8 << 20,
+    MaxGroups: 1000,
     MaxResultRows: 1000,
     MaxResultBytes: 1 << 20,
 })
 defer db.Close()
 ```
 
-Positive limits apply to `SELECT` and `EXPLAIN ANALYZE`. Exceeding one returns
+Positive limits apply to `SELECT`, `EXPLAIN ANALYZE` and `SHOW STATS FROM`. Exceeding one returns
 an error, possibly through `rows.Err()` after some rows have been read.
 Scans count candidate rows before filtering. A direct count reads the
 visible row counter and scans zero rows. The buffer limit counts retained
 sort candidates, groups or buffered rows. Result bytes count string and
 binary lengths, four bytes per vector element and eight per other non-NULL
-scalar. These are logical limits. They do not cap process memory, temporary
-expression values, aggregate contents or the storage cache. Use context
+scalar. `MaxGroups` bounds group and distinct-key counts. `MaxBufferedBytes`
+tracks logical storage for retained sort candidates, keys, group states,
+distinct entries, ordered inputs, percentile samples and buffered output.
+Estimates use fixed charges for internal records and lengths for variable
+data. They exclude allocator overhead, spare capacity, temporary expression
+values, shared storage payloads and the storage cache. Use context
 deadlines as well. Keep `ReadOnly` enabled to prevent mutations, including
 writes with `RETURNING`.
 
 Use `errors.As(err, &sqlErr)` with `var sqlErr *tablesql.Error` to inspect
 `Code`. The driver uses `syntax`, `parameter`, `column`, `read_only`, `limit`
 and `execution`. Underlying errors remain available through `errors.Is`.
-Go's own argument-count and Scan errors are reported by `database/sql`.
+The one-based `Line` and `Column` identify parser and column errors when
+available. Zero means unknown. Positions refer to the parsed SQL, so
+extensions that rewrite text can shift them. Go's own argument-count and Scan errors are reported by `database/sql`.
 
 ## Creating a table
 
@@ -184,6 +192,24 @@ The percentile must be a literal or parameter in 0–100 or 0–1 respectively.
 
 A grouped top-N query keeps one state per group and only the best
 `LIMIT + OFFSET` sort candidates.
+
+`TOTAL` is a real-valued sum that returns zero for empty input.
+`STRING_AGG` aliases `GROUP_CONCAT`. `ANY_VALUE` picks the first non-NULL
+input in scan order. `MODE` returns a most frequent non-NULL value.
+`PERCENTILE_DISC(value, fraction)` takes the lower adjacent sample.
+Percentiles over a common input without separate filters share a sort.
+
+```sql
+SELECT arg_min(title, price) AS cheapest,
+       arg_max(title, price) AS priciest,
+       percentile_disc(price, 0.9) AS p90
+FROM books;
+```
+
+`ARG_MIN(value, key)` and `ARG_MAX(value, key)` skip missing pairs. Ties
+depend on scan order. `CORR(x, y)`, `COVAR_POP(x, y)`, `COVAR_SAMP(x, y)`
+and `WEIGHTED_AVG(value, weight)` likewise use complete pairs. Undefined
+results such as zero total weight return NULL.
 
 ## Sorting results
 
@@ -325,19 +351,49 @@ WHERE _id = ? RETURNING doc;
 SELECT json_object('title', title, 'price', price) FROM books;
 ```
 
+Additional expressions include
+
+- Bitwise `&`, `|`, `~`, `<<` and `>>` for integers, empty `IN ()` lists
+  and tuple membership such as `(price, title) IN ((9, 'A'), (12, 'B'))`.
+- Lazy `IF` and `IIF` use a boolean condition. `TRY_CAST(value AS type)`
+  returns NULL on conversion failure. Errors evaluating the input propagate.
+- `instr`, `concat`, `concat_ws`, `left`, `right`, `repeat`, `reverse`,
+  `lpad`, `rpad` and `split_part`. Text positions are one-based Unicode
+  character positions. Negative part indexes count from the end.
+  Repetition and added padding are bounded to 16 MiB per call.
+- `hex`, `unhex`, `base64`, `unbase64` and `octet_length` for byte-oriented
+  operations. Decoders produce blobs.
+- `greatest`, `least`, `sign`, `mod`, `trunc`, `pi`, `sin`, `cos`, `tan`,
+  `asin`, `acos`, `atan`, `atan2`, `degrees` and `radians`.
+- `date_trunc(unit, date)`, `date_part(unit, date)`, `date_add(unit, date, n)`
+  and `date_diff(unit, start, end)` use UTC year, month, day, hour, minute
+  or second units. Differences count unit boundaries. Month and year
+  addition use Go calendar normalization. `timediff(end, start)` returns
+  a signed calendar interval with millisecond precision.
+- `json_keys(doc)`, `json_exists(doc, path)` and `json_contains(doc, candidate)`.
+  The candidate is JSON. Containment checks object subsets and array
+  membership recursively. `json_insert` writes only missing paths and
+  `json_replace` writes only existing paths.
+
 ## Plans and metadata
 
 `db.PrepareContext` reuses the parsed statement and its access plan.
 Simple projections reuse bound column readers. Prepared queries and writes
-reuse compiled expressions with numeric and boolean slots. A type change,
-a literal-only operation such as an IN list or a text parameter can require
-rebinding. Each active stream has its own evaluation state.
+reuse compiled expressions with numeric, boolean and text slots. A type
+change or a different specialized pattern or long IN list can require
+rebinding. Parameter-free grouped queries can reuse bindings and bounded
+scratch space. Each active execution has its own evaluation state.
 
 ```sql
 EXPLAIN QUERY PLAN SELECT title FROM books WHERE _id IN (?, ?) AND price < ?;
 EXPLAIN DELETE FROM books WHERE price < 0;
 EXPLAIN ANALYZE SELECT title FROM books WHERE price > 0 ORDER BY price LIMIT 5;
+EXPLAIN VALIDATE SELECT title FROM books WHERE price < ?;
+EXPLAIN ANALYZE VERBOSE SELECT title, count(*) FROM books GROUP BY title;
+SHOW CAPABILITIES;
 SHOW FUNCTIONS;
+SHOW FUNCTIONS FULL;
+SHOW STATS FROM books;
 SHOW TABLE STATUS;
 SELECT table_name FROM information_schema.tables;
 SELECT column_name, data_type FROM information_schema.columns
@@ -350,11 +406,24 @@ validation. `EXPLAIN ANALYZE` executes a SELECT and reports the plan,
 scanned, matched and returned row counts, and elapsed nanoseconds for
 the entire query. Writes are rejected. Equality and `IN` on `_id` use direct
 reads, including unions and intersections of ID predicates.
-`SHOW FUNCTIONS` lists scalar and aggregate calls. `SHOW TABLE STATUS`
+`EXPLAIN VALIDATE` binds a SELECT with its arguments and checks columns
+without scanning data rows or calling a text embedder. Row-dependent
+errors can still occur at execution. `EXPLAIN ANALYZE VERBOSE` also reports
+group and sort counts, peak buffered rows, estimated peak buffered bytes,
+result bytes and scan, grouping and sort times in nanoseconds. Grouping
+work during the scan is included in scan time.
+
+`SHOW CAPABILITIES` lists supported features and whether writes are enabled.
+`SHOW FUNCTIONS` lists scalar and aggregate calls. Append `FULL` to include
+signatures and return types. `SHOW STATS FROM books` scans the table to
+compute per-column row, NULL and exact distinct non-NULL counts. It retains
+one key per distinct value per column, so set limits on large tables.
+
+`SHOW TABLE STATUS`
 opens each table and reports visible rows, cached records including
 tombstones, and pending writes and bytes. Catalog queries read schemas
 without loading table rows. Use
-`rows.ColumnTypes()` for result types. Dynamic expressions may have an
+`rows.ColumnTypes()` for result types and nullability when known. Dynamic expressions may have an
 unknown type until a row is read.
 
 ## Finding similar books
@@ -384,3 +453,8 @@ SELECT title, cosine_similarity(embedding, ?)
        + CASE WHEN title MATCH 'history' THEN 0.2 ELSE 0 END AS score
 FROM books ORDER BY score DESC, _id LIMIT 5;
 ```
+
+## Development
+
+See [SQL internals](../internal/sql/README.md) for the package layout,
+function registration, benchmarks and SQLite differential tests.

@@ -6,6 +6,8 @@ import (
 	"fmt"
 
 	"github.com/kelindar/table"
+	"github.com/kelindar/table/internal/sql/plan"
+	"github.com/kelindar/table/internal/sql/record"
 	ast "github.com/rqlite/sql"
 )
 
@@ -13,7 +15,7 @@ import (
 // without retaining one receipt for every row in the table.
 type batch struct {
 	out       Result
-	returning []expression
+	returning []record.Expression
 	reader    table.RowReader
 	pending   []table.Receipt
 }
@@ -21,7 +23,7 @@ type batch struct {
 func (b *binder) batch(ctx context.Context, c *ast.ReturningClause) (batch, error) {
 	var w batch
 	if c != nil {
-		fields, err := b.project(ctx, c.Columns, &w.out)
+		fields, err := b.Project(ctx, c.Columns, &w.out)
 		if err != nil {
 			return w, err
 		}
@@ -35,7 +37,7 @@ func (w *batch) project(b *binder, r table.Row) error {
 		return nil
 	}
 	w.reader.Reset(r)
-	w.out.appendRow(&w.reader, w.returning)
+	w.out.AppendRow(&w.reader, w.returning)
 	w.reader.Reset(table.Row{})
 	return b.err()
 }
@@ -76,7 +78,7 @@ func (w *batch) finish(err error) (Result, error) {
 	return w.out, nil
 }
 
-func (b *binder) insert(ctx context.Context, t *table.Table, n *ast.InsertStatement, source *Statement) (Result, error) {
+func (b *binder) insert(ctx context.Context, t *table.Table, n *ast.InsertStatement, source *plan.Statement) (Result, error) {
 	var edits []func(*table.Row) error
 	var selected Result
 	if source == nil {
@@ -92,19 +94,19 @@ func (b *binder) insert(ctx context.Context, t *table.Table, n *ast.InsertStatem
 		var from *table.Table
 		var err error
 		input := binder{store: b.store, args: b.args, buffer: true}
-		if source.catalog {
-			if err = input.loadCatalog(ctx, source.name); err != nil {
+		if source.Catalog {
+			if err = input.loadCatalog(ctx, source.Name); err != nil {
 				return Result{}, err
 			}
-		} else if source.name != "" {
-			from, err = b.store.Open(ctx, source.name, nil)
+		} else if source.Name != "" {
+			from, err = b.store.Open(ctx, source.Name, nil)
 			if err != nil {
 				return Result{}, err
 			}
 			input.schema = from.Schema()
 		}
 		// Evaluate the source before writing, including for a self-insert.
-		selected, err = input.selectRows(ctx, from, source.node.(*ast.SelectStatement), source)
+		selected, err = input.selectRows(ctx, from, source.Node.(*ast.SelectStatement), &Statement{Statement: *source})
 		if err != nil {
 			return Result{}, err
 		}
@@ -160,23 +162,18 @@ func (b *binder) insert(ctx context.Context, t *table.Table, n *ast.InsertStatem
 	return w.finish(nil)
 }
 
-type assignments struct {
-	cols   []*ast.Ident
-	values []ast.Expr
-}
-
 var errSkip = errors.New("row no longer matches")
 
-func (b *binder) change(ctx context.Context, t *table.Table, access access, set *assignments, returning *ast.ReturningClause, window *ast.SelectStatement) (Result, error) {
+func (b *binder) change(ctx context.Context, t *table.Table, access plan.Access, set *plan.Assignments, returning *ast.ReturningClause, window *ast.SelectStatement) (Result, error) {
 	var edit func(*table.Row) error
 	if set != nil {
 		var err error
-		edit, err = b.values(ctx, set.cols, set.values, true)
+		edit, err = b.values(ctx, set.Cols, set.Values, true)
 		if err != nil {
 			return Result{}, err
 		}
 	}
-	scan, err := access.bind(ctx, b)
+	scan, err := b.bindAccess(ctx, access)
 	if err != nil {
 		return Result{}, err
 	}
