@@ -1,139 +1,134 @@
-# table
+# Table · S3-backed tables for Go
 
-`table` lets several Go processes read and write tables in the same S3 bucket.
-Each process reads from a local copy, uploads its changes to S3, and periodically
-picks up changes from other writers.
+Suppose you have a few Go services that need to share a product catalog.
+One updates prices, another edits titles, and all of them need to
+look up products without making a network request for every read.
 
-## Getting started
+With `table`, each service keeps a local copy of the catalog. Point them at
+the same S3 bucket and prefix and they'll pick up each other's changes.
 
-You'll need Go 1.27 or later and an existing S3 bucket.
+- **Multiple writers.** If you change the price of a book while I change its title, both edits survive.
+- **Local queries.** Look up a row by ID, search by title, or find similar books by comparing vectors.
+- **SQL.** Use the [database/sql driver](sql/README.md) to query the same tables from Go.
+
+## Stores and tables
+
+You'll need Go 1.27 or later. To try the [example](doc_test.go) without an
+AWS account, clone this repository and run `go test -run Example .`.
 
 ```sh
 go get github.com/kelindar/table
 ```
 
-To try it without AWS credentials, run `go test -run Example .` from this
-repository. The [example](doc_test.go) uses a mock bucket.
-
-For S3, configure your AWS profile or set `AWS_ACCESS_KEY_ID`,
-`AWS_SECRET_ACCESS_KEY`, and `AWS_REGION`. For MinIO or another S3-compatible
-service, set `S3_ENDPOINT` too.
-
-Replace `my-bucket` below with your bucket name. Each run adds a notebook to
-the inventory, waits for S3 to save it, then reads it back by ID.
+A store holds all the tables under an S3 prefix. Here we'll use the
+`catalog` prefix in an existing bucket. Import `github.com/kelindar/table`
+and pass along your application's context as `ctx`.
 
 ```go
-package main
-
-import (
-    "context"
-    "fmt"
-    "log"
-
-    "github.com/kelindar/table"
-)
-
-func main() {
-    ctx := context.Background()
-    store, err := table.New("s3://my-bucket/inventory")
-    if err != nil {
-        log.Fatal(err)
-    }
-    defer store.Close(ctx)
-
-    if err := addItem(ctx, store); err != nil {
-        log.Print(err)
-    }
-}
-
-func addItem(ctx context.Context, store *table.Store) error {
-    items, err := store.Open(ctx, "items", table.Schema{"name": "TEXT"})
-    if err != nil {
-        return err
-    }
-
-    created, receipt := items.Insert(ctx, func(row *table.Row) error {
-        return row.Set("name", "notebook")
-    })
-    if err := receipt.Wait(); err != nil {
-        return err
-    }
-
-    row, err := items.Read(ctx, created.ID())
-    if err != nil {
-        return err
-    }
-    name, _ := row.Get[string]("name")
-    fmt.Println(name) // notebook
-    return nil
-}
-```
-
-`Open` creates the table if it's missing. Once created, the schema is fixed.
-Pass the same schema on later calls, or use `store.Open(ctx, "items", nil)`
-to open an existing table without repeating its schema.
-
-Columns can hold `TEXT`, `INTEGER`, `REAL`, `BOOLEAN`, `DATETIME`, `BLOB`, `JSON`,
-or fixed-length vectors. You can also put checks in the schema, such as
-`"price": "REAL >= 0"`.
-
-## Finding rows
-
-Use `Each(ctx)` to scan all rows or `Find` to search one column. This loop
-prints the IDs of items whose names start with `note`.
-
-```go
-for match, err := range items.Find(ctx, "name", "note*") {
-    if err != nil {
-        return err
-    }
-    fmt.Println(match.ID())
-}
-```
-
-Text searches are case-sensitive. Plain text matches a substring. Patterns
-with `*` or `?` match the whole value. For `VECTOR8(n)`, `VECTOR16(n)`, or
-`VECTOR32(n)`, pass a nonzero `[]float32` of length `n` to get the closest
-matches first by cosine distance.
-
-`Each` and scalar `Find` hold a read lock during the loop. Call `Clone()` to
-keep a row. Avoid calling table or store methods inside these loops or inside
-`Insert` and `Write` callbacks.
-
-## Using SQL
-
-Import `github.com/kelindar/table/sql` as `tablesql` to query the same local
-data through Go's `database/sql`. Close the pool before closing the store.
-
-```go
-db := tablesql.Open(store)
-defer db.Close()
-
-var itemName string
-if err := db.QueryRowContext(ctx,
-    "SELECT name FROM items WHERE _id = ?", created.ID(),
-).Scan(&itemName); err != nil {
+store, err := table.New("s3://my-bucket/catalog")
+if err != nil {
     return err
 }
-fmt.Println(itemName)
+defer store.Close(ctx)
 ```
 
-Queries run on one table at a time. Updates and deletes require an exact
-`_id`. The driver doesn't support joins, grouping, or transactions.
+The store uses your AWS profile or environment credentials. For an
+S3-compatible service such as MinIO, set `S3_ENDPOINT`.
 
-## When writes become visible
+Let's create a table for our books. The check on `price` prevents us from
+accidentally entering a negative price.
 
-An accepted write is visible locally right away. Check `receipt.Wait()` to
-catch rejected writes and confirm that S3 saved the change. If the context
-expires after acceptance, the upload continues. Use `store.Sync(ctx)` with a
-fresh context to wait for pending writes.
+```go
+books, err := store.Open(ctx, "books", table.Schema{
+    "title": "TEXT",
+    "price": "REAL >= 0",
+})
+if err != nil {
+    return err
+}
+```
 
-Other stores using the same bucket and prefix refresh active tables every
-five seconds by default. Call `items.Refresh(ctx)` to pick up changes sooner.
-Concurrent edits to different fields merge. For the same field, the latest
-timestamp wins, with the writer ID breaking ties.
+You can run this again with the same schema. A table's schema is fixed,
+so if you just want to open it, use `store.Open(ctx, "books", nil)`.
 
-To recover pending writes after a crash, pass `table.WithWAL(dir)` to
-`table.New`. Give each writer its own directory and reuse it on restart.
+## Adding and updating a book
+
+`Insert` gives the book an ID. If either call to `Set` fails, returning
+the error from the callback discards the whole edit.
+
+```go
+book, receipt := books.Insert(ctx, func(row *table.Row) error {
+    if err := row.Set("title", "The Time Machine"); err != nil {
+        return err
+    }
+    return row.Set("price", 9.50)
+})
+if err := receipt.Wait(); err != nil {
+    return err
+}
+```
+
+An accepted write shows up locally right away. `receipt.Wait()` reports
+any error and waits for S3 to save the change.
+
+To put the book on sale, we only need its ID and the new price.
+
+```go
+_, sale := books.Write(ctx, book.ID(), func(row *table.Row) error {
+    return row.Set("price", 7.50)
+})
+if err := sale.Wait(); err != nil {
+    return err
+}
+```
+
+`Read` returns a snapshot. The original `book` still has the old price.
+
+```go
+current, err := books.Read(ctx, book.ID())
+if err != nil {
+    return err
+}
+price, _ := current.Get[float64]("price")
+fmt.Printf("$%.2f\n", price) // $7.50
+```
+
+## Finding books
+
+If all you remember is part of the title, `Find` can search for a substring.
+
+```go
+for match, err := range books.Find(ctx, "title", "Time") {
+    if err != nil {
+        return err
+    }
+    title, _ := match.Get[string]("title")
+    fmt.Println(title) // The Time Machine
+}
+```
+
+Text matching is case-sensitive. Use `"The*"` for titles that start with
+"The". To visit every book, use `books.Each(ctx)`.
+
+Both loops hold a read lock. Use `Clone()` to keep a row and wait until
+after the loop to call other table or store methods. Avoid those calls
+inside write callbacks too.
+
+For similarity search, add a vector column when you create the table.
+With `"embedding": "VECTOR32(384)"`, pass a nonzero `[]float32` of length
+384 to `Find`. It scans the local table and returns the nearest matches
+first by cosine distance.
+
+## How do writers stay in sync?
+
+Active tables check S3 for changes every five seconds by default. To see
+the sale price sooner in another process, call `books.Refresh(ctx)` there
+after the first writer's receipt succeeds. If two writers change the same
+price, the latest timestamp wins. The writer ID breaks ties.
+
+If your context expires while you wait, an accepted upload continues.
+Call `store.Sync(ctx)` with a fresh context to wait for pending writes.
+For crash recovery, pass `table.WithWAL(dir)` to `table.New` and reuse that
+writer's directory on restart.
 
 [Go reference](https://pkg.go.dev/github.com/kelindar/table) · [Store options](options.go) · [Apache 2.0 license](LICENSE)
