@@ -279,6 +279,96 @@ func BenchmarkSQL(b *testing.B) {
 			})
 	})
 
+	b.Run("order-1000", func(b *testing.B) {
+		items, err := store.Open(ctx, "ordering", table.Schema{"bucket": "INTEGER", "score": "REAL"})
+		require.NoError(b, err)
+		for i := range 1000 {
+			row, receipt := items.Insert(ctx, func(r *table.Row) error {
+				if i%10 != 9 {
+					if err := r.Set("bucket", i%10); err != nil {
+						return err
+					}
+				}
+				return r.Set("score", i)
+			})
+			if row.ID() == "" {
+				b.Fatal(receipt.Wait())
+			}
+		}
+		require.NoError(b, store.Sync(ctx))
+		for _, tc := range []struct {
+			name, order string
+			first, step int
+		}{
+			{"single", "score DESC", 999, 1},
+			{"multi", "bucket ASC NULLS LAST, score DESC", 990, 10},
+			{"nulls-first", "bucket ASC NULLS FIRST, score DESC", 999, 10},
+		} {
+			b.Run(tc.name, func(b *testing.B) {
+				query := "SELECT score FROM ordering ORDER BY " + tc.order + " LIMIT ?"
+				check := func(b *testing.B, i int, v float64) {
+					if i >= 10 || v != float64(tc.first-i*tc.step) {
+						b.Fatal(i, v)
+					}
+				}
+				compareQueries(b, db, query, 10, func(b *testing.B) {
+					var reader table.RowReader
+					type item struct {
+						bucket int64
+						score  float64
+					}
+					var top [10]item
+					count := 0
+					for row, err := range items.Each(ctx) {
+						if err != nil {
+							b.Fatal(err)
+						}
+						reader.Reset(row)
+						var v item
+						if tc.name != "single" {
+							bucket, ok := reader.Get[int64]("bucket")
+							if !ok {
+								bucket = 10
+								if tc.name == "nulls-first" {
+									bucket = -1
+								}
+							}
+							v.bucket = bucket
+						}
+						v.score, _ = reader.Get[float64]("score")
+						pos := count
+						for pos > 0 && (v.bucket < top[pos-1].bucket || v.bucket == top[pos-1].bucket && v.score > top[pos-1].score) {
+							if pos < len(top) {
+								top[pos] = top[pos-1]
+							}
+							pos--
+						}
+						if pos < len(top) {
+							top[pos] = v
+							count = min(count+1, len(top))
+						}
+					}
+					for i, v := range top {
+						check(b, i, v.score)
+					}
+				}, func(b *testing.B, rows *sql.Rows) {
+					var score float64
+					i := 0
+					for rows.Next() {
+						if err := rows.Scan(&score); err != nil {
+							b.Fatal(err)
+						}
+						check(b, i, score)
+						i++
+					}
+					if i != 10 {
+						b.Fatal(i)
+					}
+				})
+			})
+		}
+	})
+
 	b.Run("top10-1000", func(b *testing.B) {
 		vectors, err := seedVectors(ctx, store)
 		require.NoError(b, err)

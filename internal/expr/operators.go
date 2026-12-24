@@ -123,7 +123,7 @@ func (t *translator) binary(n *sql.BinaryExpr) (term, error) {
 }
 
 func coerce(kind string, b term) (term, error) {
-	if b.kind == "null" || kind == "null" || kind == b.kind {
+	if b.kind == "null" || kind == "null" || kind == b.kind || kind == "scalar" || b.kind == "scalar" {
 		return b, nil
 	}
 	if c, ok := b.node.(*ast.ConstantNode); ok {
@@ -144,12 +144,19 @@ func coerce(kind string, b term) (term, error) {
 }
 
 func (t *translator) operation(op sql.Token, a, b term) (term, error) {
+	if op == sql.JSON_EXTRACT_JSON || op == sql.JSON_EXTRACT_SQL {
+		name := "->"
+		if op == sql.JSON_EXTRACT_SQL {
+			name = "->>"
+		}
+		return t.scalar(name, []term{a, b})
+	}
 	if op == sql.AND || op == sql.OR {
 		return t.logic(op, a, b)
 	}
 	if op == sql.LIKE || op == sql.NOTLIKE {
 		c, ok := b.node.(*ast.ConstantNode)
-		if !ok || a.kind != "text" || b.kind != "text" {
+		if !ok || (a.kind != "text" && a.kind != "scalar") || b.kind != "text" {
 			return term{}, fmt.Errorf("LIKE requires text and a constant pattern")
 		}
 		match, err := search.Like(c.Value.(string))
@@ -230,13 +237,7 @@ func (t *translator) operation(op sql.Token, a, b term) (term, error) {
 }
 
 func integerValue(op sql.Token, a, b any) (any, error) {
-	asInt := func(v any) int64 {
-		if n, ok := v.(int); ok {
-			return int64(n)
-		}
-		return v.(int64)
-	}
-	s, err := integer(op, asInt(a), asInt(b))
+	s, err := integer(op, asInteger(a), asInteger(b))
 	if err != nil || !s.valid {
 		return nil, err
 	}

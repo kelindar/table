@@ -4,6 +4,7 @@ package sql
 import (
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/kelindar/table"
 	ast "github.com/rqlite/sql"
@@ -16,7 +17,13 @@ type Statement struct {
 	node       ast.Statement
 	query      bool
 	showCreate bool
+	catalog    bool
 	grouped    bool
+	explain    bool
+	access     access
+	source     *Statement
+	projection *projection
+	pool       *sync.Pool
 }
 
 // Parse accepts one statement. Metadata commands and native type declarations
@@ -62,41 +69,23 @@ func Parse(text string) (Statement, error) {
 			return s, fmt.Errorf("expected one SQL statement")
 		}
 		s.node = list[0]
-		var source *ast.QualifiedTableName
-		switch n := s.node.(type) {
-		case *ast.SelectStatement:
-			source, _ = n.Source.(*ast.QualifiedTableName)
+		if ex, ok := s.node.(*ast.ExplainStatement); ok {
+			s.explain = true
+			s.node = ex.Stmt
+		}
+		if strings.Contains(text, ".") {
+			// Resolve qualified names once, before sharing a prepared AST.
+			if err = qualify(s.node); err != nil {
+				return s, err
+			}
+		}
+		err = s.plan()
+		if s.explain {
 			s.query = true
-			if len(n.Columns) == 0 || n.WithClause != nil || n.Compound != nil || len(n.Windows) > 0 || n.Values.IsValid() {
-				return s, fmt.Errorf("unsupported SELECT clause")
-			}
-			s.grouped = grouped(n)
-		case *ast.InsertStatement:
-			if n.WithClause != nil || n.Replace.IsValid() || n.InsertOr.IsValid() || n.Alias != nil || n.Schema != nil || len(n.ValueLists) != 1 || len(n.Columns) == 0 || len(n.UpsertClauses) > 0 {
-				return s, fmt.Errorf("expected INSERT INTO table (columns) VALUES (values)")
-			}
-			s.name = n.Table.Name
-			s.query = n.ReturningClause != nil
-			return s, nil
-		case *ast.UpdateStatement:
-			source = n.Table
-			if len(n.Assignments) == 0 || n.WithClause != nil || n.UpdateOr.IsValid() || n.Source != nil || n.ReturningClause != nil {
-				return s, fmt.Errorf("unsupported UPDATE clause")
-			}
-		case *ast.DeleteStatement:
-			source = n.Table
-			if n.WithClause != nil || len(n.OrderingTerms) > 0 || n.LimitExpr != nil || n.ReturningClause != nil {
-				return s, fmt.Errorf("unsupported DELETE clause")
-			}
-		default:
-			return s, fmt.Errorf("unsupported SQL statement %T", n)
 		}
-		if source == nil || source.Schema != nil || source.Alias != nil || source.Index != nil || source.NotIndexed.IsValid() {
-			return s, fmt.Errorf("expected one unaliased table")
-		}
-		s.name = source.Name.Name
-		return s, nil
+		return s, err
 	}
+
 	if p.invalid {
 		return s, fmt.Errorf("expected identifier")
 	}
@@ -107,6 +96,96 @@ func Parse(text string) (Statement, error) {
 		return s, fmt.Errorf("unexpected token %q", p.lit)
 	}
 	return s, nil
+}
+
+func (s *Statement) plan() error {
+	var source *ast.QualifiedTableName
+	var where ast.Expr
+	switch n := s.node.(type) {
+	case *ast.SelectStatement:
+		source, _ = n.Source.(*ast.QualifiedTableName)
+		s.query = true
+		if len(n.Columns) == 0 || n.WithClause != nil || n.Compound != nil || len(n.Windows) > 0 || n.Values.IsValid() {
+			return fmt.Errorf("unsupported SELECT clause")
+		}
+		if n.Source == nil {
+			for _, c := range n.Columns {
+				if c.Star.IsValid() {
+					return fmt.Errorf("SELECT * requires a table")
+				}
+			}
+		} else if source == nil {
+			return fmt.Errorf("expected a single table")
+		}
+		where = n.WhereExpr
+	case *ast.InsertStatement:
+		if n.WithClause != nil || n.Replace.IsValid() || n.InsertOr.IsValid() || n.Alias != nil || n.Schema != nil || len(n.Columns) == 0 || len(n.UpsertClauses) > 0 || len(n.ValueLists) == 0 && n.Select == nil {
+			return fmt.Errorf("expected INSERT INTO table (columns) VALUES or SELECT")
+		}
+		if n.Select != nil {
+			s.source = &Statement{node: n.Select}
+			if err := s.source.plan(); err != nil {
+				return err
+			}
+		}
+		s.name = n.Table.Name
+		if s.name == "" {
+			return fmt.Errorf("empty table name")
+		}
+		s.query = n.ReturningClause != nil
+		return nil
+	case *ast.UpdateStatement:
+		source = n.Table
+		if len(n.Assignments) == 0 || n.WithClause != nil || n.UpdateOr.IsValid() || n.Source != nil {
+			return fmt.Errorf("unsupported UPDATE clause")
+		}
+		if n.WhereExpr == nil {
+			return fmt.Errorf("UPDATE requires WHERE (use WHERE TRUE for all rows)")
+		}
+		where = n.WhereExpr
+		s.query = n.ReturningClause != nil
+	case *ast.DeleteStatement:
+		source = n.Table
+		if n.WithClause != nil || len(n.OrderingTerms) > 0 || n.LimitExpr != nil {
+			return fmt.Errorf("unsupported DELETE clause")
+		}
+		if n.WhereExpr == nil {
+			return fmt.Errorf("DELETE requires WHERE (use WHERE TRUE for all rows)")
+		}
+		where = n.WhereExpr
+		s.query = n.ReturningClause != nil
+	default:
+		return fmt.Errorf("unsupported SQL statement %T", s.node)
+	}
+	if source != nil {
+		if source.Schema != nil && s.query && strings.EqualFold(source.Schema.Name, "information_schema") {
+			if _, ok := s.node.(*ast.SelectStatement); !ok {
+				return fmt.Errorf("read-only catalog")
+			}
+			s.catalog = true
+		}
+		if source.Schema != nil && !s.catalog || source.Index != nil || source.NotIndexed.IsValid() {
+			return fmt.Errorf("expected one table")
+		}
+		s.name = source.Name.Name
+		if s.name == "" {
+			return fmt.Errorf("empty table name")
+		}
+		if s.catalog {
+			s.name = strings.ToLower(s.name)
+			if s.name != "tables" && s.name != "columns" {
+				return fmt.Errorf("unknown catalog table %q", s.name)
+			}
+		}
+	}
+	if n, ok := s.node.(*ast.SelectStatement); ok {
+		s.grouped = grouped(n)
+	}
+	s.access = planAccess(where)
+	if s.catalog && s.access.ids != nil {
+		return fmt.Errorf("unknown catalog column _id")
+	}
+	return nil
 }
 
 type tokens struct {

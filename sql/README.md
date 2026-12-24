@@ -59,8 +59,16 @@ if err := db.QueryRowContext(ctx, `
 
 ## Finding books under $10
 
-`QueryContext` buffers results before returning them. Use `LIMIT` if you
-only want the first few matches.
+A plain table scan captures a snapshot of row references and releases
+the read lock before returning. Each call to `Next` filters and decodes
+only as many rows as needed. Check `rows.Err()` for evaluation errors
+and close the rows early if you stop reading. A paused reader can retain
+old payloads and uses memory proportional to the table's record count.
+An unfiltered scan with a limit captures at most `LIMIT + OFFSET` rows.
+
+ID lookups, ordered results, grouping, distinct results and writes with
+`RETURNING` are buffered. For an ordinary ordered scan with `LIMIT`, the
+driver keeps at most `LIMIT + OFFSET` candidates.
 
 ```go
 rows, err := db.QueryContext(ctx, `
@@ -108,7 +116,20 @@ ORDER BY total DESC;
 `WHERE` filters books before grouping. `HAVING` filters completed groups.
 You can group by multiple columns or expressions. Each selected column
 must be grouped or used in an aggregate. Missing keys form one group.
-`ORDER BY` takes one expression and applies before `LIMIT` and `OFFSET`.
+
+## Sorting results
+
+`ORDER BY` compares keys from left to right before applying `LIMIT` and
+`OFFSET`. Each key can have its own direction and NULL placement. By
+default, ascending order puts NULLs first and descending order puts
+them last. Use `NULLS FIRST` or `NULLS LAST` to override either default.
+
+```sql
+SELECT title, price FROM books
+ORDER BY price DESC NULLS FIRST, title ASC NULLS LAST, _id LIMIT 10;
+```
+
+## Distinct values
 
 ```sql
 SELECT DISTINCT title, price FROM books ORDER BY title LIMIT 20;
@@ -122,8 +143,9 @@ aggregates also keep a set of the unique values within each group.
 
 ## Changing the price
 
-Updates and deletes work on one row at a time and require an exact ID match.
-Each write waits for S3. Other stores see the change on their next refresh.
+Updates and deletes require `WHERE`. Use `WHERE TRUE` to explicitly target
+every row. Each assignment reads the original row. Other stores see the
+changes on their next refresh.
 
 ```go
 if _, err := db.ExecContext(ctx,
@@ -136,6 +158,80 @@ if _, err := db.ExecContext(ctx,
 To remove the book, use `DELETE FROM books WHERE _id = ?` with the same ID.
 Run one statement per call. Queries cover a single table, with no joins
 or transactions.
+
+## Bulk writes
+
+Use `QueryContext` for any write with `RETURNING`. Inserts and updates
+return the new values. Deletes return the previous values. Without
+`RETURNING`, use `ExecContext` and `RowsAffected`.
+
+```sql
+INSERT INTO books (title, price) VALUES ('Dune', 9.50), ('Emma', 4.50)
+RETURNING _id, title;
+
+INSERT INTO books (title, price) SELECT title, price FROM incoming;
+
+UPDATE books SET price = round(price * 0.9, 2)
+WHERE price >= 10 RETURNING title, price;
+
+DELETE FROM books WHERE _id IN (?, ?) RETURNING *;
+```
+
+`INSERT … SELECT` reads the complete source before inserting. Filtered
+updates and deletes collect candidate IDs and check the predicate again
+under the write lock for each row. The driver waits for durability in
+batches of up to 128 receipts. Bulk writes can partially succeed. On
+failure, earlier writes remain and the error includes the number of
+confirmed writes if any. Check the table before retrying.
+
+## Expressions
+
+You can omit `FROM` for constant expressions and use aliases to qualify
+columns in a single table. For example, given a JSON column named `doc`,
+
+```sql
+SELECT upper(trim(d.doc ->> 'title')) AS title,
+       CAST(json_extract(d.doc, '$.prices[0]') AS REAL) AS price
+FROM documents AS d
+WHERE json_type(d.doc, '$.title') = 'text';
+
+SELECT datetime('now'), date('2024-02-28', '+1 day'),
+       strftime('%Y-%m', current_timestamp);
+```
+
+- Text functions include `length`, `upper`, `lower`, `substr`, `substring`,
+  `replace`, `trim`, `ltrim` and `rtrim`. Numbers support `abs` and `round`.
+- `json_valid`, `json_type`, `json_array_length`, `json_extract`, `->`
+  and `->>` support simple field and array paths. `->` returns JSON bytes.
+  `->>` and `json_extract` return scalar values or text for objects and
+  arrays. Missing paths return NULL. Cast dynamic values to a common
+  numeric type before using arithmetic or `SUM`.
+- `date`, `time`, `datetime`, `unixepoch`, `julianday` and `strftime`
+  use UTC. Inputs include ISO dates, RFC3339 timestamps and integer
+  Unix seconds. Use `CURRENT_TIMESTAMP` for a statement-wide clock.
+  `datetime` returns a Go `time.Time`.
+
+## Plans and metadata
+
+`db.PrepareContext` reuses the parsed statement and its access plan.
+Simple projections reuse bound column readers. Prepared selects can
+reuse compiled expressions with unchanged numeric or boolean parameters.
+Each active stream has its own evaluation state.
+
+```sql
+EXPLAIN QUERY PLAN SELECT title FROM books WHERE _id IN (?, ?) AND price < ?;
+EXPLAIN DELETE FROM books WHERE price < 0;
+SELECT table_name FROM information_schema.tables;
+SELECT column_name, data_type FROM information_schema.columns
+WHERE table_name = 'books' ORDER BY ordinal_position;
+```
+
+`EXPLAIN` returns one text column named `plan` without executing the
+statement. It describes the access strategy before schema or argument
+validation. Equality and `IN` on `_id` use direct reads, including within
+`AND`. Catalog queries read schemas without loading table rows. Use
+`rows.ColumnTypes()` for result types. Dynamic expressions may have an
+unknown type until a row is read.
 
 ## Finding similar books
 

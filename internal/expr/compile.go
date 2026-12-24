@@ -117,11 +117,9 @@ func (p *Program) Runner() func(any) (any, error) {
 	var machine vm.VM
 	return func(env any) (any, error) {
 		v, err := machine.Run(p.code, env)
-		// Pooled check runners must release the previous cell, including blobs.
-		if env != nil {
-			clear(machine.Variables)
-			clear(machine.Stack[:cap(machine.Stack)])
-		}
+		// Pooled runners must release the previous cell, including blobs.
+		clear(machine.Variables)
+		clear(machine.Stack[:cap(machine.Stack)])
 		return result(v, err)
 	}
 }
@@ -230,6 +228,8 @@ func (t *translator) translate(x sql.Expr) (term, error) {
 		}
 	}
 	switch n := x.(type) {
+	case *sql.CastExpr:
+		return t.cast(n)
 	case *sql.ParenExpr:
 		return t.translate(n.X)
 	case *sql.BinaryExpr:
@@ -273,7 +273,10 @@ func (t *translator) translate(x sql.Expr) (term, error) {
 		}
 	}
 	switch x.(type) {
-	case *sql.Ident, *sql.BindExpr, *sql.Call:
+	case *sql.Ident, *sql.BindExpr, *sql.Call, *sql.TimestampLit:
+		if t.bind == nil {
+			return term{}, fmt.Errorf("unbound SQL expression %s", x)
+		}
 		in, err := t.bind(x)
 		if err != nil {
 			return term{}, err
@@ -309,6 +312,10 @@ func (t *translator) translate(x sql.Expr) (term, error) {
 func branches(values []term) (string, error) {
 	kind := "null"
 	for _, v := range values {
+		if v.kind == "scalar" {
+			kind = "scalar"
+			break
+		}
 		if kind == "null" || v.kind == "number" {
 			kind = v.kind
 		}
@@ -385,6 +392,23 @@ func (t *translator) function(n *sql.Call) (term, error) {
 		}
 		return term{kind: kind, node: result}, nil
 	}
+	if name != "length" && name != "upper" && name != "lower" {
+		args := make([]term, len(n.Args))
+		for i, x := range n.Args {
+			switch name {
+			case "date", "time", "datetime", "strftime", "unixepoch", "julianday":
+				if lit, ok := x.(*sql.StringLit); ok && strings.EqualFold(lit.Value, "now") && (name == "strftime" && i == 1 || name != "strftime" && i == 0) {
+					x = &sql.TimestampLit{Value: "CURRENT_TIMESTAMP"}
+				}
+			}
+			v, err := t.translate(x)
+			if err != nil {
+				return term{}, err
+			}
+			args[i] = v
+		}
+		return t.scalar(name, args)
+	}
 	if len(n.Args) != 1 {
 		return term{}, fmt.Errorf("unsupported function or arity: %s", name)
 	}
@@ -395,17 +419,23 @@ func (t *translator) function(n *sql.Call) (term, error) {
 	var kind string
 	switch name {
 	case "length":
-		if a.kind != "text" && a.kind != "blob" && a.kind != "null" {
+		if a.kind != "text" && a.kind != "blob" && a.kind != "scalar" && a.kind != "null" {
 			return term{}, fmt.Errorf("length expects text or blob")
 		}
-		if a.kind == "text" {
+		if a.kind == "text" || a.kind == "scalar" {
 			return term{kind: "integer", node: t.strict(t.node(a), func(x ast.Node) ast.Node {
-				return t.call(func(args ...any) (any, error) { return simd.RuneCount(args[0].(string)), nil }, x)
+				return t.call(func(args ...any) (any, error) {
+					s, ok := args[0].(string)
+					if !ok {
+						return nil, fmt.Errorf("length expects text or blob")
+					}
+					return simd.RuneCount(s), nil
+				}, x)
 			})}, nil
 		}
 		name, kind = "len", "integer"
 	case "lower", "upper":
-		if a.kind != "text" && a.kind != "null" {
+		if a.kind != "text" && a.kind != "scalar" && a.kind != "null" {
 			return term{}, fmt.Errorf("%s expects text", name)
 		}
 		fn := simd.ToLower

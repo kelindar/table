@@ -8,6 +8,7 @@ import (
 	"encoding/json/jsontext"
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,10 +22,14 @@ import (
 
 // Bind arguments in SQL text order, before entering any scan or write callback.
 type binder struct {
-	store   *table.Store
-	schema  table.Schema
-	args    []driver.NamedValue
-	evalErr *error
+	catalog   *catalog
+	execution *execution
+	store     *table.Store
+	schema    table.Schema
+	args      []driver.NamedValue
+	evalErr   *error
+	buffer    bool
+	now       time.Time
 }
 
 func (b *binder) err() error {
@@ -47,6 +52,9 @@ func (b *binder) value(x ast.Expr) (any, error) {
 			return nil, fmt.Errorf("expected argument for positional ? placeholder")
 		}
 		v := b.args[0].Value
+		if raw, ok := v.([]byte); ok {
+			v = slices.Clone(raw)
+		}
 		b.args = b.args[1:]
 		if a, ok := v.(float64); ok && (math.IsNaN(a) || math.IsInf(a, 0)) {
 			return nil, table.ErrInvalidValue
@@ -109,9 +117,12 @@ func read[T any](name, kind string) expression {
 }
 
 func (b *binder) field(name string) (expression, error) {
+	if b.catalog != nil {
+		return b.catalog.field(name, b.schema[name])
+	}
 	typ, _, _ := strings.Cut(b.schema[name], " CHECK (")
 	switch {
-	case name == "_id":
+	case name == "_id" && b.schema != nil:
 		return expression{name: name, kind: "text", read: func(r *table.RowReader) any { return r.ID() }}, nil
 	case typ == "TEXT":
 		return read[string](name, "text"), nil
@@ -190,6 +201,9 @@ func compare(a, b any) int {
 		return -1
 	case b == nil:
 		return 1
+	}
+	if reflect.TypeOf(a) != reflect.TypeOf(b) {
+		return direction{}.compare(scalarValue(a), scalarValue(b))
 	}
 	switch v := a.(type) {
 	case string:
@@ -384,16 +398,55 @@ func isValue(x ast.Expr) bool {
 }
 
 func (b *binder) compiled(ctx context.Context, x ast.Expr) (expression, error) {
+	if b.execution == nil {
+		return b.compile(ctx, x, nil)
+	}
+	if c, ok := b.execution.entries[x]; ok && c.matches(b) {
+		b.args = b.args[len(c.args):]
+		return c.field, nil
+	}
+	// Numeric literal parameters are folded by the compiler. Rebind on a
+	// change. Never retain user strings, byte slices, vectors or the clock.
+	var c cachedExpr
+	field, err := b.compile(ctx, x, &c)
+	if err == nil && c.field.kind != "" {
+		b.execution.entries[x] = c
+	}
+	return field, err
+}
+
+func (b *binder) compile(ctx context.Context, x ast.Expr, cache *cachedExpr) (expression, error) {
 	// Only the compiled path needs a resolver that escapes to the heap.
 	local := *b
 	var current *table.RowReader
 	program, err := expr.Compile(x, func(leaf ast.Expr) (expr.Input, error) {
+		if stamp, ok := leaf.(*ast.TimestampLit); ok {
+			cache = nil
+			return local.timestamp(stamp)
+		}
 		if _, ok := leaf.(*ast.BindExpr); ok {
 			v, err := local.value(leaf)
 			if err != nil {
 				return expr.Input{}, err
 			}
+			if cache != nil {
+				switch v.(type) {
+				case int64, bool, nil:
+					cache.args = append(cache.args, v)
+				case float64:
+					if v.(float64) == 0 {
+						cache = nil
+					} else {
+						cache.args = append(cache.args, v)
+					}
+				default:
+					cache = nil
+				}
+			}
 			return expr.Constant(v)
+		}
+		if _, ok := leaf.(*ast.Call); ok {
+			cache = nil
 		}
 		f, err := local.expr(ctx, leaf)
 		if err != nil {
@@ -412,18 +465,27 @@ func (b *binder) compiled(ctx context.Context, x ast.Expr) (expression, error) {
 	}
 
 	b.args = local.args
+	b.now = local.now
 	if b.evalErr == nil {
 		b.evalErr = new(error)
 	}
 	failure := b.evalErr
+	field := compiledReader(program, &current, failure)
+	if cache != nil {
+		cache.field = field
+	}
+	return field, nil
+}
+
+func compiledReader(program *expr.Program, current **table.RowReader, failure *error) expression {
 	if numeric := program.Numeric(); numeric != nil {
 		read := func(row *table.RowReader) (int64, float64, bool) {
 			if *failure != nil {
 				return 0, 0, false
 			}
-			current = row
+			*current = row
 			i, f, ok, err := numeric()
-			current = nil
+			*current = nil
 			if err != nil {
 				*failure = fmt.Errorf("evaluate SQL expression: %w", err)
 				return 0, 0, false
@@ -431,23 +493,23 @@ func (b *binder) compiled(ctx context.Context, x ast.Expr) (expression, error) {
 			return i, f, ok
 		}
 		if program.Kind == "integer" {
-			return expression{kind: "integer", integer: func(r *table.RowReader) (int64, bool) { i, _, ok := read(r); return i, ok }}, nil
+			return expression{kind: "integer", integer: func(r *table.RowReader) (int64, bool) { i, _, ok := read(r); return i, ok }}
 		}
-		return expression{kind: "number", number: func(r *table.RowReader) (float64, bool) { _, f, ok := read(r); return f, ok }}, nil
+		return expression{kind: "number", number: func(r *table.RowReader) (float64, bool) { _, f, ok := read(r); return f, ok }}
 	}
 	run := program.Runner()
 	return expression{kind: program.Kind, read: func(row *table.RowReader) any {
 		if *failure != nil {
 			return nil
 		}
-		current = row
+		*current = row
 		v, err := run(nil)
-		current = nil
+		*current = nil
 		if err != nil {
 			*failure = fmt.Errorf("evaluate SQL expression: %w", err)
 		}
 		return v
-	}}, nil
+	}}
 }
 
 func (b *binder) compiledPredicate(ctx context.Context, x ast.Expr) (predicate, error) {
@@ -455,8 +517,22 @@ func (b *binder) compiledPredicate(ctx context.Context, x ast.Expr) (predicate, 
 	if err != nil {
 		return nil, err
 	}
-	if f.kind != "boolean" && f.kind != "null" {
+	if f.kind != "boolean" && f.kind != "null" && f.kind != "scalar" {
 		return nil, fmt.Errorf("WHERE requires a boolean expression")
 	}
 	return func(r *table.RowReader) bool { return f.read(r) == true }, nil
+}
+
+func (b *binder) timestamp(stamp *ast.TimestampLit) (expr.Input, error) {
+	if b.now.IsZero() {
+		b.now = time.Now().UTC()
+	}
+	switch strings.ToUpper(stamp.Value) {
+	case "CURRENT_DATE":
+		return expr.Constant(b.now.Format(time.DateOnly))
+	case "CURRENT_TIME":
+		return expr.Constant(b.now.Format(time.TimeOnly))
+	default:
+		return expr.Constant(b.now)
+	}
 }

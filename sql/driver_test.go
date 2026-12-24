@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -456,6 +457,9 @@ func TestAggregates(t *testing.T) {
 	check("SELECT COUNT(*) FROM sales HAVING COUNT(*)>6", nil)
 	check("SELECT DISTINCT dept FROM sales ORDER BY dept LIMIT 1 OFFSET 1", [][]any{{"a"}})
 	check("SELECT DISTINCT dept,active FROM sales WHERE dept='a' ORDER BY active", [][]any{{"a", false}, {"a", true}})
+	check("SELECT active,dept,COUNT(*) AS n FROM sales GROUP BY active,dept ORDER BY n DESC,dept NULLS LAST,active DESC", [][]any{{true, "b", int64(2)}, {false, nil, int64(2)}, {true, "a", int64(1)}, {false, "a", int64(1)}})
+	check("SELECT DISTINCT dept,active FROM sales ORDER BY dept DESC NULLS FIRST,active LIMIT 2 OFFSET 1", [][]any{{"b", true}, {"a", false}})
+	check("SELECT dept FROM sales GROUP BY dept ORDER BY COUNT(*) DESC, SUM(qty) DESC NULLS FIRST", [][]any{{nil}, {"b"}, {"a"}})
 	check("SELECT DISTINCT COUNT(*) FROM sales GROUP BY dept", [][]any{{int64(2)}})
 	check("SELECT count(*),sum(qty) FROM sales WHERE qty > 100", [][]any{{int64(0), nil}})
 	check("SELECT DISTINCT dept AS team FROM sales ORDER BY dept DESC LIMIT 1", [][]any{{"b"}})
@@ -476,5 +480,301 @@ func TestAggregates(t *testing.T) {
 			rows.Close()
 		}
 		assert.Error(t, err, q)
+	}
+}
+
+func TestOrderBy(t *testing.T) {
+	db, _ := database(t)
+	_, err := db.Exec("CREATE TABLE ranks (name TEXT, tier INTEGER, score REAL, vec VECTOR32(2))")
+	require.NoError(t, err)
+	for _, q := range []string{
+		"(name,tier,score) VALUES ('a',1,1)",
+		"(name,tier,score) VALUES ('b',1,3)",
+		"(name,tier) VALUES ('c',1)",
+		"(name,tier,score) VALUES ('d',2,5)",
+		"(name,score) VALUES ('e',2)",
+		"(name) VALUES ('f')",
+		"(name,tier,score) VALUES ('g',1,3)",
+	} {
+		_, err = db.Exec("INSERT INTO ranks " + q)
+		require.NoError(t, err)
+	}
+	for _, tc := range []struct{ order, want string }{
+		{"tier,score DESC,name", "efbgacd"},
+		{"tier ASC NULLS LAST,score DESC NULLS FIRST,name DESC", "cgbadfe"},
+		{"tier DESC NULLS FIRST,score ASC NULLS LAST,name", "efdabgc"},
+		{"tier DESC,score,name", "dcabgfe"},
+		{"score DESC NULLS FIRST,name", "cfdbgea"},
+		{"score NULLS LAST,name", "aebgdcf"},
+		{"tier NULLS LAST,score DESC,name LIMIT 3 OFFSET 1", "gac"},
+	} {
+		t.Run(tc.order, func(t *testing.T) {
+			rows, err := db.Query("SELECT name FROM ranks ORDER BY " + tc.order)
+			require.NoError(t, err)
+			defer rows.Close()
+			var got string
+			for rows.Next() {
+				var name string
+				require.NoError(t, rows.Scan(&name))
+				got += name
+			}
+			require.NoError(t, rows.Err())
+			assert.Equal(t, tc.want, got)
+		})
+	}
+	stmt, err := db.Prepare("SELECT name, tier * ? AS priority FROM ranks WHERE name != ? ORDER BY priority NULLS LAST, score * ? DESC, name LIMIT ? OFFSET ?")
+	require.NoError(t, err)
+	defer stmt.Close()
+	for _, tc := range []struct {
+		scale int
+		want  string
+	}{{1, "b"}, {-1, "a"}} {
+		var name string
+		var priority int64
+		require.NoError(t, stmt.QueryRow(2, "c", tc.scale, 1, 0).Scan(&name, &priority))
+		assert.Equal(t, tc.want, name)
+		assert.Equal(t, int64(2), priority)
+	}
+	for _, q := range []string{"SELECT name FROM ranks ORDER BY tier, vec", "SELECT name FROM ranks ORDER BY tier, missing", "SELECT name FROM ranks ORDER BY tier, score NULLS MIDDLE", "SELECT DISTINCT name FROM ranks ORDER BY name,tier", "SELECT tier FROM ranks GROUP BY tier ORDER BY tier,score", "SELECT name FROM ranks ORDER BY tier, tier+9223372036854775807"} {
+		rows, err := db.Query(q)
+		if rows != nil {
+			rows.Close()
+		}
+		assert.Error(t, err, q)
+	}
+}
+
+func TestOrderHeap(t *testing.T) {
+	db, _ := database(t)
+	_, err := db.Exec("CREATE TABLE scores (n INTEGER)")
+	require.NoError(t, err)
+	for i := range 100 {
+		_, err = db.Exec("INSERT INTO scores(n) VALUES (?)", i)
+		require.NoError(t, err)
+	}
+	for _, limit := range []int{1, 10, 70, 100} {
+		rows, err := db.Query("SELECT n FROM scores ORDER BY n%3 DESC, n%5, n DESC LIMIT ? OFFSET 3", limit)
+		require.NoError(t, err)
+		var got []int
+		for rows.Next() {
+			var n int
+			require.NoError(t, rows.Scan(&n))
+			got = append(got, n)
+		}
+		require.NoError(t, rows.Err())
+		require.NoError(t, rows.Close())
+		var want []int
+		for a := 2; a >= 0; a-- {
+			for b := 0; b < 5; b++ {
+				for i := 99; i >= 0; i-- {
+					if i%3 == a && i%5 == b {
+						want = append(want, i)
+					}
+				}
+			}
+		}
+		assert.Equal(t, want[3:min(100, limit+3)], got)
+	}
+}
+
+func TestBulkWrites(t *testing.T) {
+	db, _ := database(t)
+	_, err := db.Exec("CREATE TABLE items (n INTEGER CHECK (n >= 0), label TEXT)")
+	require.NoError(t, err)
+	rows, err := db.Query("INSERT INTO items(n,label) VALUES (?,upper(?)),(?,?),(?,?) RETURNING _id,n*2", 1, "a", 2, "b", 3, "c")
+	require.NoError(t, err)
+	var ids []string
+	for rows.Next() {
+		var id string
+		var n int
+		require.NoError(t, rows.Scan(&id, &n))
+		ids = append(ids, id)
+		assert.Equal(t, len(ids)*2, n)
+	}
+	require.NoError(t, rows.Err())
+	require.Len(t, ids, 3)
+	var n int
+	require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM items AS i WHERE i.n >= ? AND i._id IN (?,?,?,NULL) AND i.n < ?", 1, ids[0], ids[0], ids[1], 3).Scan(&n))
+	assert.Equal(t, 2, n)
+	require.NoError(t, db.QueryRow("UPDATE items SET n=n+? WHERE _id=? AND n=? RETURNING n+?", 10, ids[0], 1, 1).Scan(&n))
+	assert.Equal(t, 12, n)
+	r, err := db.Exec("UPDATE items SET label=upper(label) WHERE n<10")
+	require.NoError(t, err)
+	count, err := r.RowsAffected()
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), count)
+	require.NoError(t, db.QueryRow("DELETE FROM items WHERE label='B' RETURNING n").Scan(&n))
+	assert.Equal(t, 2, n)
+	r, err = db.Exec("INSERT INTO items(n,label) SELECT n+?,label FROM items WHERE n>?", 1, 0)
+	require.NoError(t, err)
+	count, err = r.RowsAffected()
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), count)
+	_, err = db.Exec("INSERT INTO items(n) VALUES(4),(-1),(5)")
+	require.ErrorIs(t, err, table.ErrInvalidValue)
+	assert.ErrorContains(t, err, "confirmed rows: 1")
+	r, err = db.Exec("DELETE FROM items WHERE TRUE")
+	require.NoError(t, err)
+	count, err = r.RowsAffected()
+	require.NoError(t, err)
+	assert.Equal(t, int64(5), count)
+}
+
+func TestSQLFunctions(t *testing.T) {
+	db, _ := database(t)
+	var now time.Time
+	var i int64
+	var text string
+	require.NoError(t, db.QueryRow("SELECT 1, current_timestamp, upper(?)", "hi").Scan(&i, &now, &text))
+	assert.Equal(t, int64(1), i)
+	assert.Equal(t, "HI", text)
+	assert.WithinDuration(t, time.Now(), now, 5*time.Second)
+	_, err := db.Exec("CREATE TABLE docs (doc JSON, stamp DATETIME)")
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO docs(doc,stamp) VALUES ('{"a":[{"n":42}]}',datetime(?,'unixepoch'))`, 0)
+	require.NoError(t, err)
+	require.NoError(t, db.QueryRow(`SELECT json_extract(d.doc,?),strftime('%Y',d.stamp) FROM docs d WHERE d.doc ->> '$.a[0].n' > ?`, "$.a[0].n", 10).Scan(&i, &text))
+	assert.Equal(t, int64(42), i)
+	assert.Equal(t, "1970", text)
+}
+
+func TestStreaming(t *testing.T) {
+	db, _ := database(t)
+	_, err := db.Exec("CREATE TABLE readings (n INTEGER)")
+	require.NoError(t, err)
+	_, err = db.Exec("INSERT INTO readings(n) VALUES(1),(2),(3)")
+	require.NoError(t, err)
+	stmt, err := db.Prepare("SELECT n+? FROM readings WHERE n*2>=?")
+	require.NoError(t, err)
+	defer stmt.Close()
+	rows, err := stmt.Query(10, 4)
+	require.NoError(t, err)
+	defer rows.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	_, err = db.ExecContext(ctx, "UPDATE readings SET n=n+10 WHERE TRUE")
+	require.NoError(t, err)
+	var n int
+	require.NoError(t, stmt.QueryRow(1, 26).Scan(&n))
+	assert.Equal(t, 14, n)
+	var got []int
+	for rows.Next() {
+		require.NoError(t, rows.Scan(&n))
+		got = append(got, n)
+	}
+	require.NoError(t, rows.Err())
+	assert.ElementsMatch(t, []int{12, 13}, got)
+	for _, add := range []int{1, 2, 2, 3} {
+		require.NoError(t, stmt.QueryRow(add, 26).Scan(&n))
+		assert.Equal(t, 13+add, n)
+	}
+	rows, err = db.Query("SELECT n+9223372036854775807 FROM readings")
+	require.NoError(t, err)
+	assert.False(t, rows.Next())
+	require.ErrorContains(t, rows.Err(), "overflow")
+	rows, err = db.QueryContext(ctx, "SELECT r.* FROM readings AS r")
+	require.NoError(t, err)
+	cancel()
+	assert.False(t, rows.Next())
+	require.ErrorIs(t, rows.Err(), context.Canceled)
+	require.NoError(t, rows.Close())
+}
+
+func TestJSONKeys(t *testing.T) {
+	db, _ := database(t)
+	_, err := db.Exec("CREATE TABLE docs(doc JSON)")
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO docs(doc) VALUES ('{"v":0}'),('{"v":false}'),('{"v":""}'),('{}')`)
+	require.NoError(t, err)
+	for _, prefix := range []string{"SELECT", "SELECT DISTINCT"} {
+		rows, err := db.Query(prefix + " json_extract(doc,'$.v') AS v FROM docs ORDER BY v NULLS LAST")
+		require.NoError(t, err)
+		var got []any
+		for rows.Next() {
+			var x any
+			require.NoError(t, rows.Scan(&x))
+			got = append(got, x)
+		}
+		require.NoError(t, rows.Err())
+		assert.Equal(t, []any{int64(0), false, "", nil}, got)
+	}
+}
+
+func TestColumnTypes(t *testing.T) {
+	db, _ := database(t)
+	stmt, err := db.Prepare("SELECT table_name FROM information_schema.tables WHERE table_schema='main'")
+	require.NoError(t, err)
+	defer stmt.Close()
+	var name string
+	require.ErrorIs(t, stmt.QueryRow().Scan(&name), sql.ErrNoRows)
+	_, err = db.Exec("CREATE TABLE books (price REAL, title TEXT)")
+	require.NoError(t, err)
+	require.NoError(t, stmt.QueryRow().Scan(&name))
+	require.Equal(t, "books", name)
+	rows, err := db.Query("SELECT column_name,ordinal_position FROM information_schema.columns WHERE table_name=? ORDER BY ordinal_position DESC", "books")
+	require.NoError(t, err)
+	defer rows.Close()
+	cols, err := rows.ColumnTypes()
+	require.NoError(t, err)
+	require.Len(t, cols, 2)
+	assert.Equal(t, "TEXT", cols[0].DatabaseTypeName())
+	assert.Equal(t, "INTEGER", cols[1].DatabaseTypeName())
+	assert.Equal(t, "int64", cols[1].ScanType().String())
+	var got []string
+	for rows.Next() {
+		var pos int
+		require.NoError(t, rows.Scan(&name, &pos))
+		got = append(got, name)
+		assert.Equal(t, 4-len(got), pos)
+	}
+	require.NoError(t, rows.Err())
+	assert.Equal(t, []string{"title", "price", "_id"}, got)
+	rows, err = db.Query("SELECT price AS cost,title FROM books")
+	require.NoError(t, err)
+	defer rows.Close()
+	cols, err = rows.ColumnTypes()
+	require.NoError(t, err)
+	require.Equal(t, "REAL", cols[0].DatabaseTypeName())
+}
+
+func TestStatementTime(t *testing.T) {
+	db, _ := database(t)
+	var a, b time.Time
+	require.NoError(t, db.QueryRow("SELECT datetime('now'),CURRENT_TIMESTAMP").Scan(&a, &b))
+	assert.Equal(t, a, b)
+	assert.WithinDuration(t, time.Now(), a, 5*time.Second)
+}
+
+func TestStreamBindings(t *testing.T) {
+	db, _ := database(t)
+	_, err := db.Exec("CREATE TABLE items (name TEXT)")
+	require.NoError(t, err)
+	_, err = db.Exec("INSERT INTO items(name) VALUES ('one'),('two')")
+	require.NoError(t, err)
+	value := []byte("before")
+	rows, err := db.Query("SELECT ? FROM items LIMIT 1", value)
+	require.NoError(t, err)
+	defer rows.Close()
+	clear(value)
+	require.True(t, rows.Next())
+	var got []byte
+	require.NoError(t, rows.Scan(&got))
+	assert.Equal(t, "before", string(got))
+}
+
+func TestBatchBoundary(t *testing.T) {
+	db, _ := database(t)
+	_, err := db.Exec("CREATE TABLE batch_items(n INTEGER)")
+	require.NoError(t, err)
+	for _, query := range []string{
+		"INSERT INTO batch_items(n) VALUES " + strings.Repeat("(1),", 128) + "(1)",
+		"UPDATE batch_items SET n=n+1 WHERE TRUE",
+		"DELETE FROM batch_items WHERE n=2",
+	} {
+		result, err := db.Exec(query)
+		require.NoError(t, err)
+		count, err := result.RowsAffected()
+		require.NoError(t, err)
+		require.Equal(t, int64(129), count)
 	}
 }

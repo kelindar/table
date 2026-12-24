@@ -17,6 +17,7 @@ type value struct {
 	f     float64
 	s     string
 	valid bool
+	tag   byte
 }
 
 func readValue(f expression, r *table.RowReader) value {
@@ -34,26 +35,43 @@ func readValue(f expression, r *table.RowReader) value {
 	return scalarValue(f.read(r))
 }
 
+const (
+	integerTag byte = iota + 1
+	realTag
+	booleanTag
+	textTag
+	dateTag
+	blobTag
+	vectorTag
+)
+
 func scalarValue(x any) value {
 	v := value{valid: true}
 	switch x := x.(type) {
 	case nil:
 		return value{}
 	case int64:
+		v.tag = integerTag
 		v.i = x
 	case float64:
+		v.tag = realTag
 		v.f = x
 	case bool:
+		v.tag = booleanTag
 		if x {
 			v.i = 1
 		}
 	case time.Time:
+		v.tag = dateTag
 		v.i = x.UnixNano()
 	case string:
+		v.tag = textTag
 		v.s = x
 	case []byte:
+		v.tag = blobTag
 		v.s = string(x)
 	case []float32:
+		v.tag = vectorTag
 		buf := make([]byte, 0, len(x)*4)
 		for _, n := range x {
 			buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(n))
@@ -66,6 +84,9 @@ func scalarValue(x any) value {
 func (v value) result(kind string) any {
 	if !v.valid {
 		return nil
+	}
+	if kind == "scalar" {
+		kind = [...]string{"null", "integer", "number", "boolean", "text", "date", "blob", "vector"}[v.tag]
 	}
 	switch kind {
 	case "integer":
@@ -119,7 +140,7 @@ func (m *groupIndex) find(key []value) (int, bool) {
 			buf = append(buf, 0)
 			continue
 		}
-		buf = append(buf, 1)
+		buf = append(buf, v.tag+1)
 		buf = binary.AppendVarint(buf, v.i)
 		if v.f == 0 {
 			v.f = 0
@@ -181,6 +202,8 @@ func (s *accumulator) add(a aggregate, v value) error {
 	case "min", "max":
 		c := cmp.Compare(v.i, s.i)
 		switch a.kind {
+		case "scalar":
+			c = direction{}.compare(v, s.value)
 		case "number":
 			c = cmp.Compare(v.f, s.f)
 		case "text", "blob", "json":

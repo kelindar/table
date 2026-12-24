@@ -54,8 +54,9 @@ type groupPlan struct {
 	aggregates           []aggregate
 	fields               []expr.Input
 	aliases              map[string]expr.Input
-	having, order        expr.Input
-	desc, distinct       bool
+	having               expr.Input
+	order                []groupOrder
+	distinct             bool
 
 	index   groupIndex
 	scratch []value
@@ -118,10 +119,16 @@ func (b *binder) groupPlan(ctx context.Context, n *ast.SelectStatement, grouped 
 			name = col.Alias.Name
 		}
 		out.Columns = append(out.Columns, name)
+		out.Kinds = append(out.Kinds, f.Kind)
 		p.fields = append(p.fields, f)
 		p.aliases[name] = f
 	}
 	return p, nil
+}
+
+type groupOrder struct {
+	read func() any
+	direction
 }
 
 // Bind GROUP BY, HAVING and ORDER BY after WHERE, in parameter order.
@@ -145,11 +152,8 @@ func (p *groupPlan) bind(ctx context.Context, b *binder, n *ast.SelectStatement)
 		}
 		p.having = h
 	}
-	if len(n.OrderingTerms) > 0 {
-		term := n.OrderingTerms[0]
-		if len(n.OrderingTerms) > 1 || term.Nulls.IsValid() {
-			return fmt.Errorf("expected one scalar ORDER BY expression")
-		}
+	p.order = make([]groupOrder, len(n.OrderingTerms))
+	for i, term := range n.OrderingTerms {
 		var order expr.Input
 		if id, ok := term.X.(*ast.Ident); ok {
 			order = p.aliases[id.Name]
@@ -169,7 +173,7 @@ func (p *groupPlan) bind(ctx context.Context, b *binder, n *ast.SelectStatement)
 		if order.Kind == "vector" {
 			return fmt.Errorf("cannot sort vectors directly")
 		}
-		p.order, p.desc = order, term.Desc.IsValid()
+		p.order[i] = groupOrder{order.Read, ordering(term)}
 	}
 	if len(p.keys) == 0 {
 		if len(p.aggregates) == 0 {
@@ -186,7 +190,7 @@ func (p *groupPlan) output(ctx context.Context, source *binder, x ast.Expr, alia
 	// Only group plans need a binder captured by the resolver.
 	local := *source
 	b := &local
-	defer func() { source.args, source.evalErr = local.args, local.evalErr }()
+	defer func() { source.args, source.evalErr, source.now = local.args, local.evalErr, local.now }()
 	resolve := func(node ast.Expr) (expr.Input, error) {
 		if id, ok := node.(*ast.Ident); ok && aliases {
 			if f, ok := p.aliases[id.Name]; ok {
@@ -214,6 +218,9 @@ func (p *groupPlan) output(ctx context.Context, source *binder, x ast.Expr, alia
 		return f, err
 	}
 	program, err := expr.CompileGroup(x, func(leaf ast.Expr) (expr.Input, error) {
+		if stamp, ok := leaf.(*ast.TimestampLit); ok {
+			return b.timestamp(stamp)
+		}
 		if _, ok := leaf.(*ast.BindExpr); !ok {
 			return expr.Input{}, fmt.Errorf("%s must be grouped or aggregated", leaf)
 		}
@@ -320,11 +327,8 @@ func (p *groupPlan) add(row *table.RowReader) error {
 }
 
 func (p *groupPlan) finish(ctx context.Context, out Result, offset, limit int) (Result, error) {
-	type ordered struct {
-		key   any
-		start int
-	}
-	var sorted []ordered
+	var sorted []int
+	var keys []value
 	var seen groupIndex
 	var key []value
 	width := len(p.fields)
@@ -360,8 +364,11 @@ func (p *groupPlan) finish(ctx context.Context, out Result, offset, limit int) (
 				continue
 			}
 		}
-		if p.order.Read != nil {
-			sorted = append(sorted, ordered{p.order.Read(), start})
+		if len(p.order) > 0 {
+			sorted = append(sorted, start/width)
+			for _, term := range p.order {
+				keys = append(keys, scalarValue(term.read()))
+			}
 			if p.err != nil {
 				return Result{}, p.err
 			}
@@ -377,15 +384,17 @@ func (p *groupPlan) finish(ctx context.Context, out Result, offset, limit int) (
 		out.Values = out.Values[offset*width : end*width]
 		return out, nil
 	}
-	slices.SortFunc(sorted, func(a, b ordered) int {
-		if p.desc {
-			return compare(b.key, a.key)
+	slices.SortFunc(sorted, func(a, b int) int {
+		for i, term := range p.order {
+			if c := term.compare(keys[a*len(p.order)+i], keys[b*len(p.order)+i]); c != 0 {
+				return c
+			}
 		}
-		return compare(a.key, b.key)
+		return 0
 	})
 	result := make([]any, 0, (end-offset)*width)
-	for _, r := range sorted[offset:end] {
-		result = append(result, out.Values[r.start:r.start+width]...)
+	for _, i := range sorted[offset:end] {
+		result = append(result, out.Values[i*width:(i+1)*width]...)
 	}
 	out.Values = result
 	return out, ctx.Err()

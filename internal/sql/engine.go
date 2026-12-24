@@ -27,8 +27,11 @@ type openedTable struct {
 // Result owns all values and holds no locks.
 type Result struct {
 	Columns  []string
+	Kinds    []string
 	Values   []any // Row-major, with len(Columns) entries per row.
 	Affected int64
+	Next     func([]driver.Value) error
+	Release  func()
 }
 
 func quote(name string) string { return `"` + strings.ReplaceAll(name, `"`, `""`) + `"` }
@@ -42,7 +45,18 @@ func (s Statement) Run(ctx context.Context, e *Engine, args []driver.NamedValue,
 	if query != s.query {
 		return out, fmt.Errorf("use Query for statements returning rows and Exec otherwise")
 	}
+	if s.explain {
+		return s.explainPlan(), nil
+	}
 	b := binder{store: e.Store, args: args}
+	if s.catalog {
+		if err := b.loadCatalog(ctx, s.name); err != nil {
+			return out, err
+		}
+	}
+	if (s.catalog || s.name == "") && s.node != nil {
+		return s.execute(ctx, &b, nil, s.node.(*ast.SelectStatement))
+	}
 	if s.node == nil {
 		if err := b.done(); err != nil {
 			return out, err
@@ -76,13 +90,13 @@ func (s Statement) Run(ctx context.Context, e *Engine, args []driver.NamedValue,
 	}
 	switch n := s.node.(type) {
 	case *ast.SelectStatement:
-		return b.selectRows(ctx, t, n, s.grouped)
+		return s.execute(ctx, &b, t, n)
 	case *ast.InsertStatement:
-		return b.insert(ctx, t, n)
+		return b.insert(ctx, t, n, s.source)
 	case *ast.UpdateStatement:
-		return b.change(ctx, t, n.WhereExpr, n.Assignments)
+		return b.change(ctx, t, s.access, n.Assignments, n.ReturningClause)
 	case *ast.DeleteStatement:
-		return b.change(ctx, t, n.WhereExpr, nil)
+		return b.change(ctx, t, s.access, nil, n.ReturningClause)
 	}
 	names := slices.Sorted(maps.Keys(b.schema))
 	if s.showCreate {
@@ -125,8 +139,12 @@ func (b *binder) values(ctx context.Context, cols []*ast.Ident, xs []ast.Expr, u
 			return nil, fmt.Errorf("invalid or duplicate column %q", col.Name)
 		}
 		seen[col.Name] = true
-		if update && !isValue(xs[i]) {
+		if !isValue(xs[i]) {
+			if !update {
+				b.schema = nil
+			}
 			f, err := b.expr(ctx, xs[i])
+			b.schema = schema
 			if err != nil {
 				return nil, err
 			}
@@ -170,110 +188,4 @@ func (b *binder) values(ctx context.Context, cols []*ast.Ident, xs []ast.Expr, u
 		}
 		return nil
 	}, nil
-}
-
-func (b *binder) insert(ctx context.Context, t *table.Table, n *ast.InsertStatement) (Result, error) {
-	var out Result
-	edit, err := b.values(ctx, n.Columns, n.ValueLists[0].Exprs, false)
-	if err != nil {
-		return out, err
-	}
-	var returning []expression
-	if n.ReturningClause != nil {
-		// Do not introduce a new evaluation failure after a write is durable.
-		for _, col := range n.ReturningClause.Columns {
-			if col.Star.IsValid() {
-				continue
-			}
-			switch x := col.Expr.(type) {
-			case *ast.Ident:
-				continue
-			case *ast.Call:
-				if strings.EqualFold(x.Name.Name, "cosine_distance") {
-					continue
-				}
-			}
-			return out, fmt.Errorf("RETURNING requires columns or cosine_distance")
-		}
-		returning, err = b.project(ctx, n.ReturningClause.Columns, &out)
-		if err != nil {
-			return out, err
-		}
-	}
-	if err = b.done(); err != nil {
-		return out, err
-	}
-	row, receipt := t.Insert(ctx, edit)
-	if err := receipt.Wait(); err != nil {
-		return out, err
-	}
-	out.Affected = 1
-	if returning != nil {
-		var reader table.RowReader
-		reader.Reset(row)
-		out.appendRow(&reader, returning)
-	}
-	return out, nil
-}
-
-func idFilter(x ast.Expr) ast.Expr {
-	n, ok := x.(*ast.BinaryExpr)
-	if !ok || n.Op != ast.EQ {
-		return nil
-	}
-	col, ok := n.X.(*ast.Ident)
-	if !ok || col.Name != "_id" {
-		return nil
-	}
-	return n.Y
-}
-
-func (b *binder) change(ctx context.Context, t *table.Table, where ast.Expr, set []*ast.Assignment) (Result, error) {
-	var out Result
-	var edit func(*table.Row) error
-	var err error
-	if set != nil {
-		var cols []*ast.Ident
-		var values []ast.Expr
-		for _, a := range set {
-			if len(a.Columns) != 1 {
-				return out, fmt.Errorf("expected single column assignment")
-			}
-			cols = append(cols, a.Columns[0])
-			values = append(values, a.Expr)
-		}
-		edit, err = b.values(ctx, cols, values, true)
-		if err != nil {
-			return out, err
-		}
-	}
-	x := idFilter(where)
-	if x == nil {
-		return out, fmt.Errorf("UPDATE and DELETE require WHERE _id = ?")
-	}
-	v, err := b.value(x)
-	if err != nil {
-		return out, err
-	}
-	id, ok := v.(string)
-	if !ok || id == "" {
-		return out, table.ErrInvalidID
-	}
-	if err = b.done(); err != nil {
-		return out, err
-	}
-	var receipt table.Receipt
-	if edit == nil {
-		receipt = t.Delete(ctx, id)
-	} else {
-		_, receipt = t.Write(ctx, id, edit)
-	}
-	if err = receipt.Wait(); table.IsNotFound(err) {
-		return out, nil
-	}
-	if err != nil {
-		return out, err
-	}
-	out.Affected = 1
-	return out, nil
 }

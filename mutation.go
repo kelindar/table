@@ -192,17 +192,28 @@ func (t *Table) admit(ctx context.Context, id string, action func() Receipt) (re
 // cannot make it visible again. Receipt.Wait reports ErrNotFound when the row
 // is missing or already deleted, or waits for durability using ctx.
 func (t *Table) Delete(ctx context.Context, id string) Receipt {
-	return t.exist(ctx, id, existenceDeleted)
+	return t.exist(ctx, id, existenceDeleted, nil)
 }
 
 // Restore explicitly makes a deleted row visible again and returns a receipt.
 // Receipt.Wait reports ErrNotFound when the row is missing and ErrExists when
 // it is visible, or waits for durability using ctx.
 func (t *Table) Restore(ctx context.Context, id string) Receipt {
-	return t.exist(ctx, id, existenceVisible)
+	return t.exist(ctx, id, existenceVisible, nil)
 }
 
-func (t *Table) exist(ctx context.Context, id string, change existence) Receipt {
+// DeleteIf checks the current visible row under the writer lock before
+// deleting it. An error from check aborts deletion and is returned by Wait.
+// As with Write, the callback must not call table or store operations.
+// The supplied row is an owned snapshot of the pre-delete values.
+func (t *Table) DeleteIf(ctx context.Context, id string, check func(Row) error) Receipt {
+	if check == nil {
+		return Receipt{err: ErrInvalidValue}
+	}
+	return t.exist(ctx, id, existenceDeleted, check)
+}
+
+func (t *Table) exist(ctx context.Context, id string, change existence, check func(Row) error) Receipt {
 	if err := ctx.Err(); err != nil {
 		return Receipt{err: err}
 	}
@@ -216,6 +227,11 @@ func (t *Table) exist(ctx context.Context, id string, change existence) Receipt 
 			return Receipt{err: ErrNotFound}
 		case change == existenceVisible && r.Exists:
 			return Receipt{err: ErrExists}
+		}
+		if check != nil {
+			if err := check(t.row(id, r.Payload)); err != nil {
+				return Receipt{err: err}
+			}
 		}
 		return t.commit(ctx, mutation{ID: id, Existence: change})
 	})

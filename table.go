@@ -80,3 +80,41 @@ func (t *Table) Stats() Stats {
 	}
 	return s
 }
+
+// Snapshot returns a single-consumer cursor over the visible rows in this
+// local view. A positive limit bounds the number of captured rows. A zero
+// or negative limit includes all rows. The cursor holds no locks.
+// Each call returns an owned row and false indicates exhaustion. Drop the
+// cursor to release unread references. Decoding happens only on field access.
+func (t *Table) Snapshot(ctx context.Context, limit int) (func() (Row, bool), error) {
+	type ref struct {
+		id      string
+		payload []byte
+	}
+	var refs []ref
+	for row, err := range t.Each(ctx) {
+		if err != nil {
+			return nil, err
+		}
+		if refs == nil {
+			size := len(t.records)
+			if limit > 0 {
+				size = min(limit, size)
+			}
+			refs = make([]ref, 0, size)
+		}
+		refs = append(refs, ref{row.id, row.payload})
+		if len(refs) == limit {
+			break
+		}
+	}
+	return func() (Row, bool) {
+		if len(refs) == 0 {
+			return Row{}, false
+		}
+		r := refs[0]
+		refs[0] = ref{}
+		refs = refs[1:]
+		return t.row(r.id, r.payload), true
+	}, nil
+}

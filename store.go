@@ -310,6 +310,19 @@ func (s *Store) releasePending(writes int, bytes int64) {
 // Tables returns an owned, sorted list of table IDs under this store's prefix,
 // including tables created by other stores. Discovery does not load rows.
 func (s *Store) Tables(ctx context.Context) ([]string, error) {
+	return s.discover(ctx, nil)
+}
+
+// Schemas lists owned table definitions without loading table rows.
+func (s *Store) Schemas(ctx context.Context) (map[string]Schema, error) {
+	schemas := make(map[string]Schema)
+	if _, err := s.discover(ctx, schemas); err != nil {
+		return nil, err
+	}
+	return schemas, nil
+}
+
+func (s *Store) discover(ctx context.Context, schemas map[string]Schema) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -326,14 +339,18 @@ func (s *Store) Tables(ctx context.Context) ([]string, error) {
 		if !entry.IsDir() || !identity.Valid(id) {
 			continue
 		}
-		_, _, err := s.readSchema(ctx, id)
+		schema, _, err := s.readSchema(ctx, id)
 		if IsNotFound(err) {
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
-		ids = append(ids, id)
+		if schemas != nil {
+			schemas[id] = schema
+		} else {
+			ids = append(ids, id)
+		}
 	}
 	slices.Sort(ids)
 	return ids, nil

@@ -1,0 +1,35 @@
+package sql
+
+import (
+	"database/sql/driver"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestExplain(t *testing.T) {
+	for query, step := range map[string]string{
+		"EXPLAIN DELETE FROM t WHERE TRUE":                       "SCAN t -> FILTER -> DELETE",
+		"EXPLAIN QUERY PLAN SELECT * FROM t WHERE ?=_id AND x>0": "SEARCH t USING _id (1 keys) -> FILTER",
+		"EXPLAIN SELECT x FROM t ORDER BY x LIMIT 1":             "SCAN t -> TOP N -> LIMIT",
+		"EXPLAIN SELECT x FROM t":                                "SCAN t -> STREAM",
+	} {
+		s, err := Parse(query)
+		require.NoError(t, err)
+		out, err := s.Run(t.Context(), &Engine{}, nil, true)
+		require.NoError(t, err)
+		assert.Equal(t, []any{step}, out.Values)
+	}
+}
+
+func TestPlanBindings(t *testing.T) {
+	s, err := Parse("SELECT ?+1, upper(?)")
+	require.NoError(t, err)
+	s.Prepare()
+	for _, i := range []int64{1, 1, 2, 1} {
+		out, err := s.Run(t.Context(), &Engine{}, []driver.NamedValue{{Value: i}, {Value: "hi"}}, true)
+		require.NoError(t, err)
+		assert.Equal(t, []any{i + 1, "HI"}, out.Values)
+	}
+}

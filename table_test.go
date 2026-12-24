@@ -460,3 +460,41 @@ func BenchmarkWriteRows(b *testing.B) {
 		})
 	}
 }
+
+func TestSnapshotCursor(t *testing.T) {
+	ctx := t.Context()
+	_, bucket := testBucket(t)
+	store, err := New("s3://table-test/snapshot", WithBucket(bucket))
+	require.NoError(t, err)
+	defer store.Close(context.Background())
+	items, err := store.Open(ctx, "items", testSchema())
+	require.NoError(t, err)
+	created, r := writeValues(t, items, ctx, "", map[string]any{"name": "one"})
+	require.NoError(t, r.Wait())
+	next, err := items.Snapshot(ctx, 0)
+	require.NoError(t, err)
+	require.ErrorIs(t, items.DeleteIf(ctx, created.ID(), func(Row) error { return ErrInvalidValue }).Wait(), ErrInvalidValue)
+	require.NoError(t, items.DeleteIf(ctx, created.ID(), func(row Row) error {
+		assert.Equal(t, created.ID(), row.ID())
+		return nil
+	}).Wait())
+	_, err = items.Read(ctx, created.ID())
+	require.ErrorIs(t, err, ErrNotFound)
+	row, ok := next()
+	require.True(t, ok)
+	name, ok := row.Get[string]("name")
+	require.True(t, ok)
+	assert.Equal(t, "one", name)
+	_, ok = next()
+	assert.False(t, ok)
+	for range 2 {
+		_, r = writeValues(t, items, ctx, "", map[string]any{"name": "two"})
+		require.NoError(t, r.Wait())
+	}
+	next, err = items.Snapshot(ctx, 1)
+	require.NoError(t, err)
+	_, ok = next()
+	require.True(t, ok)
+	_, ok = next()
+	require.False(t, ok)
+}
