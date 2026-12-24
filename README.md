@@ -27,7 +27,7 @@ later runs; an existing table opens only when its field IDs and types match:
 
 ```go
 items, err := store.Open(ctx, "items", table.Schema{
-    "name": table.TypeText,
+    "name": "TEXT",
 })
 if err != nil {
     return err
@@ -92,10 +92,37 @@ with `go test -run Example .`.
 
 A table's schema is immutable. A non-nil schema creates a missing table or must
 match the field IDs and types of an existing table. An empty schema is invalid.
-Fields support text, numbers, dates, and select values. An error from the write
+An error from the write
 callback rejects its edits. The callback's row is borrowed; keep the returned
 row for committed values. Do not call table or store operations inside the
 callback.
+
+## Field types
+
+```go
+schema := table.Schema{
+    "name":      "TEXT",
+    "price":     "NUMBER",
+    "created":   "DATE",
+    "status":    "ENUM('pending','active','archived')",
+    "embedding": "VECTOR(1536)",
+}
+```
+
+`Open` accepts case-insensitive type names. `Table.Schema()` returns canonical
+declarations. Text, numbers and dates take Go strings, numbers and `time.Time`.
+
+* Use `row.Set("status", "active")` and `row.Get[string]("status")`. Enum
+  labels are unique and case-sensitive. Double a quote inside a label, as in
+  `ENUM('it''s ready','waiting')`. Stored rows use zero-based IDs, so order
+  matters. Public row JSON uses the labels.
+* Use `row.Set("embedding", values)` with exactly 1536 finite `float32` values
+  for this example. You can reuse the slice after the call.
+  `row.Get[[]float32]("embedding")` returns an independent slice. JSON uses
+  standard base64 over little-endian float32 bytes.
+
+Invalid declarations return `ErrInvalidSchema`. Unknown labels and incorrect
+vector lengths return `ErrInvalidValue`.
 
 ## Connection
 
@@ -235,7 +262,7 @@ Pass options to `New` to change these defaults:
 | `WithMaxBatchBytes(bytes)` | 1 MiB |
 | `WithPending(writes, bytes)` | 4,096 writes / 64 MiB per table |
 | `WithStorePending(writes, bytes)` | 16,384 writes / 256 MiB per store |
-| `WithMaxValueBytes(bytes)` | 1 MiB per text or select value |
+| `WithMaxValueBytes(bytes)` | 1 MiB per text or base64-encoded vector value |
 | `WithMaxObjectBytes(bytes)` | 64 MiB per encoded object |
 
 Full pending queues report `ErrBackpressure` through the receipt; oversized
@@ -265,7 +292,11 @@ successful publication. Retrying `Checkpoint` is safe. Keep the table's
 `checkpoints/` prefix reserved for the library.
 
 **Upgrade all readers and writers before enabling checkpointing with this
-release.** Existing KTBL v9 tables and WALs remain readable. Older clients
+release.** Existing KTBL v9 tables and WALs with only text, number and date
+fields remain readable. Replace Go schema constants with string declarations.
+Legacy select fields have no declared options. Export those tables with the
+previous release and import into a new table using `TEXT` or an explicit `ENUM`.
+Older clients cannot open newly created schemas. They also
 cannot read the new sharded pointer and manifest, and can miss a checkpoint
 object during cleanup. Formats older than v9 remain unsupported.
 

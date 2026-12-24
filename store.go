@@ -77,8 +77,11 @@ func (s *Store) Open(ctx context.Context, id string, schema Schema) (*Table, err
 	if err := validateID(id); err != nil {
 		return nil, err
 	}
+	var requested fields
 	if schema != nil {
-		if err := schema.validate(); err != nil {
+		var err error
+		schema, requested, err = schema.compile()
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -89,10 +92,10 @@ func (s *Store) Open(ctx context.Context, id string, schema Schema) (*Table, err
 	if s.state.Load() != storeOpen {
 		return nil, ErrClosed
 	}
-	stored, err := s.readSchema(ctx, id)
+	stored, defs, err := s.readSchema(ctx, id)
 	switch {
 	case errors.Is(err, ErrNotFound) && schema != nil:
-		stored = maps.Clone(schema)
+		stored, defs = schema, requested
 		data, err := codec.Pack(objectSchema, stored)
 		switch {
 		case err != nil:
@@ -105,7 +108,7 @@ func (s *Store) Open(ctx context.Context, id string, schema Schema) (*Table, err
 		case err != nil:
 			return nil, fmt.Errorf("table: create schema: %w", err)
 		case !created:
-			stored, err = s.readSchema(ctx, id)
+			stored, defs, err = s.readSchema(ctx, id)
 			if err != nil {
 				return nil, err
 			}
@@ -116,7 +119,7 @@ func (s *Store) Open(ctx context.Context, id string, schema Schema) (*Table, err
 	if schema != nil && !maps.Equal(stored, schema) {
 		return nil, ErrInvalidSchema
 	}
-	return s.openTableLocked(ctx, id, stored)
+	return s.openTableLocked(ctx, id, stored, defs)
 }
 
 func (s *Store) lockLifecycle(ctx context.Context) error {
@@ -133,7 +136,7 @@ func (s *Store) lockLifecycle(ctx context.Context) error {
 
 func (s *Store) unlockLifecycle() { <-s.lifecycle }
 
-func (s *Store) openTableLocked(ctx context.Context, id string, schema Schema) (_ *Table, err error) {
+func (s *Store) openTableLocked(ctx context.Context, id string, schema Schema, defs fields) (_ *Table, err error) {
 	t := s.tables[id]
 	switch {
 	case t != nil && !maps.Equal(schema, t.schema):
@@ -142,7 +145,7 @@ func (s *Store) openTableLocked(ctx context.Context, id string, schema Schema) (
 		return t, nil
 	}
 
-	t = &Table{store: s, id: id, hash: schemaHash(schema), schema: schema, maxRowBytes: rowSizeLimit(schema, s.options.MaxValueBytes)}
+	t = &Table{fields: defs, store: s, id: id, hash: schemaHash(schema), schema: schema, maxRowBytes: rowSizeLimit(schema, s.options.MaxValueBytes)}
 	candidate, err := t.load(ctx)
 	if err != nil {
 		return nil, err

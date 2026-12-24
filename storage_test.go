@@ -368,7 +368,7 @@ func TestOpenAtomic(t *testing.T) {
 		schema Schema
 	}{
 		{name: "matching", schema: testSchema()},
-		{name: "conflicting", schema: Schema{"other": TypeText}},
+		{name: "conflicting", schema: Schema{"other": "TEXT"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			barrier := &createBarrier{arrived: make(chan struct{}), release: make(chan struct{})}
@@ -425,7 +425,7 @@ func TestOpenAtomic(t *testing.T) {
 			}
 			assert.Equal(t, wantOpened, opened)
 			assert.Equal(t, wantMismatched, mismatched)
-			stored, err := stores[0].readSchema(context.Background(), "items")
+			stored, _, err := stores[0].readSchema(context.Background(), "items")
 			require.NoError(t, err)
 			for _, store := range stores {
 				for _, table := range store.tables {
@@ -700,10 +700,10 @@ func TestSegmentAtomic(t *testing.T) {
 }
 
 func TestSegmentFields(t *testing.T) {
-	table := &Table{store: &Store{options: options{MaxValueBytes: 5}}, hash: 1, schema: map[string]Type{
-		"name":  TypeText,
-		"score": TypeNumber,
-	}}
+	table := &Table{store: &Store{options: options{MaxValueBytes: 5}}, hash: 1, fields: mustFields(Schema{
+		"name":  "TEXT",
+		"score": "NUMBER",
+	})}
 	marker := stamp{Physical: 1, Actor: "actor"}
 	valid := mutation{
 		ID: "row", Stamp: marker, Field: "name",
@@ -747,7 +747,7 @@ func TestResourceLimits(t *testing.T) {
 	}
 	store, err := New("s3://table-test/resource-limits", opts...)
 	require.NoError(t, err)
-	table, err := store.Open(ctx, "items", Schema{"name": TypeText})
+	table, err := store.Open(ctx, "items", Schema{"name": "TEXT"})
 	require.NoError(t, err)
 	_, rejected := table.Write(ctx, "", func(row *Row) error { return row.Set("name", "12345") })
 	assert.ErrorIs(t, rejected.Wait(), ErrTooLarge)
@@ -1278,10 +1278,10 @@ func TestStorageDirectBranches(t *testing.T) {
 
 	assert.ErrorIs(t, table.loadSchema(&countContext{cancelAt: 1}), context.Canceled)
 	assert.ErrorIs(t, table.loadSchema(&countContext{cancelAt: 1}), context.Canceled)
-	_, err = store.readSchema(&countContext{cancelAt: 1}, "items")
+	_, _, err = store.readSchema(&countContext{cancelAt: 1}, "items")
 	assert.ErrorIs(t, err, context.Canceled)
 
-	otherSchema := Schema{"other": TypeText}
+	otherSchema := Schema{"other": "TEXT"}
 	otherData, err := codec.Pack(objectSchema, otherSchema)
 	require.NoError(t, err)
 	server.PutObject("direct/tables/items/schema.bin", otherData)
@@ -1384,9 +1384,9 @@ func TestStorageTransportFailures(t *testing.T) {
 	versioned, err := codec.Pack(objectSchema, testSchema())
 	require.NoError(t, err)
 	versioned[4]++
-	_, err = decodeSchemaObject(versioned)
+	_, _, err = decodeSchemaObject(versioned)
 	assert.Error(t, err)
-	_, err = decodeSchemaObject([]byte("bad"))
+	_, _, err = decodeSchemaObject([]byte("bad"))
 	assert.Error(t, err)
 
 	assert.NoError(t, readerStore.Close(ctx))
@@ -1534,7 +1534,7 @@ func BenchmarkReplication(b *testing.B) {
 			stores[i] = store
 			store.storage = countedStore{store.storage, &calls}
 			if i < writers {
-				tables[i], err = store.Open(ctx, tableID, Schema{"i": TypeNumber})
+				tables[i], err = store.Open(ctx, tableID, Schema{"i": "NUMBER"})
 				require.NoError(b, err)
 			}
 		}

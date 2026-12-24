@@ -30,8 +30,8 @@ func testBucketAt(url string) *s3.Bucket {
 
 func testSchema() Schema {
 	return Schema{
-		"name":  TypeText,
-		"score": TypeNumber,
+		"name":  "TEXT",
+		"score": "NUMBER",
 	}
 }
 
@@ -220,7 +220,7 @@ func TestTableConcurrentReads(t *testing.T) {
 }
 
 func benchmarkReadTable() *Table {
-	table := &Table{store: &Store{started: time.Now()}, schema: testSchema(), records: make(map[string]recordState, 1024)}
+	table := &Table{store: &Store{started: time.Now()}, fields: mustFields(testSchema()), records: make(map[string]recordState, 1024)}
 	for i := 0; i < 1024; i++ {
 		id := fmt.Sprintf("row-%04d", i)
 		marker := stamp{Physical: 1, Actor: "benchmark"}
@@ -391,10 +391,10 @@ func BenchmarkWriteAdmission(b *testing.B) {
 	ctx, cancel := context.WithCancel(context.Background())
 	table.store = &Store{actor: "bench", ctx: ctx, started: time.Now()}
 	defer cancel()
-	table.schema = map[string]Type{
-		"name":  TypeText,
-		"score": TypeNumber,
-	}
+	table.fields = mustFields(Schema{
+		"name":  "TEXT",
+		"score": "NUMBER",
+	})
 	options, err := (options{}).defaults()
 	if err != nil {
 		b.Fatal(err)
@@ -431,13 +431,13 @@ func BenchmarkWriteRows(b *testing.B) {
 			options.FlushInterval = time.Hour
 			table := &Table{
 				store:  &Store{actor: "bench", options: options, ctx: ctx, started: time.Now()},
-				schema: make(map[string]Type, width), records: make(map[string]recordState),
+				fields: make(fields, width), records: make(map[string]recordState),
 				queue: make([]queued, 0, 1),
 			}
 			values := make(map[string]cell, width)
 			for i := 0; i < width; i++ {
 				id := fmt.Sprintf("field-%d", i)
-				table.schema[id] = TypeNumber
+				table.fields[id] = definition{kind: TypeNumber}
 				values[id] = cell{Type: TypeNumber, Number: float64(i)}
 			}
 			require.NoError(b, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, Existence: existenceVisible, Values: values}))

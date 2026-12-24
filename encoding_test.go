@@ -20,9 +20,9 @@ func TestSchemaHash(t *testing.T) {
 		hash   uint64
 	}{
 		{name: "empty", hash: 0xc44bdff4074eecdb},
-		{name: "scalar", schema: Schema{"a": TypeText}, hash: 0x7a513a99e57d087e},
-		{name: "mixed", schema: Schema{"z": TypeNumber, "a": TypeDate}, hash: 0x82bf67602b1d2cd},
-		{name: "long", schema: Schema{strings.Repeat("field", 512): TypeSelect}, hash: 0xf1093ce0f7bebbc9},
+		{name: "scalar", schema: Schema{"a": "TEXT"}, hash: 0x7a513a99e57d087e},
+		{name: "mixed", schema: Schema{"z": "NUMBER", "a": "DATE"}, hash: 0x82bf67602b1d2cd},
+		{name: "long", schema: Schema{strings.Repeat("field", 512): "ENUM('a')"}, hash: 0x30f1510dae66bc9a},
 	} {
 		t.Run(tc.name, func(t *testing.T) { assert.Equal(t, tc.hash, schemaHash(tc.schema)) })
 	}
@@ -57,7 +57,7 @@ func TestSchemaVersion(t *testing.T) {
 	data, err := codec.Pack(objectSchema, testSchema())
 	require.NoError(t, err)
 	data[4] = 8
-	_, err = decodeSchemaObject(data)
+	_, _, err = decodeSchemaObject(data)
 	assert.Error(t, err, "obsolete schemas must be rejected")
 }
 
@@ -67,7 +67,7 @@ func BenchmarkSchemaHash(b *testing.B) {
 			schema := make(Schema, width)
 			for i := range width {
 				id := fmt.Sprintf("field-%d", i)
-				schema[id] = TypeText
+				schema[id] = "TEXT"
 			}
 			b.ReportAllocs()
 			for b.Loop() {
@@ -83,13 +83,14 @@ func TestEncodingValidation(t *testing.T) {
 		schema Schema
 	}{
 		{name: "empty", schema: Schema{}},
-		{name: "empty ID", schema: Schema{"": TypeText}},
-		{name: "unknown type", schema: Schema{"x": 0}},
-		{name: "unsupported type", schema: Schema{"x": TypeSelect + 1}},
+		{name: "empty ID", schema: Schema{"": "TEXT"}},
+		{name: "unknown type", schema: Schema{"x": ""}},
+		{name: "unsupported type", schema: Schema{"x": "SELECT"}},
 	} {
-		t.Run(tc.name, func(t *testing.T) { assert.Error(t, tc.schema.validate()) })
+		t.Run(tc.name, func(t *testing.T) { _, _, err := tc.schema.compile(); assert.Error(t, err) })
 	}
-	assert.NoError(t, testSchema().validate())
+	_, _, compileErr := testSchema().compile()
+	assert.NoError(t, compileErr)
 
 	for _, id := range []string{"", ".", "..", "a/b", `a\b`} {
 		assert.ErrorIs(t, validateID(id), ErrInvalidID)
@@ -97,10 +98,10 @@ func TestEncodingValidation(t *testing.T) {
 	assert.NoError(t, validateID("row-1"))
 
 	assert.True(t, maps.Equal(testSchema(), maps.Clone(testSchema())))
-	assert.True(t, maps.Equal(Schema{"a": TypeText, "b": TypeNumber}, Schema{"b": TypeNumber, "a": TypeText}))
-	assert.False(t, maps.Equal(testSchema(), Schema{"other": TypeText}))
-	assert.Equal(t, TypeText, testSchema()["name"])
-	assert.Equal(t, schemaHash(Schema{"a": TypeText, "b": TypeNumber}), schemaHash(Schema{"b": TypeNumber, "a": TypeText}))
+	assert.True(t, maps.Equal(Schema{"a": "TEXT", "b": "NUMBER"}, Schema{"b": "NUMBER", "a": "TEXT"}))
+	assert.False(t, maps.Equal(testSchema(), Schema{"other": "TEXT"}))
+	assert.Equal(t, "TEXT", testSchema()["name"])
+	assert.Equal(t, schemaHash(Schema{"a": "TEXT", "b": "NUMBER"}), schemaHash(Schema{"b": "NUMBER", "a": "TEXT"}))
 
 	copy := maps.Clone(testSchema())
 	delete(copy, "name")
@@ -159,20 +160,20 @@ func TestObjectDecodeErrors(t *testing.T) {
 	badVersion, err := codec.Pack(objectSchema, testSchema())
 	require.NoError(t, err)
 	badVersion[4]++
-	_, err = decodeSchemaObject(badVersion)
+	_, _, err = decodeSchemaObject(badVersion)
 	assert.Error(t, err)
 
 	badHash, err := codec.Pack(objectSchema, testSchema())
 	require.NoError(t, err)
 	badHash[10]++
-	_, err = decodeSchemaObject(badHash)
+	_, _, err = decodeSchemaObject(badHash)
 	assert.Error(t, err)
 
 	invalidSchema, err := codec.Pack(objectSchema, Schema{})
 	require.NoError(t, err)
-	_, err = decodeSchemaObject(invalidSchema)
+	_, _, err = decodeSchemaObject(invalidSchema)
 	assert.ErrorIs(t, err, ErrInvalidSchema)
-	_, err = decodeSchemaObject(invalidSchema)
+	_, _, err = decodeSchemaObject(invalidSchema)
 	assert.True(t, errors.Is(err, ErrInvalidSchema))
 }
 
@@ -201,7 +202,7 @@ func FuzzSegmentValidate(f *testing.F) {
 		if codec.Unpack(objectSegment, data, &decoded) != nil {
 			return
 		}
-		table := &Table{schema: Schema{"name": TypeText}}
+		table := &Table{fields: mustFields(Schema{"name": "TEXT"})}
 		_ = table.validateSegment(decoded)
 	})
 }

@@ -28,7 +28,7 @@ func TestMerge(t *testing.T) {
 }
 
 func testMergeProperties(t *testing.T) {
-	schema := Schema{"name": TypeText, "score": TypeNumber}
+	schema := Schema{"name": "TEXT", "score": "NUMBER"}
 	left := &Table{records: make(map[string]recordState)}
 	right := &Table{records: make(map[string]recordState)}
 	first := mutation{ID: "row", Stamp: stamp{Physical: 1, Actor: "a"}, Existence: existenceVisible, Values: map[string]cell{
@@ -94,7 +94,7 @@ func testMergeReplay(t *testing.T) {
 			got.observe(m.Stamp)
 			require.NoError(t, got.apply(m))
 		}
-		assertRecordSnapshots(t, want.records, got.records, Schema{"name": TypeText, "score": TypeNumber})
+		assertRecordSnapshots(t, want.records, got.records, Schema{"name": "TEXT", "score": "NUMBER"})
 		assert.Equal(t, want.clock, got.clock)
 	}
 
@@ -297,7 +297,7 @@ func TestWriteAtomic(t *testing.T) {
 	ctx := context.Background()
 	store, err := New("s3://table-test/serial-writes", WithBucket(bucket))
 	require.NoError(t, err)
-	table, err := store.Open(ctx, "items", Schema{"count": TypeNumber})
+	table, err := store.Open(ctx, "items", Schema{"count": "NUMBER"})
 	require.NoError(t, err)
 	created, receipt := writeValues(t, table, ctx, "", map[string]any{"count": 0})
 	require.NoError(t, receipt.Wait())
@@ -420,8 +420,8 @@ func TestWriteSnapshot(t *testing.T) {
 }
 
 func TestCompressedRowPatch(t *testing.T) {
-	fields := map[string]Type{"name": TypeText, "score": TypeNumber}
-	table := &Table{schema: fields, records: make(map[string]recordState)}
+	fields := mustFields(Schema{"name": "TEXT", "score": "NUMBER"})
+	table := &Table{fields: fields, records: make(map[string]recordState)}
 	require.NoError(t, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 3}, Field: "name", Value: cell{Type: TypeText, Text: "original"}}))
 	require.NoError(t, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, Field: "score", Value: cell{Type: TypeNumber, Number: 1}}))
 	snapshot := Row{id: "row", payload: table.records["row"].Payload, schema: fields}
@@ -464,7 +464,7 @@ func TestMutationPayloadError(t *testing.T) {
 	assert.Equal(t, before, table.records["row"])
 }
 
-func assertRecordSnapshots(t *testing.T, want, got map[string]recordState, schema map[string]Type) {
+func assertRecordSnapshots(t *testing.T, want, got map[string]recordState, schema Schema) {
 	t.Helper()
 	assert.Len(t, got, len(want))
 	for id, wantRecord := range want {
@@ -475,9 +475,9 @@ func assertRecordSnapshots(t *testing.T, want, got map[string]recordState, schem
 		assert.Equal(t, wantRecord.Exists, gotRecord.Exists)
 		assert.Equal(t, wantRecord.Existence, gotRecord.Existence)
 		assert.Equal(t, wantRecord.Fields, gotRecord.Fields)
-		wantJSON, err := (Row{payload: wantRecord.Payload, schema: schema}).MarshalJSON()
+		wantJSON, err := (Row{payload: wantRecord.Payload, schema: mustFields(schema)}).MarshalJSON()
 		require.NoError(t, err)
-		gotJSON, err := (Row{payload: gotRecord.Payload, schema: schema}).MarshalJSON()
+		gotJSON, err := (Row{payload: gotRecord.Payload, schema: mustFields(schema)}).MarshalJSON()
 		require.NoError(t, err)
 		assert.JSONEq(t, string(wantJSON), string(gotJSON))
 	}

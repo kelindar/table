@@ -302,7 +302,7 @@ func main() {
 
 func benchmarkSchema() table.Schema {
 	return table.Schema{
-		"name":  table.TypeText,
-		"score": table.TypeNumber,
+		"name":  "TEXT",
+		"score": "NUMBER",
 	}
 }

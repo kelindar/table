@@ -17,8 +17,8 @@ import (
 func TestBenchmarkSchema(t *testing.T) {
 	schema := benchmarkSchema()
 	assert.Len(t, schema, 2)
-	assert.Equal(t, table.TypeText, schema["name"])
-	assert.Equal(t, table.TypeNumber, schema["score"])
+	assert.Equal(t, "TEXT", schema["name"])
+	assert.Equal(t, "NUMBER", schema["score"])
 }
 
 // BenchmarkDurable isolates one acknowledged update from background maintenance.

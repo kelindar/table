@@ -21,7 +21,7 @@ func rawJSON(value string) jsontext.Value { return jsontext.Value(value) }
 
 func TestRowClone(t *testing.T) {
 	t.Run("staged", func(t *testing.T) {
-		row := Row{schema: testSchema()}
+		row := Row{schema: mustFields(testSchema())}
 		require.NoError(t, row.Set("name", "original"))
 		require.NoError(t, row.Set("score", 1))
 		clone := row.Clone()
@@ -40,7 +40,7 @@ func TestRowClone(t *testing.T) {
 
 	t.Run("cached", func(t *testing.T) {
 		payload := codec.Compress([]byte(`{"name":"before","score":1}`))
-		row := Row{schema: testSchema(), payload: payload}
+		row := Row{schema: mustFields(testSchema()), payload: payload}
 		name, ok := row.Get[string]("name")
 		require.True(t, ok)
 		assert.Equal(t, "before", name)
@@ -112,23 +112,23 @@ func TestRowClone(t *testing.T) {
 }
 
 func TestRowSetGet(t *testing.T) {
-	row := Row{schema: map[string]Type{
-		"text":   TypeText,
-		"number": TypeNumber,
-		"date":   TypeDate,
-		"select": TypeSelect,
-	}}
+	row := Row{schema: mustFields(Schema{
+		"text":   "TEXT",
+		"number": "NUMBER",
+		"date":   "DATE",
+		"status": "ENUM('first','choice')",
+	})}
 	wantTime := time.Unix(12, 34)
 	require.NoError(t, row.Set("text", "discarded"))
 	require.NoError(t, row.Set("text", "hello"))
 	require.NoError(t, row.Set("number", int64(42)))
 	require.NoError(t, row.Set("date", wantTime))
-	require.NoError(t, row.Set("select", "first"))
+	require.NoError(t, row.Set("status", "first"))
 
 	text, ok := row.Get[string]("text")
 	assert.True(t, ok)
 	assert.Equal(t, "hello", text)
-	text, ok = row.Get[string]("select")
+	text, ok = row.Get[string]("status")
 	assert.True(t, ok)
 	assert.Equal(t, "first", text)
 	number, ok := row.Get[float64]("number")
@@ -168,20 +168,20 @@ func TestRowSetGet(t *testing.T) {
 }
 
 func TestRowSetJSON(t *testing.T) {
-	row := Row{schema: map[string]Type{
-		"text":    TypeText,
-		"escaped": TypeText,
-		"number":  TypeNumber,
-		"date":    TypeDate,
-		"select":  TypeSelect,
-	}}
+	row := Row{schema: mustFields(Schema{
+		"text":    "TEXT",
+		"escaped": "TEXT",
+		"number":  "NUMBER",
+		"date":    "DATE",
+		"status":  "ENUM('first','choice')",
+	})}
 	date := jsontext.Value(`"2024-01-02T03:04:05.000000006Z"`)
 	for field, value := range map[string]jsontext.Value{
 		"text":    rawJSON(`"from-json"`),
 		"escaped": rawJSON(`"quote: \" and newline:\n"`),
 		"number":  rawJSON(`12.5`),
 		"date":    date,
-		"select":  rawJSON(`"choice"`),
+		"status":  rawJSON(`"choice"`),
 	} {
 		require.NoError(t, row.Set(field, value))
 	}
@@ -228,7 +228,7 @@ func TestRowSetJSON(t *testing.T) {
 		{"date", rawJSON(`"2024-01-02T03:04:05+01:60"`)},
 		{"date", rawJSON(`"1000-01-01T00:00:00Z"`)},
 		{"date", rawJSON(`"9999-01-01T00:00:00Z"`)},
-		{"select", rawJSON(`null`)},
+		{"status", rawJSON(`null`)},
 	} {
 		assert.ErrorIs(t, row.Set(tc.field, tc.value), ErrInvalidValue, tc.field)
 	}
@@ -242,14 +242,14 @@ func TestRowSetJSON(t *testing.T) {
 func BenchmarkSetJSON(b *testing.B) {
 	for _, tc := range []struct {
 		name  string
-		kind  Type
+		kind  string
 		value jsontext.Value
 	}{
-		{"number", TypeNumber, rawJSON(`12.5`)},
-		{"date", TypeDate, rawJSON(`"2024-01-02T03:04:05.000000006Z"`)},
+		{"number", "NUMBER", rawJSON(`12.5`)},
+		{"date", "DATE", rawJSON(`"2024-01-02T03:04:05.000000006Z"`)},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			row := Row{schema: Schema{"value": tc.kind}, edits: make(map[string]cell)}
+			row := Row{schema: mustFields(Schema{"value": tc.kind}), edits: make(map[string]cell)}
 			b.ReportAllocs()
 			for b.Loop() {
 				if err := row.Set("value", tc.value); err != nil {
@@ -272,7 +272,7 @@ func TestRowMarshalJSON(t *testing.T) {
 	})
 	t.Run("cached output is owned", func(t *testing.T) {
 		row := Row{
-			schema:  testSchema(),
+			schema:  mustFields(testSchema()),
 			payload: codec.Compress([]byte(`{"name":"before","score":1}`)),
 		}
 		_, ok := row.Get[string]("name")
@@ -291,7 +291,7 @@ func TestRowMarshalJSON(t *testing.T) {
 }
 
 func BenchmarkRowGet(b *testing.B) {
-	schema := Schema{"name": TypeText, "score": TypeNumber}
+	schema := mustFields(testSchema())
 	payload := codec.Compress([]byte(`{"name":"hello","score":12.5}`))
 	for _, tc := range []struct {
 		name   string
@@ -360,7 +360,7 @@ func TestRowUnmarshal(t *testing.T) {
 		{"keep map", `{"name":"before","score":1}`, `{}`, `{"name":"before","score":1}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			row := Row{schema: testSchema()}
+			row := Row{schema: mustFields(testSchema())}
 			switch tc.staged {
 			case `{"score":1}`:
 				require.NoError(t, row.Set("score", 1))
@@ -393,7 +393,7 @@ func TestRowUnmarshal(t *testing.T) {
 				{"wrong type", `{"score":2,"name":false}`, ErrInvalidValue},
 			} {
 				t.Run(staged+"/"+tc.name, func(t *testing.T) {
-					row := Row{schema: testSchema(), maxValueBytes: 7}
+					row := Row{schema: mustFields(testSchema()), maxValueBytes: 7}
 					require.NoError(t, row.Set("name", "before"))
 					if staged == "map" {
 						require.NoError(t, row.Set("score", 1))
@@ -408,7 +408,7 @@ func TestRowUnmarshal(t *testing.T) {
 	})
 
 	t.Run("stored equality", func(t *testing.T) {
-		row := Row{schema: testSchema(), payload: codec.Compress([]byte(`{"name":"before","score":1}`))}
+		row := Row{schema: mustFields(testSchema()), payload: codec.Compress([]byte(`{"name":"before","score":1}`))}
 		require.NoError(t, row.UnmarshalJSON([]byte(`{"score":1}`)))
 		assert.JSONEq(t, `{"name":"before","score":1}`, string(row.payload))
 		field, _, values := rowChanges(row)
@@ -423,14 +423,14 @@ func TestRowUnmarshal(t *testing.T) {
 	})
 
 	t.Run("cache rollback", func(t *testing.T) {
-		row := Row{schema: testSchema(), payload: codec.Compress([]byte(`{"name":"before","score":1}`))}
+		row := Row{schema: mustFields(testSchema()), payload: codec.Compress([]byte(`{"name":"before","score":1}`))}
 		before := row
 		assert.ErrorIs(t, row.UnmarshalJSON([]byte(`{"name":"before","missing":2}`)), ErrInvalidValue)
 		assert.Equal(t, before, row)
 	})
 
 	t.Run("corrupt payload", func(t *testing.T) {
-		row := Row{schema: testSchema(), payload: []byte("broken")}
+		row := Row{schema: mustFields(testSchema()), payload: []byte("broken")}
 		require.NoError(t, row.Set("score", 1))
 		before := row
 		assert.Error(t, row.UnmarshalJSON([]byte(`{"score":2,"name":"hello"}`)))
@@ -438,7 +438,7 @@ func TestRowUnmarshal(t *testing.T) {
 	})
 
 	t.Run("owns input", func(t *testing.T) {
-		row := Row{schema: testSchema()}
+		row := Row{schema: mustFields(testSchema())}
 		data := []byte(`{"name":"before"}`)
 		require.NoError(t, row.UnmarshalJSON(data))
 		clear(data)
@@ -476,7 +476,7 @@ func TestJSONWrite(t *testing.T) {
 }
 
 func BenchmarkUnmarshalJSON(b *testing.B) {
-	schema := testSchema()
+	schema := mustFields(testSchema())
 	for _, tc := range []struct {
 		name    string
 		data    string
@@ -507,7 +507,7 @@ func BenchmarkUnmarshalJSON(b *testing.B) {
 }
 
 func TestRowSetNumbers(t *testing.T) {
-	row := Row{schema: map[string]Type{"n": TypeNumber}}
+	row := Row{schema: mustFields(Schema{"n": "NUMBER"})}
 	for _, input := range []any{float64(1), float32(2), int(3), int8(4), int16(5), int32(6), int64(7), uint(8), uint8(9), uint16(10), uint32(11), uint64(12)} {
 		require.NoError(t, row.Set("n", input))
 	}
@@ -526,10 +526,10 @@ func TestRowSetNumbers(t *testing.T) {
 	}
 	assert.ErrorIs(t, row.Set("n", time.Time{}), ErrInvalidValue)
 	tooEarly := time.Date(1000, time.January, 1, 0, 0, 0, 0, time.UTC)
-	dateRow := Row{schema: map[string]Type{"d": TypeDate}}
+	dateRow := Row{schema: mustFields(Schema{"d": "DATE"})}
 	assert.ErrorIs(t, dateRow.Set("d", tooEarly), ErrInvalidValue)
 
-	invalidType := Row{schema: map[string]Type{"invalid": Type(99)}}
+	invalidType := Row{schema: fields{"invalid": {}}}
 	assert.ErrorIs(t, invalidType.Set("invalid", rawJSON(`1`)), ErrInvalidValue)
 	_, ok = as[jsontext.Value](cell{Type: TypeNumber, Number: math.NaN()})
 	assert.False(t, ok)
@@ -542,7 +542,7 @@ func TestRowSetNumbers(t *testing.T) {
 func TestRowNumberJSON(t *testing.T) {
 	for _, number := range []float64{0, math.Copysign(0, -1), 1.25, -17, math.MaxFloat64, math.SmallestNonzeroFloat64} {
 		row := Row{
-			schema:  Schema{"name": TypeText, "number": TypeNumber},
+			schema:  mustFields(Schema{"name": "TEXT", "number": "NUMBER"}),
 			payload: codec.Compress([]byte(`{"name":"kept","number":1}`)),
 		}
 		require.NoError(t, row.Set("number", number))
@@ -560,7 +560,7 @@ func TestRowNumberJSON(t *testing.T) {
 }
 
 func TestNumberGet(t *testing.T) {
-	row := Row{schema: map[string]Type{"n": TypeNumber}}
+	row := Row{schema: mustFields(Schema{"n": "NUMBER"})}
 	require.NoError(t, row.Set("n", 12))
 	tests := []struct {
 		name string
@@ -606,8 +606,8 @@ func TestTableEach(t *testing.T) {
 	store, err := New("s3://table-test/query", WithBucket(bucket))
 	require.NoError(t, err)
 	table, err := store.Open(ctx, "items", Schema{
-		"name":  TypeText,
-		"score": TypeNumber,
+		"name":  "TEXT",
+		"score": "NUMBER",
 	})
 	require.NoError(t, err)
 	created, receipt := writeValues(t, table, ctx, "", map[string]any{"name": "one", "score": 3.5})

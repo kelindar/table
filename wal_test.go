@@ -187,10 +187,10 @@ func TestGroupAbort(t *testing.T) {
 }
 
 func TestRowJSON(t *testing.T) {
-	row := Row{schema: map[string]Type{
-		"name":  TypeText,
-		"score": TypeNumber,
-	}}
+	row := Row{schema: mustFields(Schema{
+		"name":  "TEXT",
+		"score": "NUMBER",
+	})}
 	require.NoError(t, json.Unmarshal([]byte(`{"name":"agent","score":3.5}`), &row))
 	data, err := json.Marshal(row)
 	require.NoError(t, err)
@@ -384,7 +384,7 @@ func TestWALValidation(t *testing.T) {
 			tc.edit(&m)
 			payload, err := codec.Pack(objectMutation, m)
 			require.NoError(t, err)
-			table := &Table{schema: testSchema(), records: make(map[string]recordState),
+			table := &Table{fields: mustFields(testSchema()), records: make(map[string]recordState),
 				store: &Store{options: options{MaxValueBytes: 5, MaxStorePendingWrites: 4, MaxStorePendingBytes: 1024}}}
 			assert.ErrorIs(t, table.replay(wal.Position{}, payload), ErrInvalidSegment)
 			assert.Empty(t, table.records)
@@ -405,7 +405,7 @@ func BenchmarkRecovery(b *testing.B) {
 	require.NoError(b, err)
 	defer func() { assert.NoError(b, store.Close(ctx)) }()
 	schema := testSchema()
-	table := &Table{store: store, id: "items", schema: schema, hash: schemaHash(schema), maxRowBytes: rowSizeLimit(schema, store.options.MaxValueBytes)}
+	table := &Table{store: store, id: "items", fields: mustFields(schema), hash: schemaHash(schema), maxRowBytes: rowSizeLimit(schema, store.options.MaxValueBytes)}
 	log, err := wal.Open(store.options.WALDir, store.prefix, table.id)
 	require.NoError(b, err)
 	value := cell{Type: TypeText, Text: strings.Repeat("x", 15<<10)}

@@ -34,7 +34,7 @@ func writeItem(ctx context.Context, bucket *s3.Bucket) (err error) {
 		}
 	}()
 	items, err := store.Open(ctx, "items", table.Schema{
-		"name": table.TypeText,
+		"name": "TEXT",
 	})
 	if err != nil {
 		return err
