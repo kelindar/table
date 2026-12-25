@@ -261,9 +261,6 @@ func (s *selection) page(b *binder, n *ast.SelectStatement) error {
 		s.limit, s.offset = s.offset, s.limit
 	}
 	s.keep = s.offset + min(s.limit, math.MaxInt-s.offset)
-	if b.mode == directSelect {
-		return b.done()
-	}
 	return nil
 }
 

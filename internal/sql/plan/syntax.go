@@ -130,8 +130,8 @@ func (s *Statement) extensions(text string) (string, error) {
 	return prefix + " " + text, nil
 }
 
-// Arguments orders inputs by placeholder and validates the parameter count
-// for staged queries, whose subqueries may consume values out of order.
+// Arguments validates bindings before opening a table or evaluating any
+// expressions. Named arguments can supply several placeholders.
 func (s *Statement) Arguments(args []driver.NamedValue) ([]driver.NamedValue, error) {
 	if len(s.names) == 0 {
 		for _, a := range args {
@@ -139,17 +139,15 @@ func (s *Statement) Arguments(args []driver.NamedValue) ([]driver.NamedValue, er
 				return nil, fmt.Errorf("unexpected named argument %q", a.Name)
 			}
 		}
-	} else {
-		var err error
-		args, err = s.bindNamed(args)
-		if err != nil {
-			return nil, err
+		switch {
+		case len(args) > s.inputs:
+			return nil, fmt.Errorf("too many SQL arguments")
+		case len(args) < s.inputs:
+			return nil, fmt.Errorf("expected %d parameters", s.inputs)
 		}
+		return args, nil
 	}
-	if s.Complex && s.slots != len(args) {
-		return nil, fmt.Errorf("expected %d parameters", s.slots)
-	}
-	return args, nil
+	return s.bindNamed(args)
 }
 
 func (s *Statement) bindNamed(args []driver.NamedValue) ([]driver.NamedValue, error) {

@@ -114,7 +114,7 @@ func TestStagedOffsets(t *testing.T) {
 		t.Run(tc.query, func(t *testing.T) {
 			s := mustParse(t, tc.query)
 			require.True(t, s.Complex)
-			require.Equal(t, tc.count, s.slots)
+			require.Equal(t, tc.count, max(s.inputs, len(s.names)))
 			columns := make([]int, tc.count)
 			_, err := ast.Walk(ast.VisitFunc(func(n ast.Node) (ast.Node, error) {
 				if b, ok := n.(*ast.BindExpr); ok {

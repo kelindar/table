@@ -22,7 +22,7 @@ func TestQualifyClause(t *testing.T) {
 	for _, suffix := range []string{"", " ORDER BY rn DESC", " LIMIT 2", ";"} {
 		s := mustParse(t, stmt+suffix)
 		require.True(t, s.Complex)
-		assert.Equal(t, 1, s.slots)
+		assert.Equal(t, 1, s.NumInput())
 		n, ok := s.Node.(*ast.SelectStatement)
 		require.True(t, ok)
 		require.NotEmpty(t, n.OrderingTerms)

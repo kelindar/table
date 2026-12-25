@@ -132,9 +132,6 @@ func (s *Statement) metadata(ctx context.Context, b *binder) (Result, error) {
 	var out Result
 	e := b.engine
 
-	if err := b.done(); err != nil {
-		return out, err
-	}
 	switch {
 	case s.Show != "":
 		return s.inspect(ctx, e)

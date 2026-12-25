@@ -13,9 +13,9 @@ import (
 
 // Stages can execute in a different order from the SQL text. Index the
 // original placeholders before publishing the tree, once per statement.
-func indexParams(n *ast.SelectStatement, inputs int) (int, error) {
+func indexParams(n *ast.SelectStatement, inputs int) error {
 	if inputs == 0 {
-		return 0, nil
+		return nil
 	}
 	binds := make([]*ast.BindExpr, 0, inputs)
 	_, err := ast.Walk(ast.VisitFunc(func(node ast.Node) (ast.Node, error) {
@@ -27,13 +27,19 @@ func indexParams(n *ast.SelectStatement, inputs int) (int, error) {
 		}
 		return node, nil
 	}), n)
+	if err != nil {
+		return err
+	}
+	if len(binds) != inputs {
+		return fmt.Errorf("expected %d parameters", inputs)
+	}
 	slices.SortFunc(binds, func(a, b *ast.BindExpr) int { return cmp.Compare(a.NamePos.Offset, b.NamePos.Offset) })
 	// Use the same negative slots as generated subquery values. Keep the
 	// original line and column for error reporting.
 	for i, b := range binds {
 		b.NamePos.Offset = -i - 1
 	}
-	return len(binds), err
+	return nil
 }
 
 type depth int

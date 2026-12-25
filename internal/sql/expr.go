@@ -62,13 +62,6 @@ func (b *binder) accept(reader *table.RowReader) (bool, error) {
 	return keep, nil
 }
 
-func (b *binder) done() error {
-	if len(b.args) > 0 {
-		return Failure("parameter", fmt.Errorf("too many SQL arguments"))
-	}
-	return nil
-}
-
 func (b *binder) Value(x ast.Expr) (any, error) {
 	if n, ok := x.(*ast.BindExpr); ok {
 		var v any

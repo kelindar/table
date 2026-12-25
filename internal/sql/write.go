@@ -44,8 +44,8 @@ func (w *batch) run(ctx context.Context, t *table.Table, s *Statement, returning
 			return Result{}, err
 		}
 	}
-	if err = w.b.done(); err != nil || w.b.validate {
-		return Result{}, err
+	if w.b.validate {
+		return Result{}, nil
 	}
 	w.reader = w.b.rowReader()
 	if w.insert {

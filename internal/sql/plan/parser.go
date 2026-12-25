@@ -15,7 +15,6 @@ type Statement struct {
 	names         []string
 	first         map[string]int // first placeholder for each named input
 	inputs        int
-	slots         int // Staged parameters in SQL text order.
 	Window        *ast.SelectStatement
 	Edits         *Assignments
 	Schema        table.Schema
@@ -136,7 +135,7 @@ func Parse(text string) (Statement, error) {
 			staged, grouped, reusable := inspect(n)
 			if staged {
 				s.Query, s.Complex = true, true
-				s.slots, err = indexParams(n, s.inputs)
+				err = indexParams(n, max(s.inputs, len(s.names)))
 				return s, err
 			}
 			s.Grouped, s.CacheGroup = grouped, reusable && (grouped || n.Distinct.IsValid())
