@@ -12,7 +12,9 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/codec"
+	column "github.com/kelindar/table/internal/schema"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -212,9 +214,9 @@ func TestRefreshCheckpoint(t *testing.T) {
 	require.NoError(t, writerStore.Flush(ctx))
 	require.NoError(t, writer.writeCheckpoint(ctx))
 	require.NoError(t, writer.prune(ctx))
-	head, found, _, err := writer.readCheckpointPointer(ctx)
+	head, _, err := writer.readCheckpointPointer(ctx)
 	require.NoError(t, err)
-	require.True(t, found)
+	require.NotEmpty(t, head.ID)
 	key := writer.key("checkpoints/" + head.ID + ".bin")
 	object, found := server.GetObject(key)
 	require.True(t, found)
@@ -321,8 +323,8 @@ func TestMergeLiterals(t *testing.T) {
 	incoming := recordState{Payload: doc, Fields: map[string]stamp{"a.b": next, "f": next, "caption": next, category: next}}
 	current := recordState{Payload: []byte(`{"kind":0}`), Fields: map[string]stamp{category: old}}
 	defs := fields{
-		"a.b": {kind: TypeInteger}, "f": {kind: TypeBoolean}, "caption": {kind: TypeText},
-		category: {kind: dictionaryText, labels: []string{"one", "two"}},
+		"a.b": {Kind: column.Integer}, "f": {Kind: column.Boolean}, "caption": {Kind: column.Text},
+		category: {Kind: column.Dictionary, Labels: []string{"one", "two"}},
 	}
 	merged, err := mergeRecord(current, incoming, defs)
 	require.NoError(t, err)
@@ -417,7 +419,7 @@ func TestCheckpointLocalState(t *testing.T) {
 	assert.Equal(t, 2, score)
 
 	edited := stamp{Physical: 4, Actor: "local"}
-	require.NoError(t, table.apply(mutation{ID: "row", Stamp: edited, Field: "name", Value: cell{Type: TypeText, Text: "edited"}}))
+	require.NoError(t, table.apply(mutation{ID: "row", Stamp: edited, Field: nameField, Value: cell{Type: column.Text, Text: "edited"}}))
 	assert.Equal(t, edited, table.records["row"].Fields["name"])
 	assert.Equal(t, payloadSnapshot, incoming["row"].Payload)
 	assert.Equal(t, checkpointField, incoming["row"].Fields["name"])
@@ -429,21 +431,22 @@ func TestCheckpointLocalState(t *testing.T) {
 }
 
 func TestRowFieldNames(t *testing.T) {
+	const original = "original"
 	for _, field := range []string{"plain", "a.b", "a\\b", ":name", "@this", "a|b", "#", "*", "?", "[name]"} {
 		t.Run(field, func(t *testing.T) {
 			fields := mustFields(Schema{field: "TEXT"})
 			table := &Table{fields: fields, records: make(map[string]recordState)}
-			require.NoError(t, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, Field: field, Value: cell{Type: TypeText, Text: "original"}}))
+			require.NoError(t, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, Field: field, Value: cell{Type: column.Text, Text: original}}))
 			row := Row{id: "row", payload: table.records["row"].Payload, schema: fields}
 			value, ok := row.Get[string](field)
 			require.True(t, ok)
-			assert.Equal(t, "original", value)
+			assert.Equal(t, original, value)
 			merged, err := mergeRecord(recordState{}, table.records["row"], table.fields)
 			require.NoError(t, err)
 			mergedRow := Row{id: "row", payload: merged.Payload, schema: fields}
 			value, ok = mergedRow.Get[string](field)
 			assert.True(t, ok)
-			assert.Equal(t, "original", value)
+			assert.Equal(t, original, value)
 		})
 	}
 }
@@ -451,7 +454,7 @@ func TestRowFieldNames(t *testing.T) {
 func TestCheckpointFrames(t *testing.T) {
 	marker := stamp{Physical: 1, Actor: "actor"}
 	schema := testSchema()
-	reader := &Table{store: &Store{options: options{MaxValueBytes: 8192}}, fields: mustFields(schema), hash: 1, maxRowBytes: rowSizeLimit(schema, 8192)}
+	reader := &Table{store: &Store{options: options{MaxValueBytes: 8192}}, fields: mustFields(schema), hash: 1, maxRowBytes: column.RowSizeLimit(schema, 8192)}
 	rows := map[string]string{"a": `{"name":"value"}`, "b": `{"name":"other"}`, "c": `{"name":"` + strings.Repeat("long", 1024) + `"}`}
 	checkpoint := diskCheckpoint{SchemaHash: 1, MaxClock: marker, Records: make(map[string]recordState)}
 	for id, row := range rows {
@@ -472,7 +475,7 @@ func TestCheckpointFrames(t *testing.T) {
 
 func TestCheckpointPayload(t *testing.T) {
 	marker := stamp{Physical: 1, Actor: "actor"}
-	table := &Table{store: &Store{options: options{MaxValueBytes: 5}}, fields: mustFields(testSchema()), hash: 1, maxRowBytes: rowSizeLimit(testSchema(), 5)}
+	table := &Table{store: &Store{options: options{MaxValueBytes: 5}}, fields: mustFields(testSchema()), hash: 1, maxRowBytes: column.RowSizeLimit(testSchema(), 5)}
 	for _, tc := range []struct {
 		name string
 		json string
@@ -642,7 +645,7 @@ func TestCheckpointPruneCoverage(t *testing.T) {
 	require.NoError(t, receipt.Wait())
 	require.NoError(t, table.Delete(ctx, hidden.ID()).Wait())
 	require.NoError(t, table.writeCheckpoint(ctx))
-	checkpoint, found, _, err := table.readCheckpointVersion(ctx)
+	checkpoint, found, err := table.readCheckpointVersion(ctx)
 	require.NoError(t, err)
 	require.True(t, found)
 	covered := append([]string(nil), checkpoint.Meta.Coverage...)
@@ -706,7 +709,7 @@ func TestCheckpointCoverage(t *testing.T) {
 		require.NoError(t, store.Flush(ctx))
 	}
 	require.NoError(t, table.writeCheckpoint(ctx))
-	checkpoint, found, _, err := table.readCheckpointVersion(ctx)
+	checkpoint, found, err := table.readCheckpointVersion(ctx)
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.Len(t, checkpoint.Meta.Coverage, 2)
@@ -719,7 +722,7 @@ func TestCheckpointCoverage(t *testing.T) {
 	require.Len(t, partial, 1)
 	remaining := strings.TrimPrefix(partial[0], "checkpoint-coverage/tables/items/segments/")
 	require.NoError(t, table.writeCheckpoint(ctx))
-	checkpoint, found, _, err = table.readCheckpointVersion(ctx)
+	checkpoint, found, err = table.readCheckpointVersion(ctx)
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.Equal(t, []string{remaining}, checkpoint.Meta.Coverage)
@@ -732,7 +735,7 @@ func TestCheckpointCoverage(t *testing.T) {
 		require.NoError(t, receipt.Wait())
 		require.NoError(t, store.Flush(ctx))
 		require.NoError(t, table.writeCheckpoint(ctx))
-		checkpoint, found, _, err = table.readCheckpointVersion(ctx)
+		checkpoint, found, err = table.readCheckpointVersion(ctx)
 		require.NoError(t, err)
 		require.True(t, found)
 		assert.Len(t, checkpoint.Meta.Coverage, 1)
@@ -1001,16 +1004,16 @@ func TestCheckpointInvalid(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			meta := diskCheckpoint{SchemaHash: items.hash, MaxClock: tc.clock, Records: map[string]recordState{"x": tc.row}}
-			head, _, err := items.writeManifest(ctx, manifest{Meta: meta})
+			head, _, err := items.writeManifest(ctx, checkpoint.Manifest{Meta: meta})
 			require.NoError(t, err)
 			_, err = items.readCheckpointObject(ctx, head.ID, keepFrames)
 			assert.ErrorIs(t, err, ErrInvalidSegment)
-			m := manifest{Meta: meta}
+			m := checkpoint.Manifest{Meta: meta}
 			assert.ErrorIs(t, items.writeShard(ctx, &m, 0, meta.Records, false), ErrInvalidSegment)
 		})
 	}
-	for _, head := range []checkpointPointer{{ID: "wrong-count"}, {ID: "../outside", Parts: 1}} {
-		data, err := codec.Pack(objectShardedPointer, head)
+	for _, head := range []checkpoint.Pointer{{ID: "wrong-count"}, {ID: "../outside", Parts: 1}} {
+		data, err := codec.Pack(checkpoint.ShardedPointerTag, head)
 		require.NoError(t, err)
 		require.NoError(t, items.store.storage.Write(ctx, items.key("checkpoint.bin"), data))
 		assert.ErrorIs(t, items.writeCheckpoint(ctx), ErrInvalidSegment)
@@ -1029,7 +1032,7 @@ func TestCheckpointLists(t *testing.T) {
 	defer func() { items.store.storage = original }()
 	items.store.storage = checkpointListing{objectStore: original, err: fs.ErrPermission}
 	assert.ErrorIs(t, items.writeCheckpoint(ctx), fs.ErrPermission)
-	_, err := items.buildCheckpoint(ctx, checkpointPointer{}, 0)
+	_, err := items.buildCheckpoint(ctx, checkpoint.Pointer{}, 0)
 	assert.ErrorIs(t, err, fs.ErrPermission)
 	assert.ErrorIs(t, items.prune(ctx), fs.ErrPermission)
 	items.store.storage = checkpointListing{objectStore: original, err: fs.ErrNotExist}

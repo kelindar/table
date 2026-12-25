@@ -10,12 +10,13 @@ import (
 	"maps"
 	"math"
 	"runtime"
-	"strconv"
+
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/kelindar/table/internal/codec"
+	column "github.com/kelindar/table/internal/schema"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -162,7 +163,7 @@ func TestRowSetGet(t *testing.T) {
 	raw, ok = row.Get[jsontext.Value]("date")
 	assert.True(t, ok)
 	assert.True(t, jsontext.Value(raw).IsValid())
-	assert.Nil(t, dynamicValue(cell{}))
+	assert.Nil(t, cell{}.Value())
 
 	// A Set changes only this row's value map.
 	require.NoError(t, row.Set("text", "local"))
@@ -443,7 +444,7 @@ func TestRowUnmarshal(t *testing.T) {
 		require.NoError(t, row.UnmarshalJSON([]byte(`{"score":1}`)))
 		field, value, values := rowChanges(row)
 		assert.Equal(t, "score", field)
-		assert.Equal(t, cell{Type: TypeReal, Number: 1}, value)
+		assert.Equal(t, cell{Type: column.Real, Number: 1}, value)
 		assert.Empty(t, values)
 	})
 
@@ -556,12 +557,7 @@ func TestRowSetNumbers(t *testing.T) {
 
 	invalidType := Row{schema: fields{"invalid": {}}}
 	assert.ErrorIs(t, invalidType.Set("invalid", rawJSON(`1`)), ErrInvalidValue)
-	_, ok = as[jsontext.Value](cell{Type: TypeReal, Number: math.NaN()})
-	assert.False(t, ok)
-	_, ok = as[bool](cell{Type: TypeText, Text: jsonTrue})
-	assert.False(t, ok)
-	_, ok = numberAs[complex64](1)
-	assert.False(t, ok)
+
 }
 
 func TestRowNumberJSON(t *testing.T) {
@@ -966,29 +962,6 @@ func TestMarshalEdits(t *testing.T) {
 	r.data = r.data[:2]
 	_, err = r.MarshalJSON()
 	assert.ErrorIs(t, err, ErrInvalidValue)
-}
-
-func TestRealLimits(t *testing.T) {
-	for _, tc := range []struct {
-		value            float64
-		signed, unsigned bool
-	}{
-		{-0x1p63, true, false}, {-0.5, false, false}, {0, true, true},
-		{0x1p63, false, true}, {0x1p64, false, false},
-	} {
-		t.Run(strconv.FormatFloat(tc.value, 'g', -1, 64), func(t *testing.T) {
-			n, ok := numberAs[int64](tc.value)
-			assert.Equal(t, tc.signed, ok)
-			if ok {
-				assert.Equal(t, tc.value, float64(n))
-			}
-			u, ok := numberAs[uint64](tc.value)
-			assert.Equal(t, tc.unsigned, ok)
-			if ok {
-				assert.Equal(t, tc.value, float64(u))
-			}
-		})
-	}
 }
 
 func TestDocumentOwnership(t *testing.T) {

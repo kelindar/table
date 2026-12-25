@@ -5,6 +5,7 @@ import (
 	"iter"
 
 	"github.com/kelindar/table/internal/codec"
+	column "github.com/kelindar/table/internal/schema"
 	"github.com/kelindar/table/internal/search"
 	"github.com/kelindar/table/internal/simd"
 )
@@ -29,7 +30,7 @@ type Match struct {
 // retain a row. Breaking the loop stops iteration.
 func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Match, error] {
 	d := t.fields[field]
-	if text, ok := query.(string); ok && d.dims > 0 {
+	if text, ok := query.(string); ok && d.Dims > 0 {
 		return func(yield func(Match, error) bool) {
 			v, err := embedText(ctx, t.store.options.Embedder, text)
 			if err != nil {
@@ -86,7 +87,7 @@ func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Mat
 				yield(Match{}, invalidField(field))
 				return
 			}
-			if distance, valid := vector.DistancePacked(packedVector(d.kind, packed)); valid {
+			if distance, valid := vector.DistancePacked(d.Kind.VectorWidth().Packed(packed)); valid {
 				hits = append(hits, search.Hit{ID: row.id, Payload: row.payload, Distance: distance})
 			}
 		}
@@ -104,15 +105,15 @@ func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Mat
 
 func prepareFind(d definition, query any) (func(cell) bool, simd.Cosine, bool) {
 	var zero simd.Cosine
-	switch d.kind {
-	case TypeVector8, TypeVector16, TypeVector32:
+	switch {
+	case d.Dims > 0:
 		v, ok := query.([]float32)
-		if !ok || len(v) != d.dims {
+		if !ok || len(v) != d.Dims {
 			return nil, zero, false
 		}
 		q, ok := simd.NewCosine(v)
 		return nil, q, ok
-	case TypeText:
+	case d.Kind == column.Text:
 		pattern, ok := query.(string)
 		if !ok {
 			return nil, zero, false

@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/kelindar/table/internal/codec"
+	column "github.com/kelindar/table/internal/schema"
+	"github.com/kelindar/table/internal/simd"
 	"github.com/kelindar/table/internal/wal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -204,7 +206,7 @@ func TestBinaryMerge(t *testing.T) {
 	makeRecord := func(first, second string, n float32) recordState {
 		p := rowPayload{json: []byte("{}")}
 		for _, id := range []string{first, second} {
-			c, ok := encodeVector([]float32{n}, defs[id])
+			c, ok := cellFrom([]float32{n}, defs[id])
 			require.True(t, ok)
 			require.NoError(t, p.patch(id, c, defs))
 		}
@@ -239,7 +241,7 @@ func TestBinaryMerge(t *testing.T) {
 	_, err = splitRow([]byte{2})
 	assert.ErrorIs(t, err, ErrInvalidValue)
 	broken := rowPayload{json: []byte(`{"a":8}`), data: make([]byte, 4)}
-	assert.ErrorIs(t, broken.patch("a", cell{Type: TypeVector32, Text: "abcd"}, defs), ErrInvalidValue)
+	assert.ErrorIs(t, broken.patch("a", cell{Type: column.Vector32, Text: "abcd"}, defs), ErrInvalidValue)
 }
 
 func TestLegacyVectors(t *testing.T) {
@@ -250,13 +252,13 @@ func TestLegacyVectors(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, Schema{"v": "VECTOR32(2)"}, schema)
 	assert.Equal(t, schemaHash(legacy), defs.hash(schema))
-	old := cell{Type: legacyVector, Text: "AACAPwAAAMA="}
+	old := cell{Type: column.LegacyVector, Text: "AACAPwAAAMA="}
 	m := mutation{ID: "row", Stamp: stamp{Physical: 1, Actor: "test"}, Existence: existenceVisible, Values: map[string]cell{"v": old}}
 	tbl := Table{fields: defs, records: make(map[string]recordState), store: &Store{options: options{MaxStorePendingWrites: 10, MaxStorePendingBytes: 1024}}}
 	frame, err := codec.Pack(objectMutation, m)
 	require.NoError(t, err)
 	require.NoError(t, tbl.replay(wal.Position{}, frame))
-	assert.Equal(t, TypeVector32, tbl.queue[0].Mutation.Values["v"].Type)
+	assert.Equal(t, column.Vector32, tbl.queue[0].Mutation.Values["v"].Type)
 	for _, p := range [][]byte{tbl.records["row"].Payload, codec.Compress([]byte(`{"v":"AACAPwAAAMA="}`))} {
 		row := Row{schema: defs, payload: p}
 		got, ok := row.Get[[]float32]("v")
@@ -273,7 +275,7 @@ func TestVectorUpgrade(t *testing.T) {
 	server, bucket := testBucket(t)
 	schema := Schema{"e": "VECTOR(1)", "name": "TEXT"}
 	server.PutObject("upgrade/tables/items/schema.bin", mustPackSchema(t, schema))
-	m := mutation{ID: "row", Stamp: stamp{Physical: 1, Actor: "old"}, Existence: existenceVisible, Field: "e", Value: cell{Type: legacyVector, Text: "AACAPw=="}}
+	m := mutation{ID: "row", Stamp: stamp{Physical: 1, Actor: "old"}, Existence: existenceVisible, Field: "e", Value: cell{Type: column.LegacyVector, Text: "AACAPw=="}}
 	data, err := codec.Pack(objectSegment, segment{ID: "old", SchemaHash: schemaHash(schema), Mutations: []mutation{m}})
 	require.NoError(t, err)
 	server.PutObject("upgrade/tables/items/segments/old.bin", data)
@@ -357,7 +359,7 @@ func TestRowLimits(t *testing.T) {
 }
 
 func TestRowExpansion(t *testing.T) {
-	const valueField = "value"
+
 	for _, tc := range []struct {
 		kind  string
 		value any
@@ -500,8 +502,8 @@ func TestScalarValues(t *testing.T) {
 		assert.True(t, b)
 	})
 	tbl := Table{fields: defs}
-	assert.ErrorIs(t, tbl.validateValue("b", cell{Type: TypeBoolean, Integer: 2}), ErrInvalidSegment)
-	assert.ErrorIs(t, tbl.validateValue("j", cell{Type: TypeJSON, Text: `{`}), ErrInvalidSegment)
+	assert.ErrorIs(t, tbl.validateValue("b", cell{Type: column.Boolean, Integer: 2}), ErrInvalidSegment)
+	assert.ErrorIs(t, tbl.validateValue("j", cell{Type: column.JSON, Text: `{`}), ErrInvalidSegment)
 }
 
 func TestBlobResize(t *testing.T) {
@@ -535,7 +537,7 @@ func TestBlobResize(t *testing.T) {
 	newer := stamp{Physical: 2, Actor: "test"}
 	dst := recordState{Payload: p.compress(), Fields: map[string]stamp{"a.x": old, "v": old, "b": old, "n": old}}
 	src := rowPayload{json: []byte("{}")}
-	require.NoError(t, src.patch("a.x", cell{Type: TypeBlob, Text: "replacement"}, defs))
+	require.NoError(t, src.patch("a.x", cell{Type: column.Blob, Text: "replacement"}, defs))
 	merged, err := mergeRecord(dst, recordState{Payload: src.compress(), Fields: map[string]stamp{"a.x": newer}}, defs)
 	require.NoError(t, err)
 	row := Row{schema: defs, payload: merged.Payload}
@@ -550,7 +552,7 @@ func TestInvalidBlob(t *testing.T) {
 	defs := mustFields(Schema{"b": blobType})
 	for _, data := range [][]byte{{128}, {9, 1}} {
 		invalid := rowPayload{json: []byte(`{"b":0}`), data: data}
-		assert.ErrorIs(t, invalid.patch("b", cell{Type: TypeBlob}, defs), ErrInvalidValue)
+		assert.ErrorIs(t, invalid.patch("b", cell{Type: column.Blob}, defs), ErrInvalidValue)
 	}
 }
 
@@ -615,5 +617,45 @@ func checkScalarRow(t *testing.T, row Row) {
 		after, exists := decoded.Get[any](field)
 		assert.True(t, exists)
 		assert.Equal(t, before, after)
+	}
+}
+
+func TestPackedReader(t *testing.T) {
+	defs := mustFields(Schema{"v": vec16Pair})
+	v := []float32{1, -2}
+	c, ok := cellFrom(v, defs["v"])
+	require.True(t, ok)
+	p := rowPayload{json: []byte(`{"v":0}`), data: []byte(c.Text)}
+	var reader RowReader
+	for _, row := range []Row{
+		{schema: defs, payload: p.compress()},
+		{schema: defs, editField: "v", editValue: c},
+	} {
+		reader.Reset(row)
+		packed, ok := reader.Get[simd.Packed]("v")
+		require.True(t, ok)
+		assert.Equal(t, 16, packed.Width)
+		assert.Equal(t, p.data, packed.Data)
+		assert.Nil(t, reader.vector)
+	}
+	reader.Reset(Row{schema: defs, payload: p.compress()})
+	got, ok := reader.Get[[]float32]("v")
+	require.True(t, ok)
+	assert.Equal(t, v, got)
+}
+
+func TestVectorSegment(t *testing.T) {
+	for _, name := range []string{"VECTOR8(768)", "VECTOR16(768)", "VECTOR32(768)"} {
+		d := mustFields(Schema{"v": name})["v"]
+		c, ok := cellFrom(make([]float32, d.Dims), d)
+		require.True(t, ok)
+		tbl := Table{fields: fields{"v": d}}
+		seg := segment{ID: "vector-segment", Mutations: []mutation{{ID: "vector-row", Stamp: stamp{Physical: 1, Actor: "vector-writer"}, Field: "v", Value: c}}}
+		require.NoError(t, tbl.validateSegment(seg))
+		assert.Zero(t, testing.AllocsPerRun(100, func() {
+			if err := tbl.validateSegment(seg); err != nil {
+				t.Fatal(err)
+			}
+		}), name)
 	}
 }

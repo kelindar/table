@@ -7,43 +7,14 @@ import (
 	"time"
 
 	"github.com/kelindar/table/internal/upload"
+	"github.com/kelindar/table/internal/wait"
 )
-
-// A gate serializes operations while allowing a caller to abandon its wait.
-type gate chan struct{}
-
-func (g gate) Lock()   { g <- struct{}{} }
-func (g gate) Unlock() { <-g }
-
-func (g gate) TryLock() bool {
-	select {
-	case g <- struct{}{}:
-		return true
-	default:
-		return false
-	}
-}
-
-func (g gate) acquire(ctx context.Context) error {
-	if !g.TryLock() {
-		select {
-		case g <- struct{}{}:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		g.Unlock()
-		return err
-	}
-	return nil
-}
 
 func (t *Table) start() {
 	if t.commandMu == nil {
-		t.commandMu = make(gate, 1)
+		t.commandMu = wait.NewGate()
 	}
-	t.storageGate = make(gate, 1)
+	t.storageGate = wait.NewGate()
 	if t.store.options.WALDir != "" {
 		t.handoff = make(chan struct{})
 	}
@@ -54,7 +25,7 @@ func (t *Table) start() {
 
 // call runs synchronously so short commands need no task or completion allocation.
 func (t *Table) call(ctx context.Context, action func() error) error {
-	if err := t.commandMu.acquire(ctx); err != nil {
+	if err := t.commandMu.Acquire(ctx); err != nil {
 		return err
 	}
 	defer t.commandMu.Unlock()
@@ -82,7 +53,7 @@ func (t *Table) post(action func() error) {
 // run serializes storage separately from commands; waiting honors cancellation.
 func (t *Table) run(ctx context.Context, action func(context.Context) error) error {
 	// Close takes this gate for final compaction before canceling the store.
-	if err := t.storageGate.acquire(ctx); err != nil {
+	if err := t.storageGate.Acquire(ctx); err != nil {
 		return err
 	}
 	defer t.storageGate.Unlock()

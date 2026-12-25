@@ -1,6 +1,10 @@
 package table
 
-import "context"
+import (
+	"context"
+
+	"github.com/kelindar/table/internal/wait"
+)
 
 func newReceipt() Receipt {
 	return Receipt{done: make(chan struct{}), ctx: context.Background()}
@@ -17,26 +21,5 @@ func (r Receipt) Wait() error {
 	if r.err != nil {
 		return r.err
 	}
-	return waitFor(r.ctx, r.done)
-}
-
-// A nil signal means there was no work to wait for. Check completion
-// first so a durable receipt wins over a canceled context.
-func waitFor(ctx context.Context, signals ...<-chan struct{}) error {
-	for _, done := range signals {
-		if done == nil {
-			continue
-		}
-		select {
-		case <-done:
-			continue
-		default:
-		}
-		select {
-		case <-done:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	return nil
+	return wait.For(r.ctx, r.done)
 }

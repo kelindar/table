@@ -11,6 +11,8 @@ import (
 
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/identity"
+	column "github.com/kelindar/table/internal/schema"
+	"github.com/kelindar/table/internal/wait"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -32,10 +34,10 @@ func testMergeProperties(t *testing.T) {
 	left := &Table{records: make(map[string]recordState)}
 	right := &Table{records: make(map[string]recordState)}
 	first := mutation{ID: "row", Stamp: stamp{Physical: 1, Actor: "a"}, Existence: existenceVisible, Values: map[string]cell{
-		"name": {Type: TypeText, Text: "one"},
+		nameField: {Type: column.Text, Text: "one"},
 	}}
 	second := mutation{ID: "row", Stamp: stamp{Physical: 2, Actor: "b"}, Values: map[string]cell{
-		"score": {Type: TypeReal, Number: 2},
+		scoreField: {Type: column.Real, Number: 2},
 	}}
 	require.NoError(t, left.apply(first))
 	require.NoError(t, left.apply(second))
@@ -48,7 +50,7 @@ func testMergeProperties(t *testing.T) {
 
 	deleted := mutation{ID: "row", Stamp: stamp{Physical: 3, Actor: "c"}, Existence: existenceDeleted}
 	updated := mutation{ID: "row", Stamp: stamp{Physical: 4, Actor: "d"}, Values: map[string]cell{
-		"name": {Type: TypeText, Text: "stale"},
+		nameField: {Type: column.Text, Text: "stale"},
 	}}
 	require.NoError(t, left.apply(deleted))
 	require.NoError(t, left.apply(updated))
@@ -64,19 +66,20 @@ func testMergeReplay(t *testing.T) {
 	five := stamp{Physical: 5, Actor: "f"}
 	six := stamp{Physical: 6, Actor: "g"}
 	seven := stamp{Physical: 7, Actor: "h"}
+	const rowB = "row-b"
 	mutations := []mutation{
 		{ID: "row-a", Stamp: one, Existence: existenceVisible, Values: map[string]cell{
-			"name":  {Type: TypeText, Text: "initial"},
-			"score": {Type: TypeReal, Number: 1},
+			nameField:  {Type: column.Text, Text: "initial"},
+			scoreField: {Type: column.Real, Number: 1},
 		}},
-		{ID: "row-a", Stamp: twoB, Field: "name", Value: cell{Type: TypeText, Text: "newer"}},
-		{ID: "row-a", Stamp: twoC, Field: "score", Value: cell{Type: TypeReal, Number: 2}},
+		{ID: "row-a", Stamp: twoB, Field: nameField, Value: cell{Type: column.Text, Text: "newer"}},
+		{ID: "row-a", Stamp: twoC, Field: scoreField, Value: cell{Type: column.Real, Number: 2}},
 		{ID: "row-a", Stamp: three, Existence: existenceDeleted},
-		{ID: "row-a", Stamp: twoC, Field: "name", Value: cell{Type: TypeText, Text: "stale"}},
+		{ID: "row-a", Stamp: twoC, Field: nameField, Value: cell{Type: column.Text, Text: "stale"}},
 		{ID: "row-a", Stamp: four, Existence: existenceVisible},
-		{ID: "row-b", Stamp: five, Existence: existenceVisible, Field: "name", Value: cell{Type: TypeText, Text: "hidden"}},
-		{ID: "row-b", Stamp: six, Existence: existenceDeleted},
-		{ID: "row-b", Stamp: seven, Field: "score", Value: cell{Type: TypeReal, Number: 9}},
+		{ID: rowB, Stamp: five, Existence: existenceVisible, Field: nameField, Value: cell{Type: column.Text, Text: "before deletion"}},
+		{ID: rowB, Stamp: six, Existence: existenceDeleted},
+		{ID: rowB, Stamp: seven, Field: scoreField, Value: cell{Type: column.Real, Number: 9}},
 	}
 	want := &Table{records: make(map[string]recordState)}
 	for _, m := range mutations {
@@ -204,7 +207,7 @@ func TestMutationModel(t *testing.T) {
 		// of the round in the WAL only.
 		if round%2 == 0 {
 			store.cancelRefresh()
-			require.NoError(t, waitFor(ctx, store.maintenance))
+			require.NoError(t, wait.For(ctx, store.maintenance))
 			require.NoError(t, store.stopUploads())
 		} else {
 			require.NoError(t, store.Close(ctx))
@@ -420,12 +423,12 @@ func TestWriteSnapshot(t *testing.T) {
 func TestCompressedRowPatch(t *testing.T) {
 	fields := mustFields(Schema{"name": "TEXT", "score": "REAL"})
 	table := &Table{fields: fields, records: make(map[string]recordState)}
-	require.NoError(t, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 3}, Field: "name", Value: cell{Type: TypeText, Text: "original"}}))
-	require.NoError(t, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, Field: "score", Value: cell{Type: TypeReal, Number: 1}}))
+	require.NoError(t, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 3}, Field: nameField, Value: cell{Type: column.Text, Text: "original"}}))
+	require.NoError(t, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, Field: scoreField, Value: cell{Type: column.Real, Number: 1}}))
 	snapshot := Row{id: "row", payload: table.records["row"].Payload, schema: fields}
 	update := mutation{ID: "row", Stamp: stamp{Physical: 2}, Values: map[string]cell{
-		"name":  {Type: TypeText, Text: "loser"},
-		"score": {Type: TypeReal, Number: 2},
+		nameField:  {Type: column.Text, Text: "loser"},
+		scoreField: {Type: column.Real, Number: 2},
 	}}
 	require.NoError(t, table.apply(update))
 	row := Row{id: "row", payload: table.records["row"].Payload, schema: fields}
@@ -457,7 +460,7 @@ func TestMutationPayloadError(t *testing.T) {
 		"row": {Fields: map[string]stamp{"name": old}, Payload: []byte{1}},
 	}}
 	before := table.records["row"]
-	err := table.apply(mutation{ID: "row", Stamp: stamp{Physical: 2, Actor: "b"}, Field: "name", Value: cell{Type: TypeText, Text: "new"}})
+	err := table.apply(mutation{ID: "row", Stamp: stamp{Physical: 2, Actor: "b"}, Field: nameField, Value: cell{Type: column.Text, Text: "new"}})
 	assert.Error(t, err)
 	assert.Equal(t, before, table.records["row"])
 }
@@ -515,7 +518,7 @@ func TestClockWrites(t *testing.T) {
 			require.NoError(t, receipt.Wait())
 
 			remote := mutation{
-				ID: created.ID(), Field: "name", Value: cell{Type: TypeText, Text: "remote"},
+				ID: created.ID(), Field: nameField, Value: cell{Type: column.Text, Text: "remote"},
 				Stamp: stamp{Physical: time.Now().Add(time.Hour).UnixNano(), Logical: math.MaxUint32, Actor: "remote-writer"},
 			}
 			if tc.exhausted {
@@ -610,8 +613,8 @@ func FuzzMutationOrder(f *testing.F) {
 	f.Fuzz(func(t *testing.T, first, second int64) {
 		left := &Table{records: make(map[string]recordState)}
 		right := &Table{records: make(map[string]recordState)}
-		one := mutation{ID: "row", Stamp: stamp{Physical: first, Actor: "a"}, Field: "value", Value: cell{Type: TypeReal, Number: 1}}
-		two := mutation{ID: "row", Stamp: stamp{Physical: second, Actor: "b"}, Field: "value", Value: cell{Type: TypeReal, Number: 2}}
+		one := mutation{ID: "row", Stamp: stamp{Physical: first, Actor: "a"}, Field: valueField, Value: cell{Type: column.Real, Number: 1}}
+		two := mutation{ID: "row", Stamp: stamp{Physical: second, Actor: "b"}, Field: valueField, Value: cell{Type: column.Real, Number: 2}}
 		require.NoError(t, left.apply(one))
 		require.NoError(t, left.apply(two))
 		require.NoError(t, right.apply(two))

@@ -24,7 +24,7 @@ type writeGroup struct {
 // An unbuffered handoff cannot strand a group if the receiver cancels.
 func (t *Table) lockWriter(ctx context.Context) error {
 	if t.handoff == nil {
-		return t.commandMu.acquire(ctx)
+		return t.commandMu.Acquire(ctx)
 	}
 	select {
 	case t.commandMu <- struct{}{}:

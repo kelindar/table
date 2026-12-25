@@ -12,6 +12,7 @@ import (
 	"github.com/kelindar/s3/aws"
 	"github.com/kelindar/s3/mock"
 	"github.com/kelindar/table/internal/codec"
+	column "github.com/kelindar/table/internal/schema"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -27,6 +28,13 @@ func testBucketAt(url string) *s3.Bucket {
 	key := aws.DeriveKey(url, "access", "secret", "us-east-1", "s3")
 	return s3.NewBucket(key, "table-test")
 }
+
+const (
+	nameField  = "name"
+	scoreField = "score"
+	valueField = "value"
+	validName  = "valid"
+)
 
 func testSchema() Schema {
 	return Schema{
@@ -369,7 +377,7 @@ func BenchmarkParallelApply(b *testing.B) {
 		ID:    "row-0512",
 		Stamp: stamp{Physical: 1},
 		Field: "score",
-		Value: cell{Type: TypeReal, Number: 1},
+		Value: cell{Type: column.Real, Number: 1},
 	}
 	b.ReportAllocs()
 	b.RunParallel(func(pb *testing.PB) {
@@ -435,8 +443,8 @@ func BenchmarkWriteRows(b *testing.B) {
 			values := make(map[string]cell, width)
 			for i := 0; i < width; i++ {
 				id := fmt.Sprintf("field-%d", i)
-				table.fields[id] = definition{kind: TypeReal}
-				values[id] = cell{Type: TypeReal, Number: float64(i)}
+				table.fields[id] = definition{Kind: column.Real}
+				values[id] = cell{Type: column.Real, Number: float64(i)}
 			}
 			require.NoError(b, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, Existence: existenceVisible, Values: values}))
 			table.start()

@@ -14,8 +14,10 @@ import (
 
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/identity"
+	column "github.com/kelindar/table/internal/schema"
 	"github.com/kelindar/table/internal/store"
 	"github.com/kelindar/table/internal/upload"
+	"github.com/kelindar/table/internal/wait"
 )
 
 // New opens a store at s3://bucket or s3://bucket/prefix. The bucket must
@@ -53,7 +55,7 @@ func New(location string, opts ...Option) (*Store, error) {
 		started:       time.Now(),
 		tables:        make(map[string]*Table),
 		opening:       make(map[string]*openWait),
-		closeGate:     make(gate, 1),
+		closeGate:     wait.NewGate(),
 		options:       config,
 		uploads:       upload.New(maxUploads, min(config.MaxStorePendingWrites, uploadBacklog)),
 		ctx:           ctx,
@@ -113,7 +115,7 @@ func (s *Store) loadTable(ctx context.Context, id string, existing *Table, schem
 		return existing, nil
 	}
 
-	config := Table{fields: defs, store: s, id: id, hash: defs.hash(stored), schema: stored, maxRowBytes: rowSizeLimit(stored, s.options.MaxValueBytes)}
+	config := Table{fields: defs, store: s, id: id, hash: defs.hash(stored), schema: stored, maxRowBytes: column.RowSizeLimit(stored, s.options.MaxValueBytes)}
 	t, err := config.load(ctx)
 	if err != nil {
 		return nil, err
@@ -145,13 +147,13 @@ func (s *Store) beginOpen(ctx context.Context, id string) (existing *Table, shar
 			s.mu.Unlock()
 			return existing, false, nil
 		}
-		wait := s.openWait(id)
+		opening := s.openWait(id)
 		s.mu.Unlock()
-		if err := waitFor(ctx, wait.done); err != nil {
+		if err := wait.For(ctx, opening.done); err != nil {
 			return nil, false, err
 		}
-		if wait.table != nil {
-			return wait.table, true, nil
+		if opening.table != nil {
+			return opening.table, true, nil
 		}
 	}
 }
@@ -175,9 +177,9 @@ func (s *Store) finishOpen(id string, t *Table) {
 			go s.maintain()
 		}
 	}
-	if wait := s.opening[id]; wait != nil {
-		wait.table = t
-		close(wait.done)
+	if opening := s.opening[id]; opening != nil {
+		opening.table = t
+		close(opening.done)
 	}
 	delete(s.opening, id)
 }
@@ -253,7 +255,7 @@ func flushTables(ctx context.Context, tables []*Table) error {
 			}
 		}
 	}
-	if err := cmp.Or(waitFor(ctx, receipts...), ctx.Err()); err != nil {
+	if err := cmp.Or(wait.For(ctx, receipts...), ctx.Err()); err != nil {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
@@ -296,7 +298,7 @@ func (s *Store) Close(ctx context.Context) error {
 	s.state.CompareAndSwap(storeOpen, storeClosing)
 	s.cancelRefresh()
 
-	if err := s.closeGate.acquire(ctx); err != nil {
+	if err := s.closeGate.Acquire(ctx); err != nil {
 		return err
 	}
 	defer s.closeGate.Unlock()
@@ -311,10 +313,10 @@ func (s *Store) Close(ctx context.Context) error {
 		opening = append(opening, s.openWait(id).done)
 	}
 	s.mu.Unlock()
-	if err := waitFor(ctx, opening...); err != nil {
+	if err := wait.For(ctx, opening...); err != nil {
 		return err
 	}
-	if err := waitFor(ctx, s.maintenance); err != nil {
+	if err := wait.For(ctx, s.maintenance); err != nil {
 		return err
 	}
 	if err := flushTables(ctx, s.opened); err != nil {

@@ -23,6 +23,8 @@ import (
 	"github.com/kelindar/s3/mock"
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/identity"
+	column "github.com/kelindar/table/internal/schema"
+	"github.com/kelindar/table/internal/wait"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -37,7 +39,7 @@ func TestFlushError(t *testing.T) {
 	server.EnableErrorSimulation(mock.ErrorSimulation{InternalErrors: true})
 	row, receipt := writeValues(t, table, ctx, "", nil)
 	waitCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
-	assert.ErrorIs(t, waitFor(waitCtx, receipt.done), context.DeadlineExceeded)
+	assert.ErrorIs(t, wait.For(waitCtx, receipt.done), context.DeadlineExceeded)
 	assert.ErrorIs(t, store.Flush(waitCtx), context.DeadlineExceeded)
 	cancel()
 	id := row.ID()
@@ -67,7 +69,7 @@ func TestCloseRetry(t *testing.T) {
 	server.EnableErrorSimulation(mock.ErrorSimulation{InternalErrors: true})
 	_, receipt := writeValues(t, table, ctx, "", nil)
 	waitCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
-	assert.ErrorIs(t, waitFor(waitCtx, receipt.done), context.DeadlineExceeded)
+	assert.ErrorIs(t, wait.For(waitCtx, receipt.done), context.DeadlineExceeded)
 	assert.ErrorIs(t, store.Close(waitCtx), context.DeadlineExceeded)
 	cancel()
 	row, rejected := table.Insert(ctx, func(*Row) error { return nil })
@@ -149,7 +151,7 @@ func TestRetryDrain(t *testing.T) {
 	waitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	for _, receipt := range receipts {
-		require.NoError(t, waitFor(waitCtx, receipt.done))
+		require.NoError(t, wait.For(waitCtx, receipt.done))
 	}
 	require.NoError(t, store.Close(ctx))
 }
@@ -470,7 +472,7 @@ func TestReceiptDurable(t *testing.T) {
 		t.Fatal("upload did not start")
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, time.Millisecond)
-	assert.ErrorIs(t, waitFor(waitCtx, receipt.done), context.DeadlineExceeded)
+	assert.ErrorIs(t, wait.For(waitCtx, receipt.done), context.DeadlineExceeded)
 	select {
 	case <-receipt.done:
 		t.Fatal("receipt completed before upload")
@@ -486,7 +488,7 @@ func TestReceiptDurable(t *testing.T) {
 	assert.Len(t, server.ListObjects("response-loss/tables/items/segments/"), 1)
 
 	waitCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
-	require.NoError(t, waitFor(waitCtx, receipt.done))
+	require.NoError(t, wait.For(waitCtx, receipt.done))
 	segmentWrites := 0
 	for _, request := range server.GetRequestLog() {
 		if request.Method == http.MethodPut && strings.Contains(request.Path, "/segments/") {
@@ -644,11 +646,11 @@ func TestSegmentAtomic(t *testing.T) {
 	require.NoError(t, err)
 	first := mutation{
 		ID: "valid-row", Stamp: stamp{Physical: 1, Actor: "a"}, Existence: existenceVisible,
-		Field: "name", Value: cell{Type: TypeText, Text: "valid"},
+		Field: nameField, Value: cell{Type: column.Text, Text: validName},
 	}
 	second := mutation{
 		ID: "bad/row", Stamp: stamp{Physical: 2, Actor: "b"}, Existence: existenceVisible,
-		Field: "score", Value: cell{Type: TypeReal, Number: 2},
+		Field: scoreField, Value: cell{Type: column.Real, Number: 2},
 	}
 	key := "segment-atomic/tables/items/segments/atomic.bin"
 	data, err := codec.Pack(objectSegment, segment{ID: "atomic", SchemaHash: table.hash, Mutations: []mutation{first, second}})
@@ -679,7 +681,7 @@ func TestSegmentFields(t *testing.T) {
 	marker := stamp{Physical: 1, Actor: "actor"}
 	valid := mutation{
 		ID: "row", Stamp: marker, Field: "name",
-		Value: cell{Type: TypeText, Text: "value"},
+		Value: cell{Type: column.Text, Text: validName},
 	}
 	segmentFor := func(m mutation) segment {
 		return segment{ID: "segment", SchemaHash: table.hash, Mutations: []mutation{m}}
@@ -689,14 +691,14 @@ func TestSegmentFields(t *testing.T) {
 	cases := map[string]func(*mutation){
 		"row ID":        func(m *mutation) { m.ID = "bad/id" },
 		"field ID":      func(m *mutation) { m.Field = "missing" },
-		"value type":    func(m *mutation) { m.Value.Type = TypeReal },
+		"value type":    func(m *mutation) { m.Value.Type = column.Real },
 		"value payload": func(m *mutation) { m.Value.Number = 3 },
 		"value length":  func(m *mutation) { m.Value.Text = "longer" },
 		"zero clock":    func(m *mutation) { m.Stamp.Physical = 0 },
 		"missing actor": func(m *mutation) { m.Stamp.Actor = "" },
-		"non-finite":    func(m *mutation) { m.Field = "score"; m.Value = cell{Type: TypeReal, Number: math.NaN()} },
+		"non-finite":    func(m *mutation) { m.Field = scoreField; m.Value = cell{Type: column.Real, Number: math.NaN()} },
 		"two forms": func(m *mutation) {
-			m.Values = map[string]cell{"score": {Type: TypeReal, Number: 1}}
+			m.Values = map[string]cell{scoreField: {Type: column.Real, Number: 1}}
 		},
 		"no operation": func(m *mutation) { m.Existence = existenceUnchanged; m.Field = ""; m.Value = cell{} },
 	}
@@ -767,7 +769,7 @@ func TestBatchSizeFlush(t *testing.T) {
 	_, second := table.Write(ctx, "", func(*Row) error { return nil })
 	require.NoError(t, second.err)
 	waitCtx, cancel := context.WithTimeout(ctx, time.Second)
-	err = waitFor(waitCtx, second.done)
+	err = wait.For(waitCtx, second.done)
 	cancel()
 	if err != nil {
 		require.NoError(t, store.Close(ctx))

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/kelindar/table/internal/upload"
+	"github.com/kelindar/table/internal/wait"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -307,7 +308,7 @@ func TestFlushBatch(t *testing.T) {
 					last.done = newReceipt().done
 				}
 				store := &Store{ctx: t.Context()}
-				store.opened = []*Table{{store: store, commandMu: make(gate, 1), pending: 2, batches: []*batch{pending}}}
+				store.opened = []*Table{{store: store, commandMu: wait.NewGate(), pending: 2, batches: []*batch{pending}}}
 				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 				defer cancel()
 				assert.ErrorIs(t, store.Flush(ctx), context.DeadlineExceeded)
@@ -328,7 +329,7 @@ func BenchmarkFlushSnapshot(b *testing.B) {
 				items[i].done = newReceipt().done
 				close(items[i].done)
 			}
-			table := &Table{store: &Store{ctx: context.Background()}, commandMu: make(gate, 1), pending: count,
+			table := &Table{store: &Store{ctx: context.Background()}, commandMu: wait.NewGate(), pending: count,
 				batches: []*batch{{running: true, items: items}},
 			}
 			table.store.opened = []*Table{table}
@@ -459,7 +460,7 @@ func BenchmarkStoreFlush(b *testing.B) {
 			for range count {
 				done := make(chan struct{})
 				close(done)
-				table := &Table{store: s, commandMu: make(gate, 1), pending: 1,
+				table := &Table{store: s, commandMu: wait.NewGate(), pending: 1,
 					batches: []*batch{{running: true, items: []queued{{done: done}}}},
 				}
 				s.opened = append(s.opened, table)

@@ -11,8 +11,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/identity"
+	column "github.com/kelindar/table/internal/schema"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -54,11 +56,11 @@ scan:
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("table: list segments: %w", err)
 		}
-		head, found, etag, err := t.readCheckpointPointer(ctx)
+		head, etag, err := t.readCheckpointPointer(ctx)
 		if err != nil {
 			return err
 		}
-		changed := found && head.ID != t.checkpoint
+		changed := head.ID != "" && head.ID != t.checkpoint
 		if changed {
 			t.pollDelay = 0
 			retry, err := t.retryCheckpoint(ctx, etag, t.refreshCheckpoint(ctx, head))
@@ -130,7 +132,7 @@ func (t *Table) readSegment(ctx context.Context, name string) (segment, error) {
 	return seg, nil
 }
 
-func (t *Table) refreshCheckpoint(ctx context.Context, head checkpointPointer) error {
+func (t *Table) refreshCheckpoint(ctx context.Context, head checkpoint.Pointer) error {
 	m, err := t.readManifest(ctx, head, cacheRows)
 	if err != nil {
 		return err
@@ -150,7 +152,7 @@ func (t *Table) refreshCheckpoint(ctx context.Context, head checkpointPointer) e
 
 // Coverage includes every segment added to the parent. A skipped generation
 // or a forgotten segment after pruning requires the normal shard merge.
-func (t *Table) coversCheckpoint(m manifest) bool {
+func (t *Table) coversCheckpoint(m checkpoint.Manifest) bool {
 	if m.ParentID == "" || m.ParentID != t.checkpoint {
 		return false
 	}
@@ -166,8 +168,8 @@ func (t *Table) coversCheckpoint(m manifest) bool {
 
 const maxShardReads = 4
 
-func (t *Table) mergeShards(ctx context.Context, m manifest) error {
-	changed := changedShards(t.shards, m.Shards)
+func (t *Table) mergeShards(ctx context.Context, m checkpoint.Manifest) error {
+	changed := checkpoint.Changed(t.shards, m.Shards)
 	switch len(changed) {
 	case 0:
 		return nil
@@ -185,7 +187,7 @@ func (t *Table) mergeShards(ctx context.Context, m manifest) error {
 	return group.Wait()
 }
 
-func (t *Table) mergeShard(ctx context.Context, m manifest, i int) (err error) {
+func (t *Table) mergeShard(ctx context.Context, m checkpoint.Manifest, i int) (err error) {
 	defer recoverStorage(&err)
 	if err := ctx.Err(); err != nil {
 		return err
@@ -263,7 +265,7 @@ func (t *Table) validateMutation(m *mutation) error {
 		}
 	}
 	for field, value := range m.Values {
-		legacy := value.Type == legacyVector
+		legacy := value.Type == column.LegacyVector
 		if err := t.validateEdit(field, &value); err != nil {
 			return err
 		}
@@ -275,9 +277,9 @@ func (t *Table) validateMutation(m *mutation) error {
 }
 
 func (t *Table) validateEdit(id string, value *cell) error {
-	if value.Type == legacyVector {
+	if value.Type == column.LegacyVector {
 		field := t.fields[id]
-		if field.kind != TypeVector32 || field.stored == "" || value.Number != 0 || value.Integer != 0 {
+		if field.Kind != column.Vector32 || field.Stored == "" || value.Number != 0 || value.Integer != 0 {
 			return ErrInvalidSegment
 		}
 		decoded, ok := binaryJSON(value.Text, field)
@@ -291,22 +293,22 @@ func (t *Table) validateEdit(id string, value *cell) error {
 
 func (t *Table) validateValue(id string, value cell) error {
 	field, ok := t.fields[id]
-	if !ok || value.Type != field.kind || !field.accepts(value) {
+	if !ok || value.Type != field.Kind || !field.Accepts(value) {
 		return ErrInvalidSegment
 	}
 	switch value.Type {
-	case dictionaryText:
-		if !field.validIndex(value.Number) || value.Text != "" || value.Integer != 0 {
+	case column.Dictionary:
+		if !field.ValidIndex(value.Number) || value.Text != "" || value.Integer != 0 {
 			return ErrInvalidSegment
 		}
-	case TypeText, TypeBlob, TypeJSON, TypeVector8, TypeVector16, TypeVector32:
-		if value.Type == TypeJSON {
+	case column.Text, column.Blob, column.JSON, column.Vector8, column.Vector16, column.Vector32:
+		if value.Type == column.JSON {
 			normalized, ok := codec.NormalizeJSON(value.Text)
 			if !ok || normalized != value.Text {
 				return ErrInvalidSegment
 			}
 		}
-		if field.size > 0 && !field.validBinary(value.Text) {
+		if field.Size > 0 && !field.Kind.VectorWidth().Valid(value.Text, field.Dims) {
 			return ErrInvalidSegment
 		}
 		switch {
@@ -315,12 +317,12 @@ func (t *Table) validateValue(id string, value cell) error {
 		case t.store != nil && t.store.options.MaxValueBytes > 0 && len(value.Text) > t.store.options.MaxValueBytes:
 			return ErrInvalidSegment
 		}
-	case TypeReal:
+	case column.Real:
 		if math.IsNaN(value.Number) || math.IsInf(value.Number, 0) || value.Text != "" || value.Integer != 0 {
 			return ErrInvalidSegment
 		}
-	case TypeDateTime, TypeInteger, TypeBoolean:
-		if value.Type == TypeBoolean && (value.Integer < 0 || value.Integer > 1) {
+	case column.DateTime, column.Integer, column.Boolean:
+		if value.Type == column.Boolean && (value.Integer < 0 || value.Integer > 1) {
 			return ErrInvalidSegment
 		}
 		if value.Text != "" || value.Number != 0 {
@@ -415,29 +417,7 @@ func (s *Store) readSchema(ctx context.Context, id string) (Schema, fields, erro
 	case err != nil:
 		return nil, nil, fmt.Errorf("table: read schema: %w", err)
 	}
-	return decodeSchemaObject(data)
-}
-
-func decodeSchemaObject(data []byte) (Schema, fields, error) {
-	if len(data) > 5 && data[5] == legacySchema {
-		var old map[string]Type
-		if err := codec.Unpack(legacySchema, data, &old); err != nil {
-			return nil, nil, err
-		}
-		schema := make(Schema, len(old))
-		for id, k := range old {
-			schema[id] = legacyNames[k]
-			if schema[id] == "" {
-				return nil, nil, fmt.Errorf("%w: legacy field %q requires migration", ErrInvalidSchema, id)
-			}
-		}
-		return schema.compile()
-	}
-	var schema Schema
-	if err := codec.Unpack(objectSchema, data, &schema); err != nil {
-		return nil, nil, fmt.Errorf("table: decode schema: %w", err)
-	}
-	return schema.compileWith(storedColumn)
+	return column.Decode(data)
 }
 
 func (s *Store) key(id, suffix string) string {

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/kelindar/table/internal/codec"
+	"github.com/kelindar/table/internal/wait"
 	"github.com/kelindar/table/internal/wal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -15,7 +16,7 @@ import (
 // command lock. Maintenance intentionally skips a busy table.
 func hibernateTable(ctx context.Context, t *testing.T, table *Table) {
 	t.Helper()
-	require.NoError(t, table.commandMu.acquire(ctx))
+	require.NoError(t, table.commandMu.Acquire(ctx))
 	table.lastUsed.Store(-int64(24 * time.Hour))
 	table.commandMu.Unlock()
 	table.maintain(ctx)
@@ -181,7 +182,7 @@ func TestWakeClosing(t *testing.T) {
 func TestBusyPoll(t *testing.T) {
 	// A foreground operation already owns storage. The store's only
 	// maintenance loop must be free to move on to the next table.
-	table := &Table{records: make(map[string]recordState), storageGate: make(gate, 1), store: &Store{ctx: t.Context()}}
+	table := &Table{records: make(map[string]recordState), storageGate: wait.NewGate(), store: &Store{ctx: t.Context()}}
 	table.storageGate.Lock()
 	defer table.storageGate.Unlock()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)

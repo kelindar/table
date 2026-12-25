@@ -8,12 +8,11 @@ import (
 	"strconv"
 
 	"github.com/kelindar/table/internal/codec"
+	column "github.com/kelindar/table/internal/schema"
 	"github.com/kelindar/table/internal/simd"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
-
-func (k Type) binary() bool { return k&binaryType != 0 }
 
 type rowPayload struct {
 	json []byte
@@ -77,13 +76,13 @@ func (p *rowPayload) load(payload []byte, maxBytes int64) error {
 
 func (p *rowPayload) patch(field string, c cell, defs fields) error {
 	var err error
-	if !c.Type.binary() {
+	if !c.Type.Binary() {
 		p.json, err = patchRowJSON(p.json, field, c)
 		return err
 	}
 	path := codec.Path(field)
 	ref := gjson.GetBytes(p.json, path)
-	if c.Type == TypeBlob {
+	if c.Type == column.Blob {
 		return p.patchBlob(path, ref, c.Text, defs)
 	}
 	if ref.Type == gjson.Number {
@@ -102,15 +101,15 @@ func (p *rowPayload) patch(field string, c cell, defs fields) error {
 }
 
 func binaryJSON(s string, d definition) (cell, bool) {
-	if d.size > 0 && len(s) != base64.StdEncoding.EncodedLen(d.size) {
+	if d.Size > 0 && len(s) != base64.StdEncoding.EncodedLen(d.Size) {
 		return cell{}, false
 	}
 	raw, err := base64.StdEncoding.Strict().DecodeString(s)
 	if err != nil {
 		return cell{}, false
 	}
-	c := binaryCell(d.kind, raw)
-	if d.size > 0 && !d.validBinary(c.Text) {
+	c := cell{Type: d.Kind, Text: codec.Borrow(raw)}
+	if d.Size > 0 && !d.Kind.VectorWidth().Valid(c.Text, d.Dims) {
 		return cell{}, false
 	}
 	return c, true
@@ -139,7 +138,7 @@ func (p *rowPayload) patchBlob(path string, ref gjson.Result, value string, defs
 	if delta != 0 {
 		end := old.Offset + old.Size
 		for id, d := range defs {
-			if !d.kind.binary() {
+			if !d.Kind.Binary() {
 				continue
 			}
 			key := codec.Path(id)
@@ -161,20 +160,20 @@ func (p *rowPayload) patchBlob(path string, ref gjson.Result, value string, defs
 }
 
 func patchRowJSON(raw []byte, field string, value cell) ([]byte, error) {
-	if value.Type == TypeText {
+	if value.Type == column.Text {
 		return codec.SetText(raw, field, value.Text)
 	}
 	opts := &sjson.Options{Optimistic: true, ReplaceInPlace: true}
 	var encoded []byte
 	switch {
-	case value.Type == TypeJSON:
+	case value.Type == column.JSON:
 		encoded = []byte(value.Text)
-	case value.Type == TypeReal || value.Type == dictionaryText:
+	case value.Type == column.Real || value.Type == column.Dictionary:
 		encoded = strconv.AppendFloat(nil, value.Number, 'f', -1, 64)
-	case value.Type.binary():
+	case value.Type.Binary():
 		encoded = simd.Base64JSON(value.Text)
 	default:
-		return sjson.SetBytesOptions(raw, codec.Path(field), dynamicValue(value), opts)
+		return sjson.SetBytesOptions(raw, codec.Path(field), value.Value(), opts)
 	}
 	return sjson.SetRawBytesOptions(raw, codec.Path(field), encoded, opts)
 }

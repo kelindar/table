@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/kelindar/table/internal/codec"
+	column "github.com/kelindar/table/internal/schema"
 	"github.com/kelindar/table/internal/upload"
 	"github.com/kelindar/table/internal/wal"
 	"github.com/stretchr/testify/assert"
@@ -270,7 +271,7 @@ func TestWALBackpressure(t *testing.T) {
 	var entries []queued
 	for i, id := range []string{"pending", "second", "third"} {
 		m := mutation{ID: id, Stamp: stamp{Physical: int64(i + 1), Actor: "actor"}, Existence: existenceVisible,
-			Field: "name", Value: cell{Type: TypeText, Text: id}}
+			Field: nameField, Value: cell{Type: column.Text, Text: id}}
 		data, err := codec.Pack(objectMutation, m)
 		require.NoError(t, err)
 		_, err = items.wal.Append(data)
@@ -391,7 +392,7 @@ func TestWALRollback(t *testing.T) {
 
 func TestWALValidation(t *testing.T) {
 	valid := mutation{ID: "row", Stamp: stamp{Physical: 1, Actor: "actor"}, Existence: existenceVisible,
-		Field: "name", Value: cell{Type: TypeText, Text: "value"}}
+		Field: nameField, Value: cell{Type: column.Text, Text: validName}}
 	for _, tc := range []struct {
 		name string
 		edit func(*mutation)
@@ -400,7 +401,7 @@ func TestWALValidation(t *testing.T) {
 		{"clock", func(m *mutation) { m.Stamp.Physical = 0 }},
 		{"actor", func(m *mutation) { m.Stamp.Actor = "" }},
 		{"field", func(m *mutation) { m.Field = "missing" }},
-		{"value", func(m *mutation) { m.Value.Type = TypeReal }},
+		{"mismatched field type", func(m *mutation) { m.Value.Type = column.Real }},
 		{"length", func(m *mutation) { m.Value.Text = "longer" }},
 		{"existence", func(m *mutation) { m.Existence = existenceDeleted + 1 }},
 	} {
@@ -430,10 +431,10 @@ func BenchmarkRecovery(b *testing.B) {
 	require.NoError(b, err)
 	defer func() { assert.NoError(b, store.Close(ctx)) }()
 	schema := testSchema()
-	table := &Table{store: store, id: "items", fields: mustFields(schema), hash: schemaHash(schema), maxRowBytes: rowSizeLimit(schema, store.options.MaxValueBytes)}
+	table := &Table{store: store, id: "items", fields: mustFields(schema), hash: schemaHash(schema), maxRowBytes: column.RowSizeLimit(schema, store.options.MaxValueBytes)}
 	log, err := wal.Open(store.options.WALDir, store.prefix, table.id)
 	require.NoError(b, err)
-	value := cell{Type: TypeText, Text: strings.Repeat("x", 15<<10)}
+	value := cell{Type: column.Text, Text: strings.Repeat("x", 15<<10)}
 	for i := range maxPending {
 		data, err := codec.Pack(objectMutation, mutation{ID: fmt.Sprint(i), Stamp: stamp{Actor: store.actor, Physical: int64(i + 1)}, Existence: existenceVisible, Field: "name", Value: value})
 		require.NoError(b, err)

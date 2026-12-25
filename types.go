@@ -7,15 +7,17 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/codec"
+	column "github.com/kelindar/table/internal/schema"
 	"github.com/kelindar/table/internal/store"
 	"github.com/kelindar/table/internal/upload"
+	"github.com/kelindar/table/internal/wait"
 	"github.com/kelindar/table/internal/wal"
 )
 
 const (
-	legacySchema            = 1
-	objectSchema            = 6
+	objectSchema            = column.ObjectTag
 	objectSegment           = 2
 	objectCheckpoint        = 3
 	objectCheckpointPointer = 4
@@ -40,7 +42,7 @@ const (
 
 var (
 	// ErrInvalidSchema reports a missing, malformed, or conflicting schema.
-	ErrInvalidSchema = errors.New("table: invalid schema")
+	ErrInvalidSchema = column.ErrInvalid
 	// ErrInvalidID reports an empty or path-like table or row ID.
 	ErrInvalidID = errors.New("table: invalid ID")
 	// ErrInvalidValue reports a value whose type is not accepted by its field.
@@ -66,48 +68,50 @@ var (
 // for nil and errors unrelated to a missing table or row.
 func IsNotFound(err error) bool { return errors.Is(err, ErrNotFound) }
 
+// Schema maps field IDs to TEXT, REAL, INTEGER, BOOLEAN, DATETIME, BLOB,
+// JSON, VECTOR8(n), VECTOR16(n) or VECTOR32(n).
+// Type names ignore case. Use a column CHECK or shorthand such as
+// "TEXT IN ('a','b')" and "INTEGER >= 0". Missing fields are allowed.
+// Double a single quote inside a label to escape it.
+type Schema map[string]string
+
 // Type identifies the type accepted by a field.
 type Type uint8
 
 const (
 	// TypeText accepts text values.
-	TypeText Type = iota + 1
+	TypeText = Type(column.Text)
 	// TypeReal accepts numeric values.
-	TypeReal
+	TypeReal = Type(column.Real)
 	// TypeDateTime accepts time.Time values.
-	TypeDateTime
-	// dictionaryText stores a TEXT IN label index (wire type 4).
-	dictionaryText
-	legacyVector // Original Base64 float32 mutation, read only.
+	TypeDateTime = Type(column.DateTime)
 	// TypeInteger stores signed 64-bit integers.
-	TypeInteger
+	TypeInteger = Type(column.Integer)
 	// TypeBoolean stores true and false.
-	TypeBoolean
+	TypeBoolean = Type(column.Boolean)
 	// TypeJSON stores a single JSON value.
-	TypeJSON
-)
+	TypeJSON = Type(column.JSON)
 
-// Packed field kinds reserve the high bit. The row codec only needs
-// this flag and the byte width from the compiled definition.
-const binaryType Type = 0x80
-
-const (
 	// TypeVector8 stores signed bytes and a per-vector float32 scale.
-	TypeVector8 Type = binaryType + iota
+	TypeVector8 = Type(column.Vector8)
 	// TypeVector16 stores IEEE binary16 components.
-	TypeVector16
+	TypeVector16 = Type(column.Vector16)
 	// TypeVector32 stores IEEE binary32 components.
-	TypeVector32
+	TypeVector32 = Type(column.Vector32)
 	// TypeBlob stores variable-length byte strings.
-	TypeBlob
+	TypeBlob = Type(column.Blob)
 )
 
-// cell is the typed value carried by a staged edit or mutation.
-type cell struct {
-	Type    Type    // The active value type.
-	Text    string  // Text, compact JSON or immutable packed bytes for binary fields.
-	Number  float64 // Number or zero-based dictionary index.
-	Integer int64   // Integer, boolean (0/1), or Unix nanoseconds.
+type cell = column.Cell
+type definition = column.Definition
+type fields map[string]definition
+
+func (s Schema) compile() (Schema, fields, error) {
+	return column.Compile(s)
+}
+
+func (defs fields) hash(s Schema) uint64 {
+	return column.Hash(s, defs)
 }
 
 // Receipt reports a mutation's admission error or waits for its S3 durability.
@@ -128,7 +132,7 @@ type Store struct {
 	prefix        string
 	actor         string
 	started       time.Time // immutable monotonic origin for table activity.
-	closeGate     gate      // serializes Close attempts
+	closeGate     wait.Gate // serializes Close attempts
 	opening       map[string]*openWait
 	tables        map[string]*Table
 	options       options
@@ -170,14 +174,14 @@ type Table struct {
 	lastRefresh time.Time
 	refreshErr  error
 
-	commandMu   gate          // serializes mutations and queue changes; take before mu
+	commandMu   wait.Gate     // serializes mutations and queue changes; take before mu
 	waiting     atomic.Int32  // WAL writers waiting on commandMu
 	handoff     chan struct{} // Pass commandMu directly to a queued WAL writer.
-	storageGate gate          // serializes storage operations without a resident worker.
+	storageGate wait.Gate     // serializes storage operations without a resident worker.
 
 	// Serialized by storageGate.
 	checkpoint           string
-	shards               []shard
+	shards               []checkpoint.Shard
 	polled               int64 // lastUsed observed at the last maintenance poll
 	pollDelay, skipPolls int
 

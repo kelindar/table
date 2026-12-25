@@ -10,7 +10,9 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/codec"
+	column "github.com/kelindar/table/internal/schema"
 	"github.com/kelindar/table/internal/upload"
 	"github.com/tidwall/gjson"
 )
@@ -28,7 +30,7 @@ func (t *Table) checkpointObjects(ctx context.Context) error {
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("table: list checkpoint objects: %w", err)
 		}
-		head, found, etag, err := t.readCheckpointPointer(ctx)
+		head, etag, err := t.readCheckpointPointer(ctx)
 		if err != nil {
 			return err
 		}
@@ -45,7 +47,7 @@ func (t *Table) checkpointObjects(ctx context.Context) error {
 			return err
 		}
 		var advanced bool
-		if found {
+		if head.ID != "" {
 			_, advanced, err = t.store.storage.Replace(ctx, t.key("checkpoint.bin"), etag, data)
 		} else {
 			_, advanced, err = t.store.storage.Create(ctx, t.key("checkpoint.bin"), data)
@@ -62,7 +64,7 @@ func (t *Table) checkpointObjects(ctx context.Context) error {
 	return errCheckpointConflict
 }
 
-func (t *Table) buildCheckpoint(ctx context.Context, head checkpointPointer, objects int) (*manifest, error) {
+func (t *Table) buildCheckpoint(ctx context.Context, head checkpoint.Pointer, objects int) (*checkpoint.Manifest, error) {
 	previous, err := t.readManifest(ctx, head, keepFrames)
 	if err != nil {
 		return nil, err
@@ -72,61 +74,60 @@ func (t *Table) buildCheckpoint(ctx context.Context, head checkpointPointer, obj
 		return nil, err
 	}
 
-	// A retry after an interrupted publication must still fence orphaned
-	// objects with a fresh CAS, even when the rows have not changed.
-	expected := max(1, int(head.Parts)) + len(previous.Shards)
-	if head.ID != "" && objects == expected && (len(names) == 0 || slices.Equal(names, previous.Meta.Coverage)) {
+	if head.Unchanged(previous, names, objects) {
 		return nil, nil
 	}
-	next := manifest{ParentID: head.ID, Meta: diskCheckpoint{SchemaHash: t.hash, Coverage: names, MaxClock: previous.Meta.MaxClock}}
+	next := checkpoint.Manifest{ParentID: head.ID, Meta: diskCheckpoint{SchemaHash: t.hash, Coverage: names, MaxClock: previous.Meta.MaxClock}}
 
 	// Load only ranges touched by new durable mutations. An empty table
 	// and a legacy checkpoint both start with one full-range partition.
-	shards := previous.Shards
-	if len(shards) == 0 {
-		shards = []shard{{End: ^uint64(0)}}
+	inline := len(previous.Shards) == 0
+	if inline {
+		previous.Shards = []checkpoint.Shard{{End: ^uint64(0)}}
 	}
-	dirty := make([]map[string]recordState, len(shards))
+	dirty := make([]map[string]recordState, len(previous.Shards))
 	dirty[0] = previous.Meta.Records
-	for _, name := range names {
+	for _, name := range next.Meta.Coverage {
 		if _, covered := slices.BinarySearch(previous.Meta.Coverage, name); covered {
 			continue
 		}
-		seg, err := t.readSegment(ctx, name)
-		if err != nil {
+		if err := t.replaySegment(ctx, previous, &next, dirty, name); err != nil {
 			return nil, err
 		}
-		for _, m := range seg.Mutations {
-			i := shardIndex(shards, m.ID)
-			if dirty[i] == nil {
-				dirty[i], err = t.readShard(ctx, previous, i, keepFrames)
-				if err != nil {
-					return nil, err
-				}
-			}
-			if err := t.fields.applyMutation(dirty[i], m); err != nil {
-				return nil, fmt.Errorf("table: apply segment %q for checkpoint: %w", name, err)
-			}
-			next.Meta.MaxClock = maxStamp(next.Meta.MaxClock, m.Stamp)
-		}
 	}
-	for i, part := range shards {
+	for i, part := range previous.Shards {
 		if dirty[i] == nil {
 			next.Shards = append(next.Shards, part)
 			continue
 		}
-		// Checkpoint payloads always use the existing versioned frame.
-		for id, r := range dirty[i] {
-			if len(r.Payload) > 0 && r.Payload[0] == '{' {
-				r.Payload = codec.Compress(r.Payload)
-				dirty[i][id] = r
-			}
-		}
-		if err := t.writeShard(ctx, &next, part.End, dirty[i], len(previous.Shards) == 0); err != nil {
+		checkpoint.Frame(dirty[i])
+		if err := t.writeShard(ctx, &next, part.End, dirty[i], inline); err != nil {
 			return nil, err
 		}
 	}
 	return &next, nil
+}
+
+// Load each affected shard once, leaving untouched ranges for reuse.
+func (t *Table) replaySegment(ctx context.Context, previous checkpoint.Manifest, next *checkpoint.Manifest, dirty []map[string]recordState, name string) error {
+	seg, err := t.readSegment(ctx, name)
+	if err != nil {
+		return err
+	}
+	for _, m := range seg.Mutations {
+		i := checkpoint.Index(previous.Shards, m.ID)
+		if dirty[i] == nil {
+			dirty[i], err = t.readShard(ctx, previous, i, keepFrames)
+			if err != nil {
+				return err
+			}
+		}
+		if err := t.fields.applyMutation(dirty[i], m); err != nil {
+			return fmt.Errorf("table: apply segment %q for checkpoint: %w", name, err)
+		}
+		next.Meta.MaxClock = maxStamp(next.Meta.MaxClock, m.Stamp)
+	}
+	return nil
 }
 
 func (t *Table) segmentNames(ctx context.Context) ([]string, error) {
@@ -148,16 +149,16 @@ func (t *Table) segmentNames(ctx context.Context) ([]string, error) {
 	return slices.Compact(names), nil
 }
 
-func (t *Table) readCheckpointVersion(ctx context.Context) (manifest, bool, string, error) {
+func (t *Table) readCheckpointVersion(ctx context.Context) (checkpoint.Manifest, bool, error) {
 	for {
-		head, found, etag, err := t.readCheckpointPointer(ctx)
-		if err != nil || !found {
-			return manifest{}, found, etag, err
+		head, etag, err := t.readCheckpointPointer(ctx)
+		if err != nil || head.ID == "" {
+			return checkpoint.Manifest{}, false, err
 		}
 		m, err := t.readManifest(ctx, head, keepFrames)
 		retry, err := t.retryCheckpoint(ctx, etag, err)
 		if !retry {
-			return m, true, etag, err
+			return m, true, err
 		}
 	}
 }
@@ -167,7 +168,7 @@ func (t *Table) retryCheckpoint(ctx context.Context, etag string, err error) (bo
 	if !errors.Is(err, fs.ErrNotExist) {
 		return false, err
 	}
-	_, _, current, checkErr := t.readCheckpointPointer(ctx)
+	_, current, checkErr := t.readCheckpointPointer(ctx)
 	switch {
 	case checkErr != nil:
 		return false, checkErr
@@ -250,7 +251,7 @@ func (t *Table) mergeCheckpoint(checkpoint diskCheckpoint) error {
 // Delete only segments covered by the published checkpoint. Partial
 // deletion is safe to retry.
 func (t *Table) pruneObjects(ctx context.Context) error {
-	checkpoint, found, _, err := t.readCheckpointVersion(ctx)
+	checkpoint, found, err := t.readCheckpointVersion(ctx)
 	if err != nil || !found {
 		return err
 	}
@@ -350,8 +351,8 @@ func (t *Table) validFields(raw rowPayload, fields map[string]stamp, maxClock st
 		marker := fields[field]
 		definition := t.fields[field]
 		value, ok := storedCell(input, definition, raw.data)
-		if ok && definition.kind.binary() && input.Type == gjson.Number {
-			span, ok := codec.BinaryRange(input, definition.size, raw.data)
+		if ok && definition.Kind.Binary() && input.Type == gjson.Number {
+			span, ok := codec.BinaryRange(input, definition.Size, raw.data)
 			if !ok {
 				valid = false
 				return false
@@ -390,8 +391,8 @@ func mergeRecord(current, incoming recordState, defs fields) (recordState, error
 		}
 		// Preserve the stored literal, including dictionary indices.
 		// Binary offsets must be relocated into the destination.
-		value := cell{Type: TypeJSON, Text: input.Raw}
-		if d := defs[field]; d.kind.binary() {
+		value := cell{Type: column.JSON, Text: input.Raw}
+		if d := defs[field]; d.Kind.Binary() {
 			var ok bool
 			value, ok = storedCell(input, d, source.data)
 			if !ok {

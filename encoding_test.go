@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/kelindar/table/internal/codec"
+	column "github.com/kelindar/table/internal/schema"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -115,14 +116,14 @@ func TestEncodingHelpers(t *testing.T) {
 	assert.Empty(t, one)
 	assert.Nil(t, many)
 
-	field, one, many = rowChanges(Row{edits: map[string]cell{"name": {Type: TypeText, Text: "one"}}})
+	field, one, many = rowChanges(Row{edits: map[string]cell{nameField: {Type: column.Text, Text: "one"}}})
 	assert.Equal(t, "name", field)
-	assert.Equal(t, cell{Type: TypeText, Text: "one"}, one)
+	assert.Equal(t, cell{Type: column.Text, Text: "one"}, one)
 	assert.Nil(t, many)
 
 	_, _, many = rowChanges(Row{edits: map[string]cell{
-		"name":  {Type: TypeText, Text: "one"},
-		"score": {Type: TypeReal, Number: 2},
+		nameField:  {Type: column.Text, Text: "one"},
+		scoreField: {Type: column.Real, Number: 2},
 	}})
 	assert.Len(t, many, 2)
 
@@ -211,8 +212,8 @@ func FuzzSegmentValidate(f *testing.F) {
 func TestQueuedSegment(t *testing.T) {
 	const segmentID = "wire-compatibility"
 	writes := []mutation{
-		{ID: "row1", Stamp: stamp{Physical: 123, Logical: 2, Actor: "peer"}, Existence: existenceVisible, Field: "name", Value: cell{Type: TypeText, Text: "Ada"}},
-		{ID: "row2", Values: map[string]cell{"score": {Type: TypeInteger, Integer: -1}}},
+		{ID: "row1", Stamp: stamp{Physical: 123, Logical: 2, Actor: "peer"}, Existence: existenceVisible, Field: nameField, Value: cell{Type: column.Text, Text: "Ada"}},
+		{ID: "row2", Values: map[string]cell{scoreField: {Type: column.Integer, Integer: -1}}},
 		{ID: "row3", Existence: existenceDeleted},
 	}
 	items := make([]queued, len(writes))

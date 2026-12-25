@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/kelindar/table/internal/upload"
+	"github.com/kelindar/table/internal/wait"
 	"github.com/kelindar/table/internal/wal"
 )
 
@@ -65,7 +66,7 @@ func (t *Table) runActive(ctx context.Context, action func(context.Context) erro
 }
 
 func (t *Table) load(ctx context.Context) (loaded *Table, err error) {
-	candidate := &Table{commandMu: make(gate, 1),
+	candidate := &Table{commandMu: wait.NewGate(),
 		store: t.store, id: t.id, hash: t.hash, schema: t.schema, fields: t.fields,
 		maxRowBytes: t.maxRowBytes,
 		records:     make(map[string]recordState), known: make(map[string]uint64),
@@ -218,7 +219,7 @@ func (t *Table) compactBacklog(ctx context.Context) error {
 	if !upload.Wait(ctx, upload.Delay(5)) {
 		return ctx.Err()
 	}
-	head, _, _, err := t.readCheckpointPointer(ctx)
+	head, _, err := t.readCheckpointPointer(ctx)
 	if err != nil || head.ID != t.checkpoint {
 		return err
 	}
