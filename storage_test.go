@@ -958,6 +958,8 @@ func TestPeriodicRefreshStats(t *testing.T) {
 	assert.NoError(t, stats.RefreshError)
 
 	require.NoError(t, readerStore.Close(ctx))
+	reader.recordRefresh(context.Canceled) // Simulate the last worker exiting during shutdown.
+	assert.NoError(t, reader.Stats().RefreshError)
 	listCount := counting.count()
 	time.Sleep(50 * time.Millisecond)
 	assert.Equal(t, listCount, counting.count())
