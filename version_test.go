@@ -269,6 +269,7 @@ const (
 	crashUpload     = "upload"
 	crashIndex      = "index"
 	crashCoverage   = "coverage"
+	crashPage       = "page"
 	crashUnpin      = "unpin"
 	crashCheckpoint = "checkpoint"
 )
@@ -295,13 +296,13 @@ func (s versionCrash) Write(ctx context.Context, key string, data []byte) error 
 }
 
 func (s versionCrash) Create(ctx context.Context, key string, data []byte) (string, bool, error) {
-	// Coverage precedes the sharded manifest. Stop on its second part
-	// to leave a genuinely incomplete upload on both sides of Create.
+	// Interrupt multipart uploads at the second part. Coverage precedes
+	// the sharded manifest and a sealed page precedes the directory.
 	stage := "manifest"
 	suffix := ".0.bin"
 	switch s.stage {
-	case crashCoverage:
-		stage, suffix = crashCoverage, ".1.bin"
+	case crashCoverage, crashPage:
+		stage, suffix = s.stage, ".1.bin"
 	case crashIndex:
 		stage = crashIndex
 	}
@@ -351,7 +352,7 @@ func crashVersionWriter(t *testing.T, url string) {
 	case crashUpload:
 		writeValues(t, items, ctx, "", map[string]any{scoreField: 99})
 		require.NoError(t, items.store.Flush(ctx))
-	case crashIndex, "pin":
+	case crashIndex, crashPage, "pin":
 		pin(t, items)
 	case crashUnpin:
 		require.NoError(t, items.Unpin(ctx, 2))
@@ -994,4 +995,54 @@ func TestVersionPageSize(t *testing.T) {
 	assert.True(t, pins.full(head))
 	pins[0].Segments = nil
 	assert.True(t, pins.full(head))
+}
+
+// Leave a partial second page, then retry the same pin from another store.
+func TestVersionPageRecovery(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	items := openShards(t, server.URL())
+	for i := range 2 * pageSize {
+		require.EqualValues(t, i+1, pin(t, items))
+	}
+	for _, after := range []bool{false, true} {
+		runVersionCrash(t, server.URL(), crashPage, after)
+		peer := openShards(t, server.URL())
+		for _, v := range []Version{1, pageSize, pageSize + 1, 2 * pageSize} {
+			checkScores(t, ctx, historical(t, peer, v), nil)
+		}
+		_, err := peer.Version(ctx, 2*pageSize+1)
+		require.ErrorIs(t, err, ErrNotFound)
+	}
+	original := items.store.storage
+	items.store.storage = failedPage{original}
+	_, err := items.Pin(ctx)
+	items.store.storage = original
+	require.ErrorIs(t, err, errInjectedCheckpointCrash)
+	require.EqualValues(t, 2*pageSize+1, pin(t, items))
+	require.NoError(t, items.compact(ctx))
+	peer := openShards(t, server.URL())
+	root, _, err := peer.readRoot(ctx)
+	require.NoError(t, err)
+	c, err := peer.readCatalog(ctx, root)
+	require.NoError(t, err)
+	require.Len(t, c.Pages, 2)
+	// Only the published checkpoint, directory and two pages may remain.
+	want := 1 + int(root.Index.Parts+c.Pages[0].Data.Parts+c.Pages[1].Data.Parts)
+	assert.Len(t, server.ListObjects(items.key("checkpoints/")), want)
+	require.NoError(t, peer.Unpin(ctx, pageSize+1))
+	assert.ErrorIs(t, items.Unpin(ctx, pageSize+1), ErrNotFound)
+	for _, v := range []Version{pageSize, pageSize + 2, 2*pageSize + 1} {
+		checkScores(t, ctx, historical(t, items, v), nil)
+	}
+}
+
+type failedPage struct{ objectStore }
+
+func (s failedPage) Create(ctx context.Context, key string, data []byte) (string, bool, error) {
+	if strings.HasSuffix(key, ".1.bin") {
+		return "", false, errInjectedCheckpointCrash
+	}
+	return s.objectStore.Create(ctx, key, data)
 }
