@@ -82,7 +82,7 @@ func TestMissingFields(t *testing.T) {
 
 func TestTimeLiterals(t *testing.T) {
 	instant := time.Date(2024, time.February, 29, 23, 59, 58, 0, time.UTC)
-	b := binder{now: instant}
+	b := binder{now: &instant}
 	for q, want := range map[string]string{"CURRENT_DATE": "2024-02-29", "CURRENT_TIME": "23:59:58"} {
 		f, err := b.Expr(t.Context(), ast.MustParseExprString(q))
 		require.NoError(t, err)

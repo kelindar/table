@@ -3,6 +3,7 @@ package sql
 import (
 	"database/sql/driver"
 	"io"
+	"math"
 	"testing"
 
 	"github.com/kelindar/table"
@@ -14,7 +15,7 @@ func TestStreamLimit(t *testing.T) {
 	calls := 0
 	next := func() (table.Row, bool) { calls++; return table.Row{}, true }
 	f := record.Expression{Read: func(*table.RowReader) any { return int64(calls) }}
-	stream := rowStream{reader: new(table.RowReader), next: next, fields: []record.Expression{f}, limit: 1, offset: 2}
+	stream := rowStream{binder: &binder{}, reader: new(table.RowReader), next: next, fields: []record.Expression{f}, limit: 1, offset: 2}
 	read := stream.rows(t.Context())
 	require.Zero(t, calls)
 	dest := make([]driver.Value, 1)
@@ -33,7 +34,7 @@ func TestWideProjection(t *testing.T) {
 	require.NotNil(t, wide)
 	require.Equal(t, 3, wide.id)
 	next := func() (table.Row, bool) { return table.Row{}, true }
-	stream := rowStream{reader: new(table.RowReader), next: next, fields: fields, limit: 1, wide: wide}
+	stream := rowStream{binder: &binder{}, reader: new(table.RowReader), next: next, fields: fields, limit: 1, wide: wide}
 	read := stream.rows(t.Context())
 	dest := make([]driver.Value, len(fields))
 	require.NoError(t, read(dest))
@@ -43,4 +44,35 @@ func TestWideProjection(t *testing.T) {
 		fields[0] = field
 		require.Nil(t, planWide(fields))
 	}
+}
+
+// Keep both cursors live while one expression fails. A subsequent execution
+// may reuse either cursor's compiled readers.
+func TestStreamErrors(t *testing.T) {
+	e, _ := testEngine(t)
+	_, err := runSQL(t, e, "CREATE TABLE counter (n INTEGER)")
+	require.NoError(t, err)
+	_, err = runSQL(t, e, "INSERT INTO counter(n) VALUES(1)")
+	require.NoError(t, err)
+	s, err := Parse("SELECT n+? FROM counter")
+	require.NoError(t, err)
+	s.Prepare()
+	open := func(delta int64) Result {
+		out, err := s.Run(t.Context(), e, []driver.NamedValue{{Value: delta}}, true)
+		require.NoError(t, err)
+		require.NotNil(t, out.Next)
+		require.NotNil(t, out.Release)
+		return out
+	}
+	bad, good := open(math.MaxInt64), open(2)
+	row := make([]driver.Value, 1)
+	require.ErrorContains(t, bad.Next(row), "overflow")
+	require.NoError(t, good.Next(row))
+	require.Equal(t, int64(3), row[0])
+	good.Release()
+	bad.Release()
+	next := open(3)
+	defer next.Release()
+	require.NoError(t, next.Next(row))
+	require.Equal(t, int64(4), row[0])
 }

@@ -14,7 +14,7 @@ import (
 // never suspends Table.Each across driver calls, which would keep a
 // table read lock while the client processes the previous result.
 type rowStream struct {
-	scan
+	*binder
 	fields        []record.Expression
 	limit, offset int
 	next          func() (table.Row, bool)
@@ -68,7 +68,7 @@ func (s *rowStream) project(dest []driver.Value) error {
 			dest[i] = f.Value(s.reader)
 		}
 	}
-	if err := s.err(); err != nil {
+	if err := s.evalErr; err != nil {
 		return err
 	}
 	if s.meter != nil {

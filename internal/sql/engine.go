@@ -80,7 +80,7 @@ func (s *Statement) run(ctx context.Context, e *Engine, args []driver.NamedValue
 	if err != nil {
 		return out, Failure("parameter", err)
 	}
-	b := binder{engine: e, args: args, scan: scan{meter: m}, validate: s.Validate}
+	b := binder{engine: e, args: args, meter: m, validate: s.Validate}
 	switch {
 	case s.Complex:
 		n, ok := s.Node.(*ast.SelectStatement)

@@ -35,10 +35,7 @@ func (s *Statement) Prepare() {
 		if s.Catalog || s.Complex {
 			return
 		}
-		direct := s.prepareProjection(n)
-		if direct && s.Access.Before == nil && s.Access.After == nil && len(n.OrderingTerms) == 0 {
-			return
-		}
+		s.prepareProjection(n)
 	case *ast.UpdateStatement, *ast.DeleteStatement, *ast.InsertStatement:
 	default:
 		return
@@ -46,23 +43,17 @@ func (s *Statement) Prepare() {
 	s.pool = &sync.Pool{New: newExecution}
 }
 
-// prepareProjection installs shared column readers and reports whether
-// the projection needs no per-execution state. Even COUNT(*) needs state
-// when grouping or deduplicating its result.
-func (s *Statement) prepareProjection(n *ast.SelectStatement) bool {
+// Only direct columns and stars can share readers across executions.
+func (s *Statement) prepareProjection(n *ast.SelectStatement) {
 	if s.Grouped || n.Distinct.IsValid() {
-		return false
-	}
-	if plan.CountAll(n) {
-		return true
+		return
 	}
 	for _, col := range n.Columns {
 		if _, ok := col.Expr.(*ast.Ident); !ok && !col.Star.IsValid() {
-			return false
+			return
 		}
 	}
 	s.projection = &projection{}
-	return true
 }
 
 func (p *projection) bind(ctx context.Context, b *binder, n *ast.SelectStatement, out *Result) ([]record.Expression, error) {
@@ -184,7 +175,6 @@ type execution struct {
 	reader  table.RowReader
 	group   *aggregate.Plan
 	rank    *ranking
-	err     error
 	entries map[ast.Expr]cachedExpr
 	text    []*parameter
 }
@@ -216,7 +206,6 @@ func (e *execution) ordering(width int) *ranking {
 func (e *execution) reset() {
 	e.binding = binder{}
 	e.reader = table.RowReader{}
-	e.err = nil
 	if e.group != nil {
 		e.group.Reset()
 	}
@@ -330,7 +319,6 @@ func (s *Statement) execute(ctx context.Context, b binder, t *table.Table) (Resu
 	}
 	state := s.pool.Get().(*execution)
 	b.execution = state
-	b.evalErr = &state.err
 	// Keep the binder passed through aggregate.Binder in reusable storage.
 	state.binding = b
 	out, err := s.dispatch(ctx, &state.binding, t)

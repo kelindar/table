@@ -189,7 +189,7 @@ func (b *binder) windows(ctx context.Context, t *table.Table, n *ast.SelectState
 		if err != nil {
 			return Result{}, err
 		}
-		if err := b.err(); err != nil {
+		if err := b.evalErr; err != nil {
 			return Result{}, err
 		}
 		b.catalog.extra[hidden("window", i)] = result

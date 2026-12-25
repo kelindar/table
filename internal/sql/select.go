@@ -131,8 +131,7 @@ func (m *tupleOrder) finish(candidate, root int, keep bool) {
 
 func (r *ranking) worse(i, j int) bool { return r.compare(&r.hits[i], &r.hits[j]) > 0 }
 
-// One execution owns its output, counters and page bounds. Streaming hands
-// off just the projection and scan state to the driver.
+// One execution owns its output, counters and page bounds.
 type selection struct {
 	out                 Result
 	fields              []record.Expression
@@ -162,7 +161,10 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 	}
 	reader := b.execution.rowReader()
 	if t != nil && ids == nil && s.fields != nil && s.ranked == nil && b.mode == directSelect {
-		stream := rowStream{reader: reader, scan: b.scan, fields: s.fields, limit: s.limit, offset: s.offset}
+		// The driver owns the bound readers until Close. Release the input
+		// arguments and vector search cache once binding is complete.
+		b.args, b.distance = nil, nil
+		stream := rowStream{reader: reader, binder: b, fields: s.fields, limit: s.limit, offset: s.offset}
 		return stream.open(ctx, t, s.out, stmt.projection, s.keep)
 	}
 	if s.ranked != nil {
@@ -178,7 +180,7 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 	if canceled := ctx.Err(); canceled != nil {
 		return s.out, canceled
 	}
-	if failure := b.err(); failure != nil {
+	if failure := b.evalErr; failure != nil {
 		return Result{}, failure
 	}
 	if err != nil {
@@ -277,7 +279,7 @@ func (s *selection) scan(ctx context.Context, b *binder, t *table.Table, ids []s
 			return err
 		}
 		// Unordered DISTINCT needs only enough groups to fill the page.
-		if s.limit == 0 || b.err() != nil || s.distinct && s.groups.Rows >= s.keep {
+		if s.limit == 0 || b.evalErr != nil || s.distinct && s.groups.Rows >= s.keep {
 			break
 		}
 	}
@@ -355,7 +357,7 @@ func (s *selection) sorted(ctx context.Context, b *binder, reader *table.RowRead
 		if err := b.meter.Retain(s.out.Values, len(s.fields)); err != nil {
 			return Result{}, err
 		}
-		if err := b.err(); err != nil {
+		if err := b.evalErr; err != nil {
 			return Result{}, err
 		}
 	}

@@ -103,7 +103,7 @@ func (w *batch) apply(row *table.Row, tuple int) error {
 		w.reader.Reset(*row)
 		w.out.AppendRow(w.reader, w.returning)
 	}
-	return w.b.err()
+	return w.b.evalErr
 }
 
 // INSERT consumes one tuple per row. UPDATE reuses one list for every ID.
@@ -213,7 +213,7 @@ func (w *batch) evaluate(start int) error {
 			continue
 		}
 		v := f.Value(w.reader)
-		if err := w.b.err(); err != nil {
+		if err := w.b.evalErr; err != nil {
 			return err
 		}
 		if v == nil {

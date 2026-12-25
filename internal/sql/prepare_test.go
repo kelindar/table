@@ -53,8 +53,8 @@ func TestStringSlots(t *testing.T) {
 	x, state := expressionState(t, "SELECT lower(?)")
 	var slot *parameter
 	for _, s := range []string{"A", "B", "A"} {
-		b := binder{execution: state, scan: scan{evalErr: &state.err}, args: []driver.NamedValue{{Value: s}}}
-		f, err := b.compiled(t.Context(), x)
+		state.binding = binder{execution: state, args: []driver.NamedValue{{Value: s}}}
+		f, err := state.binding.compiled(t.Context(), x)
 		require.NoError(t, err)
 		assert.Equal(t, strings.ToLower(s), f.Value(nil))
 		require.Len(t, state.text, 1)
@@ -70,8 +70,8 @@ func TestStringSlots(t *testing.T) {
 func TestTypedSlots(t *testing.T) {
 	x, state := expressionState(t, "SELECT 2.5*2 >= ?")
 	for _, v := range []int64{4, 8, 2} {
-		b := binder{execution: state, scan: scan{evalErr: &state.err}, args: []driver.NamedValue{{Value: v}}}
-		f, err := b.compiled(t.Context(), x)
+		state.binding = binder{execution: state, args: []driver.NamedValue{{Value: v}}}
+		f, err := state.binding.compiled(t.Context(), x)
 		require.NoError(t, err)
 		assert.Equal(t, v <= 5, f.Value(nil))
 		require.Len(t, state.entries[x].args, 1)
@@ -101,6 +101,7 @@ func TestRebind(t *testing.T) {
 		args, want []any
 	}{
 		{"SELECT ? + 1", []any{1.5, 2.5, int64(2), int64(9007199254740993)}, []any{2.5, 3.5, int64(3), int64(9007199254740994)}},
+		{"SELECT 'abc' LIKE ?", []any{"a%", "%z", "a%"}, []any{true, false, true}},
 		{"SELECT NOT ?", []any{true, false, nil}, []any{false, true, nil}},
 		{"SELECT coalesce(?, 'fallback')", []any{"yes", nil, "again"}, []any{"yes", "fallback", "again"}},
 	} {
@@ -206,11 +207,11 @@ func TestGroupReuse(t *testing.T) {
 func TestLongList(t *testing.T) {
 	x, state := expressionState(t, "SELECT 'a' IN (?, 'b', 'c', 'd', 'e', 'f', 'g', 'h')")
 	for _, v := range []string{"a", "a", "z", strings.Repeat("x", 4097), "a"} {
-		b := binder{execution: state, scan: scan{evalErr: &state.err}, args: []driver.NamedValue{{Value: v}}}
-		field, err := b.compiled(t.Context(), x)
+		state.binding = binder{execution: state, args: []driver.NamedValue{{Value: v}}}
+		field, err := state.binding.compiled(t.Context(), x)
 		require.NoError(t, err)
 		assert.Equal(t, v == "a", field.Value(nil))
-		assert.Empty(t, b.args)
+		assert.Empty(t, state.binding.args)
 		state.reset()
 	}
 }
@@ -218,8 +219,8 @@ func TestLongList(t *testing.T) {
 func TestFiniteBindings(t *testing.T) {
 	x, state := expressionState(t, "SELECT ?+1")
 	for _, n := range []float64{2, math.Inf(-1), math.NaN(), 3} {
-		b := binder{execution: state, scan: scan{evalErr: &state.err}, args: []driver.NamedValue{{Value: n}}}
-		field, err := b.compiled(t.Context(), x)
+		state.binding = binder{execution: state, args: []driver.NamedValue{{Value: n}}}
+		field, err := state.binding.compiled(t.Context(), x)
 		if math.IsInf(n, 0) || math.IsNaN(n) {
 			assert.Error(t, err)
 		} else {
