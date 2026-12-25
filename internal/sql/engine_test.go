@@ -143,6 +143,7 @@ func TestQueryStages(t *testing.T) {
 		"SELECT 1+1 AS length, row_number() OVER () AS rn QUALIFY length('ab')=length":                                {int64(2), int64(1)},
 		"SELECT 1+1 AS integer, row_number() OVER () AS rn QUALIFY CAST('2' AS integer)=integer":                      {int64(2), int64(1)},
 		"SELECT 1+1 AS nocase, row_number() OVER () AS rn QUALIFY 'ab' COLLATE nocase='AB'":                           {int64(2), int64(1)},
+		"WITH x(g,n) AS (VALUES (1,1),(1,1),(1,2),(2,2)) SELECT rank() OVER(PARTITION BY g ORDER BY n) FROM x":        {int64(1), int64(1), int64(3), int64(1)},
 		"WITH x AS (VALUES (1),(2)) SELECT *, row_number() OVER (ORDER BY column1) AS rn FROM x QUALIFY rn=2":         {int64(2), int64(2)},
 		"WITH x AS (VALUES (1),(2)) SELECT sum(column1) OVER w AS a FROM x WINDOW w AS (ORDER BY column1) ORDER BY a": {int64(1), int64(3)},
 	} {

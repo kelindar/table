@@ -131,6 +131,7 @@ const (
 
 type function struct {
 	*Engine
+	partition
 	name, kind      string
 	value, fallback record.Expression
 	shift           int
@@ -221,45 +222,47 @@ func (w *Engine) Eval(ctx context.Context, c *ast.Call, d *ast.WindowDefinition)
 	return out, f.evaluate(ctx, out.Values)
 }
 
-func (f *function) evaluate(ctx context.Context, dst []any) error {
-	w := f.Engine
-	for begin := 0; begin < w.Size; {
-		end := begin + 1
-		for end < w.Size && w.compare(w.ids[begin], w.ids[end], 0, w.parts) == 0 {
-			end++
-		}
-		p := partition{function: f, begin: begin, end: end, peer: begin, left: -1}
-		if err := p.fill(ctx, dst); err != nil {
-			return err
-		}
-		begin = end
-	}
-	return nil
-}
-
+// Partition offsets refer to the shared ordering. Starting a partition
+// resets both the peer ranks and the cumulative aggregate frame.
 type partition struct {
-	*function
 	begin, end, peer, rank, dense int
 	left, right                   int
 	result                        any
 }
 
-func (p *partition) fill(ctx context.Context, dst []any) error {
-	for i := p.begin; i < p.end; i++ {
+// Consecutive equal keys form partitions on the PARTITION BY prefix
+// and peer groups on the remaining ORDER BY fields.
+func (w *Engine) groupEnd(i, limit, start, end int) int {
+	if start == end {
+		return limit
+	}
+	j := i + 1
+	for j < limit && w.compare(w.ids[i], w.ids[j], start, end) == 0 {
+		j++
+	}
+	return j
+}
+
+func (f *function) evaluate(ctx context.Context, dst []any) error {
+	for i, id := range f.ids {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if i == p.peer {
-			p.advance(i)
+		if i == f.end {
+			f.partition = partition{begin: i, end: f.groupEnd(i, f.Size, 0, f.parts), peer: i, left: -1}
 		}
-		id := p.ids[i]
-		v, err := p.at(ctx, i)
+		if i == f.peer {
+			f.peer = f.groupEnd(i, f.end, f.parts, len(f.fields))
+			f.rank = i - f.begin + 1
+			f.dense++
+		}
+		v, err := f.at(ctx, i)
 		if err != nil {
 			return err
 		}
 		dst[id] = v
-		if p.Meter != nil {
-			if err := p.Meter.Reserve(limit.RowBytes(dst[id:id+1]) - 16); err != nil {
+		if f.Meter != nil {
+			if err := f.Meter.Reserve(limit.RowBytes(dst[id:id+1]) - 16); err != nil {
 				return err
 			}
 		}
@@ -267,75 +270,66 @@ func (p *partition) fill(ctx context.Context, dst []any) error {
 	return nil
 }
 
-func (p *partition) at(ctx context.Context, i int) (any, error) {
-	lo := min(p.end, max(p.begin, i+p.frame.start))
-	hi := max(p.begin, min(p.end, i+p.frame.end+1))
-	if p.frame.peers {
-		hi = p.peer
+func (f *function) at(ctx context.Context, i int) (any, error) {
+	lo := min(f.end, max(f.begin, i+f.frame.start))
+	hi := max(f.begin, min(f.end, i+f.frame.end+1))
+	if f.frame.peers {
+		hi = f.peer
 	}
-	j := i + p.shift
-	switch p.name {
+	j := i + f.shift
+	switch f.name {
 	case rowNumber:
-		return int64(i - p.begin + 1), nil
+		return int64(i - f.begin + 1), nil
 	case "rank":
-		return int64(p.rank), nil
+		return int64(f.rank), nil
 	case denseRank:
-		return int64(p.dense), nil
+		return int64(f.dense), nil
 	case "lag", lead:
 	case firstValue, lastValue:
 		if lo >= hi {
 			return nil, nil
 		}
 		j = lo
-		if p.name == lastValue {
+		if f.name == lastValue {
 			j = hi - 1
 		}
 	default:
-		return p.reduce(ctx, lo, hi)
+		return f.reduce(ctx, lo, hi)
 	}
-	return p.lookup(i, j), nil
+	return f.lookup(i, j), nil
 }
 
-func (p *partition) lookup(i, j int) any {
-	if j >= p.begin && j < p.end {
-		*p.Current = p.ids[j]
-		return p.value.Value(&p.reader)
+func (f *function) lookup(i, j int) any {
+	if j >= f.begin && j < f.end {
+		*f.Current = f.ids[j]
+		return f.value.Value(&f.reader)
 	}
-	if p.fallback.Kind != "" {
-		*p.Current = p.ids[i]
-		return p.fallback.Value(&p.reader)
+	if f.fallback.Kind != "" {
+		*f.Current = f.ids[i]
+		return f.fallback.Value(&f.reader)
 	}
 	return nil
 }
 
 // Extend cumulative frames once per row. Equal peers share one result.
-func (p *partition) reduce(ctx context.Context, lo, hi int) (any, error) {
-	if lo == p.left && hi == p.right {
-		return p.result, nil
+func (f *function) reduce(ctx context.Context, lo, hi int) (any, error) {
+	if lo == f.left && hi == f.right {
+		return f.result, nil
 	}
-	if lo != p.left {
-		p.agg.Reset()
-		p.left, p.right = lo, lo
+	if lo != f.left {
+		f.agg.Reset()
+		f.left, f.right = lo, lo
 	}
-	for j := p.right; j < hi; j++ {
+	for j := f.right; j < hi; j++ {
 		if j&1023 == 0 && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		*p.Current = p.ids[j]
-		if err := p.agg.Add(&p.reader); err != nil {
+		*f.Current = f.ids[j]
+		if err := f.agg.Add(&f.reader); err != nil {
 			return nil, err
 		}
 	}
-	p.right = max(lo, hi)
-	p.result = p.agg.FrameValue()
-	return p.result, nil
-}
-
-func (p *partition) advance(i int) {
-	p.dense++
-	p.rank = i - p.begin + 1
-	p.peer++
-	for p.peer < p.end && p.compare(p.ids[i], p.ids[p.peer], p.parts, len(p.fields)) == 0 {
-		p.peer++
-	}
+	f.right = max(lo, hi)
+	f.result = f.agg.FrameValue()
+	return f.result, nil
 }

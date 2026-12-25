@@ -16,9 +16,14 @@ type windowPlan struct {
 	defs         map[string]*ast.WindowDefinition
 	needed       map[string]bool
 	calls        []*ast.Call
-	source       *binder
-	reserved     map[*ast.Ident]bool
-	inWindow     bool
+}
+
+type windowVisitor struct {
+	*windowPlan
+	aliases  map[string]ast.Expr
+	source   *binder
+	reserved map[*ast.Ident]bool
+	inWindow bool
 }
 
 func hidden(kind string, i int) string { return fmt.Sprintf("\x00%s%d", kind, i) }
@@ -46,16 +51,29 @@ func splitWindow(n *ast.SelectStatement) (windowPlan, error) {
 	return p, nil
 }
 
+// The SELECT list has already been rewritten. A child visitor makes
+// aliases visible inside QUALIFY without leaking them into ORDER BY.
+func (p windowVisitor) qualify() *windowVisitor {
+	p.aliases = make(map[string]ast.Expr)
+	for _, col := range p.outer.Columns {
+		if col.Alias != nil {
+			p.aliases[col.Alias.Name] = col.Expr
+		}
+	}
+	return &p
+}
+
 // Collect source fields and move grouped aggregates into the inner query.
 // Identifier positions such as function names cannot hold a QUALIFY expression.
-func (p *windowPlan) Visit(node ast.Node) (ast.Visitor, ast.Node, error) {
+func (p *windowVisitor) Visit(node ast.Node) (ast.Visitor, ast.Node, error) {
+	if node == p.outer.WhereExpr {
+		p = p.qualify()
+	}
 	switch v := node.(type) {
 	case *ast.QualifiedRef:
 		return nil, nil, fmt.Errorf("unknown table reference %s", v)
-	case *ast.QualifiedTableName:
+	case *ast.QualifiedTableName, *ast.Type:
 		return nil, node, nil
-	case *ast.Type:
-		p.reserved[v.Name] = true
 	case *ast.ResultColumn:
 		p.reserved[v.Alias] = true
 	case *ast.CollateExpr:
@@ -71,7 +89,7 @@ func (p *windowPlan) Visit(node ast.Node) (ast.Visitor, ast.Node, error) {
 	return p, node, nil
 }
 
-func (p *windowPlan) call(v *ast.Call) (ast.Visitor, ast.Node, error) {
+func (p *windowVisitor) call(v *ast.Call) (ast.Visitor, ast.Node, error) {
 	p.reserved[v.Name], p.reserved[v.Schema] = true, true
 	if v.Over != nil {
 		// Check before expanding a named window, which can reference itself.
@@ -97,7 +115,12 @@ func (p *windowPlan) call(v *ast.Call) (ast.Visitor, ast.Node, error) {
 }
 
 // Replace a window call only after visiting its input and sort expressions.
-func (p *windowPlan) VisitEnd(node ast.Node) (ast.Node, error) {
+func (p *windowVisitor) VisitEnd(node ast.Node) (ast.Node, error) {
+	if id, ok := node.(*ast.Ident); ok && !p.inWindow && !p.reserved[id] {
+		if alias := p.aliases[id.Name]; alias != nil {
+			return ast.CloneExpr(alias), nil
+		}
+	}
 	if c, ok := node.(*ast.Call); ok && c.Over != nil {
 		p.inWindow = false
 		name := hidden("window", len(p.calls))
@@ -119,9 +142,8 @@ func (p *windowPlan) project(b *binder) error {
 			col.Alias = &ast.Ident{Name: col.Expr.String()}
 		}
 	}
-	p.source = b
-	p.reserved = make(map[*ast.Ident]bool)
-	if _, err := ast.Walk(p, outer); err != nil {
+	v := &windowVisitor{windowPlan: p, source: b, reserved: make(map[*ast.Ident]bool)}
+	if _, err := ast.Walk(v, outer); err != nil {
 		return err
 	}
 	switch {
@@ -135,37 +157,6 @@ func (p *windowPlan) project(b *binder) error {
 	if len(p.calls) == 0 {
 		return fmt.Errorf("expected window function")
 	}
-
-	return p.resolveAliases()
-}
-
-func (p *windowPlan) resolveAliases() error {
-	outer := p.outer
-	if outer.WhereExpr == nil {
-		return nil
-	}
-	aliases := map[string]ast.Expr{}
-	for _, col := range outer.Columns {
-		if col.Alias != nil {
-			aliases[col.Alias.Name] = col.Expr
-		}
-	}
-	// Resolve only column references, never function or type names. A
-	// replacement may itself mention an output alias, so do not revisit it.
-	x, err := ast.Walk(ast.VisitEndFunc(func(node ast.Node) (ast.Node, error) {
-		if id, ok := node.(*ast.Ident); ok && !p.reserved[id] && aliases[id.Name] != nil {
-			return ast.CloneExpr(aliases[id.Name]), nil
-		}
-		return node, nil
-	}), outer.WhereExpr)
-	if err != nil {
-		return err
-	}
-	expr, ok := x.(ast.Expr)
-	if !ok {
-		return fmt.Errorf("expected QUALIFY expression")
-	}
-	outer.WhereExpr = expr
 	return nil
 }
 

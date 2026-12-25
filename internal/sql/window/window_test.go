@@ -71,6 +71,7 @@ func (s *series) Value(x ast.Expr) (any, error) {
 
 func TestFrames(t *testing.T) {
 	for query, want := range map[string][]any{
+		"rank() OVER (PARTITION BY 0 ORDER BY 0)":                                          {int64(1), int64(1), int64(1)},
 		"lag(n, 2, 0) OVER (ORDER BY n)":                                                   {int64(0), int64(0), int64(1)},
 		"lead(n) OVER (ORDER BY n DESC)":                                                   {nil, int64(1), int64(2)},
 		"first_value(n) OVER (ORDER BY n ROWS 1 PRECEDING)":                                {int64(1), int64(1), int64(2)},
