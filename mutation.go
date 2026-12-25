@@ -121,6 +121,9 @@ func (t *Table) Write(ctx context.Context, id string, edit func(*Row) error) (Ro
 
 // Wait for shared durability only after releasing the command lock.
 func (t *Table) edit(ctx context.Context, id string, action func() Receipt) Receipt {
+	if t.historical {
+		return Receipt{err: ErrReadOnly}
+	}
 	receipt, group := t.admit(ctx, id, action)
 	if group != nil {
 		<-group.done

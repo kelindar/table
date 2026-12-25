@@ -421,14 +421,14 @@ func TestManifestCorruption(t *testing.T) {
 		{"unordered", items.hash, []checkpoint.Shard{{End: end, ID: "a"}, {End: end, ID: "b"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			head, _, err := items.writeManifest(ctx, checkpoint.Manifest{Meta: diskCheckpoint{SchemaHash: tc.hash}, Shards: tc.parts})
+			head, err := items.writeManifest(ctx, checkpoint.Manifest{Meta: diskCheckpoint{SchemaHash: tc.hash}, Shards: tc.parts})
 			require.NoError(t, err)
 			_, err = items.readManifest(ctx, head, keepFrames)
 			assert.ErrorIs(t, err, ErrInvalidSegment)
 		})
 	}
 	head := checkpoint.Pointer{ID: "partial", Parts: 1}
-	_, err := items.buildCheckpoint(ctx, head, 1)
+	_, err := items.buildCheckpoint(ctx, head, 1, nil)
 	assert.ErrorIs(t, err, fs.ErrNotExist)
 	require.NoError(t, items.createPart(ctx, head.Part(0), []byte("truncated")))
 	assert.ErrorIs(t, items.createPart(ctx, head.Part(0), []byte("again")), errCheckpointConflict)
@@ -442,7 +442,7 @@ func TestShardBounds(t *testing.T) {
 	items := openShards(t, server.URL())
 	clock := stamp{Physical: 2, Actor: "w"}
 	meta := diskCheckpoint{SchemaHash: items.hash, MaxClock: clock, Records: map[string]recordState{"item": {Existence: clock, Exists: true}}}
-	head, _, err := items.writeManifest(ctx, checkpoint.Manifest{Meta: meta})
+	head, err := items.writeManifest(ctx, checkpoint.Manifest{Meta: meta})
 	require.NoError(t, err)
 	m := checkpoint.Manifest{Shards: []checkpoint.Shard{{End: 0, ID: "a"}, {End: ^uint64(0), ID: "b"}}}
 	i := checkpoint.Index(m.Shards, "item")
@@ -458,14 +458,14 @@ func TestShardBounds(t *testing.T) {
 	// A cached immutable object still needs revalidation when its lower
 	// bound changes. Leave both IDs and the last upper bound untouched.
 	m.Meta.SchemaHash = items.hash
-	empty, _, err := items.writeManifest(ctx, checkpoint.Manifest{Meta: m.Meta})
+	empty, err := items.writeManifest(ctx, checkpoint.Manifest{Meta: m.Meta})
 	require.NoError(t, err)
 	m.Shards[0].ID = empty.ID
-	head, _, err = items.writeManifest(ctx, m)
+	head, err = items.writeManifest(ctx, m)
 	require.NoError(t, err)
 	require.NoError(t, items.refreshCheckpoint(ctx, head))
 	m.Shards[0].End = ^uint64(0) - 1
-	head, _, err = items.writeManifest(ctx, m)
+	head, err = items.writeManifest(ctx, m)
 	require.NoError(t, err)
 	require.ErrorIs(t, items.refreshCheckpoint(ctx, head), ErrInvalidSegment)
 	m.Shards[0].End = 0
@@ -482,10 +482,10 @@ func TestShardPublication(t *testing.T) {
 	cancel()
 	m := checkpoint.Manifest{Meta: diskCheckpoint{SchemaHash: items.hash}}
 	assert.ErrorIs(t, items.writeShard(ctx, &m, 0, nil, false), context.Canceled)
-	_, _, err := items.writeManifest(ctx, m)
+	_, err := items.writeManifest(ctx, m)
 	assert.ErrorIs(t, err, context.Canceled)
 	m.Shards = []checkpoint.Shard{{End: ^uint64(0), ID: "piece"}}
-	_, _, err = items.writeManifest(ctx, m)
+	_, err = items.writeManifest(ctx, m)
 	assert.ErrorIs(t, err, context.Canceled)
 	records := map[string]recordState{"x": {Payload: make([]byte, 513)}, "y": {Payload: make([]byte, 513)}}
 	assert.ErrorIs(t, items.writeShard(t.Context(), &m, ^uint64(0), records, false), ErrTooLarge)

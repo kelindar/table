@@ -34,6 +34,9 @@ type objectStore interface {
 // If a read fails or the context expires, already merged changes remain
 // visible. Retrying resumes the merge. [Table.Stats] reports the outcome.
 func (t *Table) Refresh(ctx context.Context) error {
+	if t.historical {
+		return ErrReadOnly
+	}
 	return t.runActive(ctx, func(ctx context.Context) error {
 		err := t.refresh(ctx)
 		t.recordRefresh(err)
@@ -56,10 +59,12 @@ scan:
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("table: list segments: %w", err)
 		}
-		head, etag, err := t.readCheckpointPointer(ctx)
+		root, etag, err := t.readRoot(ctx)
 		if err != nil {
 			return err
 		}
+		t.versioned = root.Last != 0
+		head := root.Head
 		changed := head.ID != "" && head.ID != t.checkpoint
 		if changed {
 			t.pollDelay = 0
@@ -92,14 +97,7 @@ scan:
 			if err := t.call(ctx, func() error {
 				t.mu.Lock()
 				defer t.mu.Unlock()
-				for _, m := range seg.Mutations {
-					if err := t.apply(m); err != nil {
-						return fmt.Errorf("table: apply segment %q: %w", name, err)
-					}
-					t.observe(m.Stamp)
-				}
-				t.known[name] = t.generation
-				return nil
+				return t.mergeSegment(name, seg)
 			}); err != nil {
 				return err
 			}
@@ -109,6 +107,17 @@ scan:
 		t.mu.Unlock()
 		return ctx.Err()
 	}
+}
+
+func (t *Table) mergeSegment(name string, seg segment) error {
+	for _, m := range seg.Mutations {
+		if err := t.apply(m); err != nil {
+			return fmt.Errorf("table: apply segment %q: %w", name, err)
+		}
+		t.observe(m.Stamp)
+	}
+	t.known[name] = t.generation
+	return nil
 }
 
 func (t *Table) readSegment(ctx context.Context, name string) (segment, error) {

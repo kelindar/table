@@ -16,23 +16,31 @@ import (
 )
 
 func (t *Table) readCheckpointPointer(ctx context.Context) (checkpoint.Pointer, string, error) {
+	root, etag, err := t.readRoot(ctx)
+	return root.Head, etag, err
+}
+
+func (t *Table) readRoot(ctx context.Context) (tableRoot, string, error) {
 	data, etag, err := t.store.storage.ReadVersion(ctx, t.key("checkpoint.bin"))
+	var root tableRoot
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		return checkpoint.Pointer{}, "", nil
+		return root, "", nil
 	case err != nil:
-		return checkpoint.Pointer{}, "", fmt.Errorf("table: read checkpoint: %w", err)
-	}
-	var head checkpoint.Pointer
-	if codec.Unpack(objectCheckpointPointer, data, &head.ID) != nil {
-		if codec.Unpack(checkpoint.ShardedPointerTag, data, &head) != nil || head.Parts == 0 {
-			return checkpoint.Pointer{}, "", ErrInvalidSegment
+		return root, "", fmt.Errorf("table: read checkpoint: %w", err)
+	case codec.Unpack(objectCheckpointPointer, data, &root.Head.ID) == nil:
+	case codec.Unpack(checkpoint.ShardedPointerTag, data, &root.Head) == nil && root.Head.Parts > 0:
+	case codec.Unpack(objectRoot, data, &root) == nil && root.validIndex():
+		if root.Head == (checkpoint.Pointer{}) {
+			return root, etag, nil
 		}
+	default:
+		return tableRoot{}, "", ErrInvalidSegment
 	}
-	if !identity.Valid(head.ID) {
-		return checkpoint.Pointer{}, "", ErrInvalidSegment
+	if !identity.Valid(root.Head.ID) {
+		return tableRoot{}, "", ErrInvalidSegment
 	}
-	return head, etag, nil
+	return root, etag, nil
 }
 
 func (t *Table) readManifest(ctx context.Context, head checkpoint.Pointer, mode checkpointMode) (checkpoint.Manifest, error) {
@@ -43,17 +51,9 @@ func (t *Table) readManifest(ctx context.Context, head checkpoint.Pointer, mode 
 		c, err := t.readCheckpointObject(ctx, head.ID, mode)
 		return checkpoint.Manifest{Meta: c}, err
 	}
-	var data []byte
-	for i := range head.Parts {
-		part, err := t.store.storage.Read(ctx, t.key("checkpoints/"+head.Part(i)))
-		if err != nil {
-			return checkpoint.Manifest{}, fmt.Errorf("table: read checkpoint manifest: %w", err)
-		}
-		if i == 0 {
-			data = part
-		} else {
-			data = append(data, part...)
-		}
+	data, err := t.readParts(ctx, head)
+	if err != nil {
+		return checkpoint.Manifest{}, err
 	}
 	m, err := checkpoint.Decode(data)
 	if err != nil {
@@ -67,6 +67,22 @@ func (t *Table) readManifest(ctx context.Context, head checkpoint.Pointer, mode 
 	}
 	m.Meta.Records = nil
 	return m, nil
+}
+
+func (t *Table) readParts(ctx context.Context, head checkpoint.Pointer) ([]byte, error) {
+	var data []byte
+	for i := range head.Parts {
+		part, err := t.store.storage.Read(ctx, t.key("checkpoints/"+head.Part(i)))
+		if err != nil {
+			return nil, fmt.Errorf("table: read checkpoint manifest: %w", err)
+		}
+		if i == 0 {
+			data = part
+		} else {
+			data = append(data, part...)
+		}
+	}
+	return data, nil
 }
 
 func (t *Table) readShard(ctx context.Context, m checkpoint.Manifest, i int, mode checkpointMode) (map[string]recordState, error) {
@@ -97,35 +113,39 @@ func (t *Table) createPart(ctx context.Context, name string, data []byte) error 
 	return nil
 }
 
-func (t *Table) writeManifest(ctx context.Context, m checkpoint.Manifest) (checkpoint.Pointer, []byte, error) {
+func (t *Table) writeManifest(ctx context.Context, m checkpoint.Manifest) (checkpoint.Pointer, error) {
+	if len(m.Shards) > 0 {
+		return t.writeParts(ctx, checkpoint.ManifestTag, m)
+	}
 	id, err := identity.New()
-	if err != nil {
-		return checkpoint.Pointer{}, nil, err
-	}
 	head := checkpoint.Pointer{ID: id}
-	if len(m.Shards) == 0 {
-		data, err := codec.Pack(objectCheckpoint, m.Meta)
-		if err != nil {
-			return head, nil, err
-		}
-		if err := t.createPart(ctx, id+".bin", data); err != nil {
-			return head, nil, err
-		}
-		pointer, err := codec.Pack(objectCheckpointPointer, id)
-		return head, pointer, err
-	}
-	data, err := codec.Pack(checkpoint.ManifestTag, m)
 	if err != nil {
-		return head, nil, err
+		return head, err
+	}
+	data, err := codec.Pack(objectCheckpoint, m.Meta)
+	if err != nil {
+		return head, err
+	}
+	return head, t.createPart(ctx, id+".bin", data)
+}
+
+func (t *Table) writeParts(ctx context.Context, tag byte, value any) (checkpoint.Pointer, error) {
+	id, err := identity.New()
+	head := checkpoint.Pointer{ID: id}
+	if err != nil {
+		return head, err
+	}
+	data, err := codec.Pack(tag, value)
+	if err != nil {
+		return head, err
 	}
 	for part := range slices.Chunk(data, int(min(int64(len(data)), t.store.options.MaxObjectBytes))) {
 		if err := t.createPart(ctx, head.Part(head.Parts), part); err != nil {
-			return head, nil, err
+			return head, err
 		}
 		head.Parts++
 	}
-	pointer, err := codec.Pack(checkpoint.ShardedPointerTag, head)
-	return head, pointer, err
+	return head, nil
 }
 
 // Split only overflowing ranges.
@@ -189,15 +209,15 @@ func (t *Table) publishShard(ctx context.Context, m *checkpoint.Manifest, end ui
 // Only our generated IDs and numbered manifest parts are eligible for deletion.
 var checkpointFile = regexp.MustCompile("^[a-zA-Z0-9_-]{21}[AQgw]([.][0-9]+)?[.]bin$")
 
-func (t *Table) collect(ctx context.Context, entries []fs.DirEntry, head checkpoint.Pointer, shards []checkpoint.Shard) error {
-	live := map[string]bool{head.ID: true}
+func (t *Table) collect(ctx context.Context, entries []fs.DirEntry, live map[string]int, head checkpoint.Pointer, shards []checkpoint.Shard) error {
+	live[head.ID] = 1
 	for _, s := range shards {
-		live[s.ID] = true
+		live[s.ID] = 1
 	}
 	for _, entry := range entries {
 		name := entry.Name()
 		id, _, _ := strings.Cut(name, ".")
-		if entry.IsDir() || live[id] || !checkpointFile.MatchString(name) {
+		if entry.IsDir() || live[id] != 0 || !checkpointFile.MatchString(name) {
 			continue
 		}
 		if err := t.store.storage.Delete(ctx, t.key("checkpoints/"+name)); err != nil && !errors.Is(err, fs.ErrNotExist) {

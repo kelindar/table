@@ -30,33 +30,32 @@ func (t *Table) checkpointObjects(ctx context.Context) error {
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("table: list checkpoint objects: %w", err)
 		}
-		head, etag, err := t.readCheckpointPointer(ctx)
+		root, etag, err := t.readRoot(ctx)
 		if err != nil {
 			return err
 		}
-		next, err := t.buildCheckpoint(ctx, head, len(candidates))
+		live, err := t.retainedObjects(ctx, root)
+		var next *checkpoint.Manifest
+		if err == nil {
+			next, err = t.buildCheckpoint(ctx, root.Head, len(candidates), live)
+		}
 		retry, err := t.retryCheckpoint(ctx, etag, err)
-		if retry {
+		switch {
+		case retry:
 			continue
-		}
-		if err != nil || next == nil {
+		case err != nil || next == nil:
 			return err
 		}
-		pointer, data, err := t.writeManifest(ctx, *next)
+		root.Head, err = t.writeManifest(ctx, *next)
 		if err != nil {
 			return err
 		}
-		var advanced bool
-		if head.ID != "" {
-			_, advanced, err = t.store.storage.Replace(ctx, t.key("checkpoint.bin"), etag, data)
-		} else {
-			_, advanced, err = t.store.storage.Create(ctx, t.key("checkpoint.bin"), data)
-		}
+		advanced, err := t.publishRoot(ctx, etag, root)
 		switch {
 		case err != nil:
 			return fmt.Errorf("table: advance checkpoint pointer: %w", err)
 		case advanced:
-			return t.collect(ctx, candidates, pointer, next.Shards)
+			return t.collect(ctx, candidates, live, root.Head, next.Shards)
 		case !upload.Wait(ctx, upload.Delay(attempt)):
 			return ctx.Err()
 		}
@@ -64,7 +63,54 @@ func (t *Table) checkpointObjects(ctx context.Context) error {
 	return errCheckpointConflict
 }
 
-func (t *Table) buildCheckpoint(ctx context.Context, head checkpoint.Pointer, objects int) (*checkpoint.Manifest, error) {
+type retained map[string]int
+
+// Count retained objects outside the current generation.
+func (live retained) extra(head checkpoint.Pointer, shards []checkpoint.Shard) int {
+	if len(live) == 0 {
+		return 0
+	}
+	n := -live[head.ID]
+	for _, parts := range live {
+		n += parts
+	}
+	for _, part := range shards {
+		n -= live[part.ID]
+	}
+	return n
+}
+
+// Retained manifests and their shared shards are roots for the same
+// sweep as the live checkpoint. Count multipart objects only once.
+func (t *Table) retainedObjects(ctx context.Context, root tableRoot) (retained, error) {
+	pins, err := t.readVersions(ctx, root)
+	if err != nil {
+		return nil, err
+	}
+	live := make(map[string]int)
+	if root.Index.ID != "" {
+		live[root.Index.ID] = int(root.Index.Parts)
+	}
+	for _, p := range pins {
+		h := p.Head
+		if h.ID == "" || live[h.ID] != 0 {
+			continue
+		}
+		live[h.ID] = max(1, int(h.Parts))
+		if h.Parts > 0 {
+			m, err := t.readManifest(ctx, h, keepFrames)
+			if err != nil {
+				return nil, err
+			}
+			for _, s := range m.Shards {
+				live[s.ID] = 1
+			}
+		}
+	}
+	return live, nil
+}
+
+func (t *Table) buildCheckpoint(ctx context.Context, head checkpoint.Pointer, objects int, live retained) (*checkpoint.Manifest, error) {
 	previous, err := t.readManifest(ctx, head, keepFrames)
 	if err != nil {
 		return nil, err
@@ -74,6 +120,7 @@ func (t *Table) buildCheckpoint(ctx context.Context, head checkpoint.Pointer, ob
 		return nil, err
 	}
 
+	objects -= live.extra(head, previous.Shards)
 	if head.Unchanged(previous, names, objects) {
 		return nil, nil
 	}
@@ -149,13 +196,27 @@ func (t *Table) segmentNames(ctx context.Context) ([]string, error) {
 	return slices.Compact(names), nil
 }
 
+// Restrict coverage to names that are safe to prune. Later pins on
+// this head already exclude its covered segments. A newer checkpoint
+// must also cover any of these names still present in its listing.
 func (t *Table) readCheckpointVersion(ctx context.Context) (checkpoint.Manifest, bool, error) {
 	for {
-		head, etag, err := t.readCheckpointPointer(ctx)
-		if err != nil || head.ID == "" {
+		root, etag, err := t.readRoot(ctx)
+		if err != nil || root.Head.ID == "" {
 			return checkpoint.Manifest{}, false, err
 		}
-		m, err := t.readManifest(ctx, head, keepFrames)
+		m, err := t.readManifest(ctx, root.Head, keepFrames)
+		if err == nil && root.Index.ID != "" {
+			var pins versions
+			pins, err = t.readVersions(ctx, root)
+			held := make(map[string]bool)
+			for _, p := range pins {
+				for _, name := range p.Segments {
+					held[name] = true
+				}
+			}
+			m.Meta.Coverage = slices.DeleteFunc(m.Meta.Coverage, func(name string) bool { return held[name] })
+		}
 		retry, err := t.retryCheckpoint(ctx, etag, err)
 		if !retry {
 			return m, true, err

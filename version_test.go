@@ -1,0 +1,590 @@
+package table
+
+import (
+	"context"
+	"fmt"
+	"io/fs"
+	"maps"
+	"math"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kelindar/table/internal/checkpoint"
+	"github.com/kelindar/table/internal/codec"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func pin(t *testing.T, items *Table) Version {
+	t.Helper()
+	v, err := items.Pin(t.Context())
+	require.NoError(t, err)
+	return v
+}
+
+func historical(t *testing.T, items *Table, v Version) *Table {
+	t.Helper()
+	view, err := items.Version(t.Context(), v)
+	require.NoError(t, err)
+	return view
+}
+
+func TestVersion(t *testing.T) {
+	ctx := t.Context()
+	_, bucket := testBucket(t)
+	open := func() *Table {
+		s := mustStore(t, "s3://table-test/versions", WithBucket(bucket), WithFlushInterval(time.Hour))
+		t.Cleanup(func() { assert.NoError(t, s.Close(context.Background())) })
+		return mustOpen(ctx, t, s, "items", Schema{scoreField: realType, "vec": vec32Pair})
+	}
+	items := open()
+	row, r := writeValues(t, items, ctx, "", map[string]any{scoreField: 1, "vec": []float32{1, 0}})
+	id := row.ID()
+	require.EqualValues(t, 1, pin(t, items))
+	require.NoError(t, r.Wait())
+	writeValues(t, items, ctx, id, map[string]any{scoreField: 2})
+	other, _ := writeValues(t, items, ctx, "", map[string]any{scoreField: 3})
+	require.NoError(t, items.Delete(ctx, id).err)
+	require.EqualValues(t, 2, pin(t, items))
+	require.NoError(t, items.writeCheckpoint(ctx))
+	require.NoError(t, items.prune(ctx))
+	require.NoError(t, items.Restore(ctx, id).err)
+	require.EqualValues(t, 3, pin(t, items))
+	require.NoError(t, items.store.Close(ctx))
+	items = open()
+	first := historical(t, items, 1)
+	checkScores(t, ctx, first, map[string]int64{id: 1})
+	checkScores(t, ctx, historical(t, items, 2), map[string]int64{other.ID(): 3})
+	checkScores(t, ctx, historical(t, items, 3), map[string]int64{id: 2, other.ID(): 3})
+	for field, query := range map[string]any{scoreField: 1, "vec": []float32{1, 0}} {
+		var ids []string
+		for m, err := range first.Find(ctx, field, query) {
+			require.NoError(t, err)
+			ids = append(ids, m.ID())
+		}
+		assert.Equal(t, []string{id}, ids)
+	}
+	require.NoError(t, items.Unpin(ctx, 1))
+	assert.ErrorIs(t, items.Unpin(ctx, 1), ErrNotFound)
+	_, err := items.Version(ctx, 1)
+	assert.ErrorIs(t, err, ErrNotFound)
+	assert.Equal(t, id, mustRead(ctx, t, first, id).ID())
+}
+
+func TestVersionReadOnly(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	items := openShards(t, server.URL())
+	_, err := items.Version(ctx, 1)
+	require.ErrorIs(t, err, ErrNotFound)
+	v := pin(t, items)
+	view := historical(t, items, v)
+	edit := func(*Row) error { t.Fatal("called edit"); return nil }
+	_, a := view.Insert(ctx, edit)
+	_, b := view.Write(ctx, "row", edit)
+	_, err = view.Pin(ctx)
+	for _, e := range []error{a.Wait(), b.Wait(), view.Delete(ctx, "row").Wait(), view.Restore(ctx, "row").Wait(), view.Refresh(ctx), view.Unpin(ctx, v), err} {
+		assert.ErrorIs(t, e, ErrReadOnly)
+	}
+	assert.ErrorIs(t, items.Unpin(ctx, 0), ErrNotFound)
+	require.NoError(t, items.Unpin(ctx, v))
+	require.NoError(t, items.store.Close(ctx))
+	_, err = items.Version(ctx, v)
+	assert.ErrorIs(t, err, ErrClosed)
+	_, err = items.Pin(ctx)
+	assert.ErrorIs(t, err, ErrClosed)
+	count, err := view.Count(ctx)
+	require.NoError(t, err)
+	assert.Zero(t, count)
+	assert.EqualValues(t, 2, pin(t, openShards(t, server.URL())))
+}
+
+func TestVersionShards(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	items := openShards(t, server.URL())
+	before := seedShards(t, items)
+	after := maps.Clone(before)
+	v, delta, old := pinShardEdit(t, items, after)
+	prefix := items.key("checkpoints/")
+	last := pin(t, items)
+	require.NoError(t, items.compact(ctx))
+	peer := openShards(t, server.URL())
+	checkScores(t, ctx, historical(t, peer, v), before)
+	view := historical(t, peer, delta)
+	checkScores(t, ctx, view, after)
+	require.NoError(t, peer.Unpin(ctx, v))
+	require.NoError(t, peer.compact(ctx))
+	checkScores(t, ctx, historical(t, peer, delta), after)
+	require.NoError(t, peer.Unpin(ctx, delta))
+	require.NoError(t, peer.compact(ctx))
+	_, ok := server.GetObject(prefix + old + ".bin")
+	assert.False(t, ok)
+	assert.Empty(t, server.ListObjects(items.key("segments/")))
+	checkScores(t, ctx, view, after)
+	checkScores(t, ctx, historical(t, peer, last), after)
+	checkScores(t, ctx, peer, after)
+}
+
+func pinShardEdit(t *testing.T, items *Table, after map[string]int64) (Version, Version, string) {
+	t.Helper()
+	ctx := t.Context()
+	head, _, err := items.readCheckpointPointer(ctx)
+	require.NoError(t, err)
+	m, err := items.readManifest(ctx, head, keepFrames)
+	require.NoError(t, err)
+	v := pin(t, items)
+
+	var old string
+	for id := range after {
+		old = m.Shards[checkpoint.Index(m.Shards, id)].ID
+		after[id] = 100
+		writeValues(t, items, ctx, id, map[string]any{scoreField: 100})
+		break
+	}
+
+	objects, err := items.store.storage.List(ctx, items.key("checkpoints"))
+	require.NoError(t, err)
+	delta := pin(t, items)
+	root, _, err := items.readRoot(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, head, root.Head)
+	created, err := items.store.storage.List(ctx, items.key("checkpoints"))
+	require.NoError(t, err)
+	assert.Len(t, created, len(objects)+int(root.Index.Parts))
+	require.NoError(t, items.compact(ctx))
+	next, _, err := items.readCheckpointPointer(ctx)
+	require.NoError(t, err)
+	n, err := items.readManifest(ctx, next, keepFrames)
+	require.NoError(t, err)
+	for _, s := range m.Shards {
+		if s.ID != old {
+			assert.Contains(t, n.Shards, s)
+		}
+	}
+	return v, delta, old
+}
+
+func TestVersionWriters(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	base := openShards(t, server.URL())
+	shared, _ := writeValues(t, base, ctx, "", map[string]any{scoreField: 0})
+	require.NoError(t, base.store.Flush(ctx))
+	const writers = 4
+	var ids [writers]string
+	var numbers [writers]Version
+	var views [writers]*Table
+	t.Run("concurrent", func(t *testing.T) {
+		for i := range writers {
+			items := openShards(t, server.URL())
+			t.Run(fmt.Sprint(i), func(t *testing.T) {
+				t.Parallel()
+				writeValues(t, items, ctx, shared.ID(), map[string]any{scoreField: i + 1})
+				if i == 0 {
+					writeValues(t, items, ctx, shared.ID(), map[string]any{nameField: "merged"})
+				}
+				row, r := writeValues(t, items, ctx, "", map[string]any{scoreField: i})
+				ids[i] = row.ID()
+				require.NoError(t, items.store.Flush(ctx))
+				require.NoError(t, r.Wait())
+				require.NoError(t, items.Refresh(ctx))
+				numbers[i] = pin(t, items)
+				views[i] = historical(t, items, numbers[i])
+				require.NoError(t, items.compact(ctx))
+			})
+		}
+	})
+	require.ElementsMatch(t, []Version{1, 2, 3, 4}, numbers[:])
+	require.NoError(t, base.Refresh(ctx))
+	last := historical(t, base, writers)
+	row := mustRead(ctx, t, last, shared.ID())
+	name, _ := row.Get[string](nameField)
+	assert.Equal(t, "merged", name)
+	current := mustRead(ctx, t, base, shared.ID())
+	want, _ := current.Get[int64](scoreField)
+	got, _ := row.Get[int64](scoreField)
+	assert.Equal(t, want, got)
+	for i, id := range ids {
+		mustRead(ctx, t, last, id)
+		mustRead(ctx, t, views[i], id)
+		reopened := historical(t, base, numbers[i])
+		assert.Equal(t, views[i].records, reopened.records)
+	}
+}
+
+func TestVersionRebase(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	a := openShards(t, server.URL())
+	b := openShards(t, server.URL())
+	first := pin(t, a)
+	second := pin(t, a)
+	for _, remove := range []bool{false, true} {
+		writeValues(t, a, ctx, "", map[string]any{scoreField: 4})
+		require.NoError(t, a.store.Flush(ctx))
+		barrier := &checkpointReplaceBarrier{objectStore: a.store.storage, entered: make(chan struct{}, 1), release: make(chan struct{})}
+		a.store.storage = barrier
+		done := make(chan error, 1)
+		go func() {
+			if remove {
+				done <- a.Unpin(ctx, first)
+				return
+			}
+			_, err := a.Pin(ctx)
+			done <- err
+		}()
+		select {
+		case <-barrier.entered:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		// Collect even the paused writer's unpublished index. It must retry
+		// from the new checkpoint, including any segments pruned meanwhile.
+		require.NoError(t, b.writeCheckpoint(ctx))
+		require.NoError(t, b.prune(ctx))
+		close(barrier.release)
+		require.NoError(t, <-done)
+		a.store.storage = barrier.objectStore
+	}
+	_, err := b.Version(ctx, first)
+	require.ErrorIs(t, err, ErrNotFound)
+	checkScores(t, ctx, historical(t, b, second), nil)
+	n, err := historical(t, b, 3).Count(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+}
+
+const (
+	crashUpload     = "upload"
+	crashIndex      = "index"
+	crashUnpin      = "unpin"
+	crashCheckpoint = "checkpoint"
+)
+
+type versionCrash struct {
+	objectStore
+	stage string
+	after bool
+}
+
+func (s versionCrash) stop(stage string, after bool) {
+	if s.stage == stage && s.after == after {
+		os.Exit(crashExit)
+	}
+}
+
+func (s versionCrash) Write(ctx context.Context, key string, data []byte) error {
+	s.stop(crashUpload, false)
+	err := s.objectStore.Write(ctx, key, data)
+	if err == nil {
+		s.stop(crashUpload, true)
+	}
+	return err
+}
+
+func (s versionCrash) Create(ctx context.Context, key string, data []byte) (string, bool, error) {
+	if !strings.HasSuffix(key, ".0.bin") {
+		return s.objectStore.Create(ctx, key, data)
+	}
+	stage := "manifest"
+	if s.stage == crashIndex {
+		stage = crashIndex
+	}
+	s.stop(stage, false)
+	etag, ok, err := s.objectStore.Create(ctx, key, data)
+	if err == nil && ok {
+		s.stop(stage, true)
+	}
+	return etag, ok, err
+}
+func (s versionCrash) Replace(ctx context.Context, key, etag string, data []byte) (string, bool, error) {
+	stage := crashCheckpoint
+	if s.stage == "pin" || s.stage == crashUnpin {
+		stage = s.stage
+	}
+	s.stop(stage, false)
+	tag, ok, err := s.objectStore.Replace(ctx, key, etag, data)
+	if err == nil && ok {
+		s.stop(stage, true)
+	}
+	return tag, ok, err
+}
+
+func (s versionCrash) Delete(ctx context.Context, key string) error {
+	stage := "collect"
+	if strings.Contains(key, "/segments/") {
+		stage = "prune"
+	}
+	s.stop(stage, false)
+	err := s.objectStore.Delete(ctx, key)
+	if err == nil {
+		s.stop(stage, true)
+	}
+	return err
+}
+
+func crashVersionWriter(t *testing.T, url string) {
+	t.Helper()
+	items := openShards(t, url)
+	stage := os.Getenv("TABLE_VERSION_STAGE")
+	items.store.storage = versionCrash{items.store.storage, stage, os.Getenv("TABLE_VERSION_AFTER") == "true"}
+	ctx := t.Context()
+	switch stage {
+	case crashUpload:
+		writeValues(t, items, ctx, "", map[string]any{scoreField: 99})
+		require.NoError(t, items.store.Flush(ctx))
+	case crashIndex, "pin":
+		pin(t, items)
+	case crashUnpin:
+		require.NoError(t, items.Unpin(ctx, 2))
+	default:
+		require.NoError(t, items.compact(ctx))
+	}
+	t.Fatal("missed crash point")
+}
+
+func runVersionCrash(t *testing.T, url, stage string, after bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestVersionRecovery$")
+	cmd.Env = append(os.Environ(), "TABLE_VERSION_URL="+url, "TABLE_VERSION_STAGE="+stage, fmt.Sprintf("TABLE_VERSION_AFTER=%t", after))
+	out, err := cmd.CombinedOutput()
+	require.Error(t, err)
+	require.NotNil(t, cmd.ProcessState)
+	require.Equal(t, crashExit, cmd.ProcessState.ExitCode(), "%s", out)
+	require.NotContains(t, string(out), "DATA RACE")
+}
+
+func TestVersionRecovery(t *testing.T) {
+	if url := os.Getenv("TABLE_VERSION_URL"); url != "" {
+		crashVersionWriter(t, url)
+		return
+	}
+	for _, stage := range []string{crashUpload, crashIndex, "pin", crashUnpin, "manifest", crashCheckpoint, "collect", "prune"} {
+		for _, after := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/after=%t", stage, after), func(t *testing.T) {
+				checkVersionCrash(t, stage, after)
+			})
+		}
+	}
+}
+
+func TestVersionFailures(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	items := openShards(t, server.URL())
+	row, _ := writeValues(t, items, ctx, "", map[string]any{scoreField: 4})
+	v := pin(t, items)
+	require.NoError(t, items.writeCheckpoint(ctx))
+	require.NoError(t, items.prune(ctx))
+	require.NotEmpty(t, server.ListObjects(items.key("segments/")))
+	original := items.store.storage
+	defer func() { items.store.storage = original }()
+	items.store.storage = &failCheckpointReplace{original, true}
+	_, err := items.Pin(ctx)
+	assert.ErrorIs(t, err, errInjectedCheckpointCrash)
+	items.store.storage = checkpointListing{objectStore: original, err: fs.ErrPermission}
+	_, err = items.Pin(ctx)
+	assert.ErrorIs(t, err, fs.ErrPermission)
+	items.store.storage = original
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = items.Pin(canceled)
+	assert.ErrorIs(t, err, context.Canceled)
+	_, err = items.Version(canceled, v)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.EqualValues(t, 2, pin(t, items))
+	require.NoError(t, items.Unpin(ctx, v))
+	require.NoError(t, items.compact(ctx))
+	assert.Empty(t, server.ListObjects(items.key("segments/")))
+	mustRead(ctx, t, historical(t, items, 2), row.ID())
+	require.NoError(t, items.store.Close(ctx))
+	assert.ErrorIs(t, items.Unpin(ctx, 2), ErrClosed)
+}
+
+func TestVersionDamage(t *testing.T) {
+	const deltaStage = "delta"
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	items := openShards(t, server.URL())
+	writeValues(t, items, ctx, "", map[string]any{scoreField: 1})
+	require.NoError(t, items.store.Flush(ctx))
+	require.NoError(t, items.writeCheckpoint(ctx))
+	writeValues(t, items, ctx, "", map[string]any{scoreField: 2})
+	v := pin(t, items)
+	root, _, err := items.readRoot(ctx)
+	require.NoError(t, err)
+	pins, err := items.readVersions(ctx, root)
+	require.NoError(t, err)
+	require.Len(t, pins[v].Segments, 1)
+	for stage, key := range map[string]string{
+		"root":     items.key("checkpoint.bin"),
+		"versions": items.key("checkpoints/" + root.Index.Part(0)),
+		"base":     items.key("checkpoints/" + root.Head.ID + ".bin"),
+		deltaStage: items.key("segments/" + pins[v].Segments[0]),
+	} {
+		t.Run(stage, func(t *testing.T) {
+			data, err := items.store.storage.Read(ctx, key)
+			require.NoError(t, err)
+			defer server.PutObject(key, data)
+			if stage != "root" {
+				require.True(t, server.DeleteObject(key))
+				_, err = items.Version(ctx, v)
+				assert.ErrorIs(t, err, fs.ErrNotExist)
+				if stage != deltaStage {
+					_, err = items.Pin(ctx)
+					assert.ErrorIs(t, err, fs.ErrNotExist)
+				}
+			}
+			server.PutObject(key, []byte("invalid"))
+			_, err = items.Version(ctx, v)
+			assert.Error(t, err)
+			if stage != deltaStage {
+				_, err = items.Pin(ctx)
+				assert.Error(t, err)
+				assert.Error(t, items.compact(ctx))
+			}
+		})
+	}
+	assert.Equal(t, 2, historical(t, items, v).Stats().Rows)
+}
+
+func TestVersionIndex(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	items := openShards(t, server.URL())
+	root := tableRoot{Last: math.MaxUint64}
+	require.ErrorIs(t, items.updateIndex(ctx, &root, 0), ErrTooLarge)
+	for _, pins := range []versions{
+		{0: {}}, {2: {}}, {1: {Head: checkpoint.Pointer{ID: ".."}}}, {1: {Segments: []string{"../escape.bin"}}},
+	} {
+		data, err := codec.Pack(objectVersions, pins)
+		require.NoError(t, err)
+		head := checkpoint.Pointer{ID: "bad", Parts: 1}
+		server.PutObject(items.key("checkpoints/"+head.Part(0)), data)
+		_, err = items.readVersions(ctx, tableRoot{Index: head, Last: 1})
+		assert.ErrorIs(t, err, ErrInvalidSegment)
+	}
+}
+
+func TestVersionMultipart(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	items := openShards(t, server.URL())
+	for i := range 8 {
+		writeValues(t, items, ctx, "", map[string]any{scoreField: i})
+		require.EqualValues(t, i+1, pin(t, items))
+	}
+	root, _, err := items.readRoot(ctx)
+	require.NoError(t, err)
+	require.Greater(t, root.Index.Parts, uint32(1))
+	require.NoError(t, items.compact(ctx))
+	peer := openShards(t, server.URL())
+	for i := range 8 {
+		n, err := historical(t, peer, Version(i+1)).Count(ctx)
+		require.NoError(t, err)
+		require.Equal(t, i+1, n)
+	}
+}
+
+func TestVersionOptIn(t *testing.T) {
+	ctx := t.Context()
+	_, bucket := testBucket(t)
+	store := mustStore(t, "s3://table-test/opt-in", WithBucket(bucket))
+	t.Cleanup(func() { assert.NoError(t, store.Close(context.Background())) })
+	for _, id := range []string{"one", "two"} {
+		items := mustOpen(ctx, t, store, id, testSchema())
+		_, receipt := writeValues(t, items, ctx, "", map[string]any{scoreField: 1})
+		require.NoError(t, receipt.Wait())
+		require.NoError(t, store.Flush(ctx))
+		require.NoError(t, items.runActive(ctx, items.compact))
+		root, _, err := items.readRoot(ctx)
+		require.NoError(t, err)
+		assert.NotEmpty(t, root.Head.ID)
+		assert.Zero(t, root.Last)
+		assert.Zero(t, root.Index)
+		assert.EqualValues(t, 1, pin(t, items))
+	}
+}
+
+func TestVersionOpenRace(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	a := openShards(t, server.URL())
+	row, _ := writeValues(t, a, ctx, "", map[string]any{scoreField: 1})
+	require.NoError(t, a.store.Flush(ctx))
+	require.NoError(t, a.compact(ctx))
+	v := pin(t, a)
+	b := openShards(t, server.URL())
+	pause := &pausedShard{objectStore: b.store.storage, entered: make(chan struct{}), release: make(chan struct{})}
+	b.store.storage = pause
+	done := make(chan error, 1)
+	go func() { _, err := b.Version(ctx, v); done <- err }()
+	select {
+	case <-pause.entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	writeValues(t, a, ctx, row.ID(), map[string]any{scoreField: 2})
+	require.NoError(t, a.store.Flush(ctx))
+	require.NoError(t, a.Unpin(ctx, v))
+	require.NoError(t, a.compact(ctx))
+	close(pause.release)
+	require.ErrorIs(t, <-done, ErrNotFound)
+}
+
+func checkVersionCrash(t *testing.T, stage string, after bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	items := openShards(t, server.URL())
+	before := seedShards(t, items)
+	require.EqualValues(t, 1, pin(t, items))
+	require.EqualValues(t, 2, pin(t, items))
+	row, r := writeValues(t, items, ctx, "", map[string]any{scoreField: 55})
+	require.NoError(t, items.store.Flush(ctx))
+	require.NoError(t, r.Wait())
+	runVersionCrash(t, server.URL(), stage, after)
+	peer := openShards(t, server.URL())
+	mustRead(ctx, t, peer, row.ID())
+	want := len(before) + 1
+	if stage == crashUpload && after {
+		want++
+	}
+	assert.Equal(t, want, peer.Stats().Rows)
+	checkScores(t, ctx, historical(t, peer, 1), before)
+	if stage == crashUnpin && after {
+		_, err := peer.Version(ctx, 2)
+		assert.ErrorIs(t, err, ErrNotFound)
+	} else {
+		checkScores(t, ctx, historical(t, peer, 2), before)
+	}
+	next := Version(3)
+	if stage == "pin" && after {
+		mustRead(ctx, t, historical(t, peer, 3), row.ID())
+		next++
+	}
+	require.Equal(t, next, pin(t, peer))
+	require.NoError(t, peer.compact(ctx))
+	again := openShards(t, server.URL())
+	checkScores(t, ctx, historical(t, again, 1), before)
+	mustRead(ctx, t, historical(t, again, next), row.ID())
+
+}

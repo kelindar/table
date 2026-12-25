@@ -949,7 +949,7 @@ func TestCheckpointInvalid(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			meta := diskCheckpoint{SchemaHash: items.hash, MaxClock: tc.clock, Records: map[string]recordState{"x": tc.row}}
-			head, _, err := items.writeManifest(ctx, checkpoint.Manifest{Meta: meta})
+			head, err := items.writeManifest(ctx, checkpoint.Manifest{Meta: meta})
 			require.NoError(t, err)
 			_, err = items.readCheckpointObject(ctx, head.ID, keepFrames)
 			assert.ErrorIs(t, err, ErrInvalidSegment)
@@ -977,7 +977,7 @@ func TestCheckpointLists(t *testing.T) {
 	defer func() { items.store.storage = original }()
 	items.store.storage = checkpointListing{objectStore: original, err: fs.ErrPermission}
 	assert.ErrorIs(t, items.writeCheckpoint(ctx), fs.ErrPermission)
-	_, err := items.buildCheckpoint(ctx, checkpoint.Pointer{}, 0)
+	_, err := items.buildCheckpoint(ctx, checkpoint.Pointer{}, 0, nil)
 	assert.ErrorIs(t, err, fs.ErrPermission)
 	assert.ErrorIs(t, items.prune(ctx), fs.ErrPermission)
 	items.store.storage = checkpointListing{objectStore: original, err: fs.ErrNotExist}

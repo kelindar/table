@@ -258,8 +258,49 @@ If a price looks stale, check `books.Stats().LastRefresh` and
 `books.Stats().RefreshError`.
 
 The store automatically checkpoints durable writes and prunes the segments
-covered by each published checkpoint. Closing the store drains pending
-writes and attempts a final cleanup.
+covered by each published checkpoint unless a pinned version needs them.
+Closing the store drains pending writes and attempts a final cleanup.
+
+### Keeping a table version
+
+Pin a catalog before changing prices. Save the returned number to reopen
+the same catalog from any store using this prefix, even after a restart.
+
+```go
+v, err := books.Pin(ctx)
+if err != nil {
+    return err
+}
+old, err := books.Version(ctx, v)
+if err != nil {
+    return err
+}
+count, err := old.Count(ctx)
+if err != nil {
+    return err
+}
+fmt.Println("Books in version", v, count)
+return books.Unpin(ctx, v)
+```
+
+`Pin` flushes this table's pending writes. It captures the durable checkpoint
+and the additional segments visible to its listing, including previously
+acknowledged writes under the usual field and deletion rules. Concurrent
+uploads may be included. Writers publish pins and checkpoints through the
+same conditional write. Version numbers start at 1 per table and are never
+reused. If the response is lost after publication, a retry can create
+another version.
+
+Only `Pin` creates a version. Uploads, receipt waits, flushes and checkpoints
+do not. Upgrade all clients sharing a table before its first pin, which
+extends the stored checkpoint pointer. Tables without pins keep their
+original format until first use.
+
+`Version` loads a read-only table into memory. Reads, scans and vector
+searches stay on that version. Writes and `Refresh` return `table.ErrReadOnly`.
+A version shares immutable objects with the live table and other versions
+until you call `Unpin`. Cleanup can then reclaim unshared objects. New opens
+of a released version return `table.ErrNotFound`. Existing views keep working.
 
 ### Pending writes and recovery
 
