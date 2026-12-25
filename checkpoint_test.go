@@ -1123,3 +1123,55 @@ func BenchmarkCompact(b *testing.B) {
 		})
 	}
 }
+
+// Change the pin set immediately before the first publication attempt.
+// Both attempts should publish the same immutable checkpoint.
+type concurrentPins struct {
+	objectStore
+	change func()
+	heads  []checkpoint.Pointer
+}
+
+func (s *concurrentPins) Replace(ctx context.Context, key, etag string, data []byte) (string, bool, error) {
+	var root tableRoot
+	if err := codec.Unpack(objectLiveRoot, data, &root); err != nil {
+		return "", false, err
+	}
+	s.heads = append(s.heads, root.Head)
+	if len(s.heads) == 1 {
+		s.change()
+	}
+	return s.objectStore.Replace(ctx, key, etag, data)
+}
+
+func TestCheckpointPins(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	a := openShards(t, server.URL())
+	empty := pin(t, a)
+	b := openShards(t, server.URL())
+	compact := func(change func()) {
+		t.Helper()
+		storage := &concurrentPins{objectStore: a.store.storage, change: change}
+		a.store.storage = storage
+		defer func() { a.store.storage = storage.objectStore }()
+		require.NoError(t, a.compact(ctx))
+		require.Len(t, storage.heads, 2)
+		require.Equal(t, storage.heads[0], storage.heads[1])
+	}
+	row, _ := writeValues(t, a, ctx, "", map[string]any{scoreField: 1})
+	require.NoError(t, a.store.Flush(ctx))
+	var v Version
+	compact(func() { v = pin(t, b) })
+	require.Len(t, server.ListObjects(a.key("segments/")), 1)
+	checkScores(t, ctx, historical(t, a, v), map[string]int64{row.ID(): 1})
+	require.NoError(t, b.Unpin(ctx, empty))
+	writeValues(t, a, ctx, row.ID(), map[string]any{scoreField: 2})
+	require.NoError(t, a.store.Flush(ctx))
+	compact(func() { require.NoError(t, b.Unpin(ctx, v)) })
+	require.Empty(t, server.ListObjects(a.key("segments/")))
+	peer := openShards(t, server.URL())
+	checkScores(t, ctx, peer, map[string]int64{row.ID(): 2})
+	require.Equal(t, v+1, pin(t, peer))
+}

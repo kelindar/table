@@ -65,7 +65,7 @@ func (t *Table) checkpointObjects(ctx context.Context) (*compaction, error) {
 		if err := t.writeCurrent(ctx, &root, *next, plan.names); err != nil {
 			return nil, err
 		}
-		advanced, err := t.publishRoot(ctx, etag, root)
+		advanced, err := t.advance(ctx, etag, &root, *next, &plan)
 		switch {
 		case err != nil:
 			return nil, fmt.Errorf("table: advance checkpoint pointer: %w", err)
@@ -73,6 +73,32 @@ func (t *Table) checkpointObjects(ctx context.Context) (*compaction, error) {
 			return &plan, t.collect(ctx, candidates, plan.live, root.Head, next.Shards)
 		}
 	}
+}
+
+// Pins can advance the root much faster than a compactor can replay the
+// log. If only the version index changed, the immutable checkpoint is
+// still valid. Retry the CAS once without replaying or uploading again.
+func (t *Table) advance(ctx context.Context, etag string, root *tableRoot, next checkpoint.Manifest, plan *compaction) (bool, error) {
+	if ok, err := t.publishRoot(ctx, etag, *root); ok || err != nil {
+		return ok, err
+	}
+	current, etag, err := t.readRoot(ctx)
+	if err != nil || current.Head.ID != next.ParentID {
+		return false, err
+	}
+	root.Last, root.Index = current.Last, current.Index
+	if ok, err := t.publishRoot(ctx, etag, *root); !ok || err != nil {
+		return false, err
+	}
+
+	// The winning index can retain different segments, pages and shards.
+	// Refresh the entire mark set before deleting anything. If an index
+	// disappears during this read, restart with a fresh listing.
+	err = t.retain(ctx, plan, *root, next)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return true, err
 }
 
 // Coverage includes segments held by older pins. Keeping it in every
@@ -132,6 +158,7 @@ func (plan compaction) extra(head checkpoint.Pointer, shards []checkpoint.Shard)
 // sweep as the live checkpoint. Count multipart objects only once.
 func (t *Table) retain(ctx context.Context, plan *compaction, root tableRoot, previous checkpoint.Manifest) error {
 	plan.live = make(map[string]int)
+	plan.pins = nil
 	if root.Index.ID == "" {
 		return nil
 	}
