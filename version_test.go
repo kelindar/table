@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kelindar/s3/mock"
 	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/codec"
 	"github.com/stretchr/testify/assert"
@@ -434,7 +435,7 @@ func TestVersionDamage(t *testing.T) {
 	v := pin(t, items)
 	root, _, err := items.readRoot(ctx)
 	require.NoError(t, err)
-	pins, err := items.readVersions(ctx, root)
+	pins, err := items.readVersions(ctx, root, map[string]int{})
 	require.NoError(t, err)
 	require.Len(t, pins[0].Segments, 1)
 	for stage, key := range map[string]string{
@@ -475,7 +476,8 @@ func TestVersionIndex(t *testing.T) {
 	server.SetRequestLogging(false)
 	items := openShards(t, server.URL())
 	root := tableRoot{Last: math.MaxUint64}
-	require.ErrorIs(t, items.updateIndex(ctx, &root, 0), ErrTooLarge)
+	err := items.updateIndex(ctx, &root, 0, &pageChange{})
+	require.ErrorIs(t, err, ErrTooLarge)
 	for _, pins := range []map[Version]snapshot{
 		{0: {}}, {2: {}}, {1: {Head: checkpoint.Pointer{ID: ".."}}}, {1: {Segments: []string{"../escape.bin"}}},
 	} {
@@ -483,7 +485,7 @@ func TestVersionIndex(t *testing.T) {
 		require.NoError(t, err)
 		head := checkpoint.Pointer{ID: "bad", Parts: 1}
 		server.PutObject(items.key("checkpoints/"+head.Part(0)), data)
-		_, err = items.readVersions(ctx, tableRoot{Index: head, Last: 1})
+		_, err = items.readCatalog(ctx, tableRoot{Index: head, Last: 1})
 		assert.ErrorIs(t, err, ErrInvalidSegment)
 	}
 }
@@ -743,7 +745,7 @@ func TestVersionGroups(t *testing.T) {
 	require.Len(t, pins, 4)
 	require.Equal(t, []string{a, b}, pins[0].Segments)
 	require.Equal(t, []string{a, c}, pins[1].Segments)
-	require.True(t, pins.valid(5))
+	require.True(t, pins.valid(0, 5))
 	for name, invalid := range map[string]versions{
 		"no groups":   nil,
 		"no pins":     {{}},
@@ -754,7 +756,7 @@ func TestVersionGroups(t *testing.T) {
 		"unreachable": {{Pins: []boundary{{1, 0}}, Segments: []string{a}}},
 		"future":      {{Pins: []boundary{{6, 0}}}},
 	} {
-		assert.False(t, invalid.valid(5), name)
+		assert.False(t, invalid.valid(0, 5), name)
 	}
 }
 
@@ -851,18 +853,7 @@ func TestVersionCoverage(t *testing.T) {
 	root, _, err := items.readRoot(ctx)
 	require.NoError(t, err)
 	require.Greater(t, root.Coverage.Parts, uint32(1))
-	key := items.key("checkpoints/" + root.Coverage.Part(1))
-	part, err := items.store.storage.Read(ctx, key)
-	require.NoError(t, err)
-	require.True(t, server.DeleteObject(key))
-	_, err = items.Pin(ctx)
-	assert.ErrorIs(t, err, fs.ErrNotExist)
-	server.PutObject(key, []byte("corrupt"))
-	_, err = items.Pin(ctx)
-	assert.Error(t, err)
-	assert.Error(t, items.compact(ctx))
-	checkScores(t, ctx, historical(t, items, v), map[string]int64{id: checkpointSegmentLimit - 1})
-	server.PutObject(key, part)
+	checkCoverageDamage(t, items, server, root, v)
 	m, err := items.readManifest(ctx, root.Head, keepFrames)
 	require.NoError(t, err)
 	assert.Empty(t, m.Meta.Coverage)
@@ -884,4 +875,112 @@ func TestVersionCoverage(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, names, 1)
 	checkScores(t, ctx, historical(t, peer, delta), map[string]int64{id: 123})
+}
+
+// Pin enough snapshots to seal the first checkpoint generation, then
+// read an archived page while another store replaces it.
+func TestVersionPages(t *testing.T) {
+	ctx := t.Context()
+	server, bucket := testBucket(t)
+	server.SetRequestLogging(false)
+	open := func() *Table {
+		store := mustStore(t, "s3://table-test/pages", WithBucket(bucket), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
+		t.Cleanup(func() { assert.NoError(t, store.Close(context.Background())) })
+		return mustOpen(ctx, t, store, "items", testSchema())
+	}
+	a := open()
+	row, _ := writeValues(t, a, ctx, "", map[string]any{scoreField: 1})
+	for i := range pageSize {
+		require.EqualValues(t, i+1, pin(t, a))
+	}
+	require.NoError(t, a.compact(ctx))
+	writeValues(t, a, ctx, row.ID(), map[string]any{scoreField: 2})
+	v := pin(t, a)
+	key := checkPageDamage(t, a, server)
+	b := open()
+	require.NoError(t, b.compact(ctx))
+	require.NoError(t, a.Unpin(ctx, v))
+	storage := a.store.storage
+	a.store.storage = staleIndex{storage, key, func() { require.NoError(t, b.Unpin(ctx, 1)) }}
+	view := historical(t, a, pageSize)
+	a.store.storage = storage
+	checkScores(t, ctx, view, map[string]int64{row.ID(): 1})
+	_, err := a.Version(ctx, 1)
+	require.ErrorIs(t, err, ErrNotFound)
+	_, ok := server.GetObject(key)
+	require.False(t, ok)
+	for i := Version(2); i <= pageSize; i++ {
+		require.NoError(t, b.Unpin(ctx, i))
+	}
+	require.NoError(t, b.compact(ctx))
+	assert.Len(t, server.ListObjects(a.key("checkpoints/")), 1)
+	again := open()
+	checkScores(t, ctx, again, map[string]int64{row.ID(): 2})
+	require.Equal(t, v+1, pin(t, again))
+	checkScores(t, ctx, view, map[string]int64{row.ID(): 1})
+}
+
+func checkCoverageDamage(t *testing.T, items *Table, server *mock.Server, root tableRoot, v Version) {
+	t.Helper()
+	ctx := t.Context()
+	key := items.key("checkpoints/" + root.Coverage.Part(1))
+	part, err := items.store.storage.Read(ctx, key)
+	require.NoError(t, err)
+	defer server.PutObject(key, part)
+	require.True(t, server.DeleteObject(key))
+	_, err = items.Pin(ctx)
+	assert.ErrorIs(t, err, fs.ErrNotExist)
+	server.PutObject(key, []byte("corrupt"))
+	_, err = items.Pin(ctx)
+	assert.Error(t, err)
+	assert.Error(t, items.compact(ctx))
+	assert.Equal(t, 1, historical(t, items, v).Stats().Rows)
+}
+
+func checkPageDamage(t *testing.T, a *Table, server *mock.Server) string {
+	t.Helper()
+	ctx := t.Context()
+	root, _, err := a.readRoot(ctx)
+	require.NoError(t, err)
+	c, err := a.readCatalog(ctx, root)
+	require.NoError(t, err)
+	require.Len(t, c.Pages, 1)
+	p := c.Pages[0]
+	key := a.key("checkpoints/" + p.Data.Part(0))
+	part, err := a.store.storage.Read(ctx, key)
+	require.NoError(t, err)
+	defer server.PutObject(key, part)
+	require.True(t, server.DeleteObject(key))
+	require.ErrorIs(t, a.Unpin(ctx, 1), fs.ErrNotExist)
+	require.ErrorIs(t, a.compact(ctx), fs.ErrNotExist)
+	server.PutObject(key, []byte("broken"))
+	_, err = a.Version(ctx, 1)
+	assert.Error(t, err)
+	invalid, err := codec.Pack(objectPage, versions{{Pins: []boundary{{p.Last + 1, 0}}}})
+	require.NoError(t, err)
+	server.PutObject(key, invalid)
+	assert.ErrorIs(t, a.compact(ctx), ErrInvalidSegment)
+	// A damaged page must not prevent reading a later, independent snapshot.
+	assert.Equal(t, 1, historical(t, a, p.Last+1).Stats().Rows)
+	return key
+}
+
+func TestVersionDirectory(t *testing.T) {
+	data := checkpoint.Pointer{ID: "page", Parts: 1}
+	for _, test := range []struct {
+		name  string
+		pages []page
+		valid bool
+	}{
+		{"no index entries", nil, false},
+		{"future", []page{{3, data}}, false},
+		{"overlapping ranges", []page{{1, data}, {1, data}}, false},
+		{"no parts", []page{{1, checkpoint.Pointer{ID: "no-parts"}}}, false},
+		{"unsafe", []page{{1, checkpoint.Pointer{ID: "../unsafe", Parts: 1}}}, false},
+		{"ok", []page{{1, data}}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.valid, catalog{Pages: test.pages}.valid(2))
+		})
+	}
 }

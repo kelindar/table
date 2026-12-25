@@ -184,7 +184,8 @@ type Table struct {
 
 	// Serialized by storageGate.
 	versioned            bool
-	compactAt            int // Known segments that trigger cleanup. Zero schedules it on the next poll.
+	covered              snapshot // Immutable segment coverage used by repeated pins.
+	compactAt            int      // Known segments that trigger cleanup. Zero schedules it on the next poll.
 	checkpoint           string
 	shards               []checkpoint.Shard
 	polled               int64 // lastUsed observed at the last maintenance poll

@@ -22,6 +22,7 @@ const (
 	objectHistory  = 10
 	objectLiveRoot = 11
 	objectCoverage = 12
+	objectPage     = 13
 )
 
 // checkpoint.bin is the single publication point for both compaction and
@@ -143,42 +144,96 @@ func (t *Table) publishRoot(ctx context.Context, etag string, root tableRoot) (b
 	return ok, err
 }
 
-func (t *Table) readVersions(ctx context.Context, root tableRoot) (versions, error) {
+// A page never splits a checkpoint generation. A new pin rewrites just
+// the directory and its tail. Unpin rewrites at most one older page.
+type catalog struct {
+	Pages []page
+	Tail  versions
+}
+
+type page struct {
+	Last Version
+	Data checkpoint.Pointer
+}
+
+func (t *Table) readCatalog(ctx context.Context, root tableRoot) (catalog, error) {
 	if root.Index.ID == "" {
-		return nil, nil
+		return catalog{}, nil
 	}
 	data, err := t.readParts(ctx, root.Index)
+	if err != nil {
+		return catalog{}, err
+	}
+	var c catalog
+	if codec.Validate(objectVersions, data) == nil {
+		var old map[Version]snapshot
+		if err := codec.Unpack(objectVersions, data, &old); err != nil {
+			return catalog{}, err
+		}
+		for _, v := range slices.Sorted(maps.Keys(old)) {
+			p := old[v]
+			c.Tail = c.Tail.add(v, p.Head, p.Segments)
+		}
+	} else if err := codec.Unpack(objectHistory, data, &c); err != nil {
+		return catalog{}, err
+	}
+	if !c.valid(root.Last) {
+		return catalog{}, ErrInvalidSegment
+	}
+	return c, nil
+}
+
+func (c catalog) valid(last Version) bool {
+	var prev Version
+	for _, p := range c.Pages {
+		if p.Last <= prev || p.Last > last || p.Data.Parts == 0 || !identity.Valid(p.Data.ID) {
+			return false
+		}
+		prev = p.Last
+	}
+	return len(c.Pages) > 0 && len(c.Tail) == 0 || c.Tail.valid(prev, last)
+}
+
+// Page ranges remain stable even when the last pin in a page is released.
+func (t *Table) readPage(ctx context.Context, c catalog, i int) (versions, error) {
+	if i == len(c.Pages) {
+		return c.Tail, nil
+	}
+	data, err := t.readParts(ctx, c.Pages[i].Data)
 	if err != nil {
 		return nil, err
 	}
 	var pins versions
-	if codec.Validate(objectVersions, data) == nil {
-		var old map[Version]snapshot
-		if err := codec.Unpack(objectVersions, data, &old); err != nil {
-			return nil, err
-		}
-		for _, v := range slices.Sorted(maps.Keys(old)) {
-			p := old[v]
-			pins = pins.add(v, p.Head, p.Segments)
-		}
-	} else if err := codec.Unpack(objectHistory, data, &pins); err != nil {
+	if err := codec.Unpack(objectPage, data, &pins); err != nil {
 		return nil, err
 	}
-	if !pins.valid(root.Last) {
+	var prev Version
+	if i > 0 {
+		prev = c.Pages[i-1].Last
+	}
+	if !pins.valid(prev, c.Pages[i].Last) {
 		return nil, ErrInvalidSegment
 	}
 	return pins, nil
 }
 
-func (pins versions) valid(last Version) bool {
-	var prev Version
+func (c catalog) locate(v Version) int {
+	for i, p := range c.Pages {
+		if v <= p.Last {
+			return i
+		}
+	}
+	return len(c.Pages)
+}
+
+func (pins versions) valid(prev, last Version) bool {
 	for _, g := range pins {
 		if !g.valid(prev) {
 			return false
 		}
 		prev = g.Pins[len(g.Pins)-1].Number
 	}
-	return prev != 0 && prev <= last
+	return len(pins) != 0 && prev <= last
 }
 
 func (g generation) valid(prev Version) bool {
@@ -253,7 +308,8 @@ func (t *Table) changeVersion(ctx context.Context, remove Version) (Version, err
 		}
 		t.versioned = root.Last != 0 || remove == 0
 		previous := root.Index
-		err = t.updateIndex(ctx, &root, remove)
+		var change pageChange
+		err = t.updateIndex(ctx, &root, remove, &change)
 		retry, err := t.retryCheckpoint(ctx, etag, err)
 		switch {
 		case retry:
@@ -267,9 +323,11 @@ func (t *Table) changeVersion(ctx context.Context, remove Version) (Version, err
 			return 0, err
 		case ok:
 			t.discardIndex(ctx, previous)
+			t.discardIndex(ctx, change.before)
 			return root.Last, nil
 		}
 		t.discardIndex(ctx, root.Index)
+		t.discardIndex(ctx, change.after)
 		if !upload.Wait(ctx, upload.Delay(attempt)) {
 			return 0, ctx.Err()
 		}
@@ -288,17 +346,17 @@ func (t *Table) discardIndex(ctx context.Context, head checkpoint.Pointer) {
 	}
 }
 
-func (t *Table) updateIndex(ctx context.Context, root *tableRoot, remove Version) error {
-	pins, err := t.readVersions(ctx, *root)
+// Pin can seal one page. Unpin can replace or empty one.
+type pageChange struct{ before, after checkpoint.Pointer }
+
+func (t *Table) updateIndex(ctx context.Context, root *tableRoot, remove Version, change *pageChange) error {
+	c, err := t.readCatalog(ctx, *root)
 	if err != nil {
 		return err
 	}
 	switch {
 	case remove != 0:
-		pins, err = pins.remove(remove)
-		if err != nil {
-			return err
-		}
+		err = t.releasePin(ctx, &c, remove, change)
 	case root.Last == math.MaxUint64:
 		return ErrTooLarge
 	default:
@@ -306,14 +364,63 @@ func (t *Table) updateIndex(ctx context.Context, root *tableRoot, remove Version
 		if err != nil {
 			return err
 		}
+		if c.Tail.full(root.Head) {
+			change.after, err = t.writeParts(ctx, objectPage, c.Tail)
+			if err != nil {
+				return err
+			}
+			c.Pages = append(c.Pages, page{root.Last, change.after})
+			c.Tail = nil
+		}
 		root.Last++
-		pins = pins.add(root.Last, root.Head, names)
+		c.Tail = c.Tail.add(root.Last, root.Head, names)
+	}
+	if err != nil {
+		return err
 	}
 	root.Index = checkpoint.Pointer{}
-	if len(pins) > 0 {
-		root.Index, err = t.writeParts(ctx, objectHistory, pins)
+	if len(c.Pages)+len(c.Tail) > 0 {
+		root.Index, err = t.writeParts(ctx, objectHistory, c)
 	}
 	return err
+}
+
+func (t *Table) releasePin(ctx context.Context, c *catalog, v Version, change *pageChange) error {
+	i := c.locate(v)
+	if i == len(c.Pages) {
+		var err error
+		c.Tail, err = c.Tail.remove(v)
+		return err
+	}
+	pins, err := t.readPage(ctx, *c, i)
+	if err != nil {
+		return err
+	}
+	pins, err = pins.remove(v)
+	if err != nil {
+		return err
+	}
+	change.before = c.Pages[i].Data
+	if len(pins) == 0 {
+		c.Pages = slices.Delete(c.Pages, i, i+1)
+		return nil
+	}
+	change.after, err = t.writeParts(ctx, objectPage, pins)
+	c.Pages[i].Data = change.after
+	return err
+}
+
+const pageSize = 256
+
+func (pins versions) full(head checkpoint.Pointer) bool {
+	if len(pins) == 0 || pins[len(pins)-1].Head == head {
+		return false
+	}
+	n := 0
+	for _, g := range pins {
+		n += len(g.Pins)
+	}
+	return n >= pageSize
 }
 
 // Only the coverage prefix of an inline checkpoint is needed. Never
@@ -323,13 +430,23 @@ func (t *Table) uncovered(ctx context.Context, root tableRoot) ([]string, error)
 	if err != nil || root.Head.ID == "" || len(names) == 0 {
 		return names, err
 	}
-	coverage, err := t.coverage(ctx, root)
-	if err != nil {
-		return nil, err
+	// Only reuse standalone coverage. An inline checkpoint or manifest
+	// is part of the snapshot, so its read must still detect damage.
+	covered := t.covered.Segments
+	if root.Coverage.ID == "" || t.covered.Head != root.Coverage {
+		covered, err = t.coverage(ctx, root)
+		if err != nil {
+			return nil, err
+		}
+		if root.Coverage.ID != "" && t.isActive() {
+			t.covered = snapshot{root.Coverage, covered}
+		}
 	}
 	return slices.DeleteFunc(names, func(name string) bool {
-		_, covered := slices.BinarySearch(coverage, name)
-		return covered
+		for len(covered) > 0 && covered[0] < name {
+			covered = covered[1:]
+		}
+		return len(covered) > 0 && covered[0] == name
 	}), nil
 }
 
@@ -384,7 +501,11 @@ func (t *Table) Version(ctx context.Context, v Version) (*Table, error) {
 }
 
 func (t *Table) openVersion(ctx context.Context, root tableRoot, v Version) (*Table, error) {
-	pins, err := t.readVersions(ctx, root)
+	c, err := t.readCatalog(ctx, root)
+	if err != nil {
+		return nil, err
+	}
+	pins, err := t.readPage(ctx, c, c.locate(v))
 	if err != nil {
 		return nil, err
 	}

@@ -122,7 +122,7 @@ func (t *Table) retain(ctx context.Context, plan *compaction, root tableRoot, pr
 	if root.Index.ID == "" {
 		return nil
 	}
-	pins, err := t.readVersions(ctx, root)
+	pins, err := t.readVersions(ctx, root, plan.live)
 	if err != nil {
 		return err
 	}
@@ -498,4 +498,21 @@ func maxStamp(a, b stamp) stamp {
 		return b
 	}
 	return a
+}
+
+func (t *Table) readVersions(ctx context.Context, root tableRoot, live map[string]int) (versions, error) {
+	c, err := t.readCatalog(ctx, root)
+	if err != nil {
+		return nil, err
+	}
+	var pins versions
+	for i, p := range c.Pages {
+		live[p.Data.ID] = int(p.Data.Parts)
+		block, err := t.readPage(ctx, c, i)
+		if err != nil {
+			return nil, err
+		}
+		pins = append(pins, block...)
+	}
+	return append(pins, c.Tail...), nil
 }

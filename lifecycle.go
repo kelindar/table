@@ -267,6 +267,7 @@ func (t *Table) hibernate(ctx context.Context) {
 	t.visible, t.cursors = 0, nil
 	t.checkpoint, t.clock, t.shards = "", stamp{}, nil
 	t.compactAt = checkpointSegmentLimit
+	t.covered = snapshot{}
 }
 
 func (t *Table) compact(ctx context.Context) error {
