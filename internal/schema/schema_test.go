@@ -38,8 +38,11 @@ func TestStoredColumns(t *testing.T) {
 	assert.Equal(t, "a", d.Resolve(value).Text)
 	_, ok = d.TextCell("c")
 	assert.False(t, ok)
-	_, _, err = Compile(stored)
-	assert.ErrorIs(t, err, ErrInvalid)
+	// Compile stops at the first invalid column. Check every stored alias.
+	for id, decl := range stored {
+		_, _, err := Compile(map[string]string{id: decl})
+		assert.ErrorIs(t, err, ErrInvalid, decl)
+	}
 }
 
 func TestDecode(t *testing.T) {
