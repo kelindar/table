@@ -4,20 +4,17 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 func TestQualifyIdentifier(t *testing.T) {
 	for _, q := range []string{"SELECT qualify FROM t", "SELECT n AS qualify FROM t ORDER BY qualify"} {
-		s, err := Parse(q)
-		require.NoError(t, err, q)
+		s := mustParse(t, q)
 		assert.False(t, s.Complex, q)
 	}
 }
 
 func TestParse(t *testing.T) {
-	s, err := Parse(`/* schema */ create table if not exists "my table" ("group" TEXT CHECK ("group" IN ('é,b','it''s',';')), vec VECTOR16(4));`)
-	require.NoError(t, err)
+	s := mustParse(t, `/* schema */ create table if not exists "my table" ("group" TEXT CHECK ("group" IN ('é,b','it''s',';')), vec VECTOR16(4));`)
 	assert.Equal(t, "my table", s.Name)
 	assert.Equal(t, `TEXT CHECK ("group" IN ('é,b','it''s',';'))`, s.Schema["group"])
 	assert.Equal(t, "VECTOR16(4)", s.Schema["vec"])
@@ -75,8 +72,7 @@ func TestGroupCache(t *testing.T) {
 		{"SELECT DISTINCT x FROM t WHERE EXISTS (SELECT 1 FROM u)", false},
 		{"SELECT n FROM t", false},
 	} {
-		stmt, err := Parse(tc.query)
-		require.NoError(t, err, tc.query)
+		stmt := mustParse(t, tc.query)
 		assert.Equal(t, tc.reusable, stmt.CacheGroup, tc.query)
 	}
 }
@@ -86,13 +82,11 @@ func TestMetadataSyntax(t *testing.T) {
 		"SHOW FUNCTIONS": "functions", "SHOW FUNCTIONS FULL": "signatures",
 		"SHOW CAPABILITIES": "capabilities", "SHOW STATS FROM t": "stats", "SHOW TABLE STATUS": "status",
 	} {
-		s, err := Parse(q)
-		require.NoError(t, err)
+		s := mustParse(t, q)
 		assert.Equal(t, show, s.Show)
 		assert.True(t, s.Query)
 	}
-	s, err := Parse("SHOW CREATE TABLE t")
-	require.NoError(t, err)
+	s := mustParse(t, "SHOW CREATE TABLE t")
 	assert.True(t, s.ShowCreate)
 	assert.Equal(t, "t", s.Name)
 }
@@ -106,8 +100,7 @@ func TestExplainModes(t *testing.T) {
 		{"EXPLAIN ANALYZE VERBOSE SELECT 1", false, true, false},
 		{"EXPLAIN VALIDATE INSERT INTO t(n) VALUES(1)", false, false, true},
 	} {
-		s, err := Parse(tc.q)
-		require.NoError(t, err)
+		s := mustParse(t, tc.q)
 		assert.Equal(t, tc.json, s.JSON)
 		assert.Equal(t, tc.verbose, s.Verbose)
 		assert.Equal(t, tc.validate, s.Validate)

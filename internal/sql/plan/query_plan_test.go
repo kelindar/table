@@ -10,8 +10,7 @@ import (
 
 func TestDepth(t *testing.T) {
 	for _, q := range []string{"SELECT abs(abs(n)) FROM t", "UPDATE t SET n=1 WHERE TRUE ORDER BY abs(abs(n)) LIMIT 2"} {
-		s, err := Parse(q)
-		require.NoError(t, err)
+		s := mustParse(t, q)
 		assert.NoError(t, s.CheckDepth(0))
 		assert.NoError(t, s.CheckDepth(3))
 		assert.ErrorContains(t, s.CheckDepth(2), "depth exceeded", q)
@@ -21,8 +20,7 @@ func TestDepth(t *testing.T) {
 func TestQualifyClause(t *testing.T) {
 	const stmt = "SELECT '雪',row_number() OVER (ORDER BY n) AS rn FROM t QUALIFY rn <= ?"
 	for _, suffix := range []string{"", " ORDER BY rn DESC", " LIMIT 2", ";"} {
-		s, err := Parse(stmt + suffix)
-		require.NoError(t, err)
+		s := mustParse(t, stmt+suffix)
 		require.True(t, s.Complex)
 		assert.Len(t, s.Offsets, 1)
 		n, ok := s.Node.(*ast.SelectStatement)
@@ -40,8 +38,7 @@ func TestQualifyClause(t *testing.T) {
 }
 
 func TestDerivedFilter(t *testing.T) {
-	s, err := Parse("SELECT n FROM t WHERE _id=?")
-	require.NoError(t, err)
+	s := mustParse(t, "SELECT n FROM t WHERE _id=?")
 	n, ok := s.Node.(*ast.SelectStatement)
 	require.True(t, ok)
 	derived, err := Select(n, true)

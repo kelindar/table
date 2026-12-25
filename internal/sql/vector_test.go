@@ -43,10 +43,9 @@ func TestVectorProjection(t *testing.T) {
 		})
 		require.NoError(t, receipt.Wait())
 	}
-	stmt, err := Parse(`SELECT vector_dimensions(v),vector_dimensions(w),vector_norm(v),vector_normalize(v),
+	stmt := mustParse(t, `SELECT vector_dimensions(v),vector_dimensions(w),vector_norm(v),vector_normalize(v),
 		dot_product(v,?),l2_distance(v,?),cosine_similarity(v,?)
 		FROM docs ORDER BY id`)
-	require.NoError(t, err)
 	arg := driver.NamedValue{Value: []float32{3, 4}}
 	out, err := stmt.Run(ctx, engine, []driver.NamedValue{arg, arg, arg}, true)
 	require.NoError(t, err)
@@ -74,9 +73,8 @@ func TestVectorArguments(t *testing.T) {
 		{"cosine_similarity(v,?)", "no embedder"},
 		{"vector_norm(?)", 1},
 	} {
-		stmt, err := Parse("SELECT " + tc.expr + " FROM docs")
-		require.NoError(t, err)
-		_, err = stmt.Run(t.Context(), engine, []driver.NamedValue{{Value: tc.arg}}, true)
+		stmt := mustParse(t, "SELECT "+tc.expr+" FROM docs")
+		_, err := stmt.Run(t.Context(), engine, []driver.NamedValue{{Value: tc.arg}}, true)
 		assert.Error(t, err, tc.expr)
 	}
 }
@@ -95,8 +93,7 @@ func TestVectorNulls(t *testing.T) {
 		require.NoError(t, receipt.Wait())
 	}
 	for _, fn := range []string{"cosine_similarity", "cosine_distance", "dot_product"} {
-		stmt, err := Parse("SELECT count(*) FROM docs WHERE " + fn + "(v,?)>=0")
-		require.NoError(t, err)
+		stmt := mustParse(t, "SELECT count(*) FROM docs WHERE "+fn+"(v,?)>=0")
 		out, err := stmt.Run(t.Context(), engine, []driver.NamedValue{{Value: []float32{1, 0}}}, true)
 		require.NoError(t, err)
 		assert.Equal(t, []any{int64(1)}, out.Values)
@@ -105,8 +102,7 @@ func TestVectorNulls(t *testing.T) {
 		_, err := runSQL(t, engine, q)
 		assert.Error(t, err)
 	}
-	validate, err := Parse("EXPLAIN VALIDATE SELECT cosine_similarity(v,?) FROM docs")
-	require.NoError(t, err)
+	validate := mustParse(t, "EXPLAIN VALIDATE SELECT cosine_similarity(v,?) FROM docs")
 	_, err = validate.Run(t.Context(), engine, []driver.NamedValue{{Value: "probe"}}, true)
 	assert.NoError(t, err)
 }

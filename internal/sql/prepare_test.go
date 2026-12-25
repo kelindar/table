@@ -19,8 +19,7 @@ func TestExplain(t *testing.T) {
 		"EXPLAIN SELECT x FROM t ORDER BY x LIMIT 1":             "SCAN t -> TOP N -> LIMIT",
 		"EXPLAIN SELECT x FROM t":                                "SCAN t -> STREAM",
 	} {
-		s, err := Parse(query)
-		require.NoError(t, err)
+		s := mustParse(t, query)
 		out, err := s.Run(t.Context(), &Engine{}, nil, true)
 		require.NoError(t, err)
 		assert.Equal(t, []any{step}, out.Values)
@@ -28,9 +27,7 @@ func TestExplain(t *testing.T) {
 }
 
 func TestPlanBindings(t *testing.T) {
-	s, err := Parse("SELECT ?+1, upper(?)")
-	require.NoError(t, err)
-	s.Prepare()
+	s := mustPrepare(t, "SELECT ?+1, upper(?)")
 	for _, i := range []int64{1, 1, 2, 1} {
 		out, err := s.Run(t.Context(), &Engine{}, []driver.NamedValue{{Value: i}, {Value: "hi"}}, true)
 		require.NoError(t, err)
@@ -40,8 +37,7 @@ func TestPlanBindings(t *testing.T) {
 
 func expressionState(t *testing.T, query string) (ast.Expr, *execution) {
 	t.Helper()
-	tree, err := Parse(query)
-	require.NoError(t, err)
+	tree := mustParse(t, query)
 	n, ok := tree.Node.(*ast.SelectStatement)
 	require.True(t, ok)
 	state, ok := newExecution().(*execution)
@@ -106,15 +102,13 @@ func TestRebind(t *testing.T) {
 		{"SELECT coalesce(?, 'fallback')", []any{"yes", nil, "again"}, []any{"yes", "fallback", "again"}},
 	} {
 		t.Run(tc.query, func(t *testing.T) {
-			s, err := Parse(tc.query)
-			require.NoError(t, err)
-			s.Prepare()
+			s := mustPrepare(t, tc.query)
 			for i, arg := range tc.args {
 				out, err := s.Run(t.Context(), &Engine{}, []driver.NamedValue{{Value: arg}}, true)
 				require.NoError(t, err)
 				assert.Equal(t, []any{tc.want[i]}, out.Values)
 			}
-			_, err = s.Run(t.Context(), &Engine{}, nil, true)
+			_, err := s.Run(t.Context(), &Engine{}, nil, true)
 			assert.Error(t, err)
 		})
 	}
@@ -138,8 +132,7 @@ func TestGroupBindings(t *testing.T) {
 		{"WITH r AS (SELECT 1 AS n) SELECT ?,COUNT(*) FROM r GROUP BY ? HAVING ?=1", []any{int64(2), int64(3), int64(1)}, []any{int64(2), int64(1)}},
 	} {
 		t.Run(tc.query, func(t *testing.T) {
-			stmt, err := Parse(tc.query)
-			require.NoError(t, err)
+			stmt := mustParse(t, tc.query)
 			args := make([]driver.NamedValue, len(tc.args))
 			for i, value := range tc.args {
 				args[i].Value = value
@@ -160,9 +153,8 @@ func TestGroupReuse(t *testing.T) {
 	ctx := t.Context()
 	e, _ := testEngine(t)
 	for _, query := range []string{"CREATE TABLE labels (name TEXT, n INTEGER)", "INSERT INTO labels(name,n) VALUES ('a',1),('A',2),('b',3),('b',4)"} {
-		stmt, err := Parse(query)
-		require.NoError(t, err)
-		_, err = stmt.Run(ctx, e, nil, false)
+		stmt := mustParse(t, query)
+		_, err := stmt.Run(ctx, e, nil, false)
 		require.NoError(t, err)
 	}
 
@@ -178,9 +170,7 @@ func TestGroupReuse(t *testing.T) {
 		{"SELECT DISTINCT ? FROM labels", false, [][]any{{int64(2)}, {int64(4)}}},
 	} {
 		t.Run(tc.query, func(t *testing.T) {
-			stmt, err := Parse(tc.query)
-			require.NoError(t, err)
-			stmt.Prepare()
+			stmt := mustPrepare(t, tc.query)
 			assert.Equal(t, tc.cache, stmt.CacheGroup)
 			require.NotNil(t, stmt.pool)
 			for i := range 6 {
@@ -193,9 +183,7 @@ func TestGroupReuse(t *testing.T) {
 	}
 
 	// Unordered DISTINCT stops as soon as the page is full, even after reuse.
-	stmt, err := Parse("SELECT DISTINCT name COLLATE NOCASE FROM labels LIMIT 1")
-	require.NoError(t, err)
-	stmt.Prepare()
+	stmt := mustPrepare(t, "SELECT DISTINCT name COLLATE NOCASE FROM labels LIMIT 1")
 	e.Options.MaxScannedRows = 1
 	for range 4 {
 		out, err := stmt.Run(ctx, e, nil, true)

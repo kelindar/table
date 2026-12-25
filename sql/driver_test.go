@@ -39,6 +39,20 @@ func execSQL(t *testing.T, db *sql.DB, query string, args ...any) sql.Result {
 	return result
 }
 
+func querySQL(t *testing.T, db *sql.DB, query string, args ...any) *sql.Rows {
+	t.Helper()
+	rows, err := db.Query(query, args...)
+	require.NoError(t, err, "querying %s", query)
+	return rows
+}
+
+func prepareSQL(t *testing.T, db *sql.DB, query string) *sql.Stmt {
+	t.Helper()
+	stmt, err := db.Prepare(query)
+	require.NoError(t, err, "preparing %s", query)
+	return stmt
+}
+
 func TestCatalog(t *testing.T) {
 	db, store := database(t)
 	ctx := t.Context()
@@ -48,8 +62,7 @@ func TestCatalog(t *testing.T) {
 	assert.Equal(t, "products", name)
 	require.NoError(t, db.QueryRow("SHOW CREATE TABLE products").Scan(&name, &ddl))
 	execSQL(t, db, ddl)
-	rows, err := db.Query("describe products")
-	require.NoError(t, err)
+	rows := querySQL(t, db, "describe products")
 	defer rows.Close()
 	fields := map[string]string{}
 	for rows.Next() {
@@ -59,7 +72,7 @@ func TestCatalog(t *testing.T) {
 	}
 	assert.NoError(t, rows.Err())
 	assert.Equal(t, map[string]string{"_id": "TEXT", "name": "TEXT", "status": "TEXT CHECK (status IN ('active','it''s here'))", "embedding": "VECTOR8(2)"}, fields)
-	_, err = db.Exec("INSERT INTO products(status) VALUES ('unknown')")
+	_, err := db.Exec("INSERT INTO products(status) VALUES ('unknown')")
 	assert.ErrorIs(t, err, table.ErrInvalidValue)
 	assert.NoError(t, db.Close())
 	_, err = store.Open(ctx, "products", nil)
@@ -281,8 +294,7 @@ func TestBufferedValues(t *testing.T) {
 	assert.Equal(t, 1, total)
 	require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM facts WHERE active").Scan(&total))
 	assert.Equal(t, 2, total)
-	rows, err := db.Query("SELECT data,vec FROM facts WHERE n>0 ORDER BY n DESC LIMIT 3")
-	require.NoError(t, err)
+	rows := querySQL(t, db, "SELECT data,vec FROM facts WHERE n>0 ORDER BY n DESC LIMIT 3")
 	defer rows.Close()
 	for i := 2; i >= 0; i-- {
 		require.True(t, rows.Next())
@@ -340,8 +352,7 @@ func TestPackedSearch(t *testing.T) {
 			distances = append(distances, m.Distance)
 		}
 		require.InDeltaSlice(t, []float64{1 - math.Sqrt(0.5), 1 + math.Sqrt(0.5)}, distances, 1e-14)
-		rows, err := db.Query("SELECT name, cosine_distance(vec, ?) AS d FROM "+name+" WHERE vec IS NOT NULL ORDER BY d", query)
-		require.NoError(t, err)
+		rows := querySQL(t, db, "SELECT name, cosine_distance(vec, ?) AS d FROM "+name+" WHERE vec IS NOT NULL ORDER BY d", query)
 		var labels []string
 		var scores []float64
 		for rows.Next() {
@@ -371,10 +382,9 @@ func TestSQLExpressions(t *testing.T) {
 		execSQL(t, db, "INSERT INTO products(name,price,qty,active,cost,vec) VALUES(?,?,?,?,?,?)", name, 2.5+float64(i), 2*(i+1), true, 1, []float32{1, 0})
 	}
 	execSQL(t, db, "INSERT INTO products(name) VALUES('absent')")
-	stmt, err := db.Prepare(`SELECT upper(name), price * qty + ? AS total, CASE WHEN qty >= ? THEN 'bulk' ELSE 'small' END
+	stmt := prepareSQL(t, db, `SELECT upper(name), price * qty + ? AS total, CASE WHEN qty >= ? THEN 'bulk' ELSE 'small' END
  FROM products WHERE active AND price > cost AND qty IN (?,?) AND price BETWEEN ? AND ? AND lower(name) LIKE ?
  ORDER BY total DESC LIMIT ?`)
-	require.NoError(t, err)
 	defer stmt.Close()
 	for i := range 2 {
 		var name, label string
@@ -445,8 +455,7 @@ func TestAggregates(t *testing.T) {
 	execSQL(t, db, "CREATE TABLE sales (dept TEXT, qty INTEGER, price REAL, active BOOLEAN)")
 	check := func(query string, want [][]any, args ...any) {
 		t.Helper()
-		rows, err := db.Query(query, args...)
-		require.NoError(t, err, query)
+		rows := querySQL(t, db, query, args...)
 		defer rows.Close()
 		cols, err := rows.Columns()
 		require.NoError(t, err)
@@ -530,8 +539,7 @@ func TestOrderBy(t *testing.T) {
 		{"tier NULLS LAST,score DESC,name LIMIT 3 OFFSET 1", "gac"},
 	} {
 		t.Run(tc.order, func(t *testing.T) {
-			rows, err := db.Query("SELECT name FROM ranks ORDER BY " + tc.order)
-			require.NoError(t, err)
+			rows := querySQL(t, db, "SELECT name FROM ranks ORDER BY "+tc.order)
 			defer rows.Close()
 			var got string
 			for rows.Next() {
@@ -543,8 +551,7 @@ func TestOrderBy(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 		})
 	}
-	stmt, err := db.Prepare("SELECT name, tier * ? AS priority FROM ranks WHERE name != ? ORDER BY priority NULLS LAST, score * ? DESC, name LIMIT ? OFFSET ?")
-	require.NoError(t, err)
+	stmt := prepareSQL(t, db, "SELECT name, tier * ? AS priority FROM ranks WHERE name != ? ORDER BY priority NULLS LAST, score * ? DESC, name LIMIT ? OFFSET ?")
 	defer stmt.Close()
 	for _, tc := range []struct {
 		scale int
@@ -598,8 +605,7 @@ func TestOrderHeap(t *testing.T) {
 		execSQL(t, db, "INSERT INTO scores(n) VALUES (?)", i)
 	}
 	for _, limit := range []int{1, 10, 70, 100} {
-		rows, err := db.Query("SELECT n FROM scores ORDER BY n%3 DESC, n%5, n DESC LIMIT ? OFFSET 3", limit)
-		require.NoError(t, err)
+		rows := querySQL(t, db, "SELECT n FROM scores ORDER BY n%3 DESC, n%5, n DESC LIMIT ? OFFSET 3", limit)
 		var got []int
 		for rows.Next() {
 			var n int
@@ -625,8 +631,7 @@ func TestOrderHeap(t *testing.T) {
 func TestBulkWrites(t *testing.T) {
 	db, _ := database(t)
 	execSQL(t, db, "CREATE TABLE items (n INTEGER CHECK (n >= 0), label TEXT)")
-	rows, err := db.Query("INSERT INTO items(n,label) VALUES (?,upper(?)),(?,?),(?,?) RETURNING _id,n*2", 1, "a", 2, "b", 3, "c")
-	require.NoError(t, err)
+	rows := querySQL(t, db, "INSERT INTO items(n,label) VALUES (?,upper(?)),(?,?),(?,?) RETURNING _id,n*2", 1, "a", 2, "b", 3, "c")
 	var ids []string
 	for rows.Next() {
 		var id string
@@ -681,8 +686,7 @@ func TestStreaming(t *testing.T) {
 	db, _ := database(t)
 	execSQL(t, db, "CREATE TABLE readings (n INTEGER)")
 	execSQL(t, db, "INSERT INTO readings(n) VALUES(1),(2),(3)")
-	stmt, err := db.Prepare("SELECT n+? FROM readings WHERE n*2>=?")
-	require.NoError(t, err)
+	stmt := prepareSQL(t, db, "SELECT n+? FROM readings WHERE n*2>=?")
 	defer stmt.Close()
 	rows, err := stmt.Query(10, 4)
 	require.NoError(t, err)
@@ -705,8 +709,7 @@ func TestStreaming(t *testing.T) {
 		require.NoError(t, stmt.QueryRow(add, 26).Scan(&n))
 		assert.Equal(t, 13+add, n)
 	}
-	rows, err = db.Query("SELECT n+9223372036854775807 FROM readings")
-	require.NoError(t, err)
+	rows = querySQL(t, db, "SELECT n+9223372036854775807 FROM readings")
 	assert.False(t, rows.Next())
 	require.ErrorContains(t, rows.Err(), "overflow")
 	rows, err = db.QueryContext(ctx, "SELECT r.* FROM readings AS r")
@@ -722,8 +725,7 @@ func TestJSONKeys(t *testing.T) {
 	execSQL(t, db, "CREATE TABLE docs(doc JSON)")
 	execSQL(t, db, `INSERT INTO docs(doc) VALUES ('{"v":0}'),('{"v":false}'),('{"v":""}'),('{}')`)
 	for _, prefix := range []string{"SELECT", "SELECT DISTINCT"} {
-		rows, err := db.Query(prefix + " json_extract(doc,'$.v') AS v FROM docs ORDER BY v NULLS LAST")
-		require.NoError(t, err)
+		rows := querySQL(t, db, prefix+" json_extract(doc,'$.v') AS v FROM docs ORDER BY v NULLS LAST")
 		var got []any
 		for rows.Next() {
 			var x any
@@ -737,8 +739,7 @@ func TestJSONKeys(t *testing.T) {
 
 func TestColumnTypes(t *testing.T) {
 	db, _ := database(t)
-	stmt, err := db.Prepare("SELECT table_name FROM information_schema.tables WHERE table_schema='main'")
-	require.NoError(t, err)
+	stmt := prepareSQL(t, db, "SELECT table_name FROM information_schema.tables WHERE table_schema='main'")
 	defer stmt.Close()
 	var name string
 	require.ErrorIs(t, stmt.QueryRow().Scan(&name), sql.ErrNoRows)
@@ -746,8 +747,7 @@ func TestColumnTypes(t *testing.T) {
 	require.NoError(t, stmt.QueryRow().Scan(&name))
 	require.Equal(t, "books", name)
 	t.Run("catalog star", func(t *testing.T) {
-		rows, err := db.Query("SELECT * FROM information_schema.columns WHERE ordinal_position=1")
-		require.NoError(t, err)
+		rows := querySQL(t, db, "SELECT * FROM information_schema.columns WHERE ordinal_position=1")
 		defer func() { assert.NoError(t, rows.Close()) }()
 		names, err := rows.Columns()
 		require.NoError(t, err)
@@ -762,8 +762,7 @@ func TestColumnTypes(t *testing.T) {
 		require.NoError(t, rows.Err())
 		require.ErrorContains(t, db.QueryRow("SELECT missing FROM information_schema.tables").Scan(&column), "unknown catalog column")
 	})
-	rows, err := db.Query("SELECT column_name,ordinal_position FROM information_schema.columns WHERE table_name=? ORDER BY ordinal_position DESC", "books")
-	require.NoError(t, err)
+	rows := querySQL(t, db, "SELECT column_name,ordinal_position FROM information_schema.columns WHERE table_name=? ORDER BY ordinal_position DESC", "books")
 	defer rows.Close()
 	cols, err := rows.ColumnTypes()
 	require.NoError(t, err)
@@ -780,8 +779,7 @@ func TestColumnTypes(t *testing.T) {
 	}
 	require.NoError(t, rows.Err())
 	assert.Equal(t, []string{"title", "price", "_id"}, got)
-	rows, err = db.Query("SELECT price AS cost,title FROM books")
-	require.NoError(t, err)
+	rows = querySQL(t, db, "SELECT price AS cost,title FROM books")
 	defer rows.Close()
 	cols, err = rows.ColumnTypes()
 	require.NoError(t, err)
@@ -801,8 +799,7 @@ func TestStreamBindings(t *testing.T) {
 	execSQL(t, db, "CREATE TABLE items (name TEXT)")
 	execSQL(t, db, "INSERT INTO items(name) VALUES ('one'),('two')")
 	value := []byte("before")
-	rows, err := db.Query("SELECT ? FROM items LIMIT 1", value)
-	require.NoError(t, err)
+	rows := querySQL(t, db, "SELECT ? FROM items LIMIT 1", value)
 	defer rows.Close()
 	clear(value)
 	require.True(t, rows.Next())
@@ -877,8 +874,7 @@ func TestInspection(t *testing.T) {
 	require.NoError(t, db.QueryRow("SHOW TABLE STATUS").Scan(&name, &returned, &scanned, &matched, &elapsed))
 	assert.Equal(t, "items", name)
 	assert.Equal(t, 3, returned)
-	rows, err := db.Query("SHOW FUNCTIONS")
-	require.NoError(t, err)
+	rows := querySQL(t, db, "SHOW FUNCTIONS")
 	assert.Contains(t, collectRows(t, rows), map[string]any{"name": "json_object", "kind": "scalar"})
 	for _, tc := range []struct {
 		q, code, part string
@@ -913,16 +909,14 @@ func TestPreparedChanges(t *testing.T) {
 	execSQL(t, db, "CREATE TABLE items(n INTEGER,name TEXT)")
 	var id string
 	require.NoError(t, db.QueryRow("INSERT INTO items(n,name) VALUES(1,'a') RETURNING _id").Scan(&id))
-	stmt, err := db.Prepare("UPDATE items SET n=n+? WHERE _id=? OR _id=? RETURNING n")
-	require.NoError(t, err)
+	stmt := prepareSQL(t, db, "UPDATE items SET n=n+? WHERE _id=? OR _id=? RETURNING n")
 	defer stmt.Close()
 	got := 0
 	for i := 1; i < 6; i++ {
 		require.NoError(t, stmt.QueryRow(i, id, id).Scan(&got))
 		assert.Equal(t, 1+i*(i+1)/2, got)
 	}
-	sel, err := db.Prepare("SELECT COUNT(*) FROM items WHERE n*2 >= ?")
-	require.NoError(t, err)
+	sel := prepareSQL(t, db, "SELECT COUNT(*) FROM items WHERE n*2 >= ?")
 	defer sel.Close()
 	for _, v := range []int{32, 33, 1, 5000} {
 		require.NoError(t, sel.QueryRow(v).Scan(&got))
@@ -933,8 +927,7 @@ func TestPreparedChanges(t *testing.T) {
 func TestSubsetPlans(t *testing.T) {
 	db, _ := database(t)
 	execSQL(t, db, "CREATE TABLE items(n INTEGER,name TEXT)")
-	rows, err := db.Query("INSERT INTO items(n,name) VALUES(1,'a'),(2,'A'),(3,'B') RETURNING _id")
-	require.NoError(t, err)
+	rows := querySQL(t, db, "INSERT INTO items(n,name) VALUES(1,'a'),(2,'A'),(3,'B') RETURNING _id")
 	ids := collectRows(t, rows)
 	require.Len(t, ids, 3)
 	a, b, c := ids[0]["_id"], ids[1]["_id"], ids[2]["_id"]
@@ -945,13 +938,12 @@ func TestSubsetPlans(t *testing.T) {
 	assert.Zero(t, n)
 	require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM items GROUP BY name COLLATE NOCASE ORDER BY 1 DESC LIMIT 1").Scan(&n))
 	assert.Equal(t, 2, n)
-	rows, err = db.Query("SELECT DISTINCT name COLLATE NOCASE FROM items")
-	require.NoError(t, err)
+	rows = querySQL(t, db, "SELECT DISTINCT name COLLATE NOCASE FROM items")
 	assert.Len(t, collectRows(t, rows), 2)
 	require.NoError(t, db.QueryRow("SELECT SUM(n+9223372036854775806) FILTER (WHERE n=1) FROM items").Scan(&n))
 	assert.Equal(t, int64(math.MaxInt64), int64(n))
 	for _, q := range []string{"UPDATE items SET n=0 LIMIT 1", "DELETE FROM items LIMIT 1", "UPDATE items SET n=0 WHERE TRUE LIMIT -1"} {
-		_, err = db.Exec(q)
+		_, err := db.Exec(q)
 		assert.Error(t, err, q)
 	}
 	require.NoError(t, db.QueryRow("SELECT sum(n) FROM items").Scan(&n))
@@ -961,8 +953,7 @@ func TestSubsetPlans(t *testing.T) {
 func TestIDSelection(t *testing.T) {
 	db, _ := database(t)
 	execSQL(t, db, "CREATE TABLE docs(n INTEGER)")
-	rows, err := db.Query("INSERT INTO docs(n) VALUES(1),(2),(3) RETURNING _id")
-	require.NoError(t, err)
+	rows := querySQL(t, db, "INSERT INTO docs(n) VALUES(1),(2),(3) RETURNING _id")
 	ids := collectRows(t, rows)
 	require.Len(t, ids, 3)
 	a, b := ids[0]["_id"], ids[1]["_id"]
@@ -987,7 +978,7 @@ func TestIDSelection(t *testing.T) {
 	assert.Equal(t, 12, n)
 	require.NoError(t, db.QueryRow("SELECT sum(n) FROM docs").Scan(&n))
 	assert.Equal(t, 16, n)
-	err = db.QueryRow("SELECT n FROM docs WHERE _id=NULL AND _id=?", 42).Scan(&n)
+	err := db.QueryRow("SELECT n FROM docs WHERE _id=NULL AND _id=?", 42).Scan(&n)
 	assert.ErrorIs(t, err, table.ErrInvalidID)
 }
 
@@ -1025,8 +1016,7 @@ func TestSQLAnalytics(t *testing.T) {
 	}
 	require.NoError(t, db.QueryRow("SELECT group_concat(word, :sep ORDER BY n*:dir,word) FILTER (WHERE n>:min) FROM metrics", sql.Named("dir", -1), sql.Named("min", 1), sql.Named("sep", "|")).Scan(&joined))
 	assert.Equal(t, "c|B|a", joined)
-	list, err := db.Prepare("SELECT count(*) FROM metrics WHERE word IN (?,?,?,?,?,?,?,?)")
-	require.NoError(t, err)
+	list := prepareSQL(t, db, "SELECT count(*) FROM metrics WHERE word IN (?,?,?,?,?,?,?,?)")
 	defer list.Close()
 	for _, word := range []string{"a", "b", "A"} {
 		require.NoError(t, list.QueryRow("B", "c", "x", "y", "z", "d", "e", word).Scan(&count))
@@ -1036,8 +1026,7 @@ func TestSQLAnalytics(t *testing.T) {
 			assert.Equal(t, 3, count)
 		}
 	}
-	stmt, err := db.Prepare("SELECT count(*) FROM metrics WHERE (n,word) > (?,?)")
-	require.NoError(t, err)
+	stmt := prepareSQL(t, db, "SELECT count(*) FROM metrics WHERE (n,word) > (?,?)")
 	defer stmt.Close()
 	for _, v := range []string{"z", "a", "A", ""} {
 		require.NoError(t, stmt.QueryRow(1, v).Scan(&count))
@@ -1084,28 +1073,23 @@ func TestAgentControls(t *testing.T) {
 	require.ErrorAs(t, err, &e)
 	assert.Equal(t, 1, e.Line)
 	assert.Positive(t, e.Column)
-	rows, err := db.Query("SHOW STATS FROM facts")
-	require.NoError(t, err)
+	rows := querySQL(t, db, "SHOW STATS FROM facts")
 	stats := collectRows(t, rows)
 	require.Len(t, stats, 2)
 	assert.Equal(t, 3.0, stats[1]["distinct_values"])
-	rows, err = db.Query("SHOW FUNCTIONS FULL")
-	require.NoError(t, err)
+	rows = querySQL(t, db, "SHOW FUNCTIONS FULL")
 	assert.Contains(t, collectRows(t, rows), map[string]any{"name": "corr", "kind": "aggregate", "signature": "corr(number, number)", "returns": "real"})
-	rows, err = db.Query("EXPLAIN ANALYZE VERBOSE SELECT word,sum(n) FROM facts GROUP BY word ORDER BY 2")
-	require.NoError(t, err)
+	rows = querySQL(t, db, "EXPLAIN ANALYZE VERBOSE SELECT word,sum(n) FROM facts GROUP BY word ORDER BY 2")
 	details := collectRows(t, rows)
 	require.Len(t, details, 1)
 	assert.Equal(t, 3.0, details[0]["groups"])
 	assert.Equal(t, 3.0, details[0]["sorted"])
 	assert.Positive(t, details[0]["peak_buffered_bytes"])
-	rows, err = db.Query("EXPLAIN ANALYZE VERBOSE SELECT row_number() OVER (ORDER BY n) AS rn FROM facts ORDER BY rn DESC")
-	require.NoError(t, err)
+	rows = querySQL(t, db, "EXPLAIN ANALYZE VERBOSE SELECT row_number() OVER (ORDER BY n) AS rn FROM facts ORDER BY rn DESC")
 	details = collectRows(t, rows)
 	require.Len(t, details, 1)
 	assert.Equal(t, 8.0, details[0]["sorted"]) // Four rows each for the window and final ORDER BY.
-	rows, err = db.Query("SELECT word,_id AS id FROM facts")
-	require.NoError(t, err)
+	rows = querySQL(t, db, "SELECT word,_id AS id FROM facts")
 	types, err := rows.ColumnTypes()
 	require.NoError(t, err)
 	nullable, ok := types[0].Nullable()
@@ -1143,8 +1127,7 @@ func TestMoreAggregates(t *testing.T) {
 	db, _ := database(t)
 	execSQL(t, db, "CREATE TABLE facts(n INTEGER,word TEXT)")
 	execSQL(t, db, "INSERT INTO facts(n,word) VALUES(1,'A'),(2,'b'),(3,'c'),(4,'b')")
-	stmt, err := db.Prepare("SELECT total(n),arg_min(word,n),arg_max(word,n),mode(word),percentile_disc(n,0.5),median(n),percentile(n,100),corr(n,n),covar_pop(n,n),covar_samp(n,n),weighted_avg(n,n),string_agg(word,',' ORDER BY n) FROM facts")
-	require.NoError(t, err)
+	stmt := prepareSQL(t, db, "SELECT total(n),arg_min(word,n),arg_max(word,n),mode(word),percentile_disc(n,0.5),median(n),percentile(n,100),corr(n,n),covar_pop(n,n),covar_samp(n,n),weighted_avg(n,n),string_agg(word,',' ORDER BY n) FROM facts")
 	defer stmt.Close()
 	for range 3 {
 		var total, disc, median, high, corr, pop, samp, avg float64
@@ -1158,8 +1141,7 @@ func TestMoreAggregates(t *testing.T) {
 func TestGroupReuse(t *testing.T) {
 	db, _ := database(t)
 	execSQL(t, db, "CREATE TABLE scores(n INTEGER, label TEXT)")
-	stmt, err := db.Prepare("SELECT median(n),percentile(n,100),group_concat(label ORDER BY n),mode(n) FROM scores")
-	require.NoError(t, err)
+	stmt := prepareSQL(t, db, "SELECT median(n),percentile(n,100),group_concat(label ORDER BY n),mode(n) FROM scores")
 	defer stmt.Close()
 	for i := 1; i <= 5; i++ {
 		execSQL(t, db, "INSERT INTO scores(n,label) VALUES (?,?)", i, fmt.Sprint(i))

@@ -20,11 +20,10 @@ func TestAnalyzeWrites(t *testing.T) {
 }
 
 func TestStageTiming(t *testing.T) {
-	stmt, err := Parse("SELECT 1 UNION ALL SELECT 2")
-	require.NoError(t, err)
+	stmt := mustParse(t, "SELECT 1 UNION ALL SELECT 2")
 	// A later stage must preserve time already measured in earlier scans.
 	m := &limit.Meter{Verbose: true, ScanTime: time.Hour}
-	_, err = stmt.run(t.Context(), &Engine{}, nil, true, m)
+	_, err := stmt.run(t.Context(), &Engine{}, nil, true, m)
 	require.NoError(t, err)
 	assert.GreaterOrEqual(t, m.ScanTime, time.Hour)
 }

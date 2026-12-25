@@ -9,6 +9,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func mustParse(t *testing.T, query string) Statement {
+	t.Helper()
+	stmt, err := Parse(query)
+	require.NoError(t, err, "parsing %s", query)
+	return stmt
+}
+
 func TestGroupPlan(t *testing.T) {
 	for q, want := range map[string]bool{
 		"SELECT COUNT(*) FROM items":                   false,
@@ -18,8 +25,7 @@ func TestGroupPlan(t *testing.T) {
 		"SELECT price FROM items GROUP BY price":       true,
 		"SELECT COUNT(*) FROM items HAVING COUNT(*)>0": true,
 	} {
-		s, err := Parse(q)
-		require.NoError(t, err)
+		s := mustParse(t, q)
 		assert.Equal(t, want, s.Grouped, q)
 	}
 }
@@ -43,16 +49,14 @@ func TestDescription(t *testing.T) {
 		"VALUES (1),(2)":                                 "VALUES -> MATERIALIZE",
 	} {
 		t.Run(query, func(t *testing.T) {
-			s, err := Parse(query)
-			require.NoError(t, err)
+			s := mustParse(t, query)
 			assert.Equal(t, want, s.Description())
 		})
 	}
 }
 
 func TestNullable(t *testing.T) {
-	s, err := Parse("SELECT *, 1, NULL, count(*), n+1, * FROM t")
-	require.NoError(t, err)
+	s := mustParse(t, "SELECT *, 1, NULL, count(*), n+1, * FROM t")
 	const width = 8
 	for i, want := range []struct{ nullable, known bool }{
 		{false, true}, {true, true}, {false, true}, {true, true},
@@ -77,8 +81,7 @@ func TestIDUnion(t *testing.T) {
 		{"_id = 'a' OR _id IN ('b',n)", nil},
 	} {
 		t.Run(tc.where, func(t *testing.T) {
-			s, err := Parse("SELECT n FROM t WHERE " + tc.where)
-			require.NoError(t, err)
+			s := mustParse(t, "SELECT n FROM t WHERE "+tc.where)
 			var keys []string
 			for _, x := range s.Access.IDs {
 				keys = append(keys, x.String())
@@ -108,8 +111,7 @@ func TestStagedOffsets(t *testing.T) {
 		{"VALUES (?), (?), (?), ('?')", 3},
 	} {
 		t.Run(tc.query, func(t *testing.T) {
-			s, err := Parse(tc.query)
-			require.NoError(t, err)
+			s := mustParse(t, tc.query)
 			require.True(t, s.Complex)
 			require.Len(t, s.Offsets, tc.count)
 			for i := 1; i < len(s.Offsets); i++ {
@@ -123,13 +125,11 @@ func TestStagedOffsets(t *testing.T) {
 
 func TestNullability(t *testing.T) {
 	for _, q := range []string{"EXPLAIN SELECT 1", "UPDATE t SET n=1 WHERE TRUE", "SELECT _id,n FROM t UNION SELECT _id,n FROM t"} {
-		s, err := Parse(q)
-		require.NoError(t, err)
+		s := mustParse(t, q)
 		_, known := s.Nullable(0, 2)
 		assert.False(t, known)
 	}
-	s, err := Parse("SELECT t._id,t.n,t.* FROM t")
-	require.NoError(t, err)
+	s := mustParse(t, "SELECT t._id,t.n,t.* FROM t")
 	for i, want := range []bool{false, true, false, true} {
 		nullable, known := s.Nullable(i, 4)
 		assert.True(t, known)

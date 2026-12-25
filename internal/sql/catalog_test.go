@@ -16,9 +16,7 @@ func TestCatalogAccess(t *testing.T) {
 func TestCatalogRefresh(t *testing.T) {
 	const books = "books"
 	engine, _ := testEngine(t)
-	stmt, err := Parse("SELECT table_name FROM information_schema.tables ORDER BY table_name DESC LIMIT 100")
-	require.NoError(t, err)
-	stmt.Prepare()
+	stmt := mustPrepare(t, "SELECT table_name FROM information_schema.tables ORDER BY table_name DESC LIMIT 100")
 	for _, tc := range []struct {
 		ddl  string
 		want []any
@@ -35,6 +33,6 @@ func TestCatalogRefresh(t *testing.T) {
 	require.Equal(t, []any{"_id", textType, int64(1), "title", textType, int64(2)}, columns.Values)
 	tables := mustRun(t, engine, "SHOW TABLES")
 	require.Equal(t, []any{"authors", books}, tables.Values)
-	_, err = runSQL(t, engine, "SELECT unknown FROM information_schema.columns")
+	_, err := runSQL(t, engine, "SELECT unknown FROM information_schema.columns")
 	require.ErrorContains(t, err, "unknown catalog column")
 }

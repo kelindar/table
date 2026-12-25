@@ -26,6 +26,20 @@ func testEngine(t *testing.T) (*Engine, *mock.Server) {
 	return &Engine{Store: store}, server
 }
 
+func mustParse(t *testing.T, query string) Statement {
+	t.Helper()
+	stmt, err := Parse(query)
+	require.NoError(t, err, "parsing %s", query)
+	return stmt
+}
+
+func mustPrepare(t *testing.T, query string) Statement {
+	t.Helper()
+	stmt := mustParse(t, query)
+	stmt.Prepare()
+	return stmt
+}
+
 func TestCompoundCache(t *testing.T) {
 	engine, server := testEngine(t)
 	items, err := engine.Store.Open(t.Context(), "items", table.Schema{"name": "TEXT"})
@@ -33,8 +47,7 @@ func TestCompoundCache(t *testing.T) {
 
 	server.SetRequestLogging(true)
 	start := server.RequestCount()
-	stmt, err := Parse("SELECT name FROM items UNION SELECT name FROM items ORDER BY name")
-	require.NoError(t, err)
+	stmt := mustParse(t, "SELECT name FROM items UNION SELECT name FROM items ORDER BY name")
 	names := []any{"apple", "pear"}
 	for i, name := range names {
 		_, receipt := items.Insert(t.Context(), func(row *table.Row) error { return row.Set("name", name) })
@@ -56,14 +69,12 @@ func TestCompoundCache(t *testing.T) {
 
 func TestExecutionMode(t *testing.T) {
 	for _, q := range []string{"SELECT * FROM t", "SHOW TABLES", "DESC t", "INSERT INTO t(x) VALUES (1) RETURNING _id"} {
-		s, err := Parse(q)
-		require.NoError(t, err)
-		_, err = s.Run(t.Context(), &Engine{}, nil, false)
+		s := mustParse(t, q)
+		_, err := s.Run(t.Context(), &Engine{}, nil, false)
 		assert.ErrorContains(t, err, "Query")
 	}
-	s, err := Parse("CREATE TABLE t(x TEXT)")
-	require.NoError(t, err)
-	_, err = s.Run(t.Context(), &Engine{}, nil, true)
+	s := mustParse(t, "CREATE TABLE t(x TEXT)")
+	_, err := s.Run(t.Context(), &Engine{}, nil, true)
 	assert.ErrorContains(t, err, "Exec")
 	_, err = s.Run(t.Context(), &Engine{}, []driver.NamedValue{{Value: 1}}, false)
 	assert.ErrorContains(t, err, "too many")
@@ -93,9 +104,8 @@ func TestNestedQueries(t *testing.T) {
 		"SELECT row_number() OVER w WINDOW w AS (ORDER BY row_number() OVER w)": nestedWindow,
 	} {
 		t.Run(query, func(t *testing.T) {
-			stmt, err := Parse(query)
-			require.NoError(t, err)
-			_, err = stmt.Run(t.Context(), &Engine{}, nil, true)
+			stmt := mustParse(t, query)
+			_, err := stmt.Run(t.Context(), &Engine{}, nil, true)
 			assert.ErrorContains(t, err, message)
 		})
 	}
@@ -122,9 +132,8 @@ func TestQueryBudgets(t *testing.T) {
 		{"SELECT 'abc'", Options{MaxResultBytes: 2}, "result exceeds"},
 	} {
 		t.Run(tc.query, func(t *testing.T) {
-			stmt, err := Parse(tc.query)
-			require.NoError(t, err)
-			_, err = stmt.Run(t.Context(), &Engine{Options: tc.options}, nil, true)
+			stmt := mustParse(t, tc.query)
+			_, err := stmt.Run(t.Context(), &Engine{Options: tc.options}, nil, true)
 			var failure *Error
 			require.ErrorAs(t, err, &failure)
 			assert.Equal(t, "limit", failure.Code)
@@ -150,8 +159,7 @@ func TestQueryStages(t *testing.T) {
 		"WITH t(n) AS (VALUES (2),(4)) SELECT sum(n), row_number() OVER () FROM t UNION ALL SELECT 7,8":               {int64(6), int64(1), int64(7), int64(8)},
 	} {
 		t.Run(query, func(t *testing.T) {
-			stmt, err := Parse(query)
-			require.NoError(t, err)
+			stmt := mustParse(t, query)
 			out, err := stmt.Run(t.Context(), &Engine{}, nil, true)
 			require.NoError(t, err)
 			assert.Equal(t, want, out.Values)
@@ -168,9 +176,7 @@ func mustRun(t *testing.T, engine *Engine, query string) Result {
 
 func runSQL(t *testing.T, engine *Engine, query string) (Result, error) {
 	t.Helper()
-	s, err := Parse(query)
-	require.NoError(t, err)
-	s.Prepare()
+	s := mustPrepare(t, query)
 	return s.Run(t.Context(), engine, nil, s.Query)
 }
 
@@ -258,9 +264,7 @@ func TestStreamLease(t *testing.T) {
 	e, _ := testEngine(t)
 	mustRun(t, e, "CREATE TABLE input (n INTEGER)")
 	mustRun(t, e, "INSERT INTO input(n) VALUES(2),(2)")
-	stmt, err := Parse("SELECT n+? FROM input")
-	require.NoError(t, err)
-	stmt.Prepare()
+	stmt := mustPrepare(t, "SELECT n+? FROM input")
 	open := func(v int64) Result {
 		t.Helper()
 		result, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: v}}, true)
@@ -308,9 +312,7 @@ func TestFilterFailure(t *testing.T) {
 	// A failed filter must stop before OFFSET and must not poison the
 	// next execution of the same prepared statement.
 	for _, suffix := range []string{"", " ORDER BY n"} {
-		stmt, err := Parse("SELECT n FROM input WHERE n+? > 0" + suffix + " LIMIT 1 OFFSET 1")
-		require.NoError(t, err)
-		stmt.Prepare()
+		stmt := mustPrepare(t, "SELECT n FROM input WHERE n+? > 0"+suffix+" LIMIT 1 OFFSET 1")
 		run := func(add int64) (Result, error) {
 			return stmt.Run(t.Context(), e, []driver.NamedValue{{Value: add}}, true)
 		}

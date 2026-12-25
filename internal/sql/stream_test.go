@@ -52,9 +52,7 @@ func TestStreamErrors(t *testing.T) {
 	e, _ := testEngine(t)
 	mustRun(t, e, "CREATE TABLE counter (n INTEGER)")
 	mustRun(t, e, "INSERT INTO counter(n) VALUES(1)")
-	s, err := Parse("SELECT n+? FROM counter")
-	require.NoError(t, err)
-	s.Prepare()
+	s := mustPrepare(t, "SELECT n+? FROM counter")
 	open := func(delta int64) Result {
 		out, err := s.Run(t.Context(), e, []driver.NamedValue{{Value: delta}}, true)
 		require.NoError(t, err)

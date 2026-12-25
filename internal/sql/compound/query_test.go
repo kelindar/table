@@ -10,10 +10,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestStageBindings(t *testing.T) {
-	stmt, err := sql.Parse("WITH src AS (SELECT ? AS n) SELECT ?, (SELECT ?), n, ? IN (SELECT ? UNION ALL SELECT ?), ? FROM src")
-	require.NoError(t, err)
+func mustPrepare(t *testing.T, query string) sql.Statement {
+	t.Helper()
+	stmt, err := sql.Parse(query)
+	require.NoError(t, err, "parsing %s", query)
 	stmt.Prepare()
+	return stmt
+}
+
+func TestStageBindings(t *testing.T) {
+	stmt := mustPrepare(t, "WITH src AS (SELECT ? AS n) SELECT ?, (SELECT ?), n, ? IN (SELECT ? UNION ALL SELECT ?), ? FROM src")
 	engine := &sql.Engine{}
 	// Share one immutable plan while the inner SELECTs append different
 	// temporary parameters to each execution's argument list.
@@ -45,9 +51,7 @@ func TestValues(t *testing.T) {
 		{"VALUES (:n,?), (?,absent)", nil, "unknown column"},
 	} {
 		t.Run(tc.query, func(t *testing.T) {
-			stmt, err := sql.Parse(tc.query)
-			require.NoError(t, err)
-			stmt.Prepare()
+			stmt := mustPrepare(t, tc.query)
 			args := []driver.NamedValue{{Value: int64(1)}, {Name: "n", Value: int64(3)}, {Value: int64(2)}}
 			out, err := stmt.Run(t.Context(), &sql.Engine{}, args, true)
 			if tc.err != "" {
@@ -69,9 +73,7 @@ func TestDerivedColumns(t *testing.T) {
 		"SELECT DISTINCT * FROM (SELECT 1 AS x, 'two' AS x)",
 	} {
 		t.Run(query, func(t *testing.T) {
-			stmt, err := sql.Parse(query)
-			require.NoError(t, err)
-			stmt.Prepare()
+			stmt := mustPrepare(t, query)
 			out, err := stmt.Run(t.Context(), &sql.Engine{}, nil, true)
 			require.NoError(t, err)
 			assert.Equal(t, []any{int64(1), "two"}, out.Values)
@@ -91,9 +93,7 @@ func TestBinaryCollation(t *testing.T) {
 		{"SELECT count(*) FROM (SELECT DISTINCT x COLLATE NOCASE FROM t)", []any{int64(4)}},
 	} {
 		t.Run(tc.query, func(t *testing.T) {
-			stmt, err := sql.Parse("WITH t(x) AS (VALUES (X'61'), (X'41'), (X'ff'), (X'fe'), (X'41')) " + tc.query)
-			require.NoError(t, err)
-			stmt.Prepare()
+			stmt := mustPrepare(t, "WITH t(x) AS (VALUES (X'61'), (X'41'), (X'ff'), (X'fe'), (X'41')) "+tc.query)
 			out, err := stmt.Run(t.Context(), &sql.Engine{}, nil, true)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, out.Values)
@@ -126,9 +126,7 @@ func TestDistinctRows(t *testing.T) {
 		{"SELECT DISTINCT x COLLATE NOCASE FROM t GROUP BY x ORDER BY 1 LIMIT 1 OFFSET 2", 0},
 	} {
 		t.Run(tc.query, func(t *testing.T) {
-			stmt, err := sql.Parse("WITH t(x) AS (VALUES ('A'), ('a'), ('A'), ('b')) SELECT count(*) FROM (" + tc.query + ")")
-			require.NoError(t, err)
-			stmt.Prepare()
+			stmt := mustPrepare(t, "WITH t(x) AS (VALUES ('A'), ('a'), ('A'), ('b')) SELECT count(*) FROM ("+tc.query+")")
 			engine := &sql.Engine{}
 			for range 2 {
 				out, err := stmt.Run(t.Context(), engine, nil, true)
@@ -147,9 +145,7 @@ func TestCountKind(t *testing.T) {
 		{"SELECT count(*) UNION ALL SELECT 'text'", "scalar"},
 		{"SELECT count(*)", "integer"},
 	} {
-		stmt, err := sql.Parse(tc.query)
-		require.NoError(t, err)
-		stmt.Prepare()
+		stmt := mustPrepare(t, tc.query)
 		out, err := stmt.Run(t.Context(), &sql.Engine{}, nil, true)
 		require.NoError(t, err)
 		assert.Equal(t, []string{tc.want}, out.Kinds)
@@ -169,9 +165,7 @@ func TestResultOrder(t *testing.T) {
 		{"SELECT * FROM (SELECT x COLLATE NOCASE AS y FROM t) ORDER BY y", "a"},
 	} {
 		t.Run(tc.query, func(t *testing.T) {
-			stmt, err := sql.Parse("WITH t(x) AS (VALUES ('Z'),('a')) " + tc.query)
-			require.NoError(t, err)
-			stmt.Prepare()
+			stmt := mustPrepare(t, "WITH t(x) AS (VALUES ('Z'),('a')) "+tc.query)
 			out, err := stmt.Run(t.Context(), &sql.Engine{}, nil, true)
 			require.NoError(t, err)
 			require.Len(t, out.Values, 2)
@@ -187,9 +181,7 @@ func TestNestedScopes(t *testing.T) {
 		"SELECT (SELECT 1 WHERE FALSE), EXISTS(SELECT 1 WHERE FALSE), NOT EXISTS(SELECT 1)":                             {nil, false, false},
 		"SELECT 1 IN (1,2), EXISTS(SELECT 2)": {true, true},
 	} {
-		stmt, err := sql.Parse(q)
-		require.NoError(t, err, q)
-		stmt.Prepare()
+		stmt := mustPrepare(t, q)
 		for range 2 {
 			out, err := stmt.Run(t.Context(), &sql.Engine{}, nil, true)
 			require.NoError(t, err, q)
@@ -213,10 +205,8 @@ func TestNestedFailures(t *testing.T) {
 		"SELECT * FROM (SELECT *)":                                     missing,
 		"SELECT 1 UNION ALL SELECT *":                                  missing,
 	} {
-		stmt, err := sql.Parse(q)
-		require.NoError(t, err, q)
-		stmt.Prepare()
-		_, err = stmt.Run(t.Context(), &sql.Engine{}, nil, true)
+		stmt := mustPrepare(t, q)
+		_, err := stmt.Run(t.Context(), &sql.Engine{}, nil, true)
 		assert.ErrorContains(t, err, msg, q)
 	}
 }

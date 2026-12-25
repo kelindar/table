@@ -15,8 +15,7 @@ func TestWriteGuard(t *testing.T) {
 	for _, q := range []string{"UPDATE t SET x=1", "DELETE FROM t"} {
 		_, err := Parse(q)
 		require.ErrorContains(t, err, "requires WHERE")
-		_, err = Parse(q + " WHERE TRUE")
-		require.NoError(t, err)
+		mustParse(t, q+" WHERE TRUE")
 	}
 }
 
@@ -74,9 +73,7 @@ func TestBatchFailure(t *testing.T) {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
 			e, _ := testEngine(t)
 			mustRun(t, e, "CREATE TABLE jobs (n INTEGER CHECK(n>0))")
-			stmt, err := Parse("INSERT INTO jobs(n) VALUES " + strings.Repeat("(1),", size) + "(?),(3) RETURNING n")
-			require.NoError(t, err)
-			stmt.Prepare()
+			stmt := mustPrepare(t, "INSERT INTO jobs(n) VALUES "+strings.Repeat("(1),", size)+"(?),(3) RETURNING n")
 			run := func(n int64) (Result, error) {
 				return stmt.Run(t.Context(), e, []driver.NamedValue{{Value: n}}, true)
 			}
@@ -105,8 +102,7 @@ func TestVectorRecheck(t *testing.T) {
 	query := []float32{1, 0}
 	first, r := items.Insert(ctx, func(row *table.Row) error { return row.Set("vec", query) })
 	require.NoError(t, r.Wait())
-	stmt, err := Parse("DELETE FROM items WHERE cosine_distance(vec,?) < 0.5 ORDER BY cosine_distance(vec,?),CURRENT_TIMESTAMP LIMIT 1")
-	require.NoError(t, err)
+	stmt := mustParse(t, "DELETE FROM items WHERE cosine_distance(vec,?) < 0.5 ORDER BY cosine_distance(vec,?),CURRENT_TIMESTAMP LIMIT 1")
 	b := binder{schema: items.Schema(), engine: e, args: []driver.NamedValue{{Value: query}, {Value: query}}}
 	ids, err := b.writeIDs(ctx, items, stmt.Access, stmt.Window, new([1]string))
 	require.NoError(t, err)
@@ -121,9 +117,7 @@ func TestVectorRecheck(t *testing.T) {
 	_, err = items.Read(ctx, first.ID())
 	require.NoError(t, err)
 
-	stmt, err = Parse("UPDATE items SET vec=? WHERE cosine_distance(vec,?) < 0.5 ORDER BY cosine_distance(vec,?) LIMIT 1 RETURNING cosine_distance(vec,?)")
-	require.NoError(t, err)
-	stmt.Prepare()
+	stmt = mustPrepare(t, "UPDATE items SET vec=? WHERE cosine_distance(vec,?) < 0.5 ORDER BY cosine_distance(vec,?) LIMIT 1 RETURNING cosine_distance(vec,?)")
 	other := driver.NamedValue{Value: []float32{0, 1}}
 	out, err = stmt.Run(ctx, e, []driver.NamedValue{{Value: query}, other, other, other}, true)
 	require.NoError(t, err)

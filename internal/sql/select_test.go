@@ -79,13 +79,10 @@ func TestRankReuse(t *testing.T) {
 	for _, name := range []string{"a", "b", "c", "d"} {
 		labels = append(labels, strings.Repeat(name, 150))
 	}
-	ins, err := Parse("INSERT INTO ranks(tag,n) VALUES (?,1),(?,1),(?,1),(?,1)")
+	ins := mustParse(t, "INSERT INTO ranks(tag,n) VALUES (?,1),(?,1),(?,1),(?,1)")
+	_, err := ins.Run(t.Context(), e, []driver.NamedValue{{Value: labels[2]}, {Value: labels[1]}, {Value: labels[3]}, {Value: labels[0]}}, false)
 	require.NoError(t, err)
-	_, err = ins.Run(t.Context(), e, []driver.NamedValue{{Value: labels[2]}, {Value: labels[1]}, {Value: labels[3]}, {Value: labels[0]}}, false)
-	require.NoError(t, err)
-	stmt, err := Parse("SELECT tag FROM ranks ORDER BY n, tag LIMIT ? OFFSET ?")
-	require.NoError(t, err)
-	stmt.Prepare()
+	stmt := mustPrepare(t, "SELECT tag FROM ranks ORDER BY n, tag LIMIT ? OFFSET ?")
 	for _, name := range []string{"one", "two", "three", "four"} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

@@ -18,8 +18,7 @@ func TestSyntax(t *testing.T) {
 		"UPDATE items SET n=:v WHERE TRUE ORDER BY n LIMIT :max",
 		"DELETE FROM items WHERE TRUE LIMIT 2",
 	} {
-		_, err := Parse(q)
-		require.NoError(t, err, q)
+		mustParse(t, q)
 	}
 }
 
@@ -36,8 +35,7 @@ func TestParameterCount(t *testing.T) {
 		"UPDATE items SET n=? WHERE name NOT ILIKE :p ORDER BY n LIMIT :n RETURNING n+:n": 3,
 		"SELECT 1": 0,
 	} {
-		stmt, err := Parse(q)
-		require.NoError(t, err, q)
+		stmt := mustParse(t, q)
 		require.Equal(t, want, stmt.NumInput(), q)
 	}
 }
@@ -46,8 +44,7 @@ func TestArguments(t *testing.T) {
 	n := driver.NamedValue{Name: "n", Value: int64(1)}
 	p := driver.NamedValue{Value: int64(2)}
 	unused := driver.NamedValue{Name: "x"}
-	s, err := Parse("SELECT :n, ?, :n")
-	require.NoError(t, err)
+	s := mustParse(t, "SELECT :n, ?, :n")
 	got, err := s.Arguments([]driver.NamedValue{p, n})
 	require.NoError(t, err)
 	require.Len(t, got, 3)
@@ -69,8 +66,7 @@ func TestArguments(t *testing.T) {
 }
 
 func TestUpdateBindings(t *testing.T) {
-	stmt, err := Parse("UPDATE items SET n=? WHERE name NOT ILIKE :p AND tag='東京' ORDER BY n LIMIT :n RETURNING n+:n")
-	require.NoError(t, err)
+	stmt := mustParse(t, "UPDATE items SET n=? WHERE name NOT ILIKE :p AND tag='東京' ORDER BY n LIMIT :n RETURNING n+:n")
 	require.NotNil(t, stmt.Window)
 	assert.Equal(t, "?", stmt.Window.LimitExpr.String())
 	assert.Equal(t, []string{"", "p", "n", "n"}, stmt.names)
@@ -80,8 +76,7 @@ func TestUpdateBindings(t *testing.T) {
 }
 
 func TestBindingOrder(t *testing.T) {
-	stmt, err := Parse("SELECT ?, :n, '雪 :n', @m, :n, ?, $m /* :other */")
-	require.NoError(t, err)
+	stmt := mustParse(t, "SELECT ?, :n, '雪 :n', @m, :n, ?, $m /* :other */")
 	require.Equal(t, 4, stmt.NumInput())
 	n := driver.NamedValue{Name: "n", Value: int64(1)}
 	m := driver.NamedValue{Name: "m", Value: int64(2)}
@@ -93,6 +88,6 @@ func TestBindingOrder(t *testing.T) {
 		assert.Equal(t, []driver.NamedValue{a, n, m, n, b, m}, got)
 		clear(got)
 	}
-	_, err = stmt.Arguments([]driver.NamedValue{n, m, a})
+	_, err := stmt.Arguments([]driver.NamedValue{n, m, a})
 	assert.ErrorContains(t, err, "missing positional argument")
 }

@@ -15,8 +15,7 @@ const (
 
 func TestCapabilities(t *testing.T) {
 	for _, q := range []string{"SHOW CAPABILITIES", "SHOW FUNCTIONS FULL", "EXPLAIN VALIDATE SELECT 2+2", "EXPLAIN ANALYZE VERBOSE SELECT 1"} {
-		s, err := Parse(q)
-		require.NoError(t, err)
+		s := mustParse(t, q)
 		out, err := s.Run(t.Context(), &Engine{}, nil, true)
 		require.NoError(t, err)
 		assert.NotEmpty(t, out.Values)
