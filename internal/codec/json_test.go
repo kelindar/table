@@ -1,4 +1,4 @@
-package rowcodec
+package codec
 
 import (
 	"encoding/json/jsontext"
@@ -80,9 +80,11 @@ func FuzzCompact(f *testing.F) {
 	})
 }
 
+const patchField = "name"
+
 func TestPatchText(t *testing.T) {
 	for _, doc := range []string{"{}", "{ }", `{"x":1}`, `{"x":1,"name":null}`, `{"name":"old","x":1}`, `{"n\u0061me":"old","x":1}`, `{"name":{"x":1},"z":"tail"}`, `{"name":"` + strings.Repeat("x", 1024) + `","x":1}`} {
-		for _, field := range []string{"name", "x.y", "*", "0", ":key", "@id", `x"y`, "界"} {
+		for _, field := range []string{patchField, "x.y", "*", "0", ":key", "@id", `x"y`, "界"} {
 			for _, text := range []string{"", "a<&>\x7f", strings.Repeat("a", 255), strings.Repeat("b", 256), strings.Repeat("c", 512), "\n\t\"\\界", "\xff"} {
 				want, err := sjson.SetBytesOptions([]byte(doc), Path(field), text, &sjson.Options{Optimistic: true, ReplaceInPlace: true})
 				require.NoError(t, err)
@@ -101,7 +103,7 @@ func BenchmarkPatchText(b *testing.B) {
 			b.Run(doc+"/"+strconv.Itoa(n), func(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {
-					if _, err := SetText([]byte(doc), "name", v); err != nil {
+					if _, err := SetText([]byte(doc), patchField, v); err != nil {
 						b.Fatal(err)
 					}
 				}

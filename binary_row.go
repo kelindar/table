@@ -8,7 +8,6 @@ import (
 	"strconv"
 
 	"github.com/kelindar/table/internal/codec"
-	"github.com/kelindar/table/internal/rowcodec"
 	"github.com/kelindar/table/internal/simd"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -82,13 +81,13 @@ func (p *rowPayload) patch(field string, c cell, defs fields) error {
 		p.json, err = patchRowJSON(p.json, field, c)
 		return err
 	}
-	path := rowcodec.Path(field)
+	path := codec.Path(field)
 	ref := gjson.GetBytes(p.json, path)
 	if c.Type == TypeBlob {
 		return p.patchBlob(path, ref, c.Text, defs)
 	}
 	if ref.Type == gjson.Number {
-		span, ok := rowcodec.BinaryRange(ref, len(c.Text), p.data)
+		span, ok := codec.BinaryRange(ref, len(c.Text), p.data)
 		if !ok {
 			return ErrInvalidValue
 		}
@@ -132,7 +131,7 @@ func (p *rowPayload) patchBlob(path string, ref gjson.Result, value string, defs
 		p.data = append(p.data, value...)
 		return nil
 	}
-	old, ok := rowcodec.BinaryRange(ref, 0, p.data)
+	old, ok := codec.BinaryRange(ref, 0, p.data)
 	if !ok {
 		return ErrInvalidValue
 	}
@@ -143,7 +142,7 @@ func (p *rowPayload) patchBlob(path string, ref gjson.Result, value string, defs
 			if !d.kind.binary() {
 				continue
 			}
-			key := rowcodec.Path(id)
+			key := codec.Path(id)
 			other := gjson.GetBytes(p.json, key)
 			if other.Type != gjson.Number || other.Int() < int64(end) {
 				continue
@@ -154,7 +153,7 @@ func (p *rowPayload) patchBlob(path string, ref gjson.Result, value string, defs
 			}
 			p.json = doc
 		}
-		p.data = rowcodec.Resize(p.data, end, delta)
+		p.data = codec.Resize(p.data, end, delta)
 	}
 	copy(p.data[old.Offset:], header[:n])
 	copy(p.data[old.Offset+n:], value)
@@ -163,7 +162,7 @@ func (p *rowPayload) patchBlob(path string, ref gjson.Result, value string, defs
 
 func patchRowJSON(raw []byte, field string, value cell) ([]byte, error) {
 	if value.Type == TypeText {
-		return rowcodec.SetText(raw, field, value.Text)
+		return codec.SetText(raw, field, value.Text)
 	}
 	opts := &sjson.Options{Optimistic: true, ReplaceInPlace: true}
 	var encoded []byte
@@ -175,9 +174,9 @@ func patchRowJSON(raw []byte, field string, value cell) ([]byte, error) {
 	case value.Type.binary():
 		encoded = simd.Base64JSON(value.Text)
 	default:
-		return sjson.SetBytesOptions(raw, rowcodec.Path(field), dynamicValue(value), opts)
+		return sjson.SetBytesOptions(raw, codec.Path(field), dynamicValue(value), opts)
 	}
-	return sjson.SetRawBytesOptions(raw, rowcodec.Path(field), encoded, opts)
+	return sjson.SetRawBytesOptions(raw, codec.Path(field), encoded, opts)
 }
 
 func decompressRowPayload(payload []byte, maxBytes int64) (rowPayload, error) {

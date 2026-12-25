@@ -4,7 +4,7 @@ import (
 	"context"
 	"iter"
 
-	"github.com/kelindar/table/internal/rowcodec"
+	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/search"
 	"github.com/kelindar/table/internal/simd"
 )
@@ -66,7 +66,7 @@ func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Mat
 				yield(Match{}, err)
 				return
 			}
-			input := rowcodec.Lookup(raw, field)
+			input := codec.Lookup(raw, field)
 			if !input.Exists() {
 				continue
 			}

@@ -1,5 +1,4 @@
-// Package rowcodec reads and updates the JSON and binary sections of a row.
-package rowcodec
+package codec
 
 import (
 	"encoding/json/jsontext"

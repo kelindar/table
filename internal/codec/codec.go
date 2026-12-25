@@ -1,4 +1,4 @@
-// Package codec owns table object framing and compressed row bytes.
+// Package codec handles table object framing, row compression, and JSON and binary row values.
 package codec
 
 import (

@@ -13,7 +13,6 @@ import (
 
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/identity"
-	"github.com/kelindar/table/internal/rowcodec"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -302,7 +301,7 @@ func (t *Table) validateValue(id string, value cell) error {
 		}
 	case TypeText, TypeBlob, TypeJSON, TypeVector8, TypeVector16, TypeVector32:
 		if value.Type == TypeJSON {
-			normalized, ok := rowcodec.NormalizeJSON(value.Text)
+			normalized, ok := codec.NormalizeJSON(value.Text)
 			if !ok || normalized != value.Text {
 				return ErrInvalidSegment
 			}

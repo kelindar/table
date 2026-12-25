@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/kelindar/table/internal/codec"
-	"github.com/kelindar/table/internal/rowcodec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -1023,7 +1022,7 @@ func TestCompactImport(t *testing.T) {
 		`{"s":"\"雪\\","n":-42,"b":true}`, `{"s":"abc\n\t\uD83D\uDE00","j":null}`,
 	} {
 		buf := []byte(doc)
-		require.True(t, rowcodec.VisitCompact(buf, func(string, gjson.Result) bool { return true }))
+		require.True(t, codec.VisitCompact(buf, func(string, gjson.Result) bool { return true }))
 		row := Row{schema: defs}
 		require.NoError(t, row.UnmarshalJSON(buf))
 		clear(buf)
