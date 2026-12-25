@@ -18,6 +18,14 @@ text and group state scoped to that execution.
 | [limit](limit) | Track execution budgets, timings and structured errors. |
 | [test](test) | Run the [YAML suite](test/README.md) against SQLite and benchmark each case. |
 
+## Expression execution
+
+The compiler binds each SQL expression to a typed term. A term holds a
+constant, an unboxed scalar evaluator, or a general reader. Arithmetic and
+comparisons share the same rules across these paths. Each runner owns its
+argument and temporary slots. Shared operands are evaluated once inside the
+branch that needs them, so skipped branches cannot raise evaluation errors.
+
 ## Adding a function
 
 Add a registration in [the scalar registry](../expr/registry.go). For example,

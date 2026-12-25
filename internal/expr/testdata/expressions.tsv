@@ -1,0 +1,246 @@
+# Each row gives the expected value or error substring, followed by the SQL expression.
+# Casts and conditional expressions
+1	cast(true as int)
+0	cast(false as integer)
+-1	cast(-1.25 as int)
+1.25	cast(' 1.25 ' as double)
+true	cast('true' as bool)
+a	cast(cast('a' as blob) as text)
+2024-01-01T00:00:00Z	cast(cast('2024-01-01' as datetime) as text)
+{}	cast(cast('{}' as json) as text)
+true	cast('2000-01-01' as datetime)='2000-01-01T00:00:00Z'
+true	cast('2000-01-01' as datetime) IN ('2000-01-01T00:00:00Z' COLLATE NOCASE)
+<nil>	__try_cast(cast('nope' as int))
+<nil>	nullif(1,1)
+1	nullif(1,2)
+2	CASE 2 WHEN 1 THEN 9 ELSE 2 END
+1	coalesce(json_extract('[1]','$[0]'),3)
+true	1 NOTNULL
+true	'a' COLLATE binary='a'
+true	'a' COLLATE nocase='A'
+true	false < true
+true	'a_b' LIKE 'a!_b' ESCAPE '!'
+true	(1,2) != (1,3)
+true	(1,2) <= (1,2)
+true	(1.5,2) > (1.0,3)
+true	1 NOT IN (abs(2),abs(3))
+true	1 IN (NULL,abs(1),9223372036854775807+1)
+false	1 NOT IN (abs(2),NULL,1)
+<nil>	1 NOT IN (abs(2),NULL,3)
+<nil>	(1,2) IN ((NULL,2),(3,4))
+false	(1,2) IN ((NULL,3),(3,4))
+true	(1,2) IN ((NULL,2),(1,2),(1,9223372036854775807+1))
+false	(1,2) NOT IN ((1,2),(NULL,2))
+true	(1,2) NOT IN ((NULL,3),(3,4))
+<nil>	(1,2) NOT IN ((NULL,2),(3,4))
+error: integer overflow	NULL OR 9223372036854775807+1=1
+false	json_extract('[1]','$[0]')='1'
+true	json_extract('["1"]','$[0]')>2
+1.5	json_extract('[2.5]','$[0]')-1
+6	json_extract('[2]','$[0]')*3.0
+2.5	json_extract('[5]','$[0]')/2
+<nil>	json_extract('[5]','$[0]')/0
+1	5 & 3
+7	5 | 3
+2	8 >> 2
+3	abs(-1)+abs(-2)
+4	(1+1)*(1+1)
+2	cast('1' as int)+cast('1' as int)
+2	length('x')+length('x')
+# Functions
+2	length(X'0102')
+abc	concat(X'6162','c')
+<nil>	concat_ws(NULL,'a','b')
+<nil>	least(NULL,1)
+2	log(100)
+3	log(2,8)
+<nil>	log(1,10)
+0	radians(0)
+0	sign(0)
+1	sign(1.25)
+<nil>	unhex('gg')
+3132	hex(12)
+0	instr('aa','b')
+	split_part('a:b',':',4)
+	split_part('a:b',':',-5)
+	repeat('a',-1)
+abc	right('abc',8)
+abc	replace('abc','','def')
+a	rtrim('a  ')
+1e+308	round(1e308,2)
+# Dates and calendar arithmetic
+2022-01-01	date('2020-06-15','start of year','+2 years')
+2020-07-01	date('2020-06-15','start of month','+1 month')
+00:00:00	time('15:25','start of day')
+2.4405875e+06	julianday(0)
+% 0 4 end	strftime('%% %s %w end','1970-01-01')
++0000-00-28 00:00:00.000	timediff('2023-02-28','2023-01-31')
+-0000-00-28 00:00:00.000	timediff('2023-01-31','2023-02-28')
+2020	date_part('year','2020-01-01')
+15	date_part('hour','15:25')
+25	date_part('minute','15:25')
+23	date_part('second','15:25:23')
+15:00:00	time(date_trunc('hour','15:25'))
+1	date_diff('year','2023-12-31','2024-01-01')
+2	date_diff('month','2023-12-31','2024-02-01')
+2020-01-01	date(date_add('year','2019-01-01',1))
+2019-02-01	date(date_add('month','2019-01-01',1))
+# JSON
+[]	cast(json_array() as text)
+<nil>	json_set(NULL,'$.x',1)
+<nil>	json_set('{}',NULL,1)
+<nil>	json_patch('{}',NULL)
+<nil>	json_remove('{}','$')
+<nil>	json_keys('[]')
+<nil>	json_extract('{}','$.missing')
+true	json_contains('[1,2,3]','[3,1]')
+true	json_valid(cast('[]' as blob))
+true	json_contains(cast('[1,2]' as blob),'1')
+true	json_contains(json_array(1,2),'1')
+{}	cast(json_remove('{}','$[0]') as text)
+[]	cast(json_set('[]','$.x',1) as text)
+1	cast(json_set('{}','$',1) as text)
+{}	cast(json_patch('1','{}') as text)
+object	json_type('{}')
+array	json_type('[]')
+real	json_type('1.1')
+0	json_array_length('{}')
+[]	json_extract('[]','$')
+# Invalid expressions and type errors
+error: unsupported cast	cast(1 as unknown)
+error: integer overflow	cast(1e20 as integer)
+error: non-finite	cast('NaN' as real)
+error: invalid JSON	cast('x' as json)
+error: unbound	cast(x as text)
+error: incompatible types	nullif(1,'x')
+error: incompatible types	coalesce(1,'x')
+error: unbound	CASE x WHEN 1 THEN 2 END
+error: incompatible types	CASE 1 WHEN 'x' THEN 2 END
+error: unbound	CASE WHEN x THEN 2 END
+error: boolean	CASE WHEN 1 THEN 2 END
+error: unbound	CASE WHEN true THEN x END
+error: unbound	CASE WHEN true THEN 1 ELSE x END
+error: unsupported collation	'a' COLLATE unknown
+error: unbound	x COLLATE nocase
+error: unbound	x ISNULL
+error: unbound	-x
+error: bitwise NOT	~'abc'
+error: unsupported unary	-'abc'
+error: unsupported function clause	abs(distinct 2)
+error: wrong argument count	abs()
+error: unbound	abs(x)
+error: unsupported function	try_cast(1)
+error: unbound	try_cast(x)
+error: Did you mean	lwoer(1)
+error: length expects	length(1)
+error: length expects	length(json_extract('1','$'))
+error: expects text	lower(1)
+error: NOT requires	NOT 1
+error: expects booleans	1 AND true
+error: unbound	1 + x
+error: unbound	x + 1
+error: unbound	'a' LIKE x ESCAPE '!'
+error: unbound	'a' LIKE 'a' ESCAPE x
+error: single character	'a' LIKE 'a' ESCAPE 'xy'
+error: unbound	1 BETWEEN x AND 2
+error: unbound	1 BETWEEN 1 AND x
+error: incompatible types	1 BETWEEN 'x' AND 3
+error: incompatible types	1 BETWEEN 0 AND 'y'
+error: incompatible types	1 IS 'x'
+error: incompatible types	1 IN ('x')
+error: unbound	1 IN (x)
+error: unsupported IN	X'01' IN (X'01')
+error: bitwise operators	1 & 2.5
+error: numeric values	'x' + 'x'
+error: remainder requires	1.5 % 2
+error: concatenation requires	1 || 2
+error: unsupported comparison	X'01' = X'01'
+error: numeric values	json_extract('["x"]','$[0]') + 1
+error: remainder requires	json_extract('[1.5]','$[0]') % 2
+error: expected equal row widths	(1,2) = 1
+error: expected equal row widths	(1,2) = (1,2,3)
+error: unbound	(1,x) = (1,2)
+error: expected row	(1,2) IN (1,2)
+error: expected equal row widths	(1,2) IN ((1,2,3))
+error: incompatible types	(1,2) IN ((1,'x'))
+error: incompatible types	(1,2) < (1,'x')
+error: incompatible types	(1,2) < ('x',2)
+error: invalid row comparison	(1,2) + (3,4)
+error: constant pattern	'a' LIKE 1
+error: error parsing regexp	'a' REGEXP '['
+error: LIKE expects	json_extract('1','$') LIKE '1'
+# Math and text validation
+error: expects a number	abs('x')
+error: overflow	abs(-9223372036854775808)
+error: optional integer	round(1,1.2)
+error: expects numbers	sin('x')
+error: expected a number	sign('x')
+error: text or numbers	greatest('1',1)
+error: expects text	reverse(1)
+error: expects text	instr('a',1)
+error: expects an integer	repeat('a','3')
+error: expects text	trim(1)
+error: expects text	trim(json_extract('1','$'))
+error: expects text	trim('x',json_extract('1','$'))
+error: expects text	replace('x','x',json_extract('1','$'))
+error: integer offsets	substr('abc',json_extract('false','$'))
+error: nonzero part	split_part('a','a',0)
+error: repeat too large	repeat('x',16777217)
+error: padding too large	lpad('x',16777219,'a')
+error: nonempty padding	rpad('x',10,'')
+# Date errors
+error: expected a date	date('bad')
+error: format string	strftime(1,0)
+error: date modifier	date(0,1)
+error: invalid date modifier	date(0,'bad')
+error: invalid date modifier	date(0,'1 week')
+error: invalid duration	date(0,'2147483647 hours')
+error: incomplete	strftime('%',0)
+error: unsupported strftime	strftime('%Q',0)
+error: expected a date	timediff('bad',0)
+error: expected a date	timediff(0,'bad')
+error: expected a date	date_part('year','bad')
+error: unknown date unit	date_part('fortnight',0)
+error: expected a date	date_diff('year',0,'bad')
+error: signed 32-bit	date_add('day',0,2147483648)
+# JSON errors
+error: key/value	json_object('a')
+error: path/value	json_set('{}','$.a',1,'$.b')
+error: keys must	json_object(1,2)
+error: invalid JSON document	json_remove('bad','$.x')
+error: invalid JSON document	json_patch('{}','bad')
+error: paths must	json_remove('{}',1)
+error: invalid JSON path	json_remove('{}','xx')
+error: invalid JSON field	json_remove('{}','$.1')
+error: invalid JSON path	json_remove('[]','$[0')
+error: invalid JSON array index	json_remove('[]','$[abc]')
+error: invalid JSON path	json_remove('{}','$x')
+error: invalid JSON document	json_keys('bad')
+error: invalid JSON document	json_contains('{}','bad')
+error: expects JSON	json_valid(1)
+error: invalid JSON	json_type('bad')
+error: invalid JSON path	json_extract('{}','x')
+error: invalid JSON field	json_extract('{}','$.')
+error: invalid JSON path	json_extract('{}','$x')
+error: invalid JSON array index	json_extract('[]','$[x]')
+true	length('x') IN (1,NULL)
+true	length('') IN (0,NULL)
+# Lazy branches, shared operands and error propagation
+error: integer overflow	(9223372036854775807+1) IS 1
+error: integer overflow	1 IS (9223372036854775807+1)
+error: integer overflow	(9223372036854775807+1,0) < (0,1)
+error: integer overflow	(1,0) < (9223372036854775807+1,1)
+error: integer overflow	(NULL,0) < (9223372036854775807+1,1)
+error: integer overflow	CASE 9223372036854775807+1 WHEN 1 THEN 1 END
+error: integer overflow	CASE WHEN 9223372036854775807+1=0 THEN 1 END
+error: incompatible types	CASE WHEN TRUE THEN 1 ELSE 'a' END
+error: incompatible types	coalesce(NULL,1,'a')
+error: upper expects text	upper(json_extract('[1]','$[0]'))
+error: LIKE expects text	json_extract('[1]','$[0]') LIKE 'a'
+true	TRUE > FALSE
+false	FALSE > TRUE
+true	FALSE = FALSE
+true	'Ab' COLLATE NOCASE IS 'aB'
+true	('a',1) < (upper('z') COLLATE NOCASE,0)
+true	FALSE COLLATE NOCASE < TRUE
+true	(TRUE,0) >= (FALSE COLLATE NOCASE,1)

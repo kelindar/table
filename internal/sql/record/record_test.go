@@ -1,9 +1,18 @@
 package record
 
 import (
+	"bytes"
+	"encoding/json"
+	"math"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/kelindar/table"
+	"github.com/kelindar/table/internal/sql/limit"
+	ast "github.com/rqlite/sql"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestJSONOrdering(t *testing.T) {
@@ -12,10 +21,148 @@ func TestJSONOrdering(t *testing.T) {
 		f    float64
 		want int
 	}{
+		{math.MinInt64, -1 << 63, 0}, {math.MaxInt64, 1 << 63, -1}, {0, math.Copysign(0, -1), 0},
 		{2, 1.5, 1}, {1, 1.5, -1}, {-2, -1.5, -1}, {-1, -1.5, 1}, {1, 1, 0}, {9007199254740993, 9007199254740992, 1},
 	} {
 		i, f := ScalarValue(tc.i), ScalarValue(tc.f)
-		assert.Equal(t, tc.want, Direction{}.Compare(i, f))
-		assert.Equal(t, -tc.want, Direction{}.Compare(f, i))
+		assert.Equal(t, tc.want, Direction{}.Compare(&i, &f))
+		assert.Equal(t, -tc.want, Direction{}.Compare(&f, &i))
+		assert.Equal(t, tc.want == 0, i.Key(false) == f.Key(false))
+		assert.Equal(t, tc.want == 0, bytes.Equal(i.AppendKey(nil, false), f.AppendKey(nil, false)))
 	}
+}
+
+func TestValues(t *testing.T) {
+	for kind, x := range map[string]any{
+		"null": nil, "integer": int64(-5), "number": 3.5, "boolean": true, "date": time.Unix(123, 456).UTC(),
+		"text": "a\"b", "blob": []byte{0, 255}, "vector": []float32{0, -1, 1.25},
+	} {
+		t.Run(kind, func(t *testing.T) {
+			v := ScalarValue(x)
+			assert.Equal(t, x, v.Result(kind))
+			assert.Equal(t, x, v.Result("scalar"))
+			want, err := json.Marshal(x)
+			require.NoError(t, err)
+			data, err := v.AppendJSON(nil, kind)
+			require.NoError(t, err)
+			assert.JSONEq(t, string(want), string(data))
+		})
+	}
+	data, err := ScalarValue([]byte("[1]")).AppendJSON(nil, "json")
+	require.NoError(t, err)
+	assert.Equal(t, "[1]", string(data))
+}
+
+func TestCells(t *testing.T) {
+	var row table.RowReader
+	assert.True(t, Expression{Kind: "vector", Name: "v"}.Missing(&row))
+	assert.False(t, ReadValue(Expression{Kind: "text", Name: "label"}, &row).Valid)
+
+	for _, ok := range []bool{false, true} {
+		integer := Expression{Integer: func(*table.RowReader) (int64, bool) { return 1, ok }}
+		number := Expression{Number: func(*table.RowReader) (float64, bool) { return 2, ok }}
+		text := Expression{Read: func(*table.RowReader) any { return "ok" }}
+		var out Result
+		out.AppendRow(nil, []Expression{integer, number, text})
+		assert.Equal(t, !ok, integer.Missing(nil))
+		assert.Equal(t, !ok, number.Missing(nil))
+		assert.False(t, text.Missing(nil))
+		assert.Equal(t, []any{ReadValue(integer, nil).Result("integer"), ReadValue(number, nil).Result("number"), ReadValue(text, nil).Result("text")}, out.Values)
+	}
+}
+
+func TestOrdering(t *testing.T) {
+	for _, tc := range []struct {
+		x       string
+		want    int
+		invalid bool
+	}{
+		{"+2", 1, false}, {"-2", -1, true}, {"3", -1, true}, {"1.0", -1, false}, {"x", -1, false},
+	} {
+		x, err := ast.ParseExprString(tc.x)
+		require.NoError(t, err)
+		pos, err := Position(x, 2)
+		assert.Equal(t, tc.invalid, err != nil)
+		assert.Equal(t, tc.want, pos)
+	}
+	for _, name := range []string{"binary", "nocase", "unknown"} {
+		x, err := ast.ParseExprString("x COLLATE " + name)
+		require.NoError(t, err)
+		var dir Direction
+		_, pos, err := dir.Resolve(&ast.OrderingTerm{X: x, Desc: ast.Pos{Line: 1, Column: 1}}, []string{"a", "b"}, nil)
+		assert.Equal(t, name == "unknown", err != nil)
+		assert.Equal(t, -1, pos)
+		assert.Equal(t, name == "nocase", dir.NoCase)
+		a, b := ScalarValue("A"), ScalarValue("a")
+		assert.Equal(t, dir.NoCase, dir.Compare(&a, &b) == 0)
+		assert.Equal(t, 1, dir.Compare(&Value{}, &a))
+		assert.Equal(t, -1, dir.Compare(&a, &Value{}))
+		assert.Zero(t, dir.Compare(&Value{}, &Value{}))
+	}
+}
+
+func TestSortTuples(t *testing.T) {
+	var n int64
+	order := Order{
+		{Expression: Expression{Read: func(*table.RowReader) any { return "same" }}},
+		{Expression: Expression{Integer: func(*table.RowReader) (int64, bool) { return n, true }}, Direction: Direction{Desc: true}},
+	}
+	var keys []Value
+	for _, n = range []int64{1 << 60, 1<<60 + 1, 1<<60 - 1} {
+		keys = order.Append(keys, nil)
+	}
+	offsets := []int{0, 2, 4}
+	m := &limit.Meter{Verbose: true}
+	Sort(m, offsets, func(a, b int) int { return order.Compare(keys, a, b) })
+	assert.Equal(t, []int{2, 0, 4}, offsets)
+	assert.Equal(t, 3, m.Sorted)
+	assert.Zero(t, order.Compare(keys, 0, 0))
+}
+
+func TestProjectionLabels(t *testing.T) {
+	names, kinds := Columns(4)
+	for _, tc := range []struct {
+		sql, name, want string
+	}{
+		{"SELECT n AS number", "n", "number"},
+		{"SELECT n", "stored", "stored"},
+		{"SELECT n", "", "n"},
+		{"SELECT 3 + 4", "", "3 + 4"},
+	} {
+		stmt, err := ast.NewParser(strings.NewReader(tc.sql)).ParseStatement()
+		require.NoError(t, err)
+		selectStmt, ok := stmt.(*ast.SelectStatement)
+		require.True(t, ok)
+		names = append(names, ColumnName(selectStmt.Columns[0], tc.name))
+		kinds = append(kinds, "integer")
+		assert.Equal(t, tc.want, names[len(names)-1])
+	}
+	names = append(names, "extra")
+	assert.Len(t, names, 5)
+	assert.Equal(t, "integer", kinds[0])
+}
+
+func TestKeyBytes(t *testing.T) {
+	key := []Value{ScalarValue("猫"), ScalarValue(int64(42)), {}, ScalarValue([]byte{1, 2})}
+	assert.Equal(t, int64(165), KeyBytes(key))
+	assert.Zero(t, KeyBytes(nil))
+}
+
+func TestKeyBudget(t *testing.T) {
+	var seen KeySet
+	m := &limit.Meter{Options: limit.Options{MaxGroups: 1, MaxBufferedBytes: 51}}
+	fresh, err := seen.Add(ScalarValue("Cat").Key(true), m)
+	require.NoError(t, err)
+	assert.True(t, fresh)
+	assert.Equal(t, int64(51), m.Memory)
+
+	fresh, err = seen.Add(ScalarValue("CAT").Key(true), m)
+	require.NoError(t, err)
+	assert.False(t, fresh)
+	fresh, err = seen.Add(ScalarValue("dog"), m)
+	assert.ErrorContains(t, err, "exceeds 1 groups")
+	assert.False(t, fresh)
+	assert.Len(t, seen, 1)
+	assert.Equal(t, int64(51), m.Memory)
+	assert.Zero(t, m.Groups)
 }

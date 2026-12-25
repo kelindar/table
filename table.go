@@ -1,6 +1,7 @@
 package table
 
 import (
+	"cmp"
 	"context"
 	"iter"
 	"maps"
@@ -27,31 +28,18 @@ func (t *Table) row(id string, payload []byte) Row {
 // After Store.Close starts, loaded tables remain readable; sleeping tables
 // return ErrClosed because they cannot reload.
 func (t *Table) Read(ctx context.Context, id string) (Row, error) {
-	if err := ctx.Err(); err != nil {
-		return Row{}, err
-	}
 	if err := validateID(id); err != nil {
+		return Row{}, cmp.Or(ctx.Err(), err)
+	}
+	if err := t.lockRows(ctx, t.mu.RLocker()); err != nil {
 		return Row{}, err
 	}
-	for {
-		t.mu.RLock()
-		if t.records == nil {
-			t.mu.RUnlock()
-			if err := t.ensureActive(ctx); err != nil {
-				return Row{}, err
-			}
-			continue
-		}
-		t.touch()
-		r, ok := t.records[id]
-		if !ok || !r.Exists {
-			t.mu.RUnlock()
-			return Row{}, ErrNotFound
-		}
-		result := t.row(id, r.Payload)
-		t.mu.RUnlock()
-		return result, nil
+	r := t.records[id]
+	t.mu.RUnlock()
+	if !r.Exists {
+		return Row{}, ErrNotFound
 	}
+	return t.row(id, r.Payload), nil
 }
 
 // Stats describes the resident state of one table.
@@ -88,56 +76,59 @@ func (t *Table) Stats() Stats {
 // Each call returns an owned row and false indicates exhaustion. Drop the
 // cursor to release unread references. Decoding happens only on field access.
 func (t *Table) Snapshot(ctx context.Context, limit int) (func() (Row, bool), error) {
-	type ref struct {
-		id      string
-		payload []byte
+	if err := t.lockRows(ctx, t.mu.RLocker()); err != nil {
+		return nil, err
 	}
-	var refs []ref
-	for row, err := range t.Each(ctx) {
-		if err != nil {
+	defer t.mu.RUnlock()
+	v, err := t.snapshotLocked(ctx, limit)
+	if err != nil {
+		return nil, err
+	}
+	return v.next, nil
+}
+
+func (t *Table) snapshotLocked(ctx context.Context, limit int) (*rowBatch, error) {
+	if limit <= 0 {
+		limit = len(t.records)
+	}
+	v := &rowBatch{table: t, rows: make([]viewRow, 0, min(limit, t.visible))}
+	for id, r := range t.records {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if refs == nil {
-			size := len(t.records)
-			if limit > 0 {
-				size = min(limit, size)
+		if r.Exists {
+			v.rows = append(v.rows, viewRow{id, r.Payload})
+			if len(v.rows) == limit {
+				break
 			}
-			refs = make([]ref, 0, size)
-		}
-		refs = append(refs, ref{row.id, row.payload})
-		if len(refs) == limit {
-			break
 		}
 	}
-	return func() (Row, bool) {
-		if len(refs) == 0 {
-			return Row{}, false
-		}
-		r := refs[0]
-		refs[0] = ref{}
-		refs = refs[1:]
-		return t.row(r.id, r.payload), true
-	}, nil
+	return v, ctx.Err()
+}
+
+type rowBatch struct {
+	table *Table
+	rows  []viewRow
+}
+
+func (b *rowBatch) next() (Row, bool) {
+	if len(b.rows) == 0 {
+		return Row{}, false
+	}
+	r := b.rows[0]
+	b.rows[0] = viewRow{}
+	b.rows = b.rows[1:]
+	return b.table.row(r.id, r.payload), true
 }
 
 // Count returns the number of visible rows in the local view.
 func (t *Table) Count(ctx context.Context) (int, error) {
-	for {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		t.mu.RLock()
-		if t.records != nil {
-			t.touch()
-			n := t.visible
-			t.mu.RUnlock()
-			return n, nil
-		}
-		t.mu.RUnlock()
-		if err := t.ensureActive(ctx); err != nil {
-			return 0, err
-		}
+	if err := t.lockRows(ctx, t.mu.RLocker()); err != nil {
+		return 0, err
 	}
+	n := t.visible
+	t.mu.RUnlock()
+	return n, nil
 }
 
 type rowView struct {
@@ -174,25 +165,25 @@ func (t *Table) track(id string, before recordState, visible bool) {
 	}
 }
 
+const cursorSize = 64
+
 // Cursor starts a single-consumer snapshot. Call close when finished,
 // even after exhaustion. Do not call next and close concurrently. Context
 // controls opening only. Rows are owned. Readers buffer 64 references and
 // retain the first version of each changed row while the cursor is open.
 func (t *Table) Cursor(ctx context.Context) (next func() (Row, bool), close func(), err error) {
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, err
-		}
-		t.mu.Lock()
-		if t.records != nil {
-			break
-		}
-		t.mu.Unlock()
-		if err := t.ensureActive(ctx); err != nil {
-			return nil, nil, err
-		}
+	if err := t.lockRows(ctx, &t.mu); err != nil {
+		return nil, nil, err
 	}
-	t.touch()
+	// A single batch needs neither an iterator nor tracking of later edits.
+	if len(t.records) <= cursorSize {
+		defer t.mu.Unlock()
+		v, err := t.snapshotLocked(ctx, 0)
+		if err != nil {
+			return nil, nil, err
+		}
+		return v.next, func() { v.rows = nil }, nil
+	}
 	records := t.records
 	view := new(rowView)
 	if t.cursors == nil {
@@ -200,18 +191,19 @@ func (t *Table) Cursor(ctx context.Context) (next func() (Row, bool), close func
 	}
 	t.cursors[view] = struct{}{}
 	t.mu.Unlock()
-	var buf [64]viewRow
+	var buf [cursorSize]viewRow
 	pull, stop := iter.Pull(func(yield func(int) bool) {
 		n := 0
 		for id, r := range records {
-			v, ok := view.prior[id]
-			if !ok && r.Exists {
-				v = viewRow{id, r.Payload}
+			if view.prior != nil {
+				if old, changed := view.prior[id]; changed {
+					r.Payload, r.Exists = old.payload, old.id != ""
+				}
 			}
-			if v.id == "" {
+			if !r.Exists {
 				continue
 			}
-			buf[n] = v
+			buf[n] = viewRow{id, r.Payload}
 			n++
 			if n == len(buf) {
 				if !yield(n) {

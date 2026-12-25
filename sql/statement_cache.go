@@ -41,7 +41,7 @@ func (c *connector) statement(query string) (*stmt, error) {
 		return nil, engine.Failure("limit", err)
 	}
 	p.Prepare()
-	s := &stmt{engine: c.engine, sql: p, inputs: p.NumInput(query)}
+	s := &stmt{engine: c.engine, sql: p}
 	if !keep {
 		return s, nil
 	}

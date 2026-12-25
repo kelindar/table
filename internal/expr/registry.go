@@ -57,7 +57,7 @@ func init() {
 	clock := func(name, args, returns string, min int) {
 		add(name, args, returns, scalarDef{min: min, max: -1, clock: true, eval: named(name, dateCall)})
 	}
-	add("abs", "number", "number", bound(1, 1, bindMath))
+	add("abs", "number", "number", bound(1, 1, bindAbs))
 	add("acos", "number", "real", unaryMath(math.Acos))
 	add("asin", "number", "real", unaryMath(math.Asin))
 	add("atan", "number", "real", unaryMath(math.Atan))
@@ -65,7 +65,7 @@ func init() {
 	family("base64", "text or blob", "text", 1, 1, stringCall)
 	add("ceil", "number", "real", unaryMath(math.Ceil))
 	add("ceiling", "number", "real", unaryMath(math.Ceil))
-	add("coalesce", "value, ...", "value", scalarDef{min: 2, max: -1, special: (*translator).special})
+	add("coalesce", "value, ...", "value", bound(2, -1, (*translator).nullable))
 	add("concat", "value, ...", "text", bound(1, -1, bindConcat))
 	add("concat_ws", "separator, value, ...", "text", bound(2, -1, bindConcat))
 	add("cos", "number", "real", unaryMath(math.Cos))
@@ -84,15 +84,15 @@ func init() {
 	add("greatest", "value, ...", "value", bound(1, -1, bindExtremum))
 	family("hex", "text or blob", "text", 1, 1, stringCall)
 	add("if", "boolean, value, fallback", "value", scalarDef{min: 3, max: 3, special: (*translator).special})
-	add("ifnull", "value, value", "value", scalarDef{min: 2, max: 2, special: (*translator).special})
+	add("ifnull", "value, value", "value", bound(2, 2, (*translator).nullable))
 	add("iif", "boolean, value, fallback", "value", scalarDef{min: 3, max: 3, special: (*translator).special})
 	family("instr", "text, substring", "integer", 2, 2, stringCall)
 	add("json_array", "values...", "json", bound(0, -1, (*translator).document))
 	family("json_array_length", "document [, path]", "integer", 1, 2, jsonCall)
 	family("json_contains", "document, candidate", "boolean", 2, 2, jsonQuery)
-	family("json_exists", "document, path", "boolean", 2, 2, jsonQuery)
-	add("json_extract", "document, path", "scalar", bound(2, 2, func(t *translator, name string, args []term) (term, error) {
-		return t.extract(name, "scalar", args), nil
+	family("json_exists", "document, path", "boolean", 2, 2, jsonCall)
+	add("json_extract", "document, path", kindScalar, bound(2, 2, func(t *translator, name string, args []term) (term, error) {
+		return t.extract(name, kindScalar, args), nil
 	}))
 	add("json_insert", "document, path, value, ...", "json", bound(3, -1, (*translator).document))
 	family("json_keys", "document", "json", 1, 1, jsonQuery)
@@ -107,15 +107,15 @@ func init() {
 	add("l2_distance", "vector, query", "real", scalarDef{vector: true})
 	add("least", "value, ...", "value", bound(1, -1, bindExtremum))
 	family("left", "text, count", "text", 2, 2, stringCall)
-	add("length", "text or blob", "integer", scalarDef{min: 1, max: 1, special: (*translator).special})
+	add("length", "text or blob", "integer", bound(1, 1, (*translator).length))
 	add("ln", "number", "real", unaryMath(math.Log))
 	add("log", "[base, ]number", "real", numericCall(1, 2, logarithm))
 	add("log10", "number", "real", unaryMath(math.Log10))
-	add("lower", "text", "text", scalarDef{min: 1, max: 1, special: (*translator).special})
+	add("lower", "text", "text", bound(1, 1, (*translator).changeCase))
 	family("lpad", "text, length [, padding]", "text", 2, 3, stringCall)
 	add("ltrim", "text [, characters]", "text", bound(1, 2, bindText))
 	add("mod", "number, number", "real", binaryMath(math.Mod))
-	add("nullif", "value, value", "value", scalarDef{min: 2, max: 2, special: (*translator).special})
+	add("nullif", "value, value", "value", bound(2, 2, (*translator).nullable))
 	family("octet_length", "text or blob", "integer", 1, 1, stringCall)
 	add("pi", "", "real", bound(0, 0, bindPi))
 	add("pow", "number, number", "real", binaryMath(math.Pow))
@@ -125,7 +125,7 @@ func init() {
 	add("replace", "text, old, new", "text", bound(3, 3, bindText))
 	family("reverse", "text", "text", 1, 1, stringCall)
 	family("right", "text, count", "text", 2, 2, stringCall)
-	add("round", "number [, digits]", "real", bound(1, 2, bindMath))
+	add("round", "number [, digits]", "real", bound(1, 2, bindRound))
 	family("rpad", "text, length [, padding]", "text", 2, 3, stringCall)
 	add("rtrim", "text [, characters]", "text", bound(1, 2, bindText))
 	add("sign", "number", "integer", strict(1, 1, signCall))
@@ -144,7 +144,7 @@ func init() {
 	family("unbase64", "text", "blob", 1, 1, stringCall)
 	family("unhex", "text", "blob", 1, 1, stringCall)
 	clock("unixepoch", "date, modifiers...", "integer", 1)
-	add("upper", "text", "text", scalarDef{min: 1, max: 1, special: (*translator).special})
+	add("upper", "text", "text", bound(1, 1, (*translator).changeCase))
 	add("vector_dimensions", "vector", "integer", scalarDef{vector: true})
 	add("vector_norm", "vector", "real", scalarDef{vector: true})
 	add("vector_normalize", "vector", "vector", scalarDef{vector: true})
@@ -189,5 +189,5 @@ func (t *translator) function(n *sql.Call) (term, error) {
 }
 
 func bindPi(*translator, string, []term) (term, error) {
-	return term{kind: "number", node: constant(float64(math.Pi))}, nil
+	return term{kind: "number", value: float64(math.Pi)}, nil
 }

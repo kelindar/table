@@ -1,6 +1,7 @@
 package table
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/kelindar/table/internal/codec"
@@ -17,6 +18,28 @@ type stagedWrite struct {
 type writeGroup struct {
 	done chan struct{}
 	err  error
+}
+
+// Writers may take the command lock or inherit it from a staged group.
+// An unbuffered handoff cannot strand a group if the receiver cancels.
+func (t *Table) lockWriter(ctx context.Context) error {
+	if t.handoff == nil {
+		return t.commandMu.acquire(ctx)
+	}
+	select {
+	case t.commandMu <- struct{}{}:
+		return nil
+	default:
+	}
+	t.waiting.Add(1)
+	defer t.waiting.Add(-1)
+	select {
+	case t.commandMu <- struct{}{}:
+	case <-t.handoff:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return nil
 }
 
 // commitGroup runs under commandMu. Readers keep the previous view during
@@ -52,7 +75,7 @@ func (t *Table) replay(pos wal.Position, payload []byte) error {
 	if err := t.validateMutation(&m); err != nil {
 		return fmt.Errorf("table: validate WAL record: %w", err)
 	}
-	row, changed, err := t.fields.prepareMutation(t.records[m.ID], m)
+	row, changed, err := t.fields.prepareMutation(t.records[m.ID], m, cacheRows)
 	if err != nil || !changed {
 		return err
 	}
@@ -62,7 +85,7 @@ func (t *Table) replay(pos wal.Position, payload []byte) error {
 	}
 	t.installRow(m, row)
 	t.observe(m.Stamp)
-	t.enqueue(queued{mutation: m, size: size, pos: pos})
+	t.enqueue(queued{Mutation: m, size: size, pos: pos})
 	return nil
 }
 

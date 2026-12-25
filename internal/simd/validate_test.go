@@ -12,11 +12,11 @@ func TestFinite(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		size            int
-		valid           func(string) bool
+		valid, fallback func(string) bool
 		finite, invalid []uint32
 	}{
-		{"half", 2, Finite16, []uint32{0, 0x8000, 1, 0x7bff, 0xfbff}, []uint32{0x7c00, 0xfc00, 0x7c01, 0xffff}},
-		{"float", 4, Finite32, []uint32{0, 0x80000000, 1, 0x7f7fffff, 0xff7fffff}, []uint32{0x7f800000, 0xff800000, 0x7f800001, 0xffffffff}},
+		{"half", 2, Finite16, scalar16, []uint32{0, 0x8000, 1, 0x7bff, 0xfbff}, []uint32{0x7c00, 0xfc00, 0x7c01, 0xffff}},
+		{"float", 4, Finite32, scalar32, []uint32{0, 0x80000000, 1, 0x7f7fffff, 0xff7fffff}, []uint32{0x7f800000, 0xff800000, 0x7f800001, 0xffffffff}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.False(t, tc.valid("x"))
@@ -34,9 +34,11 @@ func TestFinite(t *testing.T) {
 					put(i, tc.finite[i%len(tc.finite)])
 				}
 				require.True(t, tc.valid(string(raw)[1:]))
+				require.True(t, tc.fallback(string(raw)[1:]))
 				for i := range n {
 					put(i, tc.invalid[i%len(tc.invalid)])
 					require.False(t, tc.valid(string(raw)[1:]), "length %d index %d", n, i)
+					require.False(t, tc.fallback(string(raw)[1:]))
 					put(i, 0)
 				}
 			}

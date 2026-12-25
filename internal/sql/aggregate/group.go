@@ -16,24 +16,24 @@ import (
 // A plan belongs to one execution. Reads in the result expressions refer
 // to the current group, never to an arbitrary input row.
 type Plan struct {
-	block                *extremaBlock
-	Columns, Kinds       []string
-	meter                *limit.Meter
-	keys, inputs         []record.Expression
-	keyNames, inputNames []string
-	aggregates           []aggregate
-	orders               [][]record.SortField
-	text                 strings.Builder
-	filters              []record.Predicate
-	loaded               []bool
-	fields               []expr.Input
-	aliases              map[string]expr.Input
-	having               expr.Input
-	order                []groupOrder
-	distinct             bool
+	block          *extremaBlock
+	Columns, Kinds []string
+	Collations     record.Collations
+	meter          *limit.Meter
+	keys, inputs   []record.Expression
+	keyRefs        []groupRef
+	inputNames     []string
+	aggregates     []aggregate
+	orders         [][]record.SortField
+	filters        []record.Predicate
+	loaded         []bool
+	fields         []groupField
+	having         groupField
+	order          []groupOrder
+	sortReads      []func() any
+	distinct       bool
 
-	fold    []bool
-	folded  []record.Value
+	fold    record.Collations
 	index   groupIndex
 	scratch []record.Value
 	// Store keys and accumulators in flat slices indexed by group number.
@@ -44,12 +44,19 @@ type Plan struct {
 	err     error
 }
 
-func (p *Plan) key(i int) expr.Input {
-	return expr.Input{Kind: p.keys[i].Kind, Read: func() any { return p.keyData[p.current*len(p.keys)+i].Result(p.keys[i].Kind) }}
+// A grouped output either reads a key directly or computes a result.
+type groupField struct {
+	Kind string
+	Read func() any
+	slot int // one-based key position, zero for a computed result
+}
+
+func (p *Plan) key(i int) groupField {
+	return groupField{slot: i + 1, Kind: p.keys[i].Kind, Read: func() any { return p.keyData[p.current*len(p.keys)+i].Result(p.keys[i].Kind) }}
 }
 
 func New(ctx context.Context, b Binder, n *ast.SelectStatement, grouped bool) (*Plan, error) {
-	p := &Plan{aliases: make(map[string]expr.Input)}
+	p := &Plan{}
 	if !grouped { // SELECT DISTINCT uses the projected tuple as its group key.
 		var out record.Result
 		fields, err := b.Project(ctx, n.Columns, &out)
@@ -57,32 +64,19 @@ func New(ctx context.Context, b Binder, n *ast.SelectStatement, grouped bool) (*
 			return nil, err
 		}
 		p.keys = fields
-		index := 0
-		for _, col := range n.Columns {
-			if col.Star.IsValid() {
-				index += b.Width()
-				continue
-			}
-			if _, nocase, err := record.SortExpr(col.Expr); err != nil {
-				return nil, err
-			} else if nocase {
-				p.foldKey(index)
-			}
-			index++
-		}
+		p.fold, p.Collations = out.Collations, out.Collations
 		p.Columns, p.Kinds = out.Columns, out.Kinds
-		for i, name := range p.Columns {
-			f := p.key(i)
-			p.fields = append(p.fields, f)
-			p.aliases[name] = f
-			if fields[i].Name != "" {
-				p.aliases[fields[i].Name] = f
-			}
+		p.fields = make([]groupField, len(fields))
+		for i := range fields {
+			p.fields[i] = p.key(i)
 		}
 		return p, nil
 	}
-	p.distinct = n.Distinct.IsValid()
+	p.Columns, p.Kinds = record.Columns(len(n.Columns))
+	p.fields = make([]groupField, 0, len(n.Columns))
+	p.distinct = n.Distinct.IsValid() && len(n.GroupByExprs) > 0
 	p.keys = make([]record.Expression, len(n.GroupByExprs))
+	p.keyRefs = make([]groupRef, 0, len(n.GroupByExprs))
 	for _, x := range n.GroupByExprs {
 		pos, err := record.Position(x, len(n.Columns))
 		if err != nil {
@@ -103,62 +97,113 @@ func New(ctx context.Context, b Binder, n *ast.SelectStatement, grouped bool) (*
 				}
 			}
 		}
-		inner, nocase, err := record.SortExpr(x)
+		inner, c, err := record.SortExpr(x)
 		if err != nil {
 			return nil, err
 		}
-		if nocase {
-			p.foldKey(len(p.keyNames))
+		ref := groupRef{inner, inner.String()}
+		if strings.Contains(ref.name, "?") && slices.Contains(p.keyRefs, ref) {
+			continue // The same projected parameter was referenced twice.
 		}
-		p.keyNames = append(p.keyNames, inner.String())
+		p.fold.Set(len(p.keyRefs), len(p.keys), c)
+		p.keyRefs = append(p.keyRefs, ref)
 	}
-	for _, col := range n.Columns {
+	p.keys = p.keys[:len(p.keyRefs)]
+	for i, col := range n.Columns {
 		if col.Star.IsValid() {
 			return nil, fmt.Errorf("expected a group key or aggregate")
 		}
-		f, err := p.output(ctx, b, col.Expr, false)
+		x, c, err := record.SortExpr(col.Expr)
 		if err != nil {
 			return nil, err
 		}
-		name := col.Expr.String()
-		if id, ok := col.Expr.(*ast.Ident); ok {
-			name = id.Name
+		p.Collations.Set(i, len(n.Columns), c)
+		f, err := p.output(ctx, b, x, false)
+		if err != nil {
+			return nil, err
 		}
-		if col.Alias != nil {
-			name = col.Alias.Name
-		}
+		name := record.ColumnName(col, "")
 		p.Columns = append(p.Columns, name)
 		p.Kinds = append(p.Kinds, f.Kind)
 		p.fields = append(p.fields, f)
-		p.aliases[name] = f
 	}
 	return p, nil
 }
 
-type groupOrder struct {
-	read func() any
-	key  int
-	record.Direction
+// GROUP BY positions and aliases refer to the projected node itself.
+// Separate occurrences of a positional parameter never share a key.
+type groupRef struct {
+	node ast.Expr
+	name string
 }
 
-func (p *Plan) foldKey(index int) {
-	if p.fold == nil {
-		p.fold = make([]bool, len(p.keys))
-		p.folded = make([]record.Value, len(p.keys))
+// Match a position or alias by identity before formatting SQL. Scan only
+// when two different nodes have identical text containing a question mark.
+func (p *Plan) keyIndex(x ast.Expr) int {
+	if len(p.keyRefs) == 0 {
+		return -1
 	}
-	p.fold[index] = true
+	if i := slices.IndexFunc(p.keyRefs, func(ref groupRef) bool { return ref.node == x }); i >= 0 {
+		return i
+	}
+	name := x.String()
+	i := slices.IndexFunc(p.keyRefs, func(ref groupRef) bool { return ref.name == name })
+	if i < 0 {
+		return -1
+	}
+	if strings.Contains(name, "?") {
+		scanner := ast.NewScanner(strings.NewReader(name))
+		for _, tok, _ := scanner.Scan(); tok != ast.EOF && tok != ast.ILLEGAL; _, tok, _ = scanner.Scan() {
+			if tok == ast.BIND {
+				return -1
+			}
+		}
+	}
+	return i
+}
+
+type groupOrder struct {
+	computed bool
+	key      int
+	record.Direction
 }
 
 // Ordered groups retain their text inputs until sorting. Pack the strings
 // into growing blocks instead of allocating a copy for every row.
 func (p *Plan) input(f record.Expression, row *table.RowReader) record.Value {
-	if len(p.orders) == 0 || f.Kind != "text" || f.Name == "" || f.Name == "_id" {
+	if len(p.orders) == 0 || !f.DirectText() {
 		return record.ReadValue(f, row)
 	}
 	s, ok := row.BorrowText(f.Name)
-	start := p.text.Len()
-	p.text.WriteString(s)
-	return record.Value{Valid: ok, Text: p.text.String()[start:]}
+	return record.Value{Valid: ok, Text: p.index.save([]byte(s))}
+}
+
+func (p *Plan) lookup(row *table.RowReader, key []record.Value) (int, bool) {
+	if len(key) == 1 {
+		switch f := p.keys[0]; f.Kind {
+		case textKind:
+			return p.index.text(row, f, &key[0], p.fold.At(0) == expr.NoCase)
+		case kindInteger, kindNumber, kindNull, kindBoolean:
+			key[0] = record.ReadValue(f, row)
+			return p.index.number(key[0])
+		}
+	}
+	for i, f := range p.keys {
+		if f.DirectText() {
+			key[i].Text, key[i].Valid = row.BorrowText(f.Name)
+		} else {
+			key[i] = record.ReadValue(f, row)
+		}
+	}
+	index, fresh := p.index.find(key, p.fold)
+	if fresh {
+		for i, f := range p.keys {
+			if f.DirectText() {
+				key[i].Text = p.index.save([]byte(key[i].Text))
+			}
+		}
+	}
+	return index, fresh
 }
 
 func (p *Plan) Add(row *table.RowReader) error {
@@ -169,43 +214,12 @@ func (p *Plan) Add(row *table.RowReader) error {
 	key, args := p.scratch[:len(p.keys)], p.scratch[len(p.keys):]
 	index := 0
 	if len(key) > 0 {
-		for i, f := range p.keys {
-			if len(key) == 1 && f.Kind == "text" && f.Name != "" && f.Name != "_id" {
-				key[i].Text, key[i].Int, key[i].Valid = row.BorrowTextKey(f.Name)
-			} else {
-				key[i] = record.ReadValue(f, row)
-			}
-		}
 		var fresh bool
-		lookup := key
-		if p.fold != nil {
-			copy(p.folded, key)
-			for i, fold := range p.fold {
-				if fold {
-					p.folded[i].Text = strings.ToLower(key[i].Text)
-				}
-			}
-			lookup = p.folded
-		}
-		if len(key) == 1 && p.keys[0].Kind == "text" {
-			if p.fold == nil && key[0].Int > 0 {
-				index, fresh = p.index.number(key[0])
-				key[0].Int = 0
-			} else {
-				index, fresh = p.index.text(lookup[0], &key[0])
-			}
-		} else if len(key) == 1 && (numberKind(p.keys[0].Kind) || p.keys[0].Kind == "boolean" || p.keys[0].Kind == "date") {
-			index, fresh = p.index.number(lookup[0])
-		} else {
-			index, fresh = p.index.find(lookup)
-		}
+		index, fresh = p.lookup(row, key)
 		if fresh {
 			p.Rows++
 			if p.meter != nil {
-				size := int64(96*len(p.aggregates) + 40*len(key))
-				for _, v := range key {
-					size += int64(len(v.Text))
-				}
+				size := int64(96*len(p.aggregates)) + record.KeyBytes(key)
 				if err := p.meter.Group(p.Rows, size); err != nil {
 					return err
 				}
@@ -214,6 +228,9 @@ func (p *Plan) Add(row *table.RowReader) error {
 			p.states = slices.Grow(p.states, len(p.aggregates))[:len(p.states)+len(p.aggregates)]
 		}
 	}
+	if len(p.aggregates) == 0 {
+		return nil
+	} // DISTINCT needs only the key.
 	if p.loaded == nil {
 		for i, f := range p.inputs {
 			args[i] = p.input(f, row)
@@ -221,72 +238,44 @@ func (p *Plan) Add(row *table.RowReader) error {
 	} else {
 		clear(p.loaded)
 	}
-	for i, a := range p.aggregates {
+	for i := range p.aggregates {
+		a := &p.aggregates[i]
 		if a.filter > 0 && !p.filters[a.filter-1](row) {
 			continue
 		}
-		v := record.Value{Valid: true}
-		if a.input >= 0 {
-			if p.loaded != nil && !p.loaded[a.input] {
-				args[a.input] = p.input(p.inputs[a.input], row)
-				p.loaded[a.input] = true
+
+		// Filtered aggregates share inputs, but only read them after a match.
+		if p.loaded != nil {
+			for _, slot := range [...]int{a.input, a.key} {
+				if slot >= 0 && !p.loaded[slot] {
+					args[slot] = p.input(p.inputs[slot], row)
+					p.loaded[slot] = true
+				}
 			}
-			v = args[a.input]
+		}
+		v := input{Value: record.Value{Valid: true}, key: a.separator}
+		if a.input >= 0 {
+			v.Value = args[a.input]
 		}
 		state := &p.states[index*len(p.aggregates)+i]
-		if a.reducer.input == pairInput {
-			if p.loaded != nil && !p.loaded[a.key] {
-				args[a.key] = p.input(p.inputs[a.key], row)
-				p.loaded[a.key] = true
-			}
-			if err := state.pair(a, v, args[a.key]); err != nil {
-				return err
-			}
-			continue
-		}
-		if a.op == "json_group_object" {
-			if p.loaded != nil {
-				args[a.key] = p.input(p.inputs[a.key], row)
-			}
+		if a.op == objectOp {
 			key := args[a.key]
 			if !key.Valid {
 				continue
 			}
-			a.separator = key.Text
+			v.key = key.Text
 		}
-		if a.order > 0 {
-			order := p.orders[a.order-1]
-			state.enqueue(row, order, v, a.separator)
-			if p.meter != nil {
-				size := int64(64 + len(v.Text) + len(a.separator) + len(order)*40)
-				keys := state.buffer.keys
-				for _, k := range keys[len(keys)-len(order):] {
-					size += int64(len(k.Text))
-				}
-				if err := p.meter.Reserve(size); err != nil {
-					return err
-				}
-			}
-			continue
+		var err error
+		switch {
+		case a.reducer.input == pairInput:
+			err = state.pair(a, v.Value, args[a.key])
+		case a.order > 0:
+			err = state.enqueue(row, p.orders[a.order-1], v, p.meter)
+		default:
+			err = state.add(a, v, p.meter)
 		}
-		before := len(state.data)
-		old := state.count
-		if err := state.add(a, v); err != nil {
+		if err != nil {
 			return err
-		}
-		if p.meter != nil && old != state.count {
-			size := len(state.data) - before
-			if a.reducer.input == quantileInput {
-				size += 8
-			}
-			if a.distinct || a.op == "mode" {
-				size += 48 + len(v.Text)
-			}
-			if size > 0 {
-				if err := p.meter.Reserve(int64(size)); err != nil {
-					return err
-				}
-			}
 		}
 	}
 	return nil
@@ -301,9 +290,8 @@ func (p *Plan) Reset() {
 	p.err = nil
 	p.meter = nil
 	p.current = 0
-	p.text.Reset()
+	p.index.stored.Reset()
 	clear(p.scratch)
-	clear(p.folded)
 	if len(p.keys) == 0 {
 		for i := range p.states {
 			s := &p.states[i]
@@ -322,12 +310,11 @@ func (p *Plan) Reset() {
 		}
 		return
 	}
-	if p.Rows > 4096 || cap(p.states) > 8192 || cap(p.keyData) > 8192 {
+	if p.Rows > 4096 || cap(p.states) > 8192 || cap(p.keyData) > 8192 || cap(p.index.buf) > 65536 {
 		p.index = groupIndex{}
 		p.states = nil
 		p.keyData = nil
 	} else {
-		clear(p.index.single)
 		clear(p.index.numeric)
 		clear(p.index.multi)
 		p.index.missing = 0
@@ -342,7 +329,6 @@ func (p *Plan) Reset() {
 // Binder resolves row expressions in SQL argument order. Plans own the
 // resulting readers, never the binder or the caller's context.
 type Binder interface {
-	Width() int
 	Has(string) bool
 	Expr(context.Context, ast.Expr) (record.Expression, error)
 	Project(context.Context, []*ast.ResultColumn, *record.Result) ([]record.Expression, error)
@@ -351,13 +337,12 @@ type Binder interface {
 	Timestamp(*ast.TimestampLit) (expr.Input, error)
 }
 
-func (p *Plan) Ordered() bool { return len(p.order) > 0 }
 func (p *Plan) Init(m *limit.Meter) error {
 	p.meter = m
 	if p.block == nil && p.canBatch() {
 		p.block = new(extremaBlock)
 	}
-	if m != nil && p.Rows > 0 {
+	if p.Rows > 0 {
 		return m.Group(p.Rows, int64(96*len(p.aggregates)))
 	}
 	return nil

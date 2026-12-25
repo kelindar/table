@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kelindar/table/internal/codec"
 	"github.com/stretchr/testify/assert"
@@ -160,4 +161,40 @@ func BenchmarkColumnCheck(b *testing.B) {
 			}
 		})
 	}
+}
+
+// Persisted schemas are compiled again when a table is opened. Both the
+// declaration and dictionary codes must survive that round trip.
+func FuzzColumnCheck(f *testing.F) {
+	for _, seed := range [][2]string{
+		{"order", "text in ('z','a','it''s','')"},
+		{"name", "TEXT CHECK (name IN ('A','B') OR length(name) = 4)"},
+		{"n", "INTEGER CHECK (n > -1 AND n != 4)"},
+		{"x", "REAL BETWEEN -.1 AND +3e2"},
+		{"start", "DATETIME >= '2025-01-01T00:00:00Z'"},
+		{"enabled", "BOOLEAN = true"},
+		{"amount", "INTEGER CHECK (amount % 2 = 0)"},
+		{"v", "vector32(3)"},
+		{"a\"b", "text IN ('one','two')"},
+	} {
+		f.Add(seed[0], seed[1])
+	}
+	f.Fuzz(func(t *testing.T, id, decl string) {
+		if id == "" || !utf8.ValidString(id) || len(id)+len(decl) > 4096 {
+			t.Skip()
+		}
+		name, def := parseColumn(id, decl)
+		if name == "" {
+			return
+		}
+		again, stored := storedColumn(id, name)
+		require.Equal(t, name, again)
+		assert.Equal(t, def.kind, stored.kind)
+		assert.Equal(t, def.labels, stored.labels)
+		assert.Equal(t, def.ids, stored.ids)
+		for i, label := range stored.labels {
+			require.Contains(t, stored.ids, label)
+			assert.Equal(t, i, stored.ids[label])
+		}
+	})
 }

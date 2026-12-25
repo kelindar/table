@@ -3,9 +3,12 @@ package table
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"math"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -190,16 +193,15 @@ func TestStoreValidation(t *testing.T) {
 }
 
 func testStoreOpenBranches(t *testing.T) {
-	_, bucket := testBucket(t)
+	server, bucket := testBucket(t)
 	ctx := context.Background()
 	store, err := New("s3://table-test/open-branches", WithBucket(bucket))
 	require.NoError(t, err)
 	table, err := store.Open(ctx, "items", testSchema())
 	require.NoError(t, err)
 	otherSchema := Schema{"other": "TEXT"}
-	require.NoError(t, store.lockLifecycle(ctx))
-	_, err = store.openTableLocked(ctx, "items", otherSchema, mustFields(otherSchema))
-	store.unlockLifecycle()
+	server.PutObject(store.key("items", "schema.bin"), mustPackSchema(t, otherSchema))
+	_, err = store.Open(ctx, "items", nil)
 	assert.ErrorIs(t, err, ErrInvalidSchema)
 
 	closing, err := New("s3://table-test/closing", WithBucket(bucket))
@@ -266,20 +268,11 @@ func testConcurrentClose(t *testing.T) {
 	require.NoError(t, err)
 	_, receipt := writeValues(t, table, ctx, "", map[string]any{"score": float64(1)})
 
-	errs := make(chan error, 2)
 	var wg sync.WaitGroup
 	for range 2 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			errs <- store.Close(ctx)
-		}()
+		wg.Go(func() { assert.NoError(t, store.Close(ctx)) })
 	}
 	wg.Wait()
-	close(errs)
-	for err := range errs {
-		assert.NoError(t, err)
-	}
 	assert.NoError(t, receipt.Wait())
 	assert.ErrorIs(t, store.Sync(ctx), ErrClosed)
 }
@@ -329,117 +322,81 @@ func testConcurrentWriters(t *testing.T) {
 	defer cancel()
 	const writerCount = 6
 	const rowsPerWriter = 24
-	base, err := New("s3://table-test/stress", WithBucket(bucket))
-	require.NoError(t, err)
-	first, err := base.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
-	stores := []*Store{base}
-	tables := []*Table{first}
+	// Refresh explicitly below. Periodic polling would issue a second set
+	// of reads under load and race the test's controlled refresh points.
+	open := func(schema Schema) *Table {
+		t.Helper()
+		store, err := New("s3://table-test/stress", WithBucket(bucket), WithRefreshInterval(time.Hour))
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, store.Close(context.Background())) })
+		items, err := store.Open(ctx, "items", schema)
+		require.NoError(t, err)
+		return items
+	}
+	tables := make([]*Table, writerCount)
+	tables[0] = open(testSchema())
 	for i := 1; i < writerCount; i++ {
-		store, err := New("s3://table-test/stress", WithBucket(bucket))
-		require.NoError(t, err)
-		table, err := store.Open(ctx, "items", nil)
-		require.NoError(t, err)
-		stores = append(stores, store)
-		tables = append(tables, table)
+		tables[i] = open(nil)
 	}
 
+	reader := open(nil)
 	start := make(chan struct{})
-	errs := make(chan error, writerCount*rowsPerWriter+writerCount*20)
-	ids := make(chan string, writerCount*rowsPerWriter)
+	ids := make([]string, writerCount*rowsPerWriter)
 	var wg sync.WaitGroup
 	for writer, table := range tables {
-		wg.Add(1)
-		go func(writer int, table *Table) {
-			defer wg.Done()
+		wg.Go(func() {
 			<-start
-			for n := 0; n < rowsPerWriter; n++ {
+			for n := range rowsPerWriter {
 				created, receipt := table.Write(ctx, "", func(row *Row) error {
 					if err := row.Set("name", fmt.Sprintf("writer-%d-row-%d", writer, n)); err != nil {
 						return err
 					}
 					return row.Set("score", float64(n))
 				})
-				if receipt.err != nil {
-					errs <- receipt.err
-					continue
-				}
-				ids <- created.ID()
-				if err := receipt.Wait(); err != nil {
-					errs <- err
-				}
+				assert.NoError(t, receipt.Wait())
+				ids[writer*rowsPerWriter+n] = created.ID()
 			}
-		}(writer, table)
+		})
 	}
-	readerStore, err := New("s3://table-test/stress", WithBucket(bucket))
-	require.NoError(t, err)
-	reader, err := readerStore.Open(ctx, "items", nil)
-	require.NoError(t, err)
-	for i := 0; i < 2; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 2 {
+		wg.Go(func() {
 			<-start
-			for j := 0; j < 20; j++ {
-				if err := reader.Refresh(ctx); err != nil {
-					errs <- err
+			for range 20 {
+				if !assert.NoError(t, reader.Refresh(ctx)) {
 					return
 				}
 				for _, err := range reader.Each(ctx) {
-					if err != nil {
-						errs <- err
+					if !assert.NoError(t, err) {
 						return
 					}
 				}
 			}
-		}()
+		})
 	}
 	close(start)
 	wg.Wait()
-	close(errs)
-	for err := range errs {
-		assert.NoError(t, err)
-	}
-	assert.Len(t, ids, writerCount*rowsPerWriter)
 	require.NoError(t, reader.Refresh(ctx))
-	firstID := ""
-	seen := 0
+	var seen []string
 	for row, err := range reader.Each(ctx) {
 		require.NoError(t, err)
-		if firstID == "" {
-			firstID = row.ID()
-		}
-		seen++
+		seen = append(seen, row.ID())
 	}
-	assert.Equal(t, writerCount*rowsPerWriter, seen)
+	require.ElementsMatch(t, ids, seen)
+	firstID := ids[0]
 	require.NotEmpty(t, firstID)
 
 	for _, table := range tables {
 		require.NoError(t, table.Refresh(ctx))
 	}
-	var updateWG sync.WaitGroup
-	updateErrs := make(chan error, len(tables))
 	for writer, table := range tables {
-		updateWG.Add(1)
-		go func(writer int, table *Table) {
-			defer updateWG.Done()
+		wg.Go(func() {
 			_, receipt := table.Write(ctx, firstID, func(row *Row) error {
 				return row.Set("score", float64(writer))
 			})
-			if receipt.err != nil {
-				updateErrs <- receipt.err
-				return
-			}
-			if err := receipt.Wait(); err != nil {
-				updateErrs <- err
-			}
-		}(writer, table)
+			assert.NoError(t, receipt.Wait())
+		})
 	}
-	updateWG.Wait()
-	close(updateErrs)
-	for err := range updateErrs {
-		assert.NoError(t, err)
-	}
+	wg.Wait()
 	for _, table := range tables {
 		require.NoError(t, table.Refresh(ctx))
 	}
@@ -450,9 +407,213 @@ func testConcurrentWriters(t *testing.T) {
 	require.True(t, ok)
 	assert.GreaterOrEqual(t, score, float64(0))
 	assert.Less(t, score, float64(writerCount))
+}
 
-	require.NoError(t, readerStore.Close(ctx))
-	for _, store := range stores {
-		require.NoError(t, store.Close(ctx))
+type panicListing struct {
+	objectStore
+	fail atomic.Bool
+}
+
+func (s *panicListing) List(ctx context.Context, key string) ([]fs.DirEntry, error) {
+	if s.fail.Load() {
+		panic("listing unavailable")
+	}
+	return s.objectStore.List(ctx, key)
+}
+
+func TestMaintenancePanic(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	store, err := New("s3://table-test/maintenance-panic", WithBucket(bucket), WithRefreshInterval(10*time.Millisecond), WithWAL(t.TempDir()))
+	require.NoError(t, err)
+	storage := &panicListing{objectStore: store.storage}
+	store.storage = storage
+	t.Cleanup(func() {
+		storage.fail.Store(false)
+		assert.NoError(t, store.Close(context.Background()))
+	})
+	table, err := store.Open(ctx, "items", testSchema())
+	require.NoError(t, err)
+	storage.fail.Store(true)
+	require.Eventually(t, func() bool {
+		_, err := table.RefreshStatus()
+		return err != nil
+	}, time.Second, time.Millisecond)
+	_, err = table.RefreshStatus()
+	assert.ErrorContains(t, err, "listing unavailable")
+	storage.fail.Store(false)
+	require.Eventually(t, func() bool {
+		_, err := table.RefreshStatus()
+		return err == nil
+	}, time.Second, time.Millisecond)
+	require.NoError(t, store.Close(ctx))
+}
+
+func TestSyncClose(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx := t.Context()
+	store, err := New("s3://table-test/sync-close", WithBucket(bucket), WithFlushInterval(time.Hour))
+	require.NoError(t, err)
+	items, err := store.Open(ctx, "items", testSchema())
+	require.NoError(t, err)
+	_, receipt := items.Insert(ctx, func(*Row) error { return nil })
+	require.NoError(t, receipt.err)
+
+	// Pause an admitted sync between taking the snapshot and locking a table.
+	tables, err := store.snapshot(ctx)
+	require.NoError(t, err)
+	_, err = store.Open(ctx, "later", testSchema())
+	require.NoError(t, err)
+	require.Len(t, tables, 1)
+	assert.Same(t, items, tables[0])
+	require.NoError(t, store.Close(ctx))
+	assert.NoError(t, receipt.Wait())
+	assert.NoError(t, syncTables(ctx, tables))
+	assert.ErrorIs(t, store.Sync(ctx), ErrClosed)
+}
+
+// Opening an unrelated table can take several requests. Existing handles must
+// still be able to flush while that handle is being initialized.
+func TestSyncDuringOpen(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	store, err := New("s3://table-test/sync-open", WithBucket(bucket), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, store.Close(ctx)) }()
+	items, err := store.Open(ctx, "items", testSchema())
+	require.NoError(t, err)
+
+	barrier := &checkpointListBarrier{objectStore: store.storage, entered: make(chan struct{}), release: make(chan struct{})}
+	store.storage = barrier
+	opened := make(chan error, 1)
+	go func() {
+		_, err := store.Open(ctx, "more", testSchema())
+		opened <- err
+	}()
+	select {
+	case <-barrier.entered:
+		defer func() {
+			close(barrier.release)
+			assert.NoError(t, <-opened)
+		}()
+	case err := <-opened:
+		t.Fatalf("Open returned before loading: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	_, receipt := items.Insert(ctx, func(*Row) error { return nil })
+	require.NoError(t, receipt.err)
+	flush, stop := context.WithTimeout(ctx, time.Second)
+	defer stop()
+	require.NoError(t, store.Sync(flush))
+	require.NoError(t, receipt.Wait())
+}
+
+func TestParallelOpen(t *testing.T) {
+	const shared = "items"
+	barrier := &createBarrier{arrived: make(chan struct{}, 2), release: make(chan struct{})}
+	_, bucket := testFaultBucket(t, barrier.handle)
+	s, err := New("s3://table-test/parallel-open", WithBucket(bucket), WithWAL(t.TempDir()))
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, s.Close(t.Context())) }()
+	release := sync.OnceFunc(func() { close(barrier.release) })
+	defer release()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	results := make(chan error, 2)
+	for _, id := range []string{"users", shared} {
+		go func() { _, err := s.Open(ctx, id, testSchema()); results <- err }()
+	}
+	for range 2 {
+		select {
+		case <-barrier.arrived:
+		case err := <-results:
+			t.Fatalf("Open ended before both creates started: %v", err)
+		case <-ctx.Done():
+			t.Fatal("unrelated table opens blocked each other")
+		}
+	}
+	wait, stop := context.WithTimeout(ctx, 10*time.Millisecond)
+	defer stop()
+	_, err = s.Open(wait, shared, nil)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	release()
+	for range 2 {
+		require.NoError(t, <-results)
+	}
+	again, err := s.Open(ctx, shared, nil)
+	require.NoError(t, err)
+	tables, err := s.snapshot(ctx)
+	require.NoError(t, err)
+	require.Len(t, tables, 2)
+	assert.True(t, tables[0] == again || tables[1] == again)
+}
+
+type schemaReads struct {
+	objectStore
+	release chan struct{}
+	data    []byte
+	calls   atomic.Int32
+}
+
+func (r *schemaReads) Read(ctx context.Context, _ string) ([]byte, error) {
+	r.calls.Add(1)
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-r.release:
+		return r.data, nil
+	}
+}
+
+func TestSharedOpen(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		schema Schema
+		cancel bool
+		want   error
+		reads  int32
+	}{
+		{"matching", testSchema(), false, nil, 1},
+		{"different", Schema{"other": "TEXT"}, false, ErrInvalidSchema, 1},
+		{"retry", nil, true, nil, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const id = "cached"
+				schema := testSchema()
+				defs := mustFields(schema)
+				table := &Table{schema: schema, fields: defs, hash: defs.hash(schema)}
+				reads := &schemaReads{release: make(chan struct{}), data: mustPackSchema(t, schema)}
+				s := &Store{storage: reads, tables: map[string]*Table{id: table}, opening: make(map[string]*openWait)}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				first := make(chan error, 1)
+				go func() { _, err := s.Open(ctx, id, nil); first <- err }()
+				synctest.Wait()
+				second := make(chan error, 1)
+				go func() {
+					got, err := s.Open(t.Context(), id, tc.schema)
+					if err == nil {
+						assert.Same(t, table, got)
+					}
+					second <- err
+				}()
+				synctest.Wait()
+				if tc.cancel {
+					cancel()
+					assert.ErrorIs(t, <-first, context.Canceled)
+				}
+				close(reads.release)
+				if !tc.cancel {
+					assert.NoError(t, <-first)
+				}
+				assert.ErrorIs(t, <-second, tc.want)
+				assert.Equal(t, tc.reads, reads.calls.Load())
+				assert.Empty(t, s.opening)
+			})
+		})
 	}
 }

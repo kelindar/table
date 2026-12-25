@@ -1,12 +1,58 @@
 package sql
 
 import (
+	"context"
 	"database/sql/driver"
+	"math"
+	"strings"
 	"testing"
 
+	"github.com/kelindar/s3"
+	"github.com/kelindar/s3/aws"
+	"github.com/kelindar/s3/mock"
+	"github.com/kelindar/table"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func testEngine(t *testing.T) (*Engine, *mock.Server) {
+	t.Helper()
+	server := mock.New("example", "us-east-1")
+	t.Cleanup(server.Close)
+	key := aws.DeriveKey(server.URL(), "access", "secret", "us-east-1", "s3")
+	store, err := table.New("s3://example/inventory", table.WithBucket(s3.NewBucket(key, "example")))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, store.Close(context.Background())) })
+	return &Engine{Store: store}, server
+}
+
+func TestCompoundCache(t *testing.T) {
+	engine, server := testEngine(t)
+	items, err := engine.Store.Open(t.Context(), "items", table.Schema{"name": "TEXT"})
+	require.NoError(t, err)
+
+	server.SetRequestLogging(true)
+	start := server.RequestCount()
+	stmt, err := Parse("SELECT name FROM items UNION SELECT name FROM items ORDER BY name")
+	require.NoError(t, err)
+	names := []any{"apple", "pear"}
+	for i, name := range names {
+		_, receipt := items.Insert(t.Context(), func(row *table.Row) error { return row.Set("name", name) })
+		require.NoError(t, receipt.Wait())
+		out, err := stmt.Run(t.Context(), engine, nil, true)
+		require.NoError(t, err)
+		assert.Equal(t, names[:i+1], out.Values)
+	}
+
+	// Both arms and subsequent executions share the schema, but read live rows.
+	reads := 0
+	for _, req := range server.GetRequestLog()[start:] {
+		if req.Method == "GET" && strings.HasSuffix(req.Path, "/schema.bin") {
+			reads++
+		}
+	}
+	assert.Equal(t, 1, reads)
+}
 
 func TestExecutionMode(t *testing.T) {
 	for _, q := range []string{"SELECT * FROM t", "SHOW TABLES", "DESC t", "INSERT INTO t(x) VALUES (1) RETURNING _id"} {
@@ -22,4 +68,272 @@ func TestExecutionMode(t *testing.T) {
 	_, err = s.Run(t.Context(), &Engine{}, []driver.NamedValue{{Value: 1}}, false)
 	assert.ErrorContains(t, err, "too many")
 	assert.Equal(t, `"a""b"`, quote(`a"b`))
+}
+
+func TestNestedQueries(t *testing.T) {
+	const missingTable = "requires a table"
+	const nestedWindow = "nested window"
+	for query, message := range map[string]string{
+		"SELECT (SELECT 1,2)":                                                   "single column",
+		"SELECT 1 IN (SELECT 1,2)":                                              "single column",
+		"SELECT ? UNION SELECT 2":                                               "expected 1 parameters",
+		"WITH x(a,b) AS (SELECT 1) SELECT * FROM x":                             "column count mismatch",
+		"WITH x AS (SELECT * FROM x) SELECT * FROM x":                           "recursive or forward",
+		"WITH x AS (SELECT * FROM y), y AS (SELECT 1) SELECT * FROM x":          "recursive or forward",
+		"WITH x AS (SELECT 1), x AS (SELECT 2) SELECT * FROM x":                 "duplicate CTE",
+		"SELECT 1 UNION SELECT 2,3":                                             "different column counts",
+		"VALUES (1),(2,3)":                                                      "different column counts",
+		"SELECT * FROM (SELECT *)":                                              missingTable,
+		"SELECT EXISTS (SELECT *)":                                              missingTable,
+		"SELECT (SELECT *)":                                                     missingTable,
+		"SELECT 1 IN (SELECT *)":                                                missingTable,
+		"SELECT row_number() OVER absent":                                       "unknown window",
+		"SELECT sum(row_number() OVER ()) OVER ()":                              nestedWindow,
+		"SELECT rank() OVER (ORDER BY row_number() OVER ())":                    nestedWindow,
+		"SELECT row_number() OVER w WINDOW w AS (ORDER BY row_number() OVER w)": nestedWindow,
+	} {
+		t.Run(query, func(t *testing.T) {
+			stmt, err := Parse(query)
+			require.NoError(t, err)
+			_, err = stmt.Run(t.Context(), &Engine{}, nil, true)
+			assert.ErrorContains(t, err, message)
+		})
+	}
+}
+
+func TestQueryBudgets(t *testing.T) {
+	const union = "SELECT 1 UNION SELECT 2"
+	const pair = "WITH t(x) AS (VALUES(1),(2)) SELECT "
+	const bufferLimit = "buffer exceeds"
+	const groupLimit = "groups"
+	for _, tc := range []struct {
+		query   string
+		options Options
+		message string
+	}{
+		{"VALUES (1),(2)", Options{MaxBufferedRows: 1}, bufferLimit},
+		{union, Options{MaxGroups: 1}, groupLimit},
+		{pair + "count(DISTINCT x) FROM t", Options{MaxGroups: 1}, groupLimit},
+		{pair + "mode(x) FROM t", Options{MaxGroups: 1}, groupLimit},
+		{pair + "group_concat(DISTINCT x ORDER BY x) FROM t", Options{MaxGroups: 1}, groupLimit},
+		{union, Options{MaxBufferedRows: 1}, bufferLimit},
+		{union, Options{MaxBufferedBytes: 16}, bufferLimit},
+		{"SELECT 1 UNION ALL SELECT 2", Options{MaxResultRows: 1}, "result exceeds"},
+		{"SELECT 'abc'", Options{MaxResultBytes: 2}, "result exceeds"},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			stmt, err := Parse(tc.query)
+			require.NoError(t, err)
+			_, err = stmt.Run(t.Context(), &Engine{Options: tc.options}, nil, true)
+			var failure *Error
+			require.ErrorAs(t, err, &failure)
+			assert.Equal(t, "limit", failure.Code)
+			assert.ErrorContains(t, err, tc.message)
+		})
+	}
+}
+
+func TestQueryStages(t *testing.T) {
+	for query, want := range map[string][]any{
+		"WITH x(n) AS (VALUES (2),(1),(3)) SELECT n FROM x ORDER BY n LIMIT 1,2":                                      {int64(2), int64(3)},
+		"SELECT (SELECT 3), (SELECT 1 WHERE FALSE), EXISTS (SELECT 2)":                                                {int64(3), nil, true},
+		"SELECT 7 IN (SELECT 7 UNION SELECT 8), 1 IN (2), 3 IN (2,3)":                                                 {true, false, true},
+		"SELECT 1 UNION SELECT 2 INTERSECT SELECT 2":                                                                  {int64(2)},
+		"SELECT 1 EXCEPT SELECT 1":                                                                                    nil,
+		"SELECT 1+1 AS length, row_number() OVER () AS rn QUALIFY length('ab')=length":                                {int64(2), int64(1)},
+		"SELECT 1+1 AS integer, row_number() OVER () AS rn QUALIFY CAST('2' AS integer)=integer":                      {int64(2), int64(1)},
+		"SELECT 1+1 AS nocase, row_number() OVER () AS rn QUALIFY 'ab' COLLATE nocase='AB'":                           {int64(2), int64(1)},
+		"WITH x AS (VALUES (1),(2)) SELECT *, row_number() OVER (ORDER BY column1) AS rn FROM x QUALIFY rn=2":         {int64(2), int64(2)},
+		"WITH x AS (VALUES (1),(2)) SELECT sum(column1) OVER w AS a FROM x WINDOW w AS (ORDER BY column1) ORDER BY a": {int64(1), int64(3)},
+	} {
+		t.Run(query, func(t *testing.T) {
+			stmt, err := Parse(query)
+			require.NoError(t, err)
+			out, err := stmt.Run(t.Context(), &Engine{}, nil, true)
+			require.NoError(t, err)
+			assert.Equal(t, want, out.Values)
+		})
+	}
+}
+
+func runSQL(t *testing.T, engine *Engine, query string) (Result, error) {
+	t.Helper()
+	s, err := Parse(query)
+	require.NoError(t, err)
+	s.Prepare()
+	return s.Run(t.Context(), engine, nil, s.Query)
+}
+
+func TestSourceErrors(t *testing.T) {
+	e, _ := testEngine(t)
+	_, err := runSQL(t, e, "CREATE TABLE dst (n INTEGER, data JSON)")
+	require.NoError(t, err)
+	for _, query := range []string{
+		"SELECT 1+1 AS x, row_number() OVER () AS rn QUALIFY x.y=2",
+		"INSERT INTO dst(n) SELECT n FROM absent",
+		"INSERT INTO dst(n) SELECT bad FROM dst",
+		"INSERT INTO dst(n) SELECT 1,2",
+		"INSERT INTO dst(n,n) SELECT 1,2",
+		"INSERT INTO dst(n) SELECT NULL",
+		"INSERT INTO dst(n) SELECT 'oops'",
+		"INSERT INTO dst(n) VALUES(1,2)",
+		"INSERT INTO dst(n) VALUES(1) RETURNING bad",
+		"UPDATE dst SET n=1 WHERE bad=2",
+		"DELETE FROM dst WHERE TRUE RETURNING bad",
+		"SELECT * FROM dst WHERE _id=1",
+		"SELECT * FROM dst WHERE _id=?",
+		"SELECT * FROM dst WHERE _id='a' AND _id=?",
+		"SELECT * FROM dst WHERE _id='a' AND missing=3",
+		"SELECT * FROM dst WHERE data='invalid'",
+		"SELECT * FROM dst ORDER BY n COLLATE NOCASE",
+		"SELECT * FROM dst ORDER BY missing",
+		"SELECT * FROM dst LIMIT 1 OFFSET -1",
+		"SELECT * FROM dst UNION SELECT * FROM absent",
+		"SELECT * FROM dst UNION SELECT * FROM information_schema.bad",
+		"SELECT 1 UNION SELECT wrong.n FROM dst",
+	} {
+		t.Run(query, func(t *testing.T) {
+			_, err := runSQL(t, e, query)
+			assert.Error(t, err)
+		})
+	}
+	out, err := runSQL(t, e, "SELECT count(*) FROM dst")
+	require.NoError(t, err)
+	assert.Equal(t, []any{int64(0)}, out.Values)
+	_, err = runSQL(t, e, `INSERT INTO dst(data) SELECT '{"n":1}'`)
+	require.NoError(t, err)
+	out, err = runSQL(t, e, `SELECT count(*) FROM dst WHERE data='{"n":1}'`)
+	require.NoError(t, err)
+	assert.Equal(t, []any{int64(1)}, out.Values)
+}
+
+func TestOrderedRows(t *testing.T) {
+	e, _ := testEngine(t)
+	for _, q := range []string{"CREATE TABLE tags (label TEXT, n INTEGER)", "INSERT INTO tags(label,n) VALUES ('Blue',1),('red',2),('amber',3),('pink',4)"} {
+		_, err := runSQL(t, e, q)
+		require.NoError(t, err)
+	}
+	for q, want := range map[string][]any{
+		"SELECT label FROM tags ORDER BY label LIMIT 1":                  {"Blue"},
+		"SELECT label FROM tags ORDER BY label DESC LIMIT 1":             {"red"},
+		"SELECT label FROM tags ORDER BY label COLLATE NOCASE LIMIT 2":   {"amber", "Blue"},
+		"SELECT label FROM tags ORDER BY label DESC LIMIT 1,2":           {"pink", "amber"},
+		"SELECT * FROM (SELECT n FROM tags ORDER BY n) LIMIT 1 OFFSET 2": {int64(3)},
+		"SELECT count(*) FROM tags WHERE _id IN ('a','b') AND _id='b'":   {int64(0)},
+		"SELECT count(*) FROM tags WHERE _id IN ('a','b') AND _id='c'":   {int64(0)},
+	} {
+		t.Run(q, func(t *testing.T) {
+			out, err := runSQL(t, e, q)
+			require.NoError(t, err)
+			assert.Equal(t, want, out.Values)
+		})
+	}
+	e.Options.MaxBufferedBytes = 1
+	for _, q := range []string{"SELECT label FROM tags ORDER BY n,label", "SELECT * FROM (SELECT n FROM tags)", "SELECT label FROM tags ORDER BY label"} {
+		_, err := runSQL(t, e, q)
+		assert.ErrorContains(t, err, "buffer exceeds")
+	}
+}
+
+func TestReservedID(t *testing.T) {
+	engine, _ := testEngine(t)
+	_, err := engine.Store.Open(t.Context(), "legacy", table.Schema{"_id": "INTEGER"})
+	require.NoError(t, err)
+	for _, q := range []string{
+		"SELECT _id FROM legacy",
+		"SELECT _id FROM legacy UNION SELECT _id FROM legacy",
+		"WITH c AS (SELECT _id FROM legacy) SELECT * FROM c",
+		"DESCRIBE legacy",
+	} {
+		_, err = runSQL(t, engine, q)
+		assert.ErrorContains(t, err, "reserved column _id", q)
+	}
+}
+
+func TestStreamLease(t *testing.T) {
+	e, _ := testEngine(t)
+	_, err := runSQL(t, e, "CREATE TABLE input (n INTEGER)")
+	require.NoError(t, err)
+	_, err = runSQL(t, e, "INSERT INTO input(n) VALUES(2),(2)")
+	require.NoError(t, err)
+	stmt, err := Parse("SELECT n+? FROM input")
+	require.NoError(t, err)
+	stmt.Prepare()
+	open := func(v int64) Result {
+		t.Helper()
+		result, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: v}}, true)
+		require.NoError(t, err)
+		require.NotNil(t, result.Release)
+		return result
+	}
+	a := open(3)
+	defer a.Release()
+	b := open(7)
+	row := make([]driver.Value, 1)
+	require.NoError(t, b.Next(row))
+	assert.Equal(t, int64(9), row[0])
+	b.Release()
+	c := open(8)
+	defer c.Release()
+	for range 2 {
+		require.NoError(t, a.Next(row))
+		assert.Equal(t, int64(5), row[0])
+		require.NoError(t, c.Next(row))
+		assert.Equal(t, int64(10), row[0])
+	}
+}
+
+func TestNumericGroups(t *testing.T) {
+	e, _ := testEngine(t)
+	_, err := runSQL(t, e, "CREATE TABLE mixed (doc JSON)")
+	require.NoError(t, err)
+	_, err = runSQL(t, e, `INSERT INTO mixed(doc) VALUES ('1'),('1.0'),('9007199254740992.0'),('9007199254740993')`)
+	require.NoError(t, err)
+	for q, want := range map[string][]any{
+		"SELECT count(*) FROM mixed GROUP BY json_extract(doc,'$') ORDER BY 1":        {int64(1), int64(1), int64(2)},
+		"SELECT count(*) FROM mixed GROUP BY json_extract(doc,'$'), 'key' ORDER BY 1": {int64(1), int64(1), int64(2)},
+		"SELECT count(DISTINCT json_extract(doc,'$')) FROM mixed":                     {int64(3)},
+	} {
+		result, err := runSQL(t, e, q)
+		require.NoError(t, err, q)
+		assert.Equal(t, want, result.Values, q)
+	}
+}
+
+func TestFilterFailure(t *testing.T) {
+	e, _ := testEngine(t)
+	_, err := runSQL(t, e, "CREATE TABLE input (n INTEGER)")
+	require.NoError(t, err)
+	_, err = runSQL(t, e, "INSERT INTO input(n) VALUES(2),(2)")
+	require.NoError(t, err)
+
+	// A failed filter must stop before OFFSET and must not poison the
+	// next execution of the same prepared statement.
+	for _, suffix := range []string{"", " ORDER BY n"} {
+		stmt, err := Parse("SELECT n FROM input WHERE n+? > 0" + suffix + " LIMIT 1 OFFSET 1")
+		require.NoError(t, err)
+		stmt.Prepare()
+		run := func(add int64) (Result, error) {
+			return stmt.Run(t.Context(), e, []driver.NamedValue{{Value: add}}, true)
+		}
+		for range 3 {
+			result, err := run(math.MaxInt64)
+			dest := make([]driver.Value, 1)
+			if suffix == "" {
+				require.NoError(t, err)
+				err = result.Next(dest)
+				result.Release()
+			}
+			require.ErrorContains(t, err, "overflow")
+			result, err = run(1)
+			require.NoError(t, err)
+			if suffix == "" {
+				require.NoError(t, result.Next(dest))
+				assert.Equal(t, int64(2), dest[0])
+				result.Release()
+			} else {
+				assert.Equal(t, []any{int64(2)}, result.Values)
+			}
+		}
+	}
 }

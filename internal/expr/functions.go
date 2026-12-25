@@ -8,17 +8,11 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/expr-lang/expr/ast"
 	"github.com/kelindar/table/internal/simd"
 )
 
 func bindConcat(t *translator, name string, args []term) (term, error) {
-	n := len(args)
-	nodes := make([]ast.Node, n)
-	for i, v := range args {
-		nodes[i] = t.node(v)
-	}
-	return term{kind: "text", node: t.call(func(a ...any) (any, error) {
+	return t.call("text", args, false, func(a []any) (any, error) {
 		sep := ""
 		if name == "concat_ws" {
 			if a[0] == nil {
@@ -46,7 +40,7 @@ func bindConcat(t *translator, name string, args []term) (term, error) {
 			}
 		}
 		return b.String(), nil
-	}, nodes...)}, nil
+	}), nil
 }
 func bindExtremum(t *translator, name string, args []term) (term, error) {
 	kind := args[0].kind
@@ -70,10 +64,7 @@ func bindExtremum(t *translator, name string, args []term) (term, error) {
 	return t.invoke(kind, args, func(a []any) (any, error) {
 		best := a[0]
 		for _, v := range a[1:] {
-			c, ok := numericOrder(v, best)
-			if !ok {
-				c = strings.Compare(v.(string), best.(string))
-			}
+			c, _ := valueOrder(v, best, false)
 			if name == "greatest" && c > 0 || name == "least" && c < 0 {
 				best = v
 			}
@@ -97,7 +88,11 @@ func numberArg(v any) float64 {
 	if x, ok := v.(float64); ok {
 		return x
 	}
-	return float64(asInteger(v))
+	n, ok := v.(int64)
+	if !ok {
+		panic("expected number")
+	}
+	return float64(n)
 }
 
 func logarithm(a []any) float64 {
@@ -145,8 +140,6 @@ func signCall(a []any) (any, error) {
 
 func real(v any) (float64, error) {
 	switch x := v.(type) {
-	case int:
-		return float64(x), nil
 	case int64:
 		return float64(x), nil
 	case float64:
@@ -212,9 +205,6 @@ func stringCall(name string, a []any) (any, error) {
 		pos = 2
 	}
 	n, ok := a[pos].(int64)
-	if i, isInt := a[pos].(int); isInt {
-		n, ok = int64(i), true
-	}
 	if !ok {
 		return nil, fmt.Errorf("%s expects an integer", name)
 	}
@@ -256,11 +246,11 @@ func stringCall(name string, a []any) (any, error) {
 		}
 		n = max(0, min(size, n))
 		if name == "right" {
-			return s[prefixBytes(s, size-n):], nil
+			return s[PrefixBytes(s, size-n):], nil
 		}
 	}
 	if n <= size {
-		return s[:prefixBytes(s, max(0, n))], nil
+		return s[:PrefixBytes(s, max(0, n))], nil
 	}
 	pad := " "
 	if len(a) == 3 {
@@ -274,7 +264,7 @@ func stringCall(name string, a []any) (any, error) {
 	if times > int64(maxExpansion/len(pad)) {
 		return nil, fmt.Errorf("padding too large")
 	}
-	tail := prefixBytes(pad, (n-size)%count)
+	tail := PrefixBytes(pad, (n-size)%count)
 	if times*int64(len(pad))+int64(tail) > maxExpansion {
 		return nil, fmt.Errorf("padding too large")
 	}
@@ -293,7 +283,14 @@ func stringCall(name string, a []any) (any, error) {
 	return b.String(), nil
 }
 
-func prefixBytes(s string, n int64) int {
+// PrefixBytes returns the byte length of the first n runes, capped at len(s).
+func PrefixBytes(s string, n int64) int {
+	if n >= int64(len(s)) {
+		return len(s)
+	}
+	if simd.IsASCII(s[:n]) {
+		return int(n)
+	}
 	for i := range s {
 		if n == 0 {
 			return i

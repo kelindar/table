@@ -9,15 +9,23 @@ import (
 	"strings"
 
 	"github.com/kelindar/table"
+	"github.com/kelindar/table/internal/sql/limit"
 	"github.com/kelindar/table/internal/sql/record"
+)
+
+const (
+	kindNull    = "null"
+	kindInteger = "integer"
+	kindNumber  = "number"
+	kindBoolean = "boolean"
 )
 
 type aggregate struct {
 	*reducer
 	kind              string
-	filter, key       int
+	filter            int
 	source, separator string
-	input             int // -1 for COUNT(*)
+	input, key        int // -1 for absent inputs
 	distinct, nocase  bool
 	order             int
 	quantile          float64
@@ -26,37 +34,59 @@ type aggregate struct {
 type accumulator struct {
 	count int64
 	record.Value
-	seen   map[record.Value]struct{}
+	seen   record.KeySet
 	data   []byte
 	buffer *aggregateBuffer
 }
 
-func (s *accumulator) add(a aggregate, v record.Value) error {
+func (s *accumulator) storage() *aggregateBuffer {
+	if s.buffer == nil {
+		s.buffer = new(aggregateBuffer)
+	}
+	return s.buffer
+}
+
+func (s *accumulator) add(a *aggregate, v input, meter *limit.Meter) error {
 	if !v.Valid && a.reducer.input != jsonInput {
 		return nil
 	}
 	if a.distinct {
-		if s.seen == nil {
-			s.seen = make(map[record.Value]struct{})
+		fresh, err := s.seen.Add(v.Key(a.nocase), meter)
+		if err != nil || !fresh {
+			return err
 		}
-		key := v
-		if a.nocase {
-			key.Text = strings.ToLower(key.Text)
-		}
-		if _, ok := s.seen[key]; ok {
-			return nil
-		}
-		s.seen[key] = struct{}{}
 	}
 	if a.op == "count_if" && v.Int == 0 {
 		return nil
 	}
 	s.count++
-	if a.step != nil {
-		return a.step(s, a, v)
+	if a.step == nil {
+		return nil
+	}
+	before := len(s.data)
+	if err := a.step(s, a, v); err != nil || meter == nil {
+		return err
+	}
+	return s.charge(a, meter, v, len(s.data)-before)
+}
+
+// Fixed-size reducers are covered by the group. MODE retains one entry per
+// key regardless of how often that value occurs.
+func (s *accumulator) charge(a *aggregate, meter *limit.Meter, v input, size int) error {
+	switch {
+	case a.reducer.input == quantileInput:
+		return meter.Reserve(8)
+	case a.op == "mode":
+		key := v.Key(a.nocase)
+		if s.buffer.frequencies[key] == 1 {
+			return meter.Key(len(s.buffer.frequencies), int64(48+len(key.Text)))
+		}
+	case size > 0:
+		return meter.Reserve(int64(size))
 	}
 	return nil
 }
+
 func (s *accumulator) result(a aggregate) any {
 	if s.count == 0 && !a.onEmpty {
 		return nil
@@ -66,38 +96,34 @@ func (s *accumulator) result(a aggregate) any {
 	}
 	return s.Value.Result(a.kind)
 }
-func addBool(s *accumulator, a aggregate, v record.Value) error {
+func addBool(s *accumulator, a *aggregate, v input) error {
 	if s.count == 1 || a.op == "bool_or" && v.Int != 0 || a.op == "bool_and" && v.Int == 0 {
-		s.Value = v
+		s.Value = v.Value
 	}
 	return nil
 }
-func addVariance(s *accumulator, a aggregate, v record.Value) error {
+func addVariance(s *accumulator, a *aggregate, v input) error {
 	// Welford's online variance. The mean and squared deviations use
 	// separate slots, independent of the number of samples.
-	if s.buffer == nil {
-		s.buffer = new(aggregateBuffer)
-	}
+	b := s.storage()
 	x := v.Real + float64(v.Int)
 	d := x - s.Real
 	s.Real += d / float64(s.count)
-	s.buffer.m2 += d * (x - s.Real)
-	if math.IsInf(s.buffer.m2, 0) || math.IsNaN(s.buffer.m2) {
+	b.m2 += d * (x - s.Real)
+	if math.IsInf(b.m2, 0) || math.IsNaN(b.m2) {
 		return fmt.Errorf("non-finite %s", a.op)
 	}
 	return nil
 }
-func addSample(s *accumulator, a aggregate, v record.Value) error {
-	if s.buffer == nil {
-		s.buffer = new(aggregateBuffer)
-	}
-	s.buffer.sorted = false
-	s.buffer.samples = append(s.buffer.samples, v.Real+float64(v.Int))
+func addSample(s *accumulator, _ *aggregate, v input) error {
+	b := s.storage()
+	b.sorted = false
+	b.samples = append(b.samples, v.Real+float64(v.Int))
 	return nil
 }
-func addText(s *accumulator, a aggregate, v record.Value) error {
+func addText(s *accumulator, a *aggregate, v input) error {
 	if s.count > 1 {
-		s.data = append(s.data, a.separator...)
+		s.data = append(s.data, v.key...)
 	}
 	if a.source == "text" {
 		s.data = append(s.data, v.Text...)
@@ -106,13 +132,13 @@ func addText(s *accumulator, a aggregate, v record.Value) error {
 	}
 	return nil
 }
-func addJSON(s *accumulator, a aggregate, v record.Value) error {
+func addJSON(s *accumulator, a *aggregate, v input) error {
 	if s.count > 1 {
 		s.data = append(s.data, ',')
 	}
-	if a.op == "json_group_object" {
+	if a.op == objectOp {
 		var err error
-		s.data, err = jsontext.AppendQuote(s.data, a.separator)
+		s.data, err = jsontext.AppendQuote(s.data, v.key)
 		if err != nil {
 			return err
 		}
@@ -122,29 +148,26 @@ func addJSON(s *accumulator, a aggregate, v record.Value) error {
 	s.data, err = v.AppendJSON(s.data, a.source)
 	return err
 }
-func addFirst(s *accumulator, a aggregate, v record.Value) error {
+func addFirst(s *accumulator, _ *aggregate, v input) error {
 	if s.count == 1 {
-		s.Value = v
+		s.Value = v.Value
 	}
 	return nil
 }
-func addMode(s *accumulator, a aggregate, v record.Value) error {
+func addMode(s *accumulator, a *aggregate, v input) error {
 	if s.buffer == nil {
 		s.buffer = &aggregateBuffer{frequencies: make(map[record.Value]int)}
 	}
-	key := v
-	if a.nocase {
-		key.Text = strings.ToLower(v.Text)
-	}
+	key := v.Key(a.nocase)
 	s.buffer.frequencies[key]++
 	if n := s.buffer.frequencies[key]; n > s.buffer.best {
 		s.buffer.best = n
-		s.Value = v
+		s.Value = v.Value
 	}
 	return nil
 }
-func addSum(s *accumulator, a aggregate, v record.Value) error {
-	if a.kind == "integer" {
+func addSum(s *accumulator, a *aggregate, v input) error {
+	if a.kind == kindInteger {
 		z := s.Int + v.Int
 		if (v.Int >= 0) != (z >= s.Int) {
 			return fmt.Errorf("integer overflow in SUM")
@@ -159,27 +182,16 @@ func addSum(s *accumulator, a aggregate, v record.Value) error {
 	s.Valid = true
 	return nil
 }
-func addExtremum(s *accumulator, a aggregate, v record.Value) error {
-	c := cmp.Compare(v.Int, s.Int)
-	switch a.kind {
-	case "scalar":
-		c = record.Direction{}.Compare(v, s.Value)
-	case "number":
-		c = cmp.Compare(v.Real, s.Real)
-	case "text", "blob", "json":
-		c = cmp.Compare(v.Text, s.Text)
-		if a.nocase {
-			c = strings.Compare(strings.ToLower(v.Text), strings.ToLower(s.Text))
-		}
-	}
-	if s.count == 1 || a.op == "min" && c < 0 || a.op == "max" && c > 0 {
-		s.Value = v
+func addExtremum(s *accumulator, a *aggregate, v input) error {
+	order := record.Direction{Desc: a.op == "max", NoCase: a.nocase, NullsLast: true}
+	if order.Compare(&v.Value, &s.Value) < 0 {
+		s.Value = v.Value
 	}
 	return nil
 }
 func finishJSON(s *accumulator, a aggregate) any {
 	left, right := byte('['), byte(']')
-	if a.op == "json_group_object" {
+	if a.op == objectOp {
 		left, right = '{', '}'
 	}
 	result := make([]byte, len(s.data)+2)
@@ -253,58 +265,60 @@ type aggregateBuffer struct {
 	keys               []record.Value
 }
 
-type orderedValue struct {
+// An input retains its JSON object key or text separator through ordering.
+type input struct {
 	record.Value
-	key    string
+	key string
+}
+
+type orderedValue struct {
+	input
 	offset int
 }
 
-func (s *accumulator) enqueue(row *table.RowReader, order []record.SortField, v record.Value, key string) {
-	if s.buffer == nil {
-		s.buffer = new(aggregateBuffer)
+func (s *accumulator) enqueue(row *table.RowReader, order record.Order, v input, meter *limit.Meter) error {
+	b := s.storage()
+	if err := meter.Buffer(len(b.rows) + 1); err != nil {
+		return err
 	}
-	b := s.buffer
-	b.rows = append(b.rows, orderedValue{v, key, len(b.keys)})
-	for _, f := range order {
-		b.keys = append(b.keys, record.ReadValue(f.Expression, row))
+	start := len(b.keys)
+	b.rows = append(b.rows, orderedValue{v, start})
+	b.keys = order.Append(b.keys, row)
+	if meter == nil {
+		return nil
 	}
+	return meter.Reserve(int64(64+len(v.Text)+len(v.key)) + record.KeyBytes(b.keys[start:]))
 }
 
-func (s *accumulator) flush(a aggregate, order []record.SortField) error {
+func (s *accumulator) flush(a *aggregate, order record.Order, meter *limit.Meter) error {
 	b := s.buffer
 	if b == nil {
 		return nil
 	}
-	slices.SortFunc(b.rows, func(x, y orderedValue) int {
-		for i, f := range order {
-			if c := f.Compare(b.keys[x.offset+i], b.keys[y.offset+i]); c != 0 {
-				return c
-			}
+	record.Sort(meter, b.rows, func(x, y orderedValue) int {
+		if c := order.Compare(b.keys, x.offset, y.offset); c != 0 {
+			return c
 		}
 		return cmp.Compare(x.offset, y.offset)
 	})
 	for _, r := range b.rows {
-		a.separator = r.key
-		if err := s.add(a, r.Value); err != nil {
+		if err := s.add(a, r.input, meter); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func numberKind(k string) bool { return k == "integer" || k == "number" || k == "null" }
-func (s *accumulator) pair(a aggregate, x, y record.Value) error {
+func numberKind(k string) bool { return k == kindInteger || k == kindNumber || k == kindNull }
+func (s *accumulator) pair(a *aggregate, x, y record.Value) error {
 	if !x.Valid || !y.Valid {
 		return nil
 	}
-	if s.buffer == nil {
-		s.buffer = new(aggregateBuffer)
-	}
-	b := s.buffer
+	b := s.storage()
 	s.count++
 	if a.op == "arg_min" || a.op == "arg_max" {
-		c := record.Direction{}.Compare(y, b.key)
-		if s.count == 1 || a.op == "arg_min" && c < 0 || a.op == "arg_max" && c > 0 {
+		order := record.Direction{Desc: a.op == "arg_max", NullsLast: true}
+		if order.Compare(&y, &b.key) < 0 {
 			s.Value = x
 			b.key = y
 		}

@@ -3,25 +3,64 @@ package plan
 import (
 	"database/sql/driver"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/kelindar/table/internal/expr"
 	ast "github.com/rqlite/sql"
 )
 
-// Only scan extensions outside the SQLite grammar. Offsets count runes.
-// Preserve string literals, quoted identifiers and comments verbatim.
+// The SQL scanner reports rune offsets. Each replacement consumes its
+// prefix, so only the unprocessed suffix needs offset conversion.
+type rewrite struct {
+	text  string
+	buf   strings.Builder
+	start int
+}
+
+func (r *rewrite) replace(from, to int, with string) {
+	if r.buf.Len() == 0 {
+		r.buf.Grow(len(r.text))
+	}
+	n := expr.PrefixBytes(r.text, int64(from-r.start))
+	r.buf.WriteString(r.text[:n])
+	r.buf.WriteString(with)
+	r.text = r.text[n:]
+	r.text = r.text[expr.PrefixBytes(r.text, int64(to-from)):]
+	r.start = to
+}
+
+// cut finishes a clause and starts the next at the same token.
+func (r *rewrite) cut(pos int) string {
+	r.replace(pos, pos, "")
+	clause := r.buf.String()
+	r.buf.Reset()
+	return clause
+}
+
+func (r *rewrite) result() string {
+	if r.buf.Len() == 0 {
+		return r.text
+	}
+	r.buf.WriteString(r.text)
+	return r.buf.String()
+}
+
 func (s *Statement) extensions(text string) (string, error) {
 	if !strings.ContainsAny(text, ":@$") && !containsFold(text, "ilike") && !containsFold(text, "update") {
-		return text, nil
+		// Without quoted tokens or comments, every question mark is a bind.
+		if !strings.Contains(text, "?") || !strings.ContainsAny(text, "'\"[`/-") {
+			s.inputs = strings.Count(text, "?")
+			return text, nil
+		}
 	}
 	p := tokens{scanner: ast.NewScanner(strings.NewReader(text))}
-	var buf strings.Builder
-	var src []rune
-	start, tail, end, depth := 0, -1, -1, 0
+	out := rewrite{text: text}
+	var prefix, window string
 	var prior ast.Token
-	var at int
-	update, named := false, false
+	var at, depth int
+	update := false
 	for p.next(); p.kind != ast.EOF && p.kind != ast.ILLEGAL; p.next() {
 		pos := p.pos.Offset
 		switch p.kind {
@@ -32,81 +71,67 @@ func (s *Statement) extensions(text string) (string, error) {
 		case ast.UPDATE:
 			update = true
 		case ast.ORDER, ast.LIMIT:
-			if update && depth == 0 && tail < 0 {
-				tail = pos
+			if update && depth == 0 && prefix == "" {
+				prefix = out.cut(pos)
 			}
 		case ast.RETURNING:
-			if tail >= 0 {
-				end = pos
+			if prefix != "" && depth == 0 && window == "" {
+				window = out.cut(pos)
 			}
 		case ast.BIND:
-			if p.lit == "?" {
-				s.names = append(s.names, "")
-			} else if p.lit[0] != '?' {
-				named = true
-				s.names = append(s.names, p.lit[1:])
-				if src == nil {
-					src = []rune(text)
+			if p.lit[0] == '?' {
+				s.inputs++
+				if s.names != nil {
+					s.names = append(s.names, "")
 				}
-				buf.WriteString(string(src[start:pos]))
-				buf.WriteByte('?')
-				start = pos + utf8.RuneCountInString(p.lit)
+				break
 			}
+			if s.names == nil {
+				s.names = make([]string, s.inputs)
+				s.first = make(map[string]int)
+			}
+			name := p.lit[1:]
+			if _, exists := s.first[name]; !exists {
+				s.inputs++
+				s.first[name] = len(s.names)
+			}
+			s.names = append(s.names, name)
+			out.replace(pos, pos+utf8.RuneCountInString(p.lit), "?")
 		case ast.IDENT:
 			if strings.EqualFold(p.lit, "ilike") {
-				if src == nil {
-					src = []rune(text)
-				}
 				if prior == ast.NOT {
-					pos = at
+					out.replace(at, pos+5, " COLLATE NOCASE NOT LIKE ")
+				} else {
+					out.replace(pos, pos+5, " COLLATE NOCASE LIKE ")
 				}
-				buf.WriteString(string(src[start:pos]))
-				buf.WriteString(" COLLATE NOCASE ")
-				if prior == ast.NOT {
-					buf.WriteString("NOT ")
-				}
-				buf.WriteString("LIKE ")
-				start = p.pos.Offset + 5
 			}
 		}
 		prior, at = p.kind, pos
 	}
-	if !named {
-		s.names = nil
+	text = out.result()
+	if prefix == "" {
+		return text, nil
 	}
-	if src != nil {
-		buf.WriteString(string(src[start:]))
-		text = buf.String()
-		if tail >= 0 {
-			// Recompute clause offsets after replacing named parameters.
-			names := s.names
-			s.names = nil
-			text, err := s.extensions(text)
-			s.names = names
-			return text, err
-		}
+	if window == "" {
+		window, text = text, ""
 	}
-	if tail >= 0 {
-		src = []rune(text)
-		if end < 0 {
-			end = len(src)
-		}
-		list, err := ast.NewParser(strings.NewReader("SELECT _id " + string(src[tail:end]))).ParseStatements()
-		if err != nil {
-			return "", err
-		}
-		if len(list) != 1 {
-			return "", fmt.Errorf("expected a single UPDATE")
-		}
-		s.Window = list[0].(*ast.SelectStatement)
-		if s.Window.LimitExpr == nil || s.Window.Compound != nil {
-			return "", fmt.Errorf("UPDATE ORDER BY requires LIMIT")
-		}
-		text = string(src[:tail]) + " " + string(src[end:])
+	list, err := ast.NewParser(strings.NewReader("SELECT _id " + window)).ParseStatements()
+	if err != nil {
+		return "", err
 	}
-	return text, nil
+	if len(list) != 1 {
+		return "", fmt.Errorf("expected a single UPDATE")
+	}
+	order, ok := list[0].(*ast.SelectStatement)
+	if !ok || order.LimitExpr == nil || order.Compound != nil {
+		return "", fmt.Errorf("UPDATE ORDER BY requires LIMIT")
+	}
+	s.Window = order
+	return prefix + " " + text, nil
 }
 
+// Arguments orders inputs by placeholder and validates the parameter count
+// for staged queries, whose subqueries may consume values out of order.
 func (s *Statement) Arguments(args []driver.NamedValue) ([]driver.NamedValue, error) {
 	if len(s.names) == 0 {
 		for _, a := range args {
@@ -114,43 +139,50 @@ func (s *Statement) Arguments(args []driver.NamedValue) ([]driver.NamedValue, er
 				return nil, fmt.Errorf("unexpected named argument %q", a.Name)
 			}
 		}
-		return args, nil
-	}
-	named := make(map[string]driver.NamedValue)
-	var positional []driver.NamedValue
-	for _, arg := range args {
-		if arg.Name == "" {
-			positional = append(positional, arg)
-			continue
+	} else {
+		var err error
+		args, err = s.bindNamed(args)
+		if err != nil {
+			return nil, err
 		}
-		if _, ok := named[arg.Name]; ok {
+	}
+	if s.Complex && len(s.Offsets) != len(args) {
+		return nil, fmt.Errorf("expected %d parameters", len(s.Offsets))
+	}
+	return args, nil
+}
+
+func (s *Statement) bindNamed(args []driver.NamedValue) ([]driver.NamedValue, error) {
+	// Bind each input once, then populate repeated placeholders. Only the
+	// result belongs to this execution. The statement's index is read-only.
+	ordered := make([]driver.NamedValue, len(s.names))
+	next := 0
+	for _, arg := range args {
+		i, ok := s.first[arg.Name]
+		switch {
+		case arg.Name == "":
+			offset := slices.Index(s.names[next:], "")
+			if offset < 0 {
+				return nil, fmt.Errorf("too many arguments")
+			}
+			i = next + offset
+			next = i + 1
+		case !ok:
+			return nil, fmt.Errorf("unused argument %q", arg.Name)
+		case ordered[i].Name != "":
 			return nil, fmt.Errorf("duplicate argument %q", arg.Name)
 		}
-		named[arg.Name] = arg
-	}
-	ordered := make([]driver.NamedValue, len(s.names))
-	for i, name := range s.names {
-		if name == "" {
-			if len(positional) == 0 {
-				return nil, fmt.Errorf("missing positional argument")
-			}
-			ordered[i], positional = positional[0], positional[1:]
-			continue
-		}
-		arg, ok := named[name]
-		if !ok {
-			return nil, fmt.Errorf("missing argument %q", name)
-		}
 		ordered[i] = arg
-		arg.Name = ""
-		named[name] = arg
 	}
-	if len(positional) > 0 {
-		return nil, fmt.Errorf("too many arguments")
-	}
-	for _, arg := range named {
-		if arg.Name != "" {
-			return nil, fmt.Errorf("unused argument %q", arg.Name)
+	for i, name := range s.names {
+		switch {
+		case name == "" && i >= next:
+			return nil, fmt.Errorf("missing positional argument")
+		case name != "":
+			ordered[i] = ordered[s.first[name]]
+			if ordered[i].Name == "" {
+				return nil, fmt.Errorf("missing argument %q", name)
+			}
 		}
 	}
 	return ordered, nil
@@ -168,39 +200,18 @@ func containsFold(text, word string) bool {
 
 // NumInput counts distinct named arguments and positional slots. EXPLAIN
 // describes parameterized statements without requiring actual bindings.
-func (s *Statement) NumInput(query string) int {
+func (s *Statement) NumInput() int {
 	if s.Explain {
 		return -1
 	}
-	if s.Node == nil {
-		return 0
-	}
-	count := 0
-	if len(s.names) > 0 {
-		seen := map[string]bool{}
-		for _, name := range s.names {
-			if name == "" || !seen[name] {
-				count++
-				seen[name] = true
-			}
-		}
-		return count
-	}
-	p := tokens{scanner: ast.NewScanner(strings.NewReader(query))}
-	for p.next(); p.kind != ast.EOF && p.kind != ast.ILLEGAL; p.next() {
-		if p.kind == ast.BIND {
-			count++
-		}
-	}
-	return count
+	return s.inputs
 }
 
 // Keep aggregate order terms in an OVER node so rqlite handles
 // expression syntax, collation, direction and NULL placement itself.
 func extendedCalls(text string) string {
-	var buf strings.Builder
-	src := []rune(text)
-	start, depth, ordered := 0, 0, 0
+	out := rewrite{text: text}
+	depth, ordered := 0, 0
 	var casts []int
 	p := tokens{scanner: ast.NewScanner(strings.NewReader(text))}
 	for p.next(); p.kind != ast.EOF && p.kind != ast.ILLEGAL; p.next() {
@@ -208,37 +219,27 @@ func extendedCalls(text string) string {
 		switch p.kind {
 		case ast.IDENT:
 			if strings.EqualFold(p.lit, "try_cast") {
-				buf.WriteString(string(src[start:pos]))
-				buf.WriteString("__try_cast(CAST")
-				start = pos + 8
+				out.replace(pos, pos+8, "__try_cast(CAST")
 				casts = append(casts, depth+1)
 			}
 		case ast.LP:
 			depth++
 		case ast.ORDER:
 			if depth > 0 && ordered == 0 {
-				buf.WriteString(string(src[start:pos]))
-				buf.WriteString(", __table_order() OVER (")
-				start, ordered = pos, depth
+				out.replace(pos, pos, ", __table_order() OVER (")
+				ordered = depth
 			}
 		case ast.RP:
 			if n := len(casts); n > 0 && depth == casts[n-1] {
-				buf.WriteString(string(src[start:pos]))
-				buf.WriteByte(')')
-				start = pos
+				out.replace(pos, pos, ")")
 				casts = casts[:n-1]
 			}
 			if depth == ordered && ordered > 0 {
-				buf.WriteString(string(src[start:pos]))
-				buf.WriteByte(')')
-				start, ordered = pos, 0
+				out.replace(pos, pos, ")")
+				ordered = 0
 			}
 			depth--
 		}
 	}
-	if buf.Len() == 0 {
-		return text
-	}
-	buf.WriteString(string(src[start:]))
-	return buf.String()
+	return out.result()
 }

@@ -24,7 +24,7 @@ func columnStats(ctx context.Context, e *Engine, name string) (Result, error) {
 		nulls     int64
 		low, high record.Value
 		mean      float64
-		seen      map[record.Value]struct{}
+		seen      record.KeySet
 	}
 	cols := make([]stats, len(names))
 	for i, n := range names {
@@ -32,7 +32,7 @@ func columnStats(ctx context.Context, e *Engine, name string) (Result, error) {
 		if err != nil {
 			return Result{}, err
 		}
-		cols[i] = stats{field: f, seen: make(map[record.Value]struct{})}
+		cols[i].field = f
 	}
 	m := limit.Meter{Options: e.Options}
 	retained := 0
@@ -54,10 +54,10 @@ func columnStats(ctx context.Context, e *Engine, name string) (Result, error) {
 			}
 			if c.field.Kind != kindVector && c.field.Kind != kindJSON {
 				dir := record.Direction{}
-				if !c.low.Valid || dir.Compare(v, c.low) < 0 {
+				if !c.low.Valid || dir.Compare(&v, &c.low) < 0 {
 					c.low = v
 				}
-				if !c.high.Valid || dir.Compare(v, c.high) > 0 {
+				if !c.high.Valid || dir.Compare(&v, &c.high) > 0 {
 					c.high = v
 				}
 				x := v.Real
@@ -66,17 +66,16 @@ func columnStats(ctx context.Context, e *Engine, name string) (Result, error) {
 				}
 				c.mean += (x - c.mean) / float64(int64(m.Scanned)-c.nulls)
 			}
-			if _, ok := c.seen[v]; ok {
-				continue
-			}
-			retained++
-			if err = m.Buffer(retained); err != nil {
+			fresh, err := c.seen.Add(v, &m)
+			if err != nil {
 				return Result{}, err
 			}
-			if err = m.Reserve(int64(48 + len(v.Text))); err != nil {
-				return Result{}, err
+			if fresh {
+				retained++
+				if err := m.Buffer(retained); err != nil {
+					return Result{}, err
+				}
 			}
-			c.seen[v] = struct{}{}
 		}
 	}
 	out := Result{Columns: []string{"column_name", "data_type", "rows", "nulls", "distinct_values"}, Kinds: []string{kindText, kindText, kindInteger, kindInteger, kindInteger}}

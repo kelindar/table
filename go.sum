@@ -1,7 +1,5 @@
-github.com/expr-lang/expr v1.17.8 h1:W1loDTT+0PQf5YteHSTpju2qfUfNoBt4yw9+wOEU9VM=
-github.com/expr-lang/expr v1.17.8/go.mod h1:8/vRC7+7HBzESEqt5kKpYXxrxkr31SaO8r40VO/1IT4=
-github.com/kelindar/async v1.6.0 h1:IUeWbA4m+qaJkGmxXvE7UmD3Bn+rkjoeMO6aZ4GYmiE=
-github.com/kelindar/async v1.6.0/go.mod h1:feZUj+zlpl9QoQIiebWgw85mmJpTB5dJCqwVtWvWdHQ=
+github.com/go-test/deep v1.0.8 h1:TDsG77qcSprGbC6vTN8OuXp5g+J+b5Pcguhf7Zt61VM=
+github.com/go-test/deep v1.0.8/go.mod h1:5C2ZWiW0ErCdrYzpqxLbTX7MG14M9iiw8DgHncVwcsE=
 github.com/kelindar/binary v1.2.3 h1:mgTKgZjQxbxwOKBBog+Re4WJ8glVX4ZNjyjiAyr4iNg=
 github.com/kelindar/binary v1.2.3/go.mod h1:WeRDW1ZGXDsyx270wTg5OwBelrArAz7RUNqkldmu+HQ=
 github.com/kelindar/s3 v0.4.3 h1:Tq2g/dLIWrME4k3ia4EcaYlV18RwNcnCLMJjGToD7qU=

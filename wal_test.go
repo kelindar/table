@@ -19,9 +19,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/kelindar/table/internal/codec"
+	"github.com/kelindar/table/internal/upload"
 	"github.com/kelindar/table/internal/wal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -64,124 +66,145 @@ func BenchmarkWALCommit(b *testing.B) {
 	}
 }
 
+// Use a real WAL and a local upload sink. Both tests control the order
+// in which writers queue without depending on network or disk timing.
+func groupTable(t *testing.T) *Table {
+	t.Helper()
+	opts, err := (options{WALDir: t.TempDir(), FlushInterval: time.Hour}).defaults()
+	require.NoError(t, err)
+	log, err := wal.Open(opts.WALDir, "group", "items")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, log.Close()) })
+	store := &Store{ctx: t.Context(), actor: "writer", options: opts, storage: discardedUploads{}, uploads: upload.New(1, 1)}
+	t.Cleanup(store.uploads.Stop)
+	items := &Table{store: store, wal: log, id: "items", fields: mustFields(testSchema()), records: make(map[string]recordState), known: make(map[string]uint64)}
+	store.opened = []*Table{items}
+	items.start()
+	t.Cleanup(items.stopFlush)
+	return items
+}
+
 func TestGroupCommit(t *testing.T) {
+	const score = "score"
 	for _, scenario := range []string{"success", "closed log", "same row"} {
 		t.Run(scenario, func(t *testing.T) {
-			_, bucket := testBucket(t)
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			store, err := New("s3://table-test/group", WithBucket(bucket), WithWAL(t.TempDir()), WithFlushInterval(time.Hour))
-			require.NoError(t, err)
-			defer func() { assert.NoError(t, store.Close(ctx)) }()
-			items, err := store.Open(ctx, "items", testSchema())
-			require.NoError(t, err)
-			var id string
-			if scenario == "same row" {
-				row, _ := writeValues(t, items, ctx, "", map[string]any{"score": 0})
-				id = row.ID()
-			}
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				items := groupTable(t)
+				store := items.store
+				var id string
+				if scenario == "same row" {
+					row, _ := writeValues(t, items, ctx, "", map[string]any{score: 0})
+					id = row.ID()
+				}
 
-			// Queue all callers before the first edit, without relying on disk speed.
-			items.commandMu.Lock()
-			var wg sync.WaitGroup
-			var calls int
-			for range 3 {
-				wg.Go(func() {
-					row, receipt := items.Write(ctx, id, func(row *Row) error {
-						calls++
-						if id != "" {
-							score, ok := row.Get[int]("score")
-							assert.True(t, ok)
-							return row.Set("score", score+1)
+				// Queue all callers before the first edit, without relying on disk speed.
+				items.commandMu.Lock()
+				var wg sync.WaitGroup
+				var calls int
+				for range 3 {
+					wg.Go(func() {
+						row, receipt := items.Write(ctx, id, func(row *Row) error {
+							calls++
+							if id != "" {
+								value, ok := row.Get[int](score)
+								assert.True(t, ok)
+								return row.Set(score, value+1)
+							}
+							assert.Empty(t, items.records, "a staged row became visible before sync")
+							assert.Empty(t, items.queue, "a staged row entered the upload queue before sync")
+							assert.Zero(t, items.pending)
+							if scenario == "closed log" && calls == 3 {
+								assert.NoError(t, items.wal.Close())
+							}
+							return row.Set("name", "group")
+						})
+						if scenario == "closed log" {
+							assert.Error(t, receipt.err)
+							assert.Empty(t, row.ID())
+							assert.Nil(t, receipt.done)
+							return
 						}
-						assert.Empty(t, items.records, "a staged row became visible before sync")
-						assert.Empty(t, items.queue, "a staged row entered the upload queue before sync")
-						assert.Zero(t, items.pending)
-						if scenario == "closed log" && calls == 3 {
-							assert.NoError(t, items.wal.Close())
-						}
-						return row.Set("name", "group")
+						assert.NoError(t, receipt.err)
+						assert.NotEmpty(t, row.ID())
 					})
-					if scenario == "closed log" {
-						assert.Error(t, receipt.err)
-						assert.Empty(t, row.ID())
-						assert.Nil(t, receipt.done)
-						return
-					}
-					assert.NoError(t, receipt.err)
-					assert.NotEmpty(t, row.ID())
-				})
-			}
-			assert.Eventually(t, func() bool { return items.waiting.Load() == 3 }, time.Second, time.Millisecond)
-			items.commandMu.Unlock()
-			wg.Wait()
-			require.Equal(t, 3, calls)
-			switch scenario {
-			case "closed log":
-				assert.Empty(t, items.records)
-				assert.Empty(t, items.queue)
-				assert.Zero(t, items.pending)
-				assert.Zero(t, items.pendingBytes)
-				assert.Zero(t, store.pending)
-				assert.Zero(t, store.pendingBytes)
-			case "same row":
-				row, err := items.Read(ctx, id)
-				require.NoError(t, err)
-				score, ok := row.Get[int]("score")
-				assert.True(t, ok)
-				assert.Equal(t, 3, score)
-			default:
-				assert.Len(t, items.records, 3)
-				require.NoError(t, store.Sync(ctx))
-				assert.Zero(t, items.wal.Bytes())
-			}
+				}
+				synctest.Wait()
+				assert.Equal(t, int32(3), items.waiting.Load())
+				items.commandMu.Unlock()
+				wg.Wait()
+				require.Equal(t, 3, calls)
+				switch scenario {
+				case "closed log":
+					assert.Empty(t, items.records)
+					assert.Empty(t, items.queue)
+					assert.Zero(t, items.pending)
+					assert.Zero(t, items.pendingBytes)
+					assert.Zero(t, store.pending)
+					assert.Zero(t, store.pendingBytes)
+				case "same row":
+					row, err := items.Read(ctx, id)
+					require.NoError(t, err)
+					value, ok := row.Get[int](score)
+					assert.True(t, ok)
+					assert.Equal(t, 3, value)
+				default:
+					assert.Len(t, items.records, 3)
+					require.NoError(t, store.Sync(ctx))
+					assert.Zero(t, items.wal.Bytes())
+				}
+			})
 		})
 	}
 }
 
 func TestGroupAbort(t *testing.T) {
-	for _, scenario := range []string{"cancel", "panic"} {
+	for _, scenario := range []string{"cancel", "cancel on handoff", "panic"} {
 		t.Run(scenario, func(t *testing.T) {
-			_, bucket := testBucket(t)
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			store, err := New("s3://table-test/abort", WithBucket(bucket), WithWAL(t.TempDir()), WithFlushInterval(time.Hour))
-			require.NoError(t, err)
-			defer func() { assert.NoError(t, store.Close(ctx)) }()
-			items, err := store.Open(ctx, "items", testSchema())
-			require.NoError(t, err)
-
-			entered := make(chan struct{})
-			first := make(chan Receipt, 1)
-			go func() {
-				_, r := items.Insert(ctx, func(*Row) error {
-					close(entered)
-					assert.Eventually(t, func() bool { return items.waiting.Load() == 1 }, time.Second, time.Millisecond)
-					return nil
-				})
-				first <- r
-			}()
-			<-entered
-			switch scenario {
-			case "cancel":
-				child, stop := context.WithCancel(ctx)
-				_, r := items.Insert(child, func(*Row) error { stop(); return nil })
-				assert.ErrorIs(t, r.err, context.Canceled)
-			case "panic":
-				assert.PanicsWithValue(t, "abort", func() {
-					items.Insert(ctx, func(*Row) error { panic("abort") })
-				})
-			}
-			select {
-			case r := <-first:
-				require.NoError(t, r.err)
-				require.NoError(t, store.Sync(ctx))
-				assert.NoError(t, r.Wait())
-			case <-ctx.Done():
-				t.Fatal("earlier writer was stranded")
-			}
-			assert.Len(t, items.records, 1)
-			assert.Zero(t, store.pending)
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				items := groupTable(t)
+				entered := make(chan struct{})
+				first := make(chan Receipt, 1)
+				go func() {
+					_, r := items.Insert(ctx, func(*Row) error {
+						close(entered)
+						synctest.Wait()
+						assert.Equal(t, int32(1), items.waiting.Load())
+						return nil
+					})
+					first <- r
+				}()
+				<-entered
+				switch scenario {
+				case "cancel":
+					child, stop := context.WithCancel(ctx)
+					_, r := items.Insert(child, func(*Row) error { stop(); return nil })
+					assert.ErrorIs(t, r.err, context.Canceled)
+				case "cancel on handoff":
+					// Cancel as the command gate passes to the final waiter.
+					_, r := items.Insert(&countContext{cancelAt: 2}, func(*Row) error {
+						t.Error("canceled writer entered the callback")
+						return nil
+					})
+					assert.ErrorIs(t, r.err, context.Canceled)
+				case "panic":
+					assert.PanicsWithValue(t, "abort", func() {
+						items.Insert(ctx, func(*Row) error { panic("abort") })
+					})
+				}
+				select {
+				case r := <-first:
+					require.NoError(t, r.err)
+					require.NoError(t, items.store.Sync(ctx))
+					assert.NoError(t, r.Wait())
+				case <-ctx.Done():
+					t.Fatal("earlier writer was stranded")
+				}
+				assert.Len(t, items.records, 1)
+				assert.Zero(t, items.store.pending)
+			})
 		})
 	}
 }
@@ -252,9 +275,9 @@ func TestWALBackpressure(t *testing.T) {
 		require.NoError(t, err)
 		_, err = items.wal.Append(data)
 		require.NoError(t, err)
-		entries = append(entries, queued{mutation: m})
+		entries = append(entries, queued{Mutation: m})
 	}
-	durable, err := items.prepare(entries[1:])
+	durable, err := items.prepare(entries[1:], 0)
 	require.NoError(t, err)
 	require.NoError(t, writer.storage.Write(ctx, durable.key, durable.data))
 	require.NoError(t, writer.Close(ctx))
@@ -263,8 +286,10 @@ func TestWALBackpressure(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { assert.NoError(t, reader.Close(ctx)) }()
 	var uploaded []mutation
-	reader.encodeSegment = func(seg segment) ([]byte, error) {
-		uploaded = append(uploaded, seg.Mutations...)
+	reader.encodeSegment = func(seg segmentOf[queued]) ([]byte, error) {
+		for _, item := range seg.Mutations {
+			uploaded = append(uploaded, item.Mutation)
+		}
 		return codec.Pack(objectSegment, seg)
 	}
 	items, err = reader.Open(ctx, "items", nil)
@@ -273,11 +298,11 @@ func TestWALBackpressure(t *testing.T) {
 	require.Len(t, uploaded, 1)
 	assert.Equal(t, "pending", uploaded[0].ID)
 	for _, entry := range entries {
-		row, err := items.Read(ctx, entry.mutation.ID)
+		row, err := items.Read(ctx, entry.Mutation.ID)
 		require.NoError(t, err)
 		name, ok := row.Get[string]("name")
 		assert.True(t, ok)
-		assert.Equal(t, entry.mutation.ID, name)
+		assert.Equal(t, entry.Mutation.ID, name)
 	}
 }
 

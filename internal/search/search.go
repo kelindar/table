@@ -2,11 +2,12 @@
 package search
 
 import (
-	"container/heap"
 	"iter"
 	"regexp"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/kelindar/table/internal/heap"
 )
 
 // Text compiles a case-sensitive substring or a whole-string wildcard pattern.
@@ -51,11 +52,7 @@ func wildcard(pattern, many, one string) (func(string) bool, error) {
 	quoted := regexp.QuoteMeta(pattern)
 	quoted = strings.ReplaceAll(quoted, regexp.QuoteMeta(many), ".*")
 	quoted = strings.ReplaceAll(quoted, regexp.QuoteMeta(one), ".")
-	re, err := regexp.Compile("(?s)^" + quoted + "$")
-	if err != nil {
-		return nil, err
-	}
-	return re.MatchString, nil
+	return matcher("(?s)^" + quoted + "$")
 }
 
 // Hit keeps the immutable compressed payload, never the decoded vector.
@@ -68,33 +65,12 @@ type Hit struct {
 // Nearest consumes hits in place. Heap construction is linear, and each
 // requested result costs log(n). An early break leaves the rest unordered.
 func Nearest(hits []Hit) iter.Seq[Hit] {
-	return func(yield func(Hit) bool) {
-		h := ranking(hits)
-		heap.Init(&h)
-		for len(h) > 0 {
-			if !yield(heap.Pop(&h).(Hit)) {
-				return
-			}
+	return heap.Ordered(hits, func(i, j int) bool {
+		if hits[i].Distance == hits[j].Distance {
+			return hits[i].ID < hits[j].ID
 		}
-	}
-}
-
-type ranking []Hit
-
-func (h ranking) Len() int { return len(h) }
-func (h ranking) Less(i, j int) bool {
-	if h[i].Distance == h[j].Distance {
-		return h[i].ID < h[j].ID
-	}
-	return h[i].Distance < h[j].Distance
-}
-func (h ranking) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
-func (h *ranking) Push(x any)   { *h = append(*h, x.(Hit)) }
-func (h *ranking) Pop() any {
-	a := *h
-	last := a[len(a)-1]
-	*h = a[:len(a)-1]
-	return last
+		return hits[i].Distance < hits[j].Distance
+	})
 }
 
 // Pattern compiles LIKE with an optional escape character and case folding.
@@ -127,11 +103,7 @@ func Pattern(pattern, escape string, fold bool) (func(string) bool, error) {
 		return func(string) bool { return false }, nil
 	}
 	b.WriteByte('$')
-	re, err := regexp.Compile(b.String())
-	if err != nil {
-		return nil, err
-	}
-	return re.MatchString, nil
+	return matcher(b.String())
 }
 
 // Glob matches an entire string with SQLite wildcards and character ranges.
@@ -171,7 +143,11 @@ func Glob(pattern string) (func(string) bool, error) {
 		}
 	}
 	buf.WriteByte('$')
-	re, err := regexp.Compile(buf.String())
+	return matcher(buf.String())
+}
+
+func matcher(pattern string) (func(string) bool, error) {
+	re, err := regexp.Compile(pattern)
 	if err != nil {
 		return nil, err
 	}

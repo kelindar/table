@@ -204,7 +204,7 @@ func TestMutationModel(t *testing.T) {
 		// of the round in the WAL only.
 		if round%2 == 0 {
 			store.cancelRefresh()
-			require.NoError(t, store.waitRefresh(ctx))
+			require.NoError(t, waitFor(ctx, store.maintenance))
 			require.NoError(t, store.stopUploads())
 		} else {
 			require.NoError(t, store.Close(ctx))
@@ -261,10 +261,10 @@ func TestMutationErrors(t *testing.T) {
 		_, _ = table.Write(ctx, "", func(*Row) error { panic("callback panic") })
 	}()
 	assert.Empty(t, table.records)
-	store.budgetMu.Lock()
+	store.mu.Lock()
 	assert.Zero(t, store.pending)
 	assert.Zero(t, store.pendingBytes)
-	store.budgetMu.Unlock()
+	store.mu.Unlock()
 
 	row, receipt := writeValues(t, table, ctx, "", nil)
 	require.NoError(t, receipt.Wait())
@@ -279,10 +279,10 @@ func TestMutationErrors(t *testing.T) {
 	require.NoError(t, receipt.Wait())
 	receipt = table.Restore(ctx, id)
 	assert.ErrorIs(t, receipt.err, ErrExists)
-	store.budgetMu.Lock()
+	store.mu.Lock()
 	assert.Zero(t, store.pending)
 	assert.Zero(t, store.pendingBytes)
-	store.budgetMu.Unlock()
+	store.mu.Unlock()
 
 	store.state.Store(storeClosing)
 	_, receipt = table.Write(ctx, "", func(*Row) error { return nil })
@@ -305,9 +305,7 @@ func TestWriteAtomic(t *testing.T) {
 	const writers, increments = 8, 50
 	var wg sync.WaitGroup
 	for range writers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range increments {
 				_, receipt := table.Write(ctx, created.ID(), func(row *Row) error {
 					count, ok := row.Get[float64]("count")
@@ -318,7 +316,7 @@ func TestWriteAtomic(t *testing.T) {
 				})
 				assert.NoError(t, receipt.err)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	require.NoError(t, store.Sync(ctx))

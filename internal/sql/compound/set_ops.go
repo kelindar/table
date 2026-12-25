@@ -2,20 +2,53 @@ package compound
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
-	"math"
 	"slices"
 
+	"github.com/kelindar/table/internal/expr"
 	"github.com/kelindar/table/internal/sql/limit"
 	"github.com/kelindar/table/internal/sql/record"
 	ast "github.com/rqlite/sql"
 )
 
+// A chain uses the first explicit collation per column through its last
+// set operation. A trailing UNION ALL appends rows without comparing them.
+// Look ahead in the AST so earlier inputs can still be released immediately.
+func setCollations(out *Result, next *ast.SelectStatement) error {
+	last := next
+	for p := next; p.Compound != nil; p = p.Compound {
+		if !p.UnionAll.IsValid() {
+			last = p.Compound
+		}
+	}
+	width := len(out.Columns)
+	for p := next; p != last.Compound; p = p.Compound {
+		if len(p.Columns) != width {
+			continue
+		} // Star expansion is resolved by each stage.
+		for i, col := range p.Columns {
+			if out.Collations.At(i) != 0 {
+				continue
+			}
+			_, c, err := record.SortExpr(col.Expr)
+			if err != nil {
+				return err
+			}
+			out.Collations.Set(i, width, c)
+		}
+	}
+	return nil
+}
+
 func combine(ctx context.Context, op *ast.SelectStatement, a, b Result, m *limit.Meter) (Result, error) {
 	w := len(a.Columns)
 	if w != len(b.Columns) {
 		return Result{}, fmt.Errorf("different column counts in compound query")
+	}
+	for i, c := range b.Collations {
+		if a.Collations.At(i) == 0 {
+			a.Collations.Set(i, w, c)
+		}
 	}
 	for i, k := range a.Kinds {
 		if k == "null" {
@@ -25,15 +58,13 @@ func combine(ctx context.Context, op *ast.SelectStatement, a, b Result, m *limit
 		}
 	}
 	if op.UnionAll.IsValid() {
-		if m != nil {
-			if err := m.Buffer((len(a.Values) + len(b.Values)) / w); err != nil {
-				return Result{}, err
-			}
+		if err := m.Buffer((len(a.Values) + len(b.Values)) / w); err != nil {
+			return Result{}, err
 		}
 		a.Values = append(a.Values, b.Values...)
 		return a, nil
 	}
-	set := rowSet{op: op, seen: make(map[string]bool), meter: m}
+	set := rowSet{op: op, seen: make(map[string]struct{}), meter: m}
 	left := a.Values
 	a.Values = nil
 	if err := set.merge(ctx, &a, b.Values, true); err != nil {
@@ -43,69 +74,59 @@ func combine(ctx context.Context, op *ast.SelectStatement, a, b Result, m *limit
 	return a, err
 }
 
-func (s *rowSet) merge(ctx context.Context, dst *Result, values []any, right bool) error {
-	for row := range slices.Chunk(values, len(dst.Columns)) {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		emit, err := s.include(row, right)
-		if err != nil {
-			return err
-		}
-		if emit {
-			dst.Values = append(dst.Values, row...)
-		}
-	}
-	return nil
-}
-
 type rowSet struct {
 	op    *ast.SelectStatement
-	seen  map[string]bool
+	seen  map[string]struct{}
 	meter *limit.Meter
 	buf   []byte
 	rows  int
 }
 
-func (s *rowSet) include(row []any, right bool) (bool, error) {
-	s.buf = encode(s.buf[:0], row)
-	emitted, found := s.seen[string(s.buf)]
-	if emitted {
-		return false, nil
-	}
-	if !found && s.meter != nil {
-		if err := s.meter.Group(len(s.seen)+1, int64(32+len(s.buf))); err != nil {
-			return false, err
+// The right side seeds the set. UNION emits those rows immediately.
+// INTERSECT consumes matches so a duplicate on the left cannot emit twice.
+func (s *rowSet) merge(ctx context.Context, dst *Result, values []any, right bool) error {
+	emit := !right || s.op.Union.IsValid()
+	intersect := !right && s.op.Intersect.IsValid()
+	for row := range slices.Chunk(values, len(dst.Columns)) {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
+		include, err := s.include(row, dst.Collations, intersect)
+		if err != nil {
+			return err
+		}
+		if !emit || !include {
+			continue
+		}
+		s.rows++
+		if err := s.meter.Buffer(s.rows); err != nil {
+			return err
+		}
+		dst.Values = append(dst.Values, row...)
 	}
-	switch {
-	case s.op.Union.IsValid():
-	case right:
-		s.seen[string(s.buf)] = false
+	return nil
+}
+
+func (s *rowSet) include(row []any, cols record.Collations, intersect bool) (bool, error) {
+	s.buf = encode(s.buf[:0], row, cols)
+	n := len(s.seen)
+	if intersect {
+		delete(s.seen, string(s.buf))
+		return len(s.seen) < n, nil
+	}
+	if _, found := s.seen[string(s.buf)]; found {
 		return false, nil
-	case s.op.Intersect.IsValid() != found:
-		return false, nil
 	}
-	s.seen[string(s.buf)] = true
-	s.rows++
-	if s.meter != nil {
-		return true, s.meter.Buffer(s.rows)
+	if err := s.meter.Group(n+1, int64(32+len(s.buf))); err != nil {
+		return false, err
 	}
+	s.seen[string(s.buf)] = struct{}{}
 	return true, nil
 }
 
-// Normalize integral reals and signed zero for set membership.
-func encode(buf []byte, row []any) []byte {
-	for _, x := range row {
-		v := record.ScalarValue(x)
-		if v.Tag == record.RealTag && float64(int64(v.Real)) == v.Real {
-			v = record.ScalarValue(int64(v.Real))
-		}
-		buf = append(buf, v.Tag)
-		buf = binary.AppendVarint(buf, v.Int)
-		buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(v.Real))
-		buf = binary.AppendUvarint(buf, uint64(len(v.Text)))
-		buf = append(buf, v.Text...)
+func encode(buf []byte, row []any, cols record.Collations) []byte {
+	for i, x := range row {
+		buf = record.ScalarValue(x).AppendKey(buf, cols.At(i) == expr.NoCase)
 	}
 	return buf
 }

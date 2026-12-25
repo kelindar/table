@@ -5,8 +5,30 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/kelindar/table/internal/expr"
+	"github.com/kelindar/table/internal/sql/aggregate"
 	ast "github.com/rqlite/sql"
 )
+
+// Stages can execute in a different order from the SQL text. Index the
+// original placeholders before publishing the tree, once per statement.
+func bindOffsets(n *ast.SelectStatement, inputs int) ([]int, error) {
+	if inputs == 0 {
+		return nil, nil
+	}
+	offsets := make([]int, 0, inputs)
+	_, err := ast.Walk(ast.VisitFunc(func(node ast.Node) (ast.Node, error) {
+		if b, ok := node.(*ast.BindExpr); ok {
+			if b.Name != "?" {
+				return nil, fmt.Errorf("expected positional ?")
+			}
+			offsets = append(offsets, b.NamePos.Offset)
+		}
+		return node, nil
+	}), n)
+	slices.Sort(offsets)
+	return offsets, err
+}
 
 type depth int
 
@@ -34,26 +56,68 @@ func (s Statement) CheckDepth(maximum int) error {
 	return err
 }
 
-func composed(n *ast.SelectStatement) bool {
-	if n.WithClause != nil || n.Compound != nil || n.Values.IsValid() || len(n.Windows) > 0 {
-		return true
+// Only projected and ordered expressions introduce implicit aggregation.
+// Walk writes child pointers back into the AST, so inspect before publication.
+type selectShape struct {
+	root            *ast.SelectStatement
+	rebound         ast.Node
+	dynamic         bool
+	staged, reducer bool
+	outputs         int
+}
+
+func (s *selectShape) Visit(node ast.Node) (ast.Visitor, ast.Node, error) {
+	// Filters and bounds are rebound on each execution. Their parameters
+	// do not prevent reusing the projection, grouping and ordering.
+	switch node {
+	case s.root.WhereExpr, s.root.LimitExpr, s.root.OffsetExpr:
+		s.rebound = node
 	}
-	if _, ok := n.Source.(*ast.ParenSource); ok {
-		return true
-	}
-	found := false
-	_, err := ast.Walk(ast.VisitFunc(func(node ast.Node) (ast.Node, error) {
-		switch v := node.(type) {
-		case ast.SelectExpr, *ast.Exists:
-			found = true
-		case *ast.Call:
-			if v.Over != nil && v.Name.Name != "__table_order" || v.Name.Name == "__qualify" {
-				found = true
-			}
+	switch v := node.(type) {
+	case *ast.ResultColumn, *ast.OrderingTerm:
+		s.outputs++
+	case ast.SelectExpr, *ast.Exists:
+		s.staged = true
+		if s.outputs == 0 {
+			return nil, node, nil
 		}
-		return node, nil
-	}), n)
-	return err == nil && found
+	case *ast.Call:
+		if v.Over != nil && v.Name.Name != "__table_order" || v.Name.Name == "__qualify" {
+			s.staged = true
+		}
+		if s.outputs > 0 && !s.reducer && aggregate.Name(v.Name.Name) != "" {
+			s.reducer = true
+		}
+	}
+	return s, node, nil
+}
+
+func (s *selectShape) VisitEnd(node ast.Node) (ast.Node, error) {
+	switch v := node.(type) {
+	case *ast.ResultColumn, *ast.OrderingTerm:
+		s.outputs--
+	case *ast.BindExpr, *ast.TimestampLit:
+		s.dynamic = s.dynamic || s.rebound == nil
+	case *ast.StringLit:
+		s.dynamic = s.dynamic || s.rebound == nil && strings.EqualFold(v.Value, "now")
+	case *ast.Call:
+		s.dynamic = s.dynamic || s.rebound == nil && expr.VectorFunction(v.Name.Name)
+	}
+	if node == s.rebound {
+		s.rebound = nil
+	}
+	return node, nil
+}
+
+func inspect(n *ast.SelectStatement) (staged, grouped, reusable bool) {
+	_, derived := n.Source.(*ast.ParenSource)
+	if derived || n.WithClause != nil || n.Compound != nil || n.Values.IsValid() || len(n.Windows) > 0 {
+		return true, false, false
+	}
+	shape := selectShape{root: n}
+	_, err := ast.Walk(&shape, n)
+	grouped = len(n.GroupByExprs) > 0 || n.HavingExpr != nil || shape.reducer && (n.Distinct.IsValid() || len(n.OrderingTerms) > 0 || !CountAll(n))
+	return err == nil && shape.staged, grouped, !shape.dynamic
 }
 
 func describeQuery(n *ast.SelectStatement) string {
@@ -77,16 +141,12 @@ func describeQuery(n *ast.SelectStatement) string {
 	return strings.Join(steps, " -> ")
 }
 
-// Qualify resolves references within one SELECT.
-func Qualify(n *ast.SelectStatement) error { return qualify(n) }
-
-// Select plans an execution-local query after nested sources have been resolved.
+// Select plans an execution-local stage after nested sources have been resolved.
+// At this point the only remaining complex operations are windows.
 func Select(n *ast.SelectStatement, derived bool) (Statement, error) {
 	s := Statement{Node: n}
-	if err := qualify(n); err != nil {
-		return s, err
-	}
-	if err := s.plan(); err != nil {
+	s.Complex, s.Grouped, _ = inspect(n)
+	if err := s.plan(true); err != nil {
 		return s, err
 	}
 	if derived {

@@ -1,10 +1,16 @@
 package aggregate
 
 import (
+	"context"
+	"errors"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/kelindar/table"
+	"github.com/kelindar/table/internal/sql/limit"
 	"github.com/kelindar/table/internal/sql/record"
+	ast "github.com/rqlite/sql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -33,4 +39,272 @@ func TestGroupAllocations(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 10, p.Rows)
 	assert.Zero(t, allocs)
+}
+
+func TestExtrema(t *testing.T) {
+	var score int
+	p := Plan{
+		inputs:     []record.Expression{{Name: "score", Kind: "number", Number: func(*table.RowReader) (float64, bool) { return float64(score), score != 0 }}},
+		aggregates: []aggregate{{reducer: reducers.Lookup("min"), kind: "number"}, {reducer: reducers.Lookup("max"), kind: "number"}},
+		states:     make([]accumulator, 2),
+	}
+	for range 2 {
+		require.NoError(t, p.Init(&limit.Meter{Verbose: true}))
+		for score = 0; score <= 257; score++ {
+			require.NoError(t, p.Add(nil))
+		}
+		_, err := p.Finish(t.Context(), record.Result{}, 0, 1)
+		require.NoError(t, err)
+		assert.Equal(t, 1.0, p.states[0].Real)
+		assert.Equal(t, 257.0, p.states[1].Real)
+		assert.Equal(t, int64(257), p.states[0].count)
+		p.Reset()
+	}
+}
+
+const unknownColumn = "unknown column"
+const orderedConcat = "group_concat(n,__table_order() OVER (ORDER BY n))"
+
+// Bind a single integer column to exercise the plan independently of storage.
+type numbers struct {
+	Binder
+	n int64
+}
+
+func (b *numbers) Expr(_ context.Context, x ast.Expr) (record.Expression, error) {
+	if c, ok := x.(*ast.CollateExpr); ok {
+		x = c.X
+	}
+	id, ok := x.(*ast.Ident)
+	if !ok {
+		return record.Expression{}, errors.New("expected column")
+	}
+	switch id.Name {
+	case "missing":
+		return record.Expression{}, errors.New(unknownColumn)
+	case "v":
+		return record.Expression{Kind: "vector"}, nil
+	case "tag":
+		return record.Expression{Kind: "text", Read: func(*table.RowReader) any {
+			if b.n == 2 {
+				return nil
+			}
+			return strconv.FormatInt(b.n, 10)
+		}}, nil
+	case "label":
+		return record.Expression{Kind: "text", Read: func(*table.RowReader) any { return "x" }}, nil
+	}
+	return record.Expression{Kind: "integer", Integer: func(*table.RowReader) (int64, bool) { return b.n, true }}, nil
+}
+func (*numbers) Has(name string) bool { return name == "n" }
+func (*numbers) Value(x ast.Expr) (any, error) {
+	if lit, ok := x.(*ast.StringLit); ok {
+		return lit.Value, nil
+	}
+	return strconv.ParseInt(x.String(), 10, 64)
+}
+
+func (b *numbers) Where(_ context.Context, x ast.Expr) (record.Predicate, error) {
+	if id, ok := x.(*ast.Ident); ok && id.Name == "missing" {
+		return nil, errors.New("unknown filter")
+	}
+	return func(*table.RowReader) bool { return b.n > 1 }, nil
+}
+
+func (b *numbers) plan(t *testing.T, query string) (*Plan, error) {
+	t.Helper()
+	stmt, err := ast.NewParser(strings.NewReader("SELECT " + query)).ParseStatement()
+	require.NoError(t, err)
+	n, ok := stmt.(*ast.SelectStatement)
+	require.True(t, ok)
+	ctx := t.Context()
+	p, err := New(ctx, b, n, true)
+	if err != nil {
+		return nil, err
+	}
+	return p, p.Bind(ctx, b, n)
+}
+
+func TestReductions(t *testing.T) {
+	for query, want := range map[string][]any{
+		"count(*) FILTER (WHERE n>1),arg_max(n,n) FILTER (WHERE n>1),sum(n)": {int64(2), int64(3), int64(6)},
+		"count(*),sum(n),avg(n),total(n),any_value(n),mode(n)":               {int64(3), int64(6), 2.0, 6.0, int64(2), int64(2)},
+		"arg_min(n,label),arg_max(n,label),min(label),max(label)":            {int64(2), int64(2), "x", "x"},
+		"arg_min(n,tag),arg_max(n,tag)":                                      {int64(1), int64(3)},
+		"min(n),max(n),arg_min(n,n),arg_max(n,n)":                            {int64(1), int64(3), int64(1), int64(3)},
+		"mode(label COLLATE nocase),max(label COLLATE nocase)":               {"x", "x"},
+		"median(n),percentile(n,25),percentile_disc(n,0)":                    {2.0, 1.5, 1.0},
+		"stddev_samp(n),var_samp(n),covar_samp(n,n),weighted_avg(n,n)":       {1.0, 1.0, 1.0, 14.0 / 6.0},
+		"json_group_object(label,n) FILTER (WHERE n>1)":                      {[]byte(`{"x":2,"x":3}`)},
+		"count(*) GROUP BY label COLLATE nocase":                             {int64(3)},
+		"json_group_object(tag,n,__table_order() OVER (ORDER BY n DESC))":    {[]byte(`{"3":3,"1":1}`)},
+		"group_concat(n,' / ',__table_order() OVER (ORDER BY n DESC))":       {"3 / 2 / 1"},
+		"n AS x,count(*) GROUP BY x, label ORDER BY x":                       {int64(1), int64(1), int64(2), int64(1), int64(3), int64(1)},
+		"label,count(*) GROUP BY label":                                      {"x", int64(3)},
+		"n AS x,n AS y GROUP BY x,y ORDER BY 1 DESC":                         {int64(3), int64(3), int64(2), int64(2), int64(1), int64(1)},
+		orderedConcat:                           {"1,2,3"},
+		"group_concat(n),json_group_array(n)":   {"2,3,1", []byte("[2,3,1]")},
+		"n,count(*) GROUP BY 1 ORDER BY 1 DESC": {int64(3), int64(1), int64(2), int64(1), int64(1), int64(1)},
+	} {
+		t.Run(query, func(t *testing.T) {
+			ctx := t.Context()
+			b := new(numbers)
+			p, err := b.plan(t, query)
+			require.NoError(t, err)
+			for range 2 {
+				require.NoError(t, p.Init(&limit.Meter{Verbose: true}))
+				for _, b.n = range []int64{2, 3, 1} {
+					require.NoError(t, p.Add(nil))
+				}
+				out, err := p.Finish(ctx, record.Result{}, 0, 3)
+				require.NoError(t, err)
+				assert.Equal(t, want, out.Values)
+				p.Reset()
+			}
+		})
+	}
+}
+
+func TestGroupErrors(t *testing.T) {
+	const badCollation = "unsupported collation"
+	const vectorOrder = "order vectors"
+	for query, want := range map[string]string{
+		"* GROUP BY 1":                        "explicit columns",
+		"count(*) GROUP BY n COLLATE unknown": badCollation,
+		"missing GROUP BY missing":            unknownColumn,
+		"* GROUP BY n":                        "group key",
+		"count(*) HAVING missing":             "grouped",
+		"count(*) HAVING 1":                   "boolean",
+		"count(*) ORDER BY n COLLATE unknown": badCollation,
+		"count(*) ORDER BY 2":                 "outside",
+		"count(*) ORDER BY any_value(v)":      "sort vectors",
+		"1 HAVING true":                       "requires grouping",
+		"sum(n) OVER ()":                      "unsupported aggregate",
+		"group_concat()":                      "invalid group_concat",
+		"group_concat(n,missing)":             "invalid syntax",
+		"group_concat(n,1)":                   "separator",
+		"json_group_object(n)":                "key and value",
+		"json_group_object(missing,n)":        unknownColumn,
+		"json_group_object(n,n)":              "text keys",
+		"corr(n)":                             "two arguments",
+		"corr(n,missing)":                     unknownColumn,
+		"corr(n,label)":                       "numbers",
+		"arg_min(n,v)":                        vectorOrder,
+		"max(v)":                              vectorOrder,
+		"max(n COLLATE unknown)":              badCollation,
+		"percentile(n)":                       "value and percentile",
+		"percentile(n,missing)":               "invalid syntax",
+		"percentile(n,'bad')":                 "numeric percentile",
+		"percentile(n,101)":                   "out of range",
+		"group_concat(n,__table_order() OVER (ORDER BY v))":                 vectorOrder,
+		"group_concat(n,__table_order() OVER (ORDER BY missing))":           unknownColumn,
+		"group_concat(n,__table_order() OVER (ORDER BY n COLLATE unknown))": badCollation,
+		"sum(n,__table_order() OVER (ORDER BY n))":                          "unsupported ordered",
+		"count(*) FILTER (WHERE missing)":                                   "unknown filter",
+	} {
+		t.Run(query, func(t *testing.T) {
+			_, err := new(numbers).plan(t, query)
+			assert.ErrorContains(t, err, want)
+		})
+	}
+}
+
+func TestGroupLimits(t *testing.T) {
+	for _, tc := range []struct {
+		query  string
+		budget int64
+	}{
+		{"n GROUP BY n", 1},
+		{"label GROUP BY label", 40},
+		{"DISTINCT n GROUP BY n", 64},
+		{"group_concat(DISTINCT n,__table_order() OVER (ORDER BY n))", 220},
+		{"count(DISTINCT label)", 144},
+		{"group_concat(label)", 96},
+		{"group_concat(label,__table_order() OVER (ORDER BY label))", 202},
+		{"n GROUP BY n ORDER BY n", 48},
+		{"count(*)", 96},
+		{"median(n)", 96},
+		{orderedConcat, 96},
+		{orderedConcat, 201},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			p, err := new(numbers).plan(t, tc.query)
+			require.NoError(t, err)
+			m := &limit.Meter{Options: limit.Options{MaxBufferedBytes: tc.budget}}
+			require.NoError(t, p.Init(m))
+			if err = p.Add(nil); err == nil {
+				_, err = p.Finish(t.Context(), record.Result{}, 0, 1)
+			}
+			assert.ErrorContains(t, err, "buffer")
+		})
+	}
+}
+
+func TestRepeatedKeys(t *testing.T) {
+	for _, query := range []string{"count(DISTINCT n)", "mode(n)"} {
+		t.Run(query, func(t *testing.T) {
+			b := &numbers{n: 1}
+			p, err := b.plan(t, query)
+			require.NoError(t, err)
+			// One group, one numeric key, one output cell.
+			meter := &limit.Meter{Options: limit.Options{MaxBufferedBytes: 96 + 48 + 16, MaxGroups: 1}}
+			require.NoError(t, p.Init(meter))
+			for range 10 {
+				require.NoError(t, p.Add(nil))
+			}
+			out, err := p.Finish(t.Context(), record.Result{}, 0, 1)
+			require.NoError(t, err)
+			assert.Equal(t, []any{int64(1)}, out.Values)
+			assert.Equal(t, meter.Options.MaxBufferedBytes, meter.Memory)
+		})
+	}
+}
+
+func TestGroupReset(t *testing.T) {
+	b := new(numbers)
+	p, err := b.plan(t, "var_samp(n),covar_samp(n,n),weighted_avg(n,n),corr(n,n)")
+	require.NoError(t, err)
+	require.NoError(t, p.Add(nil))
+	out, err := p.Finish(t.Context(), record.Result{}, 0, 1)
+	require.NoError(t, err)
+	assert.Equal(t, []any{nil, nil, nil, nil}, out.Values)
+
+	p, err = b.plan(t, "n GROUP BY n")
+	require.NoError(t, err)
+	for b.n = 0; b.n <= 4096; b.n++ {
+		require.NoError(t, p.Add(nil))
+	}
+	out, err = p.Finish(t.Context(), record.Result{}, 1, 1)
+	require.NoError(t, err)
+	assert.Equal(t, []any{int64(1)}, out.Values)
+	p.Reset()
+	assert.Empty(t, p.keyData)
+	assert.Empty(t, p.index.numeric)
+}
+
+// Later groups displace early winners. Ties without a secondary term
+// preserve the order in which groups first appeared.
+func TestGroupRanks(t *testing.T) {
+	for order, want := range map[string][]any{
+		"n DESC":                     {int64(7), int64(6), int64(5)},
+		"count(*) DESC":              {int64(5), int64(4), int64(6)},
+		"count(*) DESC, n DESC":      {int64(3), int64(8), int64(6)},
+		"count(*) DESC, sum(n) DESC": {int64(3), int64(8), int64(6)},
+	} {
+		t.Run(order, func(t *testing.T) {
+			b := new(numbers)
+			p, err := b.plan(t, "n GROUP BY n ORDER BY "+order)
+			require.NoError(t, err)
+			for range 2 {
+				require.NoError(t, p.Init(&limit.Meter{}))
+				for _, b.n = range []int64{1, 2, 3, 4, 5, 6, 7, 8, 4, 6, 3, 3, 5, 5, 8} {
+					require.NoError(t, p.Add(nil))
+				}
+				out, err := p.Finish(t.Context(), record.Result{}, 1, 3)
+				require.NoError(t, err)
+				assert.Equal(t, want, out.Values)
+				p.Reset()
+			}
+		})
+	}
 }

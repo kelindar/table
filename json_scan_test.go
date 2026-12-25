@@ -3,6 +3,7 @@ package table
 import (
 	"encoding/base64"
 	"encoding/json/jsontext"
+	"math"
 	"strings"
 	"testing"
 
@@ -68,6 +69,7 @@ func TestBlobJSON(t *testing.T) {
 }
 
 func FuzzCompact(f *testing.F) {
+	f.Add([]byte(`{"a":999999999999999,"b":9007199254740993,"c":-0}`))
 	f.Add([]byte(`{"s":"abc","n":123,"b":true}`))
 	f.Add([]byte(`{"n":2.5,"s":"end"}`))
 	f.Add([]byte(`{"s":"a\n\"火\\","n":-2.55e3}`))
@@ -82,6 +84,7 @@ func FuzzCompact(f *testing.F) {
 			want := gjson.Get(doc, jsonPath(name))
 			assert.Equal(t, want.Raw, v.Raw)
 			assert.Equal(t, want.Str, v.Str)
+			assert.Equal(t, math.Float64bits(want.Num), math.Float64bits(v.Num))
 			return true
 		})
 	})

@@ -49,6 +49,7 @@ func Failure(code string, err error) error {
 	return e
 }
 
+// Meter tracks query resource use. A nil meter disables accounting.
 type Meter struct {
 	Options                       Options
 	Scanned, Matched, Returned    int
@@ -59,7 +60,19 @@ type Meter struct {
 	ScanTime, SortTime, GroupTime time.Duration
 }
 
+// Start avoids reading the clock unless EXPLAIN ANALYZE VERBOSE requested
+// a breakdown by stage. A nil meter disables timing as well as accounting.
+func (m *Meter) Start() time.Time {
+	if m != nil && m.Verbose {
+		return time.Now()
+	}
+	return time.Time{}
+}
+
 func (m *Meter) Reserve(size int64) error {
+	if m == nil {
+		return nil
+	}
 	m.Memory += size
 	m.Peak = max(m.Peak, m.Memory)
 	if n := m.Options.MaxBufferedBytes; n > 0 && m.Memory > n {
@@ -68,13 +81,28 @@ func (m *Meter) Reserve(size int64) error {
 	return nil
 }
 func (m *Meter) Group(n int, size int64) error {
+	if m == nil {
+		return nil
+	}
 	m.Groups = n
+	return m.Key(n, size)
+}
+
+// Key bounds a single set of distinct values. Nested sets such as
+// COUNT(DISTINCT x) share the byte budget without changing the group count.
+func (m *Meter) Key(n int, size int64) error {
+	if m == nil {
+		return nil
+	}
 	if limit := m.Options.MaxGroups; limit > 0 && n > limit {
 		return Failure("limit", fmt.Errorf("query exceeds %d groups", limit))
 	}
 	return m.Reserve(size)
 }
 func (m *Meter) Scan() error {
+	if m == nil {
+		return nil
+	}
 	m.Scanned++
 	if n := m.Options.MaxScannedRows; n > 0 && m.Scanned > n {
 		return Failure("limit", fmt.Errorf("scan exceeds %d rows", n))
@@ -82,6 +110,9 @@ func (m *Meter) Scan() error {
 	return nil
 }
 func (m *Meter) Buffer(rows int) error {
+	if m == nil {
+		return nil
+	}
 	m.Buffered = max(m.Buffered, rows)
 	if n := m.Options.MaxBufferedRows; n > 0 && rows > n {
 		return Failure("limit", fmt.Errorf("buffer exceeds %d rows", n))
@@ -96,17 +127,7 @@ func Measure[T any](m *Meter, row []T) error {
 	}
 	if n := m.Options.MaxResultBytes; n > 0 || m.Verbose {
 		for _, item := range row {
-			switch v := any(item).(type) {
-			case nil:
-			case string:
-				m.Bytes += int64(len(v))
-			case []byte:
-				m.Bytes += int64(len(v))
-			case []float32:
-				m.Bytes += int64(len(v)) * 4
-			default:
-				m.Bytes += 8
-			}
+			m.Bytes += valueBytes(item, 8)
 		}
 		if n > 0 && m.Bytes > n {
 			return Failure("limit", fmt.Errorf("result exceeds %d bytes", n))
@@ -115,17 +136,35 @@ func Measure[T any](m *Meter, row []T) error {
 	return nil
 }
 
+// Retain charges only the last row appended to a result.
+func (m *Meter) Retain(values []any, width int) error {
+	if m == nil {
+		return nil
+	}
+	return m.Reserve(RowBytes(values[len(values)-width:]))
+}
+
 func RowBytes(row []any) int64 {
 	size := int64(16 * len(row))
 	for _, x := range row {
-		switch v := x.(type) {
-		case string:
-			size += int64(len(v))
-		case []byte:
-			size += int64(len(v))
-		case []float32:
-			size += int64(len(v)) * 4
-		}
+		size += valueBytes(x, 0)
 	}
 	return size
+}
+
+// Fixed-width scalars already fit in a buffered interface slot. Only
+// result accounting charges them separately.
+func valueBytes(x any, scalar int64) int64 {
+	switch v := x.(type) {
+	case nil:
+		return 0
+	case string:
+		return int64(len(v))
+	case []byte:
+		return int64(len(v))
+	case []float32:
+		return int64(len(v)) * 4
+	default:
+		return scalar
+	}
 }

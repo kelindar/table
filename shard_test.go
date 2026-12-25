@@ -249,7 +249,7 @@ func TestShardRecovery(t *testing.T) {
 			checkScores(t, ctx, openShards(t, server.URL()), scores)
 			head, _, _, err = recovered.readCheckpointPointer(ctx)
 			require.NoError(t, err)
-			m, err := recovered.readManifest(ctx, head)
+			m, err := recovered.readManifest(ctx, head, keepFrames)
 			require.NoError(t, err)
 			assert.Len(t, server.ListObjects("sharded/tables/items/checkpoints/"), len(m.Shards)+int(head.Parts))
 		})
@@ -393,7 +393,7 @@ func TestManifestCompatibility(t *testing.T) {
 	require.NoError(t, err)
 	head := checkpointPointer{ID: "old", Parts: 1}
 	require.NoError(t, items.createPart(ctx, head.part(0), data))
-	m, err := items.readManifest(ctx, head)
+	m, err := items.readManifest(ctx, head, keepFrames)
 	require.NoError(t, err)
 	assert.False(t, items.coversCheckpoint(m))
 	assert.Equal(t, original.Shards, m.Shards)
@@ -404,4 +404,127 @@ func TestManifestCompatibility(t *testing.T) {
 	require.NoError(t, codec.Unpack(objectManifest, data, &decoded))
 	assert.Equal(t, original.Shards, decoded.Shards)
 	assert.Equal(t, items.hash, decoded.Meta.SchemaHash)
+}
+
+func TestManifestCorruption(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	items := openShards(t, server.URL())
+	const end = ^uint64(0)
+	for _, tc := range []struct {
+		name  string
+		hash  uint64
+		parts []shard
+	}{
+		{"partial range", items.hash, []shard{{End: 5, ID: "a"}}},
+		{"wrong schema", items.hash + 1, []shard{{End: end, ID: "a"}}},
+		{"repeated shard", items.hash, []shard{{End: 1, ID: "a"}, {End: end, ID: "a"}}},
+		{"unordered", items.hash, []shard{{End: end, ID: "a"}, {End: end, ID: "b"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			head, _, err := items.writeManifest(ctx, manifest{Meta: diskCheckpoint{SchemaHash: tc.hash}, Shards: tc.parts})
+			require.NoError(t, err)
+			_, err = items.readManifest(ctx, head, keepFrames)
+			assert.ErrorIs(t, err, ErrInvalidSegment)
+		})
+	}
+	head := checkpointPointer{ID: "partial", Parts: 1}
+	_, err := items.buildCheckpoint(ctx, head, 1)
+	assert.ErrorIs(t, err, fs.ErrNotExist)
+	require.NoError(t, items.createPart(ctx, head.part(0), []byte("truncated")))
+	assert.ErrorIs(t, items.createPart(ctx, head.part(0), []byte("again")), ErrCheckpointConflict)
+	_, err = items.readManifest(ctx, head, keepFrames)
+	assert.ErrorContains(t, err, "decode checkpoint manifest")
+}
+
+func TestShardBounds(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	items := openShards(t, server.URL())
+	clock := stamp{Physical: 2, Actor: "w"}
+	meta := diskCheckpoint{SchemaHash: items.hash, MaxClock: clock, Records: map[string]recordState{"item": {Existence: clock, Exists: true}}}
+	head, _, err := items.writeManifest(ctx, manifest{Meta: meta})
+	require.NoError(t, err)
+	m := manifest{Shards: []shard{{End: 0, ID: "a"}, {End: ^uint64(0), ID: "b"}}}
+	i := shardIndex(m.Shards, "item")
+	m.Shards[i].ID = head.ID
+	_, err = items.readShard(ctx, m, i, keepFrames)
+	assert.ErrorIs(t, err, ErrInvalidSegment, "shard clock exceeds manifest clock")
+	m.Meta.MaxClock = clock
+	records, err := items.readShard(ctx, m, i, keepFrames)
+	require.NoError(t, err)
+	assert.True(t, records["item"].Exists)
+	assert.Equal(t, clock, records["item"].Existence)
+
+	// A cached immutable object still needs revalidation when its lower
+	// bound changes. Leave both IDs and the last upper bound untouched.
+	m.Meta.SchemaHash = items.hash
+	empty, _, err := items.writeManifest(ctx, manifest{Meta: m.Meta})
+	require.NoError(t, err)
+	m.Shards[0].ID = empty.ID
+	head, _, err = items.writeManifest(ctx, m)
+	require.NoError(t, err)
+	require.NoError(t, items.refreshCheckpoint(ctx, head))
+	m.Shards[0].End = ^uint64(0) - 1
+	head, _, err = items.writeManifest(ctx, m)
+	require.NoError(t, err)
+	require.ErrorIs(t, items.refreshCheckpoint(ctx, head), ErrInvalidSegment)
+	m.Shards[0].End = 0
+
+	m.Shards[0].ID, m.Shards[1].ID = m.Shards[1].ID, m.Shards[0].ID
+	_, err = items.readShard(ctx, m, 1-i, keepFrames)
+	assert.ErrorIs(t, err, ErrInvalidSegment, "record belongs in the other shard")
+}
+
+func TestShardPublication(t *testing.T) {
+	server, _ := testBucket(t)
+	items := openShards(t, server.URL())
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	m := manifest{Meta: diskCheckpoint{SchemaHash: items.hash}}
+	assert.ErrorIs(t, items.writeShard(ctx, &m, 0, nil, false), context.Canceled)
+	_, _, err := items.writeManifest(ctx, m)
+	assert.ErrorIs(t, err, context.Canceled)
+	m.Shards = []shard{{End: ^uint64(0), ID: "piece"}}
+	_, _, err = items.writeManifest(ctx, m)
+	assert.ErrorIs(t, err, context.Canceled)
+	records := map[string]recordState{"x": {Payload: make([]byte, 513)}, "y": {Payload: make([]byte, 513)}}
+	assert.ErrorIs(t, items.writeShard(t.Context(), &m, ^uint64(0), records, false), ErrTooLarge)
+	assert.Len(t, m.Shards, 1)
+}
+
+type panicShard struct{ objectStore }
+
+func (s panicShard) Read(ctx context.Context, key string) ([]byte, error) {
+	if strings.Contains(key, "/checkpoints/") && strings.Count(key, ".") == 1 {
+		panic("shard unavailable")
+	}
+	return s.objectStore.Read(ctx, key)
+}
+
+func TestShardPanic(t *testing.T) {
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	reader := openShards(t, server.URL())
+	scores := seedShards(t, openShards(t, server.URL()))
+	original := reader.store.storage
+	reader.store.storage = panicShard{original}
+	require.ErrorContains(t, reader.Refresh(t.Context()), "storage panic: shard unavailable")
+	require.Empty(t, reader.checkpoint)
+	require.Empty(t, reader.shards)
+	reader.store.storage = original
+	require.NoError(t, reader.Refresh(t.Context()))
+	checkScores(t, t.Context(), reader, scores)
+}
+
+func TestChangedShards(t *testing.T) {
+	a := shard{End: 9, ID: "a"}
+	b := shard{End: 19, ID: "b"}
+	c := shard{End: ^uint64(0), ID: "c"}
+	old := []shard{a, b, c}
+	assert.Empty(t, changedShards(old, old))
+	assert.Equal(t, []int{0, 1, 2}, changedShards(nil, old))
+	assert.Equal(t, []int{0, 1}, changedShards(old, []shard{{End: 4, ID: "left"}, {End: 9, ID: "right"}, b, c}))
+	assert.Equal(t, []int{0}, changedShards(old, []shard{{End: 19, ID: "merged"}, c}))
+	assert.Equal(t, []int{0, 1}, changedShards(old, []shard{{End: 8, ID: "a"}, b, c}))
 }

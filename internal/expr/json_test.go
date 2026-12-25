@@ -3,6 +3,7 @@ package expr
 import (
 	sql "github.com/rqlite/sql"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"testing"
 )
 
@@ -22,4 +23,21 @@ func TestDocuments(t *testing.T) {
 		require.NoError(t, err)
 		require.JSONEq(t, want, string(v.([]byte)), q)
 	}
+}
+
+func TestStoredJSON(t *testing.T) {
+	var present bool
+	doc := gjson.Parse(`{"n":42}`)
+	p, err := Compile(sql.MustParseExprString("json_extract(doc,'$.n')"), func(sql.Expr) (Input, error) {
+		return Input{Kind: "json", Document: func() (gjson.Result, bool) { return doc, present }, Read: func() any { t.Fatal("literal path should use the parsed document"); return nil }}, nil
+	})
+	require.NoError(t, err)
+	run := p.Runner()
+	v, err := run(nil)
+	require.NoError(t, err)
+	require.Nil(t, v)
+	present = true
+	v, err = run(nil)
+	require.NoError(t, err)
+	require.Equal(t, int64(42), v)
 }

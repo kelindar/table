@@ -2,6 +2,9 @@ package table
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"sync"
 	"time"
 
 	"github.com/kelindar/table/internal/upload"
@@ -18,16 +21,27 @@ func (t *Table) touch() {
 	t.lastUsed.Store(int64(time.Since(t.store.started)))
 }
 
-func (t *Table) ensureActive(ctx context.Context) error {
-	switch err := ctx.Err(); {
-	case err != nil:
-		return err
-	case t.isActive():
-		return nil
+// lockRows leaves mu locked on success. A sleeping table must
+// reload outside mu, then recheck residency in case maintenance won the race.
+func (t *Table) lockRows(ctx context.Context, lock sync.Locker) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		lock.Lock()
+		if t.records != nil {
+			t.touch()
+			return nil
+		}
+		lock.Unlock()
+		if err := t.runActive(ctx, nil); err != nil {
+			return err
+		}
 	}
-	return t.runActive(ctx, func(context.Context) error { return nil })
 }
 
+// runActive holds the storage gate through wake-up and the optional action.
+// A reader or writer passes nil and reacquires its own lock after wake-up.
 func (t *Table) runActive(ctx context.Context, action func(context.Context) error) error {
 	switch err := ctx.Err(); {
 	case err != nil:
@@ -43,24 +57,27 @@ func (t *Table) runActive(ctx context.Context, action func(context.Context) erro
 			return err
 		}
 		t.touch()
+		if action == nil {
+			return nil
+		}
 		return action(ctx)
 	})
 }
 
-func (t *Table) load(ctx context.Context) (_ *Table, err error) {
-	candidate := &Table{
+func (t *Table) load(ctx context.Context) (loaded *Table, err error) {
+	candidate := &Table{commandMu: make(gate, 1),
 		store: t.store, id: t.id, hash: t.hash, schema: t.schema, fields: t.fields,
 		maxRowBytes: t.maxRowBytes,
-		records:     make(map[string]recordState), known: make(map[string]struct{}),
+		records:     make(map[string]recordState), known: make(map[string]uint64),
 	}
 	candidate.wal, err = wal.Open(t.store.options.WALDir, t.store.prefix, t.id)
 	if err != nil {
 		return nil, err
 	}
 	defer func() {
-		if err != nil {
-			t.store.releasePending(candidate.pending, candidate.pendingBytes)
-			_ = candidate.wal.Close()
+		// A storage panic also leaves the candidate unpublished.
+		if loaded == nil {
+			err = candidate.discard(err)
 		}
 	}()
 	// Load durable stamps first so replay only queues changes missing from storage.
@@ -75,15 +92,23 @@ func (t *Table) load(ctx context.Context) (_ *Table, err error) {
 	}
 	_ = candidate.trimWAL(0)
 	candidate.recordRefresh(nil)
+	candidate.pollDelay = 1
+	candidate.touch()
 	return candidate, nil
 }
 
+// Unpublished tables have no workers to drain and own all replay reservations.
+func (t *Table) discard(cause error) error {
+	t.store.releasePending(t.pending, t.pendingBytes)
+	if err := t.wal.Close(); err != nil {
+		return errors.Join(cause, err)
+	}
+	return cause
+}
+
 func (t *Table) activate(ctx context.Context) error {
-	switch {
-	case t.isActive():
+	if t.isActive() {
 		return nil
-	case t.store.state.Load() != storeOpen:
-		return ErrClosed
 	}
 	candidate, err := t.load(ctx)
 	if err != nil {
@@ -100,9 +125,7 @@ func (t *Table) activate(ctx context.Context) error {
 		}
 		return nil
 	}); err != nil {
-		t.store.releasePending(candidate.pending, candidate.pendingBytes)
-		_ = candidate.wal.Close()
-		return err
+		return candidate.discard(err)
 	}
 	return nil
 }
@@ -110,12 +133,11 @@ func (t *Table) activate(ctx context.Context) error {
 // install transfers ownership of an unpublished candidate to the table.
 func (t *Table) install(candidate *Table) {
 	t.mu.Lock()
-	t.records, t.known = candidate.records, candidate.known
+	t.records, t.known, t.generation = candidate.records, candidate.known, candidate.generation
 	t.visible, t.cursors = candidate.visible, nil
 	t.clock, t.checkpoint, t.shards = candidate.clock, candidate.checkpoint, candidate.shards
 	t.pollDelay, t.skipPolls = 1, 0
 	t.lastRefresh, t.refreshErr = candidate.lastRefresh, candidate.refreshErr
-	t.touch()
 	t.mu.Unlock()
 	if candidate.lastError != nil {
 		t.lastError = candidate.lastError
@@ -125,55 +147,69 @@ func (t *Table) install(candidate *Table) {
 	t.pending, t.pendingBytes = candidate.pending, candidate.pendingBytes
 }
 
+// tryPoll takes storageGate only for a resident table. Never wait while
+// holding mu, as a foreground refresh takes the locks in reverse order.
+func (t *Table) tryPoll() (segments int, ready bool) {
+	if !t.mu.TryRLock() {
+		return 0, false
+	}
+	defer t.mu.RUnlock()
+	return len(t.known), t.records != nil && t.storageGate.TryLock()
+}
+
 func (t *Table) maintain(ctx context.Context) {
-	if !t.isActive() {
+	// A busy table must not delay the rest of the store's poll.
+	segments, ready := t.tryPoll()
+	if !ready {
 		return
 	}
-	_ = t.run(ctx, func(ctx context.Context) error {
-		if !t.isActive() {
-			return nil
-		}
+	defer t.storageGate.Unlock()
+	if ctx.Err() != nil || t.store.ctx.Err() != nil {
+		return
+	}
 
-		// Only back off unused tables. Local activity, a large segment
-		// backlog or the hibernation deadline always forces a poll.
-		used := t.lastUsed.Load()
-		idle := time.Since(t.store.started) - time.Duration(used)
-		interval := t.store.options.RefreshInterval
-		t.mu.RLock()
-		segments := len(t.known)
-		t.mu.RUnlock()
-		active := used != t.polled || idle < interval
-		if !active && t.skipPolls > 0 && segments < checkpointSegmentLimit && idle < interval*idleIntervals {
-			t.skipPolls--
-			return nil
+	// Only back off unused tables. Local activity, a large segment
+	// backlog or the hibernation deadline always forces a poll.
+	used := t.lastUsed.Load()
+	idle := time.Since(t.store.started) - time.Duration(used)
+	interval := t.store.options.RefreshInterval
+	active := used != t.polled || idle < interval
+	if !active && t.skipPolls > 0 && segments < checkpointSegmentLimit && idle < interval*idleIntervals {
+		t.skipPolls--
+		return
+	}
+	t.polled, t.skipPolls = used, 0
+	ctx, cancel := context.WithTimeout(ctx, storageAttemptTimeout)
+	defer cancel()
+	// A storage panic must not stop polling other tables or block Close.
+	defer func() {
+		if v := recover(); v != nil {
+			t.recordRefresh(fmt.Errorf("table: maintenance panic: %v", v))
 		}
-		t.polled = used
-		t.skipPolls = 0
-		if active {
-			t.pollDelay = 1
+	}()
+	err := t.refresh(ctx)
+	t.recordRefresh(err)
+	if err != nil {
+		t.pollDelay = 1
+		return
+	}
+	t.mu.RLock()
+	checkpoint := len(t.known) >= checkpointSegmentLimit
+	t.mu.RUnlock()
+	if !active && !checkpoint && t.pollDelay > 0 {
+		t.pollDelay = min(2*t.pollDelay, 4)
+		t.skipPolls = t.pollDelay - 1
+	} else {
+		t.pollDelay = 1
+	}
+	if checkpoint {
+		if err := t.compactBacklog(ctx); err != nil {
+			return
 		}
-		err := t.refresh(ctx)
-		t.recordRefresh(err)
-		if err != nil {
-			t.pollDelay = 1
-			return err
-		}
-		t.mu.RLock()
-		checkpoint := len(t.known) >= checkpointSegmentLimit
-		t.mu.RUnlock()
-		if !active && !checkpoint && t.pollDelay > 0 {
-			t.pollDelay = min(2*t.pollDelay, 4)
-			t.skipPolls = t.pollDelay - 1
-		} else {
-			t.pollDelay = 1
-		}
-		if checkpoint {
-			if err := t.compactBacklog(ctx); err != nil {
-				return err
-			}
-		}
-		return t.hibernate(ctx)
-	})
+	}
+	if idle >= interval*idleIntervals {
+		t.hibernate(ctx)
+	}
 }
 
 // Stagger automatic compaction after refresh. A peer that published in the
@@ -189,53 +225,46 @@ func (t *Table) compactBacklog(ctx context.Context) error {
 	return t.compact(ctx)
 }
 
-func (t *Table) idle() bool {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
+// commandMu guards residency and pending writes. Take mu as well on
+// the final check to prevent new readers between the check and eviction.
+func (t *Table) idleLocked() bool {
 	return t.records != nil && t.pending == 0 &&
 		time.Since(t.store.started)-time.Duration(t.lastUsed.Load()) >= t.store.options.RefreshInterval*idleIntervals
 }
 
-func (t *Table) hibernate(ctx context.Context) error {
-	var idle bool
-	if err := t.call(ctx, func() error { idle = t.idle(); return nil }); err != nil || !idle {
-		return err
+func (t *Table) hibernate(ctx context.Context) {
+	if !t.commandMu.TryLock() {
+		return
 	}
-	if err := t.compact(ctx); err != nil {
-		return err
+	idle := t.idleLocked()
+	t.commandMu.Unlock()
+	if !idle || t.compact(ctx) != nil {
+		return
 	}
-	return t.call(ctx, func() error {
-		t.mu.Lock()
-		defer t.mu.Unlock()
+	if !t.commandMu.TryLock() {
+		return
+	}
+	defer t.commandMu.Unlock()
+	t.mu.Lock()
+	defer t.mu.Unlock()
 
-		// Reads or writes during compaction keep the cache resident.
-		if t.records == nil || t.pending != 0 ||
-			time.Since(t.store.started)-time.Duration(t.lastUsed.Load()) < t.store.options.RefreshInterval*idleIntervals {
-			return nil
-		}
-		if err := t.wal.Close(); err != nil {
-			return err
-		}
-		t.wal = nil
-		t.records, t.known = nil, nil
-		t.visible, t.cursors = 0, nil
-		t.checkpoint, t.clock, t.shards = "", stamp{}, nil
-		return nil
-	})
-}
-
-func (t *Table) finalize(ctx context.Context) error {
-	return t.run(ctx, func(ctx context.Context) error {
-		if !t.isActive() {
-			return nil
-		}
-		return t.compact(ctx)
-	})
+	// Reads or writes during compaction keep the cache resident.
+	if !t.idleLocked() {
+		return
+	}
+	// Close consumes the handle even on error. Reload it on the next access.
+	if err := t.wal.Close(); err != nil {
+		t.lastError = err
+	}
+	t.wal = nil
+	t.records, t.known = nil, nil
+	t.visible, t.cursors = 0, nil
+	t.checkpoint, t.clock, t.shards = "", stamp{}, nil
 }
 
 func (t *Table) compact(ctx context.Context) error {
 	t.mu.RLock()
-	hasSegments := len(t.known) > 0
+	hasSegments := t.records != nil && len(t.known) > 0
 	t.mu.RUnlock()
 	if !hasSegments {
 		return nil

@@ -7,7 +7,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/kelindar/async"
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/store"
 	"github.com/kelindar/table/internal/upload"
@@ -24,6 +23,7 @@ const (
 	batchWindow             = 10 * time.Millisecond
 	maxPending              = 4096
 	maxUploads              = 4
+	uploadBacklog           = 256 // Absorb multi-table Sync bursts without scheduling a retry per table.
 	batchOverhead           = 128
 	defaultMaxObjectBytes   = 64 << 20
 	storageAttemptTimeout   = 5 * time.Second
@@ -52,7 +52,7 @@ var (
 	// ErrClosed reports an operation requiring an open store after closing starts.
 	ErrClosed = errors.New("table: store is closed")
 	// ErrBackpressure reports a full pending-write queue.
-	ErrBackpressure = upload.ErrBackpressure
+	ErrBackpressure = errors.New("table: pending writes full")
 	// ErrTooLarge reports a value, mutation, or stored object above its configured limit.
 	ErrTooLarge = store.ErrTooLarge
 	// ErrInvalidSegment reports a stored segment or checkpoint that violates
@@ -128,21 +128,23 @@ type Store struct {
 	prefix        string
 	actor         string
 	started       time.Time // immutable monotonic origin for table activity.
-	lifecycle     chan struct{}
+	closeGate     gate      // serializes Close attempts
+	opening       map[string]*openWait
 	tables        map[string]*Table
 	options       options
-	budgetMu      sync.Mutex
+	mu            sync.Mutex // protects the table registry and pending totals. Never held across I/O.
+	opened        []*Table
 	pending       int
 	pendingBytes  int64
 	uploads       *upload.Pool
 	state         atomic.Uint32
 	newSegmentID  func() (string, error)
-	encodeSegment func(segment) ([]byte, error)
+	encodeSegment func(segmentOf[queued]) ([]byte, error)
 	ctx           context.Context
 	cancel        context.CancelFunc
 	refreshCtx    context.Context
 	cancelRefresh context.CancelFunc
-	maintenance   async.Awaiter
+	maintenance   chan struct{}
 }
 
 // Table is a local view of one S3-backed table. Refresh merges segments written
@@ -161,19 +163,21 @@ type Table struct {
 	records     map[string]recordState
 	visible     int
 	cursors     map[*rowView]struct{}
-	known       map[string]struct{}
+	known       map[string]uint64 // last listing or local upload generation
+	generation  uint64
 	clock       stamp
 	lastUsed    atomic.Int64 // elapsed nanoseconds since store.started.
 	lastRefresh time.Time
 	refreshErr  error
 
-	commandMu   sync.Mutex    // serializes mutations and queue changes; take before mu
+	commandMu   gate          // serializes mutations and queue changes; take before mu
 	waiting     atomic.Int32  // WAL writers waiting on commandMu
-	storageGate chan struct{} // serializes storage operations without a resident worker.
+	handoff     chan struct{} // Pass commandMu directly to a queued WAL writer.
+	storageGate gate          // serializes storage operations without a resident worker.
 
 	// Serialized by storageGate.
 	checkpoint           string
-	shards               map[string]struct{}
+	shards               []shard
 	polled               int64 // lastUsed observed at the last maintenance poll
 	pollDelay, skipPolls int
 
@@ -191,8 +195,9 @@ type Table struct {
 	flushAt      time.Time
 }
 
+// Only Mutation is exported so segment encoding skips local queue metadata.
 type queued struct {
-	mutation mutation
+	Mutation mutation
 	pos      wal.Position
 	done     chan struct{}
 	size     int64
@@ -202,6 +207,7 @@ type batch struct {
 	key     string // key and data are immutable after preparation.
 	data    []byte
 	items   []queued
+	size    int64 // total bytes reserved by the queued mutations
 	index   int
 	running bool
 	attempt int
@@ -227,10 +233,13 @@ type mutation struct {
 	Values    map[string]cell
 }
 
-type segment struct {
+type segment = segmentOf[mutation]
+
+// Encode directly from the queue. Decoding only needs the mutations.
+type segmentOf[T mutation | queued] struct {
 	ID         string
 	SchemaHash uint64
-	Mutations  []mutation
+	Mutations  []T
 }
 
 type diskCheckpoint = codec.Checkpoint

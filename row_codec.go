@@ -18,17 +18,30 @@ func patchRowJSON(raw []byte, field string, value cell) ([]byte, error) {
 			return out, nil
 		}
 	}
-	if value.Type == TypeJSON {
-		return sjson.SetRawBytesOptions(raw, jsonPath(field), []byte(value.Text), &sjson.Options{Optimistic: true, ReplaceInPlace: true})
+	opts := &sjson.Options{Optimistic: true, ReplaceInPlace: true}
+	var encoded []byte
+	switch {
+	case value.Type == TypeJSON:
+		encoded = []byte(value.Text)
+	case value.Type == TypeReal || value.Type == dictionaryText:
+		encoded = strconv.AppendFloat(nil, value.Number, 'f', -1, 64)
+	case value.Type.binary():
+		encoded = simd.Base64JSON(value.Text)
+	default:
+		return sjson.SetBytesOptions(raw, jsonPath(field), dynamicValue(value), opts)
 	}
-	if value.Type == TypeReal || value.Type == dictionaryText {
-		number := strconv.AppendFloat(nil, value.Number, 'f', -1, 64)
-		return sjson.SetRawBytesOptions(raw, jsonPath(field), number, &sjson.Options{Optimistic: true, ReplaceInPlace: true})
+	return sjson.SetRawBytesOptions(raw, jsonPath(field), encoded, opts)
+}
+
+// resizeField moves the suffix of an owned row before replacing a field.
+// The two ranges can overlap when the length changes.
+func resizeField(raw []byte, end, delta int) []byte {
+	size := len(raw) + delta
+	if delta > 0 {
+		raw = slices.Grow(raw, delta)[:size]
 	}
-	if value.Type.binary() {
-		return sjson.SetRawBytesOptions(raw, jsonPath(field), simd.Base64JSON(value.Text), &sjson.Options{Optimistic: true, ReplaceInPlace: true})
-	}
-	return sjson.SetBytesOptions(raw, jsonPath(field), dynamicValue(value), &sjson.Options{Optimistic: true, ReplaceInPlace: true})
+	copy(raw[end+delta:], raw[end:])
+	return raw[:size]
 }
 
 // patchPlainText writes directly into an owned compact object. A nil result
@@ -44,17 +57,11 @@ func patchPlainText(raw []byte, field, text string) []byte {
 			if start <= 0 || end >= len(raw) {
 				return nil
 			}
-			// Move the suffix before writing the new value. The ranges may overlap.
-			delta := len(text) + 2 - len(old.Raw)
-			size := len(raw) + delta
-			if delta > 0 {
-				raw = slices.Grow(raw, delta)[:size]
-			}
-			copy(raw[end+delta:], raw[end:])
+			raw = resizeField(raw, end, len(text)+2-len(old.Raw))
 			raw[start] = '"'
 			copy(raw[start+1:], text)
 			raw[start+1+len(text)] = '"'
-			return raw[:size]
+			return raw
 		}
 		raw[len(raw)-1] = ','
 	} else {
@@ -100,26 +107,11 @@ func rowSizeLimit(schema Schema, maxValueBytes int) int64 {
 	}
 	size := int64(2 + 11) // Braces plus optional binary tag and length.
 	for id, kind := range schema {
-		var valueSize int64
 		base, _, _ := strings.Cut(kind, " CHECK (")
-		switch base {
-		case "INTEGER":
-			valueSize = 20
-		case "BOOLEAN":
-			valueSize = 5
-		case "JSON":
-			valueSize = int64(maxValueBytes)
-		case "BLOB":
-			valueSize = 30 + int64(maxValueBytes)
-		case "REAL":
-			valueSize = 327
-		case "DATETIME":
-			valueSize = 32
-		case "TEXT":
-			valueSize = 2 + 6*int64(maxValueBytes)
-		default:
-			// A binary field stores its bytes plus a decimal offset.
-			valueSize = 20 + int64(maxValueBytes)
+		// A vector stores its packed bytes plus a decimal offset.
+		valueSize := 20 + int64(maxValueBytes)
+		if scalar, ok := scalarTypes[base]; ok {
+			valueSize = scalar.fixed + scalar.scale*int64(maxValueBytes)
 		}
 		if int64(len(id)) > (math.MaxInt64-4-valueSize)/6 {
 			return math.MaxInt64

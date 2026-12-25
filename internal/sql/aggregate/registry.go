@@ -1,10 +1,11 @@
 package aggregate
 
 import (
+	"fmt"
 	"iter"
+	"strings"
 
 	"github.com/kelindar/table/internal/sql/function"
-	"github.com/kelindar/table/internal/sql/record"
 )
 
 type inputKind uint8
@@ -24,7 +25,7 @@ type reducer struct {
 	op, returns string
 	onEmpty     bool
 	input       inputKind
-	step        func(*accumulator, aggregate, record.Value) error
+	step        func(*accumulator, *aggregate, input) error
 	finish      func(*accumulator, aggregate) any
 }
 
@@ -48,12 +49,12 @@ func Nullable(name string) (bool, bool) {
 }
 
 func init() {
-	add := func(name, args, returns string, input inputKind, step func(*accumulator, aggregate, record.Value) error, finish func(*accumulator, aggregate) any) *reducer {
+	add := func(name, args, returns string, input inputKind, step func(*accumulator, *aggregate, input) error, finish func(*accumulator, aggregate) any) *reducer {
 		reducers.Add(name, args, returns, reducer{op: name, returns: returns, input: input, step: step, finish: finish})
 		return reducers.Lookup(name)
 	}
-	add("count", "* or value", "integer", anyInput, nil, finishCount).onEmpty = true
-	add("count_if", "boolean", "integer", boolInput, nil, finishCount).onEmpty = true
+	add("count", "* or value", kindInteger, anyInput, nil, finishCount).onEmpty = true
+	add("count_if", "boolean", kindInteger, boolInput, nil, finishCount).onEmpty = true
 	add("bool_and", "boolean", "boolean", boolInput, addBool, nil)
 	add("bool_or", "boolean", "boolean", boolInput, addBool, nil)
 	add("sum", "number", "number", numericInput, addSum, nil)
@@ -72,7 +73,7 @@ func init() {
 	add("group_concat", "value [, separator]", "text", concatInput, addText, finishText)
 	reducers.Add("string_agg", "value [, separator]", "text", *reducers.Lookup("group_concat"))
 	add("json_group_array", "value", "json", jsonInput, addJSON, finishJSON).onEmpty = true
-	add("json_group_object", "key, value", "json", jsonInput, addJSON, finishJSON).onEmpty = true
+	add(objectOp, "key, value", "json", jsonInput, addJSON, finishJSON).onEmpty = true
 	add("mode", "value", "value", anyInput, addMode, nil)
 	add("any_value", "value", "value", anyInput, addFirst, nil)
 	add("min", "value", "value", orderedInput, addExtremum, nil)
@@ -88,3 +89,63 @@ func finishCount(s *accumulator, _ aggregate) any   { return s.count }
 func finishTotal(s *accumulator, _ aggregate) any   { return s.Real }
 func finishText(s *accumulator, _ aggregate) any    { return string(s.data) }
 func finishAverage(s *accumulator, _ aggregate) any { return s.Real / float64(s.count) }
+
+const (
+	objectOp   = "json_group_object"
+	vectorKind = "vector"
+	textKind   = "text"
+)
+
+// Set defaults and validate arity before binding any argument.
+func (a *aggregate) arguments(n int) error {
+	pair := n == 2 && !a.distinct
+	switch {
+	case a.reducer.input == concatInput:
+		a.separator = ","
+		if n != 1 && !pair {
+			return fmt.Errorf("invalid group_concat arguments")
+		}
+	case a.reducer.input == pairInput:
+		if !pair {
+			return fmt.Errorf("%s expects two arguments", a.op)
+		}
+	case a.op == objectOp:
+		if !pair {
+			return fmt.Errorf("json_group_object expects key and value")
+		}
+	case strings.HasPrefix(a.op, "percentile"):
+		if n != 2 {
+			return fmt.Errorf("%s expects a value and percentile", a.op)
+		}
+	case n != 1:
+		return fmt.Errorf("%s expects one argument", a.op)
+	}
+	return nil
+}
+
+// Resolve the registry signature against the bound argument types.
+// SUM preserves the numeric input type, whereas real results always widen.
+func (r *reducer) resultKind(value, key string) (string, error) {
+	switch r.returns {
+	case "value":
+		if r.input == orderedInput {
+			key = value
+		}
+		if key == vectorKind {
+			return "", fmt.Errorf("cannot order vectors")
+		}
+		return value, nil
+	case "real", kindNumber:
+		if !numberKind(value) || key != "" && !numberKind(key) {
+			return "", fmt.Errorf("%s expects numbers", r.op)
+		}
+		if r.returns == kindNumber {
+			return value, nil
+		}
+		return kindNumber, nil
+	}
+	if r.input == boolInput && value != kindBoolean && value != kindNull {
+		return "", fmt.Errorf("%s expects booleans", r.op)
+	}
+	return r.returns, nil
+}

@@ -4,27 +4,32 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
-	"github.com/kelindar/async"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 func TestPool(t *testing.T) {
-	pool := New(context.Background(), 2)
-	var done atomic.Int32
-	for range 8 {
-		task := async.NewTask(func(context.Context) (struct{}, error) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := New(2, 2)
+		release := make(chan struct{})
+		var done atomic.Int32
+		upload := func() {
+			<-release
 			done.Add(1)
-			return struct{}{}, nil
-		})
-		for pool.Enqueue(context.Background(), task) != nil {
-			time.Sleep(time.Millisecond)
 		}
-	}
-	require.NoError(t, pool.Stop())
-	assert.Equal(t, int32(8), done.Load())
+		// Block both workers before filling the two queue slots.
+		assert.True(t, pool.TryEnqueue(upload))
+		assert.True(t, pool.TryEnqueue(upload))
+		synctest.Wait()
+		assert.True(t, pool.TryEnqueue(upload))
+		assert.True(t, pool.TryEnqueue(upload))
+		assert.False(t, pool.TryEnqueue(upload))
+		close(release)
+		pool.Stop()
+		assert.Equal(t, int32(4), done.Load())
+	})
 }
 
 func TestDelay(t *testing.T) {

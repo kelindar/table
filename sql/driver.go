@@ -114,11 +114,10 @@ func (c *conn) CheckNamedValue(v *driver.NamedValue) error {
 type stmt struct {
 	engine *engine.Engine
 	sql    engine.Statement
-	inputs int
 }
 
 func (s *stmt) Close() error  { return nil }
-func (s *stmt) NumInput() int { return s.inputs }
+func (s *stmt) NumInput() int { return s.sql.NumInput() }
 func (s *stmt) Exec(args []driver.Value) (driver.Result, error) {
 	return s.ExecContext(context.Background(), values(args))
 }
@@ -144,5 +143,8 @@ func (s *stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driv
 	if err != nil {
 		return nil, engine.Failure("execution", err)
 	}
-	return &rows{result: r, statement: &s.sql}, nil
+	return &rows{
+		columns: r.Columns, kinds: r.Kinds, values: r.Values,
+		next: r.Next, release: r.Release, statement: &s.sql,
+	}, nil
 }

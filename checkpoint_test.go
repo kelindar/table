@@ -32,10 +32,11 @@ func (s *checkpointReads) Read(ctx context.Context, key string) ([]byte, error) 
 type checkpointListing struct {
 	objectStore
 	entries []fs.DirEntry
+	err     error
 }
 
 func (s checkpointListing) List(context.Context, string) ([]fs.DirEntry, error) {
-	return s.entries, nil
+	return s.entries, s.err
 }
 
 func TestBuildCoverage(t *testing.T) {
@@ -126,6 +127,9 @@ func TestRefreshCheckpoint(t *testing.T) {
 	readerStore.storage = reads
 	reader, err := readerStore.Open(ctx, "items", nil)
 	require.NoError(t, err)
+	snapshot, err := reader.Read(ctx, row.ID())
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"name":"before"}`, string(snapshot.payload))
 	require.Equal(t, 1, reads.reads)
 	require.NoError(t, reader.Refresh(ctx))
 	assert.Equal(t, 1, reads.reads, "an unchanged checkpoint should not be loaded again")
@@ -140,6 +144,12 @@ func TestRefreshCheckpoint(t *testing.T) {
 	key := writer.key("checkpoints/" + head.ID + ".bin")
 	object, found := server.GetObject(key)
 	require.True(t, found)
+	// The in-memory shortcut must never change the durable wire format.
+	var disk diskCheckpoint
+	require.NoError(t, codec.Unpack(objectCheckpoint, object.Content, &disk))
+	raw, err := codec.Decompress(disk.Records[row.ID()].Payload, reader.maxRowBytes)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"name":"after"}`, string(raw))
 	server.PutObject(key, []byte("invalid"))
 	before := reads.reads
 	assert.Error(t, reader.Refresh(ctx))
@@ -148,15 +158,13 @@ func TestRefreshCheckpoint(t *testing.T) {
 	assert.Equal(t, before+2, reads.reads, "a failed checkpoint load must be retried")
 	loaded, err := reader.Read(ctx, row.ID())
 	require.NoError(t, err)
+	assert.JSONEq(t, `{"name":"before"}`, string(snapshot.payload))
+	assert.JSONEq(t, `{"name":"after"}`, string(loaded.payload))
 	name, ok := loaded.Get[string]("name")
 	assert.True(t, ok)
 	assert.Equal(t, "after", name)
 
-	reader.mu.Lock()
-	reader.lastUsed.Store(-int64(24 * time.Hour))
-	reader.mu.Unlock()
-	reader.maintain(ctx)
-	require.False(t, reader.isActive())
+	hibernateTable(ctx, t, reader)
 	before = reads.reads
 	loaded, err = reader.Read(ctx, row.ID())
 	require.NoError(t, err)
@@ -229,6 +237,29 @@ func TestCheckpointMerge(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, "new", name)
 	assert.Equal(t, currentPayload, current.Payload)
+}
+
+func TestMergeLiterals(t *testing.T) {
+	const category = "kind"
+	old := stamp{Physical: 1, Actor: "w"}
+	next := stamp{Physical: 2, Actor: "w"}
+	doc := []byte(`{"a.b":9007199254740993,"f":false,"caption":"quoted \"word\"","kind":1}`)
+	incoming := recordState{Payload: doc, Fields: map[string]stamp{"a.b": next, "f": next, "caption": next, category: next}}
+	current := recordState{Payload: []byte(`{"kind":0}`), Fields: map[string]stamp{category: old}}
+	defs := fields{
+		"a.b": {kind: TypeInteger}, "f": {kind: TypeBoolean}, "caption": {kind: TypeText},
+		category: {kind: dictionaryText, labels: []string{"one", "two"}},
+	}
+	merged, err := mergeRecord(current, incoming, defs)
+	require.NoError(t, err)
+	row := Row{schema: defs, payload: merged.Payload}
+	n, ok := row.Get[int64]("a.b")
+	require.True(t, ok)
+	assert.Equal(t, int64(9007199254740993), n)
+	raw, err := row.MarshalJSON()
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"a.b":9007199254740993,"f":false,"caption":"quoted \"word\"","kind":"two"}`, string(raw))
+	assert.Equal(t, `{"a.b":9007199254740993,"f":false,"caption":"quoted \"word\"","kind":1}`, string(doc))
 }
 
 func TestCheckpointAdopt(t *testing.T) {
@@ -343,6 +374,28 @@ func TestRowFieldNames(t *testing.T) {
 	}
 }
 
+func TestCheckpointFrames(t *testing.T) {
+	marker := stamp{Physical: 1, Actor: "actor"}
+	schema := testSchema()
+	reader := &Table{store: &Store{options: options{MaxValueBytes: 8192}}, fields: mustFields(schema), hash: 1, maxRowBytes: rowSizeLimit(schema, 8192)}
+	rows := map[string]string{"a": `{"name":"value"}`, "b": `{"name":"other"}`, "c": `{"name":"` + strings.Repeat("long", 1024) + `"}`}
+	checkpoint := diskCheckpoint{SchemaHash: 1, MaxClock: marker, Records: make(map[string]recordState)}
+	for id, row := range rows {
+		checkpoint.Records[id] = recordState{Exists: true, Existence: marker, Fields: map[string]stamp{"name": marker}, Payload: codec.Compress([]byte(row))}
+	}
+	require.NoError(t, reader.validateCheckpoint(checkpoint, keepFrames))
+	for id, row := range rows {
+		assert.Equal(t, codec.Compress([]byte(row)), checkpoint.Records[id].Payload)
+	}
+	require.NoError(t, reader.validateCheckpoint(checkpoint, cacheRows))
+	assert.Equal(t, []byte(rows["a"]), checkpoint.Records["a"].Payload)
+	assert.Equal(t, []byte(rows["b"]), checkpoint.Records["b"].Payload)
+	assert.Equal(t, codec.Compress([]byte(rows["c"])), checkpoint.Records["c"].Payload)
+	// Raw JSON is an in-memory optimization only.
+	assert.ErrorIs(t, reader.validateCheckpoint(checkpoint, keepFrames), ErrInvalidSegment)
+	assert.ErrorIs(t, reader.validateCheckpoint(checkpoint, cacheRows), ErrInvalidSegment)
+}
+
 func TestCheckpointPayload(t *testing.T) {
 	marker := stamp{Physical: 1, Actor: "actor"}
 	table := &Table{store: &Store{options: options{MaxValueBytes: 5}}, fields: mustFields(testSchema()), hash: 1, maxRowBytes: rowSizeLimit(testSchema(), 5)}
@@ -363,7 +416,7 @@ func TestCheckpointPayload(t *testing.T) {
 			checkpoint := diskCheckpoint{SchemaHash: 1, MaxClock: marker, Records: map[string]recordState{
 				"row": {Exists: true, Existence: marker, Fields: map[string]stamp{"name": marker}, Payload: codec.Compress([]byte(tc.json))},
 			}}
-			err := table.validateCheckpoint(checkpoint)
+			err := table.validateCheckpoint(checkpoint, keepFrames)
 			if tc.ok {
 				assert.NoError(t, err)
 			} else {
@@ -376,7 +429,7 @@ func TestCheckpointPayload(t *testing.T) {
 		checkpoint := diskCheckpoint{SchemaHash: 1, MaxClock: marker, Records: map[string]recordState{
 			"row": {Exists: true, Existence: marker},
 		}}
-		assert.NoError(t, table.validateCheckpoint(checkpoint))
+		assert.NoError(t, table.validateCheckpoint(checkpoint, keepFrames))
 	})
 
 	t.Run("failed merge", func(t *testing.T) {
@@ -405,7 +458,7 @@ func TestCheckpointCoverageOrder(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checkpoint := diskCheckpoint{SchemaHash: table.hash, Coverage: tc.coverage}
-			err := table.validateCheckpoint(checkpoint)
+			err := table.validateCheckpoint(checkpoint, keepFrames)
 			if !tc.valid {
 				assert.ErrorIs(t, err, ErrInvalidSegment)
 				return
@@ -427,12 +480,9 @@ func TestCheckpointReplay(t *testing.T) {
 	require.NoError(t, receipt.Wait())
 	hidden, receipt := writeValues(t, table, ctx, "", map[string]any{"name": "hidden"})
 	require.NoError(t, receipt.Wait())
-	receipt = table.Delete(ctx, hidden.ID())
-	require.NoError(t, store.Sync(ctx))
+	require.NoError(t, table.Delete(ctx, hidden.ID()).Wait())
 
 	controlStore, err := New("s3://table-test/checkpoint-control", WithBucket(bucket))
-	require.NoError(t, err)
-	control, err := controlStore.Open(ctx, "items", testSchema())
 	require.NoError(t, err)
 	copySegments := func() {
 		for _, key := range server.ListObjects("checkpoint/tables/items/segments/") {
@@ -442,20 +492,23 @@ func TestCheckpointReplay(t *testing.T) {
 		}
 	}
 	copySegments()
-	control, err = controlStore.Open(ctx, "items", nil)
+	control, err := controlStore.Open(ctx, "items", testSchema())
 	require.NoError(t, err)
+	_, err = control.Read(ctx, hidden.ID())
+	require.ErrorIs(t, err, ErrNotFound)
 
 	require.NoError(t, table.Checkpoint(ctx))
 	_, receipt = table.Write(ctx, visible.ID(), func(row *Row) error { return row.Set("score", 2) })
 	require.NoError(t, receipt.Wait())
-	receipt = table.Restore(ctx, hidden.ID())
-	require.NoError(t, store.Sync(ctx))
+	require.NoError(t, table.Restore(ctx, hidden.ID()).Wait())
 	copySegments()
 	require.NoError(t, control.Refresh(ctx))
 
 	restoredStore, err := New("s3://table-test/checkpoint", WithBucket(bucket))
 	require.NoError(t, err)
 	restored, err := restoredStore.Open(ctx, "items", nil)
+	require.NoError(t, err)
+	_, err = restored.Read(ctx, hidden.ID())
 	require.NoError(t, err)
 	assertRecordSnapshots(t, control.records, restored.records, testSchema())
 	assert.Equal(t, control.clock.Physical, restored.clock.Physical)
@@ -513,8 +566,7 @@ func TestCheckpointPruneCoverage(t *testing.T) {
 	require.NoError(t, receipt.Wait())
 	hidden, receipt := writeValues(t, table, ctx, "", map[string]any{"name": "hidden"})
 	require.NoError(t, receipt.Wait())
-	receipt = table.Delete(ctx, hidden.ID())
-	require.NoError(t, store.Sync(ctx))
+	require.NoError(t, table.Delete(ctx, hidden.ID()).Wait())
 	require.NoError(t, table.Checkpoint(ctx))
 	checkpoint, found, _, err := table.readCheckpointVersion(ctx)
 	require.NoError(t, err)
@@ -856,4 +908,83 @@ func TestRefreshMissingSegment(t *testing.T) {
 	readerStore.storage = barrier.objectStore
 	require.NoError(t, readerStore.Close(ctx))
 	require.NoError(t, writerStore.Close(ctx))
+}
+
+func TestCheckpointInvalid(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	items := openShards(t, server.URL())
+	clock := stamp{Physical: 1, Actor: "w"}
+	for _, tc := range []struct {
+		name  string
+		clock stamp
+		row   recordState
+	}{
+		{"missing clock", stamp{}, recordState{Existence: clock}},
+		{"bad actor", stamp{Physical: 1}, recordState{Existence: clock}},
+		{"future row", clock, recordState{Existence: stamp{Physical: 2, Actor: clock.Actor}}},
+		{"missing payload", clock, recordState{Existence: clock, Fields: map[string]stamp{"name": clock}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := diskCheckpoint{SchemaHash: items.hash, MaxClock: tc.clock, Records: map[string]recordState{"x": tc.row}}
+			head, _, err := items.writeManifest(ctx, manifest{Meta: meta})
+			require.NoError(t, err)
+			_, err = items.readCheckpointObject(ctx, head.ID, keepFrames)
+			assert.ErrorIs(t, err, ErrInvalidSegment)
+			m := manifest{Meta: meta}
+			assert.ErrorIs(t, items.writeShard(ctx, &m, 0, meta.Records, false), ErrInvalidSegment)
+		})
+	}
+	for _, head := range []checkpointPointer{{ID: "wrong-count"}, {ID: "../outside", Parts: 1}} {
+		data, err := codec.Pack(objectShardedPointer, head)
+		require.NoError(t, err)
+		require.NoError(t, items.store.storage.Write(ctx, items.key("checkpoint.bin"), data))
+		assert.ErrorIs(t, items.Checkpoint(ctx), ErrInvalidSegment)
+		retry, err := items.retryCheckpoint(ctx, "old", fs.ErrNotExist)
+		assert.False(t, retry)
+		assert.ErrorIs(t, err, ErrInvalidSegment)
+	}
+}
+
+func TestCheckpointLists(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	items := openShards(t, server.URL())
+	require.NoError(t, items.Checkpoint(ctx))
+	original := items.store.storage
+	defer func() { items.store.storage = original }()
+	items.store.storage = checkpointListing{objectStore: original, err: fs.ErrPermission}
+	assert.ErrorIs(t, items.Checkpoint(ctx), fs.ErrPermission)
+	_, err := items.buildCheckpoint(ctx, checkpointPointer{}, 0)
+	assert.ErrorIs(t, err, fs.ErrPermission)
+	assert.ErrorIs(t, items.Prune(ctx), fs.ErrPermission)
+	items.store.storage = checkpointListing{objectStore: original, err: fs.ErrNotExist}
+	assert.NoError(t, items.Prune(ctx))
+	files := fstest.MapFS{"note.txt": {}, "archive/file": {}}
+	entries, err := files.ReadDir(".")
+	require.NoError(t, err)
+	items.store.storage = checkpointListing{objectStore: original, entries: entries}
+	assert.NoError(t, items.Prune(ctx))
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = items.segmentNames(canceled)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.ErrorIs(t, items.checkpointObjects(canceled), context.Canceled)
+}
+
+func TestMergePayload(t *testing.T) {
+	clock := stamp{Physical: 1, Actor: "w"}
+	restored := recordState{Existence: clock, Exists: true}
+	got, err := mergeRecord(recordState{}, restored, nil)
+	require.NoError(t, err)
+	assert.Equal(t, restored, got)
+	restored.Fields = map[string]stamp{"name": clock}
+	restored.Payload = codec.Compress([]byte("{}"))
+	items := Table{records: map[string]recordState{"x": {}}}
+	err = items.mergeCheckpoint(diskCheckpoint{Records: map[string]recordState{"x": restored}})
+	assert.ErrorIs(t, err, ErrInvalidSegment)
+	assert.Empty(t, items.records["x"])
+	restored.Payload = codec.Compress([]byte(`{"name":"valid"}`))
+	_, err = mergeRecord(recordState{Payload: []byte{0xff}}, restored, nil)
+	assert.Error(t, err)
 }

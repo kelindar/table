@@ -13,10 +13,12 @@ func TestASCII(t *testing.T) {
 	for n := 0; n <= 260; n++ {
 		s := strings.Repeat("a", n)
 		assert.True(t, IsASCII(s))
+		assert.True(t, asciiScalar(s))
 		assert.Equal(t, n, RuneCount(s))
 		for _, suffix := range []string{"é界", "\xff", "\x80"} {
 			for _, text := range []string{s + suffix, suffix + s, s + suffix + s} {
 				assert.False(t, IsASCII(text))
+				assert.False(t, asciiScalar(text))
 				assert.Equal(t, utf8.RuneCountInString(text), RuneCount(text))
 			}
 		}

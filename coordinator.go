@@ -6,43 +6,66 @@ import (
 	"path"
 	"time"
 
-	"github.com/kelindar/async"
 	"github.com/kelindar/table/internal/upload"
 )
 
-func (t *Table) start() {
-	t.storageGate = make(chan struct{}, 1)
-	t.timer = time.AfterFunc(time.Hour, func() {
-		t.post(func() { _ = t.flushQueued() })
-	})
-	t.timer.Stop()
-	t.post(func() {
-		if t.pending > 0 {
-			t.schedule(0)
+// A gate serializes operations while allowing a caller to abandon its wait.
+type gate chan struct{}
+
+func (g gate) Lock()   { g <- struct{}{} }
+func (g gate) Unlock() { <-g }
+
+func (g gate) TryLock() bool {
+	select {
+	case g <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (g gate) acquire(ctx context.Context) error {
+	if !g.TryLock() {
+		select {
+		case g <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
 		}
-	})
+	}
+	if err := ctx.Err(); err != nil {
+		g.Unlock()
+		return err
+	}
+	return nil
+}
+
+func (t *Table) start() {
+	if t.commandMu == nil {
+		t.commandMu = make(gate, 1)
+	}
+	t.storageGate = make(gate, 1)
+	if t.store.options.WALDir != "" {
+		t.handoff = make(chan struct{})
+	}
+	if t.pending > 0 {
+		t.post(func() error { t.schedule(0); return nil })
+	}
 }
 
 // call runs synchronously so short commands need no task or completion allocation.
 func (t *Table) call(ctx context.Context, action func() error) error {
-	if err := ctx.Err(); err != nil {
+	if err := t.commandMu.acquire(ctx); err != nil {
 		return err
 	}
-	t.commandMu.Lock()
 	defer t.commandMu.Unlock()
-	switch err := ctx.Err(); {
-	case err != nil:
-		return err
-	case t.store.ctx.Err() != nil:
+	if t.store.ctx.Err() != nil {
 		return ErrClosed
 	}
-	// Resolve staged writes before sync, maintenance, or upload completion.
-	t.commitGroup()
 	return action()
 }
 
 // post isolates background callback panics, including those from timer goroutines.
-func (t *Table) post(action func()) {
+func (t *Table) post(action func() error) {
 	_ = t.call(context.Background(), func() error {
 		defer func() {
 			if v := recover(); v != nil {
@@ -52,35 +75,21 @@ func (t *Table) post(action func()) {
 				}
 			}
 		}()
-		action()
-		return nil
+		return action()
 	})
 }
 
 // run serializes storage separately from commands; waiting honors cancellation.
 func (t *Table) run(ctx context.Context, action func(context.Context) error) error {
-	if err := ctx.Err(); err != nil {
+	// Close takes this gate for final compaction before canceling the store.
+	if err := t.storageGate.acquire(ctx); err != nil {
 		return err
 	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.store.ctx.Done():
-		return t.store.ctx.Err()
-	case t.storageGate <- struct{}{}:
+	defer t.storageGate.Unlock()
+	if err := t.store.ctx.Err(); err != nil {
+		return err
 	}
-	defer func() { <-t.storageGate }()
-	switch {
-	case ctx.Err() != nil:
-		return ctx.Err()
-	case t.store.ctx.Err() != nil:
-		return t.store.ctx.Err()
-	}
-	request, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(t.store.ctx, cancel)
-	defer stop()
-	defer cancel()
-	return action(request)
+	return action(ctx)
 }
 
 func (t *Table) schedule(delay time.Duration) {
@@ -89,53 +98,38 @@ func (t *Table) schedule(delay time.Duration) {
 		return
 	}
 	t.flushAt = at
-	t.timer.Reset(delay)
-}
-
-func (t *Table) sync(ctx context.Context) error {
-	var receipts []chan struct{}
-	if err := t.call(ctx, func() error {
-		if err := t.flushQueued(); err != nil {
-			return err
-		}
-		receipts = make([]chan struct{}, len(t.batches))
-		for i, b := range t.batches {
-			// The last receipt completes after every earlier receipt in the batch.
-			last := &b.items[len(b.items)-1]
-			if last.done == nil { // Replayed mutations have no waiting caller.
-				last.done = make(chan struct{})
+	if t.timer != nil {
+		t.timer.Reset(delay)
+		return
+	}
+	t.timer = time.AfterFunc(delay, func() {
+		t.post(func() error {
+			// An earlier callback may have been waiting for the command
+			// lock while Sync consumed its deadline and a writer reset it.
+			if !t.flushAt.IsZero() && time.Until(t.flushAt) <= 0 {
+				return t.flushQueued()
 			}
-			receipts[i] = last.done
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
-	for _, done := range receipts {
-		receipt := Receipt{done: done}
-		if err := receipt.wait(ctx); err != nil {
-			return err
-		}
-	}
-	return ctx.Err()
+			return nil
+		})
+	})
 }
 
+func (t *Table) stopFlush() {
+	if !t.flushAt.IsZero() {
+		t.timer.Stop()
+		t.flushAt = time.Time{}
+	}
+}
+
+// flushQueued submits eligible batches under the command lock.
 func (t *Table) flushQueued() error {
-	t.timer.Stop()
-	t.flushAt = time.Time{}
-	batches, err := t.prepareBatches(t.queue)
-	switch err {
-	case nil:
-		t.queue = nil
-		t.queueBytes = 0
-		for i := range batches {
-			b := &batches[i]
-			b.index = len(t.batches)
-			t.batches = append(t.batches, b)
+	t.stopFlush()
+	var err error
+	if len(t.queue) > 0 {
+		if err = t.prepareBatches(); err != nil {
+			t.lastError = fmt.Errorf("table: prepare upload: %w", err)
+			t.schedule(upload.Delay(0))
 		}
-	default:
-		t.lastError = fmt.Errorf("table: prepare upload: %w", err)
-		t.schedule(upload.Delay(0))
 	}
 	for _, b := range t.batches {
 		if b.running {
@@ -151,27 +145,20 @@ func (t *Table) flushQueued() error {
 }
 
 func (t *Table) submit(b *batch) {
-	task := async.NewTask(func(ctx context.Context) (struct{}, error) {
-		err := t.upload(ctx, b)
-		t.post(func() { t.finish(b, err) })
-		return struct{}{}, nil
+	b.running = t.store.uploads.TryEnqueue(func() {
+		err := t.upload(t.store.ctx, b)
+		t.post(func() error { t.finish(b, err); return nil })
 	})
-	if err := t.store.uploads.Enqueue(t.store.ctx, task); err != nil {
+	if !b.running {
 		t.schedule(upload.Delay(0))
-		return
 	}
-	b.running = true
 }
 
 // Treat a storage panic like a failed attempt so the batch can retry.
 func (t *Table) upload(ctx context.Context, b *batch) (err error) {
 	attempt, cancel := context.WithTimeout(ctx, storageAttemptTimeout)
 	defer cancel()
-	defer func() {
-		if v := recover(); v != nil {
-			err = fmt.Errorf("storage panic: %v", v)
-		}
-	}()
+	defer recoverStorage(&err)
 	return t.store.storage.Write(attempt, b.key, b.data)
 }
 
@@ -186,15 +173,11 @@ func (t *Table) finish(b *batch, err error) {
 		return
 	}
 	t.mu.Lock()
-	t.known[path.Base(b.key)] = struct{}{}
+	t.known[path.Base(b.key)] = t.generation
 	t.mu.Unlock()
 	t.pending -= len(b.items)
-	var bytes int64
-	for _, item := range b.items {
-		bytes += item.size
-	}
-	t.pendingBytes -= bytes
-	t.store.releasePending(len(b.items), bytes)
+	t.pendingBytes -= b.size
+	t.store.releasePending(len(b.items), b.size)
 	last := t.batches[len(t.batches)-1]
 	t.batches[b.index] = last
 	last.index = b.index

@@ -3,8 +3,6 @@ module github.com/kelindar/table
 go 1.27.0
 
 require (
-	github.com/expr-lang/expr v1.17.8
-	github.com/kelindar/async v1.6.0
 	github.com/kelindar/binary v1.2.3
 	github.com/kelindar/s3 v0.4.3
 	github.com/klauspost/compress v1.21.0

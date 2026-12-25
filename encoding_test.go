@@ -206,3 +206,23 @@ func FuzzSegmentValidate(f *testing.F) {
 		_ = table.validateSegment(decoded)
 	})
 }
+
+// Only the mutation belongs on disk. Queue metadata is local to this process.
+func TestQueuedSegment(t *testing.T) {
+	const segmentID = "wire-compatibility"
+	writes := []mutation{
+		{ID: "row1", Stamp: stamp{Physical: 123, Logical: 2, Actor: "peer"}, Existence: existenceVisible, Field: "name", Value: cell{Type: TypeText, Text: "Ada"}},
+		{ID: "row2", Values: map[string]cell{"score": {Type: TypeInteger, Integer: -1}}},
+		{ID: "row3", Existence: existenceDeleted},
+	}
+	items := make([]queued, len(writes))
+	for i, m := range writes {
+		items[i] = queued{Mutation: m, size: 123, done: make(chan struct{})}
+		items[i].pos.Index = uint64(i + 1)
+	}
+	want, err := codec.Pack(objectSegment, segment{ID: segmentID, SchemaHash: 123, Mutations: writes})
+	require.NoError(t, err)
+	got, err := codec.Pack(objectSegment, segmentOf[queued]{ID: segmentID, SchemaHash: 123, Mutations: items})
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+}

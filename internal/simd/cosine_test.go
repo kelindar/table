@@ -21,6 +21,9 @@ func TestDot(t *testing.T) {
 		want := scalar(a[:n], b[:n])
 		assert.InDelta(t, want, dot(a[:n], b[:n]), 1e-11, n)
 		norm2, product := fused(a[:n], b[:n])
+		wantNorm, wantProduct := fusedScalar(a[:n], b[:n])
+		assert.InDelta(t, wantNorm, norm2, 1e-11, n)
+		assert.InDelta(t, wantProduct, product, 1e-11, n)
 		assert.InDelta(t, scalar(b[:n], b[:n]), norm2, 1e-11, n)
 		assert.InDelta(t, want, product, 1e-11, n)
 	}

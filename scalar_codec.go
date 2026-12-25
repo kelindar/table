@@ -23,6 +23,9 @@ func integerValue(input any) (int64, bool) {
 }
 
 func integerAs[T any](n int64) (out T, ok bool) {
+	if exact, ok := any(n).(T); ok {
+		return exact, true
+	}
 	v := reflect.ValueOf(&out).Elem()
 	switch v.Kind() {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
@@ -65,16 +68,16 @@ func jsonInput(input any) (cell, bool) {
 }
 
 func jsonAs[T any](s string) (T, bool) {
-	var out T
-	switch any(out).(type) {
+	var zero T
+	switch any(zero).(type) {
 	case []byte:
 		return any([]byte(s)).(T), true
 	case jsontext.Value, nil:
 		v, ok := any(jsontext.Value(s)).(T)
 		return v, ok
 	}
+	var out T
 	if jsonv2.Unmarshal([]byte(s), &out) != nil {
-		var zero T
 		return zero, false
 	}
 	return out, true

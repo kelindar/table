@@ -14,23 +14,29 @@ func newReceipt() Receipt {
 // Wait may be called concurrently or repeatedly. Completion takes precedence
 // over cancellation when the mutation is already known to be durable.
 func (r Receipt) Wait() error {
-	if r.err != nil || r.done == nil {
+	if r.err != nil {
 		return r.err
 	}
-	return r.wait(r.ctx)
+	return waitFor(r.ctx, r.done)
 }
 
-// wait lets store-wide draining use its own context rather than the writer's.
-func (r Receipt) wait(ctx context.Context) error {
-	select {
-	case <-r.done:
-		return nil
-	default:
+// A nil signal means there was no work to wait for. Check completion
+// first so a durable receipt wins over a canceled context.
+func waitFor(ctx context.Context, signals ...<-chan struct{}) error {
+	for _, done := range signals {
+		if done == nil {
+			continue
+		}
+		select {
+		case <-done:
+			continue
+		default:
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
-	select {
-	case <-r.done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return nil
 }

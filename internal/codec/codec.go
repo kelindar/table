@@ -40,7 +40,12 @@ func Size(value any) (int64, error) {
 
 // Pack encodes a value into an owned, checksummed KTBL object.
 func Pack(kind byte, value any) ([]byte, error) {
-	buffer := bytes.NewBuffer(make([]byte, headerSize, 64))
+	return PackSized(kind, value, 64)
+}
+
+// PackSized uses an estimated frame size to avoid growing the output buffer.
+func PackSized(kind byte, value any, size int) ([]byte, error) {
+	buffer := bytes.NewBuffer(make([]byte, headerSize, max(headerSize, size)))
 	if err := kbinary.MarshalTo(value, buffer); err != nil {
 		return nil, err
 	}

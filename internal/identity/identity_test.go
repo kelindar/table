@@ -26,9 +26,7 @@ func TestNew(t *testing.T) {
 		errs := make(chan error, count)
 		var wg sync.WaitGroup
 		for range 16 {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				for range count / 16 {
 					id, err := New()
 					if err != nil {
@@ -37,7 +35,7 @@ func TestNew(t *testing.T) {
 					}
 					ids <- id
 				}
-			}()
+			})
 		}
 		wg.Wait()
 		close(ids)

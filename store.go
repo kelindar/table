@@ -10,7 +10,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/kelindar/async"
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/identity"
 	"github.com/kelindar/table/internal/store"
@@ -54,9 +53,10 @@ func New(location string, opts ...Option) (*Store, error) {
 		actor:         actor,
 		started:       time.Now(),
 		tables:        make(map[string]*Table),
-		lifecycle:     make(chan struct{}, 1),
+		opening:       make(map[string]*openWait),
+		closeGate:     make(gate, 1),
 		options:       config,
-		uploads:       upload.New(ctx, maxUploads),
+		uploads:       upload.New(maxUploads, min(config.MaxStorePendingWrites, uploadBacklog)),
 		ctx:           ctx,
 		cancel:        cancel,
 		refreshCtx:    refreshCtx,
@@ -72,7 +72,7 @@ func New(location string, opts ...Option) (*Store, error) {
 // A later load failure can leave the table created; retry Open to load it.
 // Open borrows schema for this call and keeps a copy when creating. Do not
 // mutate schema until the call returns; later changes do not affect the table.
-func (s *Store) Open(ctx context.Context, id string, schema Schema) (*Table, error) {
+func (s *Store) Open(ctx context.Context, id string, schema Schema) (opened *Table, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -81,112 +81,203 @@ func (s *Store) Open(ctx context.Context, id string, schema Schema) (*Table, err
 	}
 	var requested fields
 	if schema != nil {
-		var err error
 		schema, requested, err = schema.compile()
 		if err != nil {
 			return nil, err
 		}
 	}
-	if err := s.lockLifecycle(ctx); err != nil {
-		return nil, err
-	}
-	defer s.unlockLifecycle()
-	if s.state.Load() != storeOpen {
-		return nil, ErrClosed
-	}
-	stored, defs, err := s.readSchema(ctx, id)
+	existing, shared, err := s.beginOpen(ctx, id)
 	switch {
-	case errors.Is(err, ErrNotFound) && schema != nil:
-		stored, defs = schema, requested
-		data, err := codec.Pack(objectSchema, stored)
-		switch {
-		case err != nil:
-			return nil, fmt.Errorf("table: encode schema: %w", err)
-		case int64(len(data)) > s.options.MaxObjectBytes:
-			return nil, ErrTooLarge
-		}
-		_, created, err := s.storage.Create(ctx, s.key(id, "schema.bin"), data)
-		switch {
-		case err != nil:
-			return nil, fmt.Errorf("table: create schema: %w", err)
-		case !created:
-			stored, defs, err = s.readSchema(ctx, id)
-			if err != nil {
-				return nil, err
-			}
-		}
 	case err != nil:
 		return nil, err
-	}
-	if schema != nil && !maps.Equal(stored, schema) {
+	case shared && schema != nil && !maps.Equal(schema, existing.schema):
 		return nil, ErrInvalidSchema
+	case shared:
+		return existing, nil
 	}
-	return s.openTableLocked(ctx, id, stored, defs)
+	defer func() { s.finishOpen(id, opened) }()
+	return s.loadTable(ctx, id, existing, schema, requested)
 }
 
-func (s *Store) lockLifecycle(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	select {
-	case s.lifecycle <- struct{}{}:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (s *Store) unlockLifecycle() { <-s.lifecycle }
-
-func (s *Store) openTableLocked(ctx context.Context, id string, schema Schema, defs fields) (_ *Table, err error) {
-	t := s.tables[id]
+// Revalidate the persisted schema even for a cached handle. Only a new
+// table needs a full load, including the local WAL and remote segments.
+func (s *Store) loadTable(ctx context.Context, id string, existing *Table, schema Schema, requested fields) (*Table, error) {
+	stored, defs, err := s.openSchema(ctx, id, schema, requested)
 	switch {
-	case t != nil && (!maps.Equal(schema, t.schema) || defs.hash(schema) != t.hash):
+	case err != nil:
+		return nil, err
+	case schema != nil && !maps.Equal(stored, schema):
 		return nil, ErrInvalidSchema
-	case t != nil:
-		return t, nil
+	case existing != nil && (!maps.Equal(stored, existing.schema) || defs.hash(stored) != existing.hash):
+		return nil, ErrInvalidSchema
+	case existing != nil:
+		return existing, nil
 	}
 
-	t = &Table{fields: defs, store: s, id: id, hash: defs.hash(schema), schema: schema, maxRowBytes: rowSizeLimit(schema, s.options.MaxValueBytes)}
-	candidate, err := t.load(ctx)
+	config := Table{fields: defs, store: s, id: id, hash: defs.hash(stored), schema: stored, maxRowBytes: rowSizeLimit(stored, s.options.MaxValueBytes)}
+	t, err := config.load(ctx)
 	if err != nil {
 		return nil, err
 	}
-	t.install(candidate)
 	t.start()
-
-	s.tables[id] = t
-	if s.maintenance == nil {
-		s.maintenance = async.Repeat(s.refreshCtx, s.options.RefreshInterval, s.maintain)
-	}
 	return t, nil
+}
+
+// A waiter shares a successful load, never the initiating caller's failure
+// or cancellation. Only contended opens need a notification channel.
+type openWait struct {
+	done  chan struct{}
+	table *Table
+}
+
+func (s *Store) beginOpen(ctx context.Context, id string) (existing *Table, shared bool, err error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		s.mu.Lock()
+		if s.state.Load() != storeOpen {
+			s.mu.Unlock()
+			return nil, false, ErrClosed
+		}
+		if _, busy := s.opening[id]; !busy {
+			s.opening[id] = nil
+			existing = s.tables[id]
+			s.mu.Unlock()
+			return existing, false, nil
+		}
+		wait := s.openWait(id)
+		s.mu.Unlock()
+		if err := waitFor(ctx, wait.done); err != nil {
+			return nil, false, err
+		}
+		if wait.table != nil {
+			return wait.table, true, nil
+		}
+	}
+}
+
+// Called with mu held for an ID that is currently loading.
+func (s *Store) openWait(id string) *openWait {
+	if s.opening[id] == nil {
+		s.opening[id] = &openWait{done: make(chan struct{})}
+	}
+	return s.opening[id]
+}
+
+func (s *Store) finishOpen(id string, t *Table) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if t != nil && s.tables[id] == nil {
+		s.tables[id] = t
+		s.opened = append(s.opened, t)
+		if s.maintenance == nil {
+			s.maintenance = make(chan struct{})
+			go s.maintain()
+		}
+	}
+	if wait := s.opening[id]; wait != nil {
+		wait.table = t
+		close(wait.done)
+	}
+	delete(s.opening, id)
+}
+
+// If another creator wins, use the persisted schema for validation.
+func (s *Store) openSchema(ctx context.Context, id string, schema Schema, defs fields) (Schema, fields, error) {
+	stored, compiled, err := s.readSchema(ctx, id)
+	if schema == nil || !errors.Is(err, ErrNotFound) {
+		return stored, compiled, err
+	}
+	data, err := codec.Pack(objectSchema, schema)
+	switch {
+	case err != nil:
+		return nil, nil, fmt.Errorf("table: encode schema: %w", err)
+	case int64(len(data)) > s.options.MaxObjectBytes:
+		return nil, nil, ErrTooLarge
+	}
+	_, created, err := s.storage.Create(ctx, s.key(id, "schema.bin"), data)
+	switch {
+	case err != nil:
+		return nil, nil, fmt.Errorf("table: create schema: %w", err)
+	case created:
+		return schema, defs, nil
+	default:
+		return s.readSchema(ctx, id)
+	}
 }
 
 // Sync flushes and waits for writes admitted before each table takes its queue
 // snapshot. A write admitted after that snapshot may require the next Sync.
 // Cancellation stops waiting, not admitted uploads; retry with a fresh context.
 func (s *Store) Sync(ctx context.Context) error {
-	if err := s.lockLifecycle(ctx); err != nil {
+	tables, err := s.snapshot(ctx)
+	if err != nil {
 		return err
 	}
-	defer s.unlockLifecycle()
-	if s.state.Load() != storeOpen {
-		return ErrClosed
-	}
-	return s.sync(ctx)
+	return syncTables(ctx, tables)
 }
 
-func (s *Store) sync(ctx context.Context) error {
-	if len(s.tables) == 0 {
+// Handles retain their identity through hibernation. Open can append to
+// this list without changing the prefix captured by Sync or maintenance.
+func (s *Store) snapshot(ctx context.Context) ([]*Table, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch err := ctx.Err(); {
+	case err != nil:
+		return nil, err
+	case s.state.Load() != storeOpen:
+		return nil, ErrClosed
+	}
+	return s.opened, nil
+}
+
+func syncTables(ctx context.Context, tables []*Table) error {
+	// Submit every table before waiting. Upload workers run concurrently and
+	// no table lock is held while another table is being flushed.
+	receipts := make([]<-chan struct{}, 0, len(tables))
+	var errs []error
+	for _, table := range tables {
+		var err error
+		receipts, err = table.sync(ctx, receipts)
+		if err != nil {
+			// Close can overtake a captured snapshot. It cancels the store
+			// only after draining every table and shutting down the workers.
+			if errors.Is(err, ErrClosed) && table.store.ctx.Err() != nil {
+				break
+			}
+			errs = append(errs, err)
+			if ctx.Err() != nil {
+				return errors.Join(errs...)
+			}
+		}
+	}
+	if err := cmp.Or(waitFor(ctx, receipts...), ctx.Err()); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+// sync submits pending writes and captures their completion signals under
+// one command lock. It never waits for storage.
+func (t *Table) sync(ctx context.Context, receipts []<-chan struct{}) ([]<-chan struct{}, error) {
+	err := t.call(ctx, func() error {
+		if err := t.flushQueued(); err != nil {
+			return err
+		}
+		// The last receipt closes after all earlier ones in the batch.
+		// Capture it before releasing the lock to exclude later writes.
+		receipts = slices.Grow(receipts, len(t.batches))
+		for _, b := range t.batches {
+			last := &b.items[len(b.items)-1]
+			if last.done == nil { // Replayed writes have no waiting caller.
+				last.done = make(chan struct{})
+			}
+			receipts = append(receipts, last.done)
+		}
 		return nil
-	}
-	tasks := make([]async.Task[struct{}], 0, len(s.tables))
-	for _, table := range s.tables {
-		tasks = append(tasks, async.NewTask(func(ctx context.Context) (struct{}, error) {
-			return struct{}{}, table.sync(ctx)
-		}))
-	}
-	return async.InvokeAll(ctx, 0, tasks).Wait()
+	})
+	return receipts, err
 }
 
 // Close drains accepted mutations and releases local resources. It is safe to
@@ -203,95 +294,88 @@ func (s *Store) Close(ctx context.Context) error {
 	s.state.CompareAndSwap(storeOpen, storeClosing)
 	s.cancelRefresh()
 
-	if err := s.lockLifecycle(ctx); err != nil {
+	if err := s.closeGate.acquire(ctx); err != nil {
 		return err
 	}
-	defer s.unlockLifecycle()
+	defer s.closeGate.Unlock()
 	if s.state.Load() == storeClosed {
 		return nil
 	}
-	if err := s.waitRefresh(ctx); err != nil {
+	// Admission has stopped. Wait for any loaders that can still publish
+	// a handle or start maintenance before accessing the final list.
+	s.mu.Lock()
+	opening := make([]<-chan struct{}, 0, len(s.opening))
+	for id := range s.opening {
+		opening = append(opening, s.openWait(id).done)
+	}
+	s.mu.Unlock()
+	if err := waitFor(ctx, opening...); err != nil {
 		return err
 	}
-	if err := s.sync(ctx); err != nil {
+	if err := waitFor(ctx, s.maintenance); err != nil {
+		return err
+	}
+	if err := syncTables(ctx, s.opened); err != nil {
 		return err
 	}
 	// Immutable segments remain durable when a final checkpoint cannot be
 	// published. The next open can retry checkpointing them.
-	if err := s.finalize(ctx); err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
-		return err
+	for _, table := range s.opened {
+		err := table.run(ctx, table.compact)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	err := s.stopUploads()
 	s.state.Store(storeClosed)
 	return err
 }
 
-func (s *Store) maintain(ctx context.Context) {
-	if s.state.Load() != storeOpen {
-		return
-	}
-	if err := s.lockLifecycle(ctx); err != nil {
-		return
-	}
-	tables := make([]*Table, 0, len(s.tables))
-	for _, table := range s.tables {
-		tables = append(tables, table)
-	}
-	s.unlockLifecycle()
-	for _, table := range tables {
-		if s.state.Load() != storeOpen {
+// One ticker per store. Close cancels the poll before draining writes.
+func (s *Store) maintain() {
+	defer close(s.maintenance)
+	ticker := time.NewTicker(s.options.RefreshInterval)
+	defer ticker.Stop()
+	ctx := s.refreshCtx
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		tables, err := s.snapshot(ctx)
+		if err != nil {
 			return
 		}
-		attempt, cancel := context.WithTimeout(ctx, storageAttemptTimeout)
-		table.maintain(attempt)
-		cancel()
-	}
-}
-
-func (s *Store) waitRefresh(ctx context.Context) error {
-	if s.maintenance == nil {
-		return nil
-	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-async.Done(s.maintenance):
-		err := s.maintenance.Wait()
-		if errors.Is(err, context.Canceled) {
-			return nil
+		for _, table := range tables {
+			if ctx.Err() != nil {
+				return
+			}
+			table.maintain(ctx)
 		}
-		return err
 	}
 }
 
 // stopUploads closes the shared queue after all table work has drained.
 func (s *Store) stopUploads() error {
-	err := s.uploads.Stop()
-	for _, table := range s.tables {
+	s.uploads.Stop()
+	var err error
+	for _, table := range s.opened {
 		err = cmp.Or(err, table.call(context.Background(), func() error {
-			table.timer.Stop()
+			table.stopFlush()
 			return table.wal.Close()
 		}))
 	}
 	s.cancel()
-	for _, table := range s.tables {
-		table.storageGate <- struct{}{}
-		<-table.storageGate
-	}
 	return err
 }
 
-func (s *Store) finalize(ctx context.Context) error {
-	var first error
-	for _, table := range s.tables {
-		first = cmp.Or(first, table.finalize(ctx))
-	}
-	return first
-}
-
 func (s *Store) reservePending(writes int, bytes int64) error {
-	s.budgetMu.Lock()
-	defer s.budgetMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if writes > s.options.MaxStorePendingWrites-s.pending || bytes > s.options.MaxStorePendingBytes-s.pendingBytes {
 		return ErrBackpressure
 	}
@@ -301,10 +385,10 @@ func (s *Store) reservePending(writes int, bytes int64) error {
 }
 
 func (s *Store) releasePending(writes int, bytes int64) {
-	s.budgetMu.Lock()
+	s.mu.Lock()
 	s.pending -= writes
 	s.pendingBytes -= bytes
-	s.budgetMu.Unlock()
+	s.mu.Unlock()
 }
 
 // Tables returns an owned, sorted list of table IDs under this store's prefix,

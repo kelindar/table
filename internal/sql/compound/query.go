@@ -6,7 +6,6 @@ import (
 	"context"
 	"database/sql/driver"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -20,38 +19,17 @@ type Result = record.Result
 
 // Query borrows input rows for the duration of each stage.
 type Query struct {
-	Select func(context.Context, *ast.SelectStatement, *Result, map[int]driver.NamedValue) (Result, error)
+	Select func(context.Context, *ast.SelectStatement, *Result, []driver.NamedValue) (Result, error)
 	Meter  *limit.Meter
-	params map[int]driver.NamedValue
-	next   int
+	params []driver.NamedValue
 	tables map[string]*Result
 }
 
 // Run resolves an immutable statement with execution-local bindings.
 func (q Query) Run(ctx context.Context, n *ast.SelectStatement, args []driver.NamedValue) (Result, error) {
-	n = n.Clone()
-	q.params = make(map[int]driver.NamedValue)
-	var offsets []int
-	_, err := ast.Walk(ast.VisitFunc(func(node ast.Node) (ast.Node, error) {
-		if b, ok := node.(*ast.BindExpr); ok {
-			if b.Name != "?" {
-				return nil, fmt.Errorf("expected positional ?")
-			}
-			offsets = append(offsets, b.NamePos.Offset)
-		}
-		return node, nil
-	}), n)
-	if err != nil {
-		return Result{}, err
-	}
-	if len(offsets) != len(args) {
-		return Result{}, limit.Failure("parameter", fmt.Errorf("expected %d parameters", len(offsets)))
-	}
-	slices.Sort(offsets)
-	for i, pos := range offsets {
-		q.params[pos] = args[i]
-	}
-	return q.run(ctx, n)
+	// Appending subquery results must never overwrite the caller's arguments.
+	q.params = args[:len(args):len(args)]
+	return q.run(ctx, n.Clone())
 }
 
 func (q *Query) run(ctx context.Context, n *ast.SelectStatement) (Result, error) {
@@ -133,11 +111,14 @@ func (q *Query) compound(ctx context.Context, n *ast.SelectStatement) (Result, e
 		}
 		if prior == nil {
 			out = d
+			if next.Compound != nil {
+				err = setCollations(&out, next)
+			}
 		} else {
 			out, err = combine(ctx, prior, out, d, q.Meter)
-			if err != nil {
-				return Result{}, err
-			}
+		}
+		if err != nil {
+			return Result{}, err
 		}
 		prior, n = n, next
 	}
@@ -187,32 +168,41 @@ func (q *Query) part(ctx context.Context, n *ast.SelectStatement) (Result, error
 }
 
 func (q *Query) values(ctx context.Context, n *ast.SelectStatement) (Result, error) {
+	// Every tuple has the same projection. Reuse its aliases and plan shape
+	// while replacing the expressions with the next row's owned AST nodes.
+	width := len(n.ValueLists[0].Exprs)
+	row := &ast.SelectStatement{Columns: make([]*ast.ResultColumn, width)}
+	for i := range row.Columns {
+		row.Columns[i] = &ast.ResultColumn{Alias: &ast.Ident{Name: "column" + strconv.Itoa(i+1)}}
+	}
 	var out Result
-	for _, list := range n.ValueLists {
-		cols := make([]*ast.ResultColumn, len(list.Exprs))
-		for i, x := range list.Exprs {
-			cols[i] = &ast.ResultColumn{Expr: x, Alias: &ast.Ident{Name: "column" + strconv.Itoa(i+1)}}
+	for i, list := range n.ValueLists {
+		if len(list.Exprs) != width {
+			return Result{}, fmt.Errorf("different column counts in compound query")
 		}
-		d, err := q.stage(ctx, &ast.SelectStatement{Columns: cols}, nil)
+		for j, x := range list.Exprs {
+			row.Columns[j].Expr = x
+		}
+		d, err := q.stage(ctx, row, nil)
 		if err != nil {
 			return Result{}, err
 		}
-		if out.Columns == nil {
+		if i == 0 {
 			out = d
-		} else {
-			out, err = combine(ctx, &ast.SelectStatement{UnionAll: n.Values}, out, d, q.Meter)
-			if err != nil {
-				return Result{}, err
-			}
+			continue
+		}
+		out, err = combine(ctx, &ast.SelectStatement{UnionAll: n.Values}, out, d, q.Meter)
+		if err != nil {
+			return Result{}, err
 		}
 	}
 	return out, nil
 }
 
 func (q *Query) bind(v any) *ast.BindExpr {
-	q.next--
-	q.params[q.next] = driver.NamedValue{Value: v}
-	return &ast.BindExpr{Name: "?", NamePos: ast.Pos{Offset: q.next}}
+	// Negative offsets identify generated slots, outside the source text.
+	q.params = append(q.params, driver.NamedValue{Value: v})
+	return &ast.BindExpr{Name: "?", NamePos: ast.Pos{Offset: -len(q.params)}}
 }
 func (q *Query) stage(ctx context.Context, n *ast.SelectStatement, input *Result) (Result, error) {
 	// Replace nested SELECTs with typed parameters, never interpolated SQL.

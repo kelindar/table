@@ -116,3 +116,33 @@ func BenchmarkCheckpointCodec(b *testing.B) {
 		}
 	})
 }
+
+// Corrupted map entries or clocks must not overwrite a valid row on replay.
+func TestInvalidCheckpoint(t *testing.T) {
+	marker := Stamp{Physical: 1, Logical: 98765, Actor: "writer"}
+	data, err := kbinary.Marshal(checkpointWire{MaxClock: marker, Records: map[string]Record{
+		"row-a": {Exists: true, Existence: marker, Fields: map[string]Stamp{"col-a": marker, "col-b": marker}},
+		"row-b": {Exists: true, Existence: marker},
+	}})
+	require.NoError(t, err)
+	logical := binary.AppendUvarint(nil, uint64(marker.Logical))
+	overflow := binary.AppendUvarint(nil, 1<<32+uint64(marker.Logical))
+	last := bytes.LastIndex(data, logical)
+	require.Positive(t, last)
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+	}{
+		{"row", bytes.Replace(data, []byte("row-b"), []byte("row-a"), 1)},
+		{"field", bytes.Replace(data, []byte("col-b"), []byte("col-a"), 1)},
+		{"existence", bytes.Replace(data, []byte("row-a\x01"), []byte("row-a\x02"), 1)},
+		{"clock", bytes.Replace(data, logical, overflow, 1)},
+		{"stamp", append(bytes.Clone(data[:last]), bytes.Replace(data[last:], logical, overflow, 1)...)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NotEqual(t, data, tc.raw)
+			assert.Error(t, kbinary.Unmarshal(tc.raw, &Checkpoint{}))
+			assert.Error(t, kbinary.NewDecoder(bytes.NewReader(tc.raw)).Decode(&Checkpoint{}))
+		})
+	}
+}

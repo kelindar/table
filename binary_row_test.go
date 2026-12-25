@@ -13,6 +13,58 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestRowFreeze(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		size     int
+		capacity int
+		data     []byte
+		inline   bool
+	}{
+		{"small", 64, 64, nil, true},
+		{"large", 65, 65, nil, false},
+		{"shrunk", 16, 512, nil, false},
+		{"binary", 14, 14, []byte{1, 2}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := make([]byte, 0, tc.capacity)
+			doc = append(doc, `{"name":"`+strings.Repeat("x", tc.size-11)+`"}`...)
+			payload := rowPayload{json: doc, data: tc.data}.freeze(cacheRows)
+			assert.Equal(t, tc.inline, payload[0] == '{')
+			var edit rowPayload
+			require.NoError(t, edit.load(payload, 0))
+			assert.Equal(t, doc, edit.json)
+			assert.Equal(t, tc.data, edit.data)
+			edit.json[0] = '!'
+			var snapshot rowPayload
+			require.NoError(t, snapshot.load(payload, 0))
+			assert.Equal(t, byte('{'), snapshot.json[0])
+		})
+	}
+}
+
+func TestRowCapacity(t *testing.T) {
+	const data = `{"f00":42,"f01":42,"f02":42,"f03":42,"f04":42,"f05":42,"f06":42,"f07":42,"f08":42,"f09":42,"f10":42,"f11":42,"f12":42,"f13":42,"f14":42,"f15":42}`
+	for _, capacity := range []int{len(data), len(data) * 2} {
+		p := rowPayload{json: append(make([]byte, 0, capacity), data...)}
+		frame := p.freeze(keepFrames)
+		require.NotEqual(t, byte('{'), frame[0])
+		decoded, err := codec.Decompress(frame, int64(len(data)))
+		require.NoError(t, err)
+		assert.Equal(t, data, string(decoded))
+
+		cached := p.freeze(cacheRows)
+		assert.LessOrEqual(t, cap(cached), cap(frame))
+		if len(data) <= cap(frame) {
+			assert.Equal(t, data, string(cached))
+		}
+		var edited rowPayload
+		require.NoError(t, edited.load(cached, 0))
+		edited.json[0] = '!'
+		assert.NotEqual(t, byte('!'), cached[0])
+	}
+}
+
 func TestBinaryRows(t *testing.T) {
 	ctx := t.Context()
 	_, bucket := testBucket(t)
@@ -56,8 +108,8 @@ func TestBinaryRows(t *testing.T) {
 			value, ok := row.Get[jsontext.Value](id)
 			require.True(t, ok)
 			assert.Equal(t, jsontext.Kind('"'), value.Kind())
-			before, _ := row.field(id)
-			after, _ := copy.field(id)
+			before, _ := row.field(id, new(rowBuffer))
+			after, _ := copy.field(id, new(rowBuffer))
 			assert.Equal(t, before, after)
 			require.NoError(t, copy.Set(id, value))
 		}
@@ -149,7 +201,7 @@ func TestBinaryMerge(t *testing.T) {
 	assert.Len(t, row.data, 8)
 	tbl := Table{fields: defs}
 	validate := func(record recordState) error {
-		return tbl.validateCheckpoint(diskCheckpoint{MaxClock: recent, Records: map[string]recordState{"row": record}})
+		return tbl.validateCheckpoint(diskCheckpoint{MaxClock: recent, Records: map[string]recordState{"row": record}}, keepFrames)
 	}
 	require.NoError(t, validate(merged))
 	for _, s := range []string{`{"a":0,"b":0}`, `{"a":0,"b":2}`, `{"a":-1,"b":4}`, `{"a":0,"b":5}`, `{"a":0,"b":4.0}`, `{"a":"AAAAAA==","b":4}`} {
@@ -169,7 +221,7 @@ func TestBinaryMerge(t *testing.T) {
 }
 
 func TestLegacyVectors(t *testing.T) {
-	legacy := Schema{"v": "VECTOR(2)"}
+	legacy := Schema{"v": legacyVectorType}
 	data, err := codec.Pack(objectSchema, legacy)
 	require.NoError(t, err)
 	schema, defs, err := decodeSchemaObject(data)
@@ -182,7 +234,7 @@ func TestLegacyVectors(t *testing.T) {
 	frame, err := codec.Pack(objectMutation, m)
 	require.NoError(t, err)
 	require.NoError(t, tbl.replay(wal.Position{}, frame))
-	assert.Equal(t, TypeVector32, tbl.queue[0].mutation.Values["v"].Type)
+	assert.Equal(t, TypeVector32, tbl.queue[0].Mutation.Values["v"].Type)
 	for _, p := range [][]byte{tbl.records["row"].Payload, codec.Compress([]byte(`{"v":"AACAPwAAAMA="}`))} {
 		row := Row{schema: defs, payload: p}
 		got, ok := row.Get[[]float32]("v")

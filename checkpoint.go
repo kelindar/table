@@ -13,7 +13,6 @@ import (
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/upload"
 	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 )
 
 // Checkpoint writes a replay snapshot built from durable objects only. Original
@@ -71,7 +70,7 @@ func (t *Table) checkpointObjects(ctx context.Context) error {
 }
 
 func (t *Table) buildCheckpoint(ctx context.Context, head checkpointPointer, objects int) (*manifest, error) {
-	previous, err := t.readManifest(ctx, head)
+	previous, err := t.readManifest(ctx, head, keepFrames)
 	if err != nil {
 		return nil, err
 	}
@@ -107,7 +106,7 @@ func (t *Table) buildCheckpoint(ctx context.Context, head checkpointPointer, obj
 		for _, m := range seg.Mutations {
 			i := shardIndex(shards, m.ID)
 			if dirty[i] == nil {
-				dirty[i], err = t.readShard(ctx, previous, i)
+				dirty[i], err = t.readShard(ctx, previous, i, keepFrames)
 				if err != nil {
 					return nil, err
 				}
@@ -122,6 +121,13 @@ func (t *Table) buildCheckpoint(ctx context.Context, head checkpointPointer, obj
 		if dirty[i] == nil {
 			next.Shards = append(next.Shards, part)
 			continue
+		}
+		// Checkpoint payloads always use the existing versioned frame.
+		for id, r := range dirty[i] {
+			if len(r.Payload) > 0 && r.Payload[0] == '{' {
+				r.Payload = codec.Compress(r.Payload)
+				dirty[i][id] = r
+			}
 		}
 		if err := t.writeShard(ctx, &next, part.End, dirty[i], len(previous.Shards) == 0); err != nil {
 			return nil, err
@@ -155,7 +161,7 @@ func (t *Table) readCheckpointVersion(ctx context.Context) (manifest, bool, stri
 		if err != nil || !found {
 			return manifest{}, found, etag, err
 		}
-		m, err := t.readManifest(ctx, head)
+		m, err := t.readManifest(ctx, head, keepFrames)
 		retry, err := t.retryCheckpoint(ctx, etag, err)
 		if !retry {
 			return m, true, etag, err
@@ -179,7 +185,16 @@ func (t *Table) retryCheckpoint(ctx context.Context, etag string, err error) (bo
 	}
 }
 
-func (t *Table) readCheckpointObject(ctx context.Context, id string) (diskCheckpoint, error) {
+// Only a refresh retains decoded small rows. Compaction can copy the
+// existing frames of unchanged records directly to the new checkpoint.
+type checkpointMode uint8
+
+const (
+	keepFrames checkpointMode = iota
+	cacheRows
+)
+
+func (t *Table) readCheckpointObject(ctx context.Context, id string, mode checkpointMode) (diskCheckpoint, error) {
 	data, err := t.store.storage.Read(ctx, t.key(path.Join("checkpoints", id+".bin")))
 	if err != nil {
 		return diskCheckpoint{}, fmt.Errorf("table: read checkpoint object: %w", err)
@@ -188,7 +203,7 @@ func (t *Table) readCheckpointObject(ctx context.Context, id string) (diskCheckp
 	if err := codec.Unpack(objectCheckpoint, data, &checkpoint); err != nil {
 		return diskCheckpoint{}, fmt.Errorf("table: decode checkpoint object: %w", err)
 	}
-	if err := t.validateCheckpoint(checkpoint); err != nil {
+	if err := t.validateCheckpoint(checkpoint, mode); err != nil {
 		return diskCheckpoint{}, err
 	}
 	return checkpoint, nil
@@ -229,7 +244,11 @@ func (t *Table) mergeCheckpoint(checkpoint diskCheckpoint) error {
 		}
 	}
 	for _, name := range checkpoint.Coverage {
-		t.known[name] = struct{}{}
+		// Covered names can already be pruned. Preserve the generation
+		// of uploads that completed after the listing was captured.
+		if _, known := t.known[name]; !known {
+			t.known[name] = 0
+		}
 	}
 	t.observe(checkpoint.MaxClock)
 	return nil
@@ -279,7 +298,35 @@ func (t *Table) pruneObjects(ctx context.Context) error {
 	})
 }
 
-func (t *Table) validateCheckpoint(checkpoint diskCheckpoint) error {
+// A fresh checkpoint can retain the decoded bytes of a small scalar row.
+// Outgoing checkpoints must keep the compressed payload until publication.
+func (t *Table) validateCheckpoint(checkpoint diskCheckpoint, mode checkpointMode) error {
+	if err := t.validateHeader(checkpoint); err != nil {
+		return err
+	}
+	var buf rowBuffer
+	for id, record := range checkpoint.Records {
+		switch {
+		case validateID(id) != nil, !validStamp(record.Existence), newer(record.Existence, checkpoint.MaxClock):
+			return ErrInvalidSegment
+		case len(record.Payload) == 0 && len(record.Fields) == 0:
+			continue
+		}
+		raw, err := buf.unpack(record.Payload, t.maxRowBytes)
+		if err != nil || !t.validFields(raw, record.Fields, checkpoint.MaxClock) {
+			return ErrInvalidSegment
+		}
+		if mode == cacheRows && len(raw.data) == 0 && len(raw.json) <= max(inlineLimit, len(record.Payload)) {
+			// One scratch buffer serves the entire shard. Retain only the
+			// scalar rows that fit in the inline or existing frame budget.
+			record.Payload = slices.Clone(raw.json)
+			checkpoint.Records[id] = record
+		}
+	}
+	return nil
+}
+
+func (t *Table) validateHeader(checkpoint diskCheckpoint) error {
 	if checkpoint.SchemaHash != t.hash {
 		return ErrInvalidSegment
 	}
@@ -300,92 +347,85 @@ func (t *Table) validateCheckpoint(checkpoint diskCheckpoint) error {
 	case !validStamp(checkpoint.MaxClock):
 		return ErrInvalidSegment
 	}
-	for id, record := range checkpoint.Records {
-		switch {
-		case validateID(id) != nil || !validStamp(record.Existence) || newer(record.Existence, checkpoint.MaxClock):
-			return ErrInvalidSegment
-		case len(record.Payload) == 0:
-			if len(record.Fields) != 0 {
-				return ErrInvalidSegment
-			}
-			continue
-		}
-		raw, err := decompressRowPayload(record.Payload, t.maxRowBytes)
-		if err != nil || !jsontext.Value(raw.json).IsValid() {
-			return ErrInvalidSegment
-		}
-		valid, count := true, 0
-		var spans []binarySpan
-		gjson.ParseBytes(raw.json).ForEach(func(key, input gjson.Result) bool {
-			field := key.String()
-			marker, exists := record.Fields[field]
-			definition, defined := t.fields[field]
-			value, ok := storedCell(input, definition, raw.data)
-			if ok && definition.kind.binary() && input.Type == gjson.Number {
-				span, _ := binaryRange(input, definition.size, raw.data)
-				spans = append(spans, span)
-			}
-			if !exists || !defined || !ok || !validStamp(marker) || newer(marker, checkpoint.MaxClock) || t.validateValue(field, value) != nil {
+	return nil
+}
+
+func (t *Table) validFields(raw rowPayload, fields map[string]stamp, maxClock stamp) bool {
+	if !jsontext.Value(raw.json).IsValid() {
+		return false
+	}
+	valid, count := true, 0
+	var spans []binarySpan
+	gjson.Parse(borrowJSON(raw.json)).ForEach(func(key, input gjson.Result) bool {
+		field := key.String()
+		marker := fields[field]
+		definition := t.fields[field]
+		value, ok := storedCell(input, definition, raw.data)
+		if ok && definition.kind.binary() && input.Type == gjson.Number {
+			span, ok := binaryRange(input, definition.size, raw.data)
+			if !ok {
 				valid = false
 				return false
 			}
-			count++
-			return true
-		})
-		if !valid || count != len(record.Fields) || !coversBinary(spans, len(raw.data)) {
-			return ErrInvalidSegment
+			spans = append(spans, span)
 		}
-	}
-	return nil
+		if !ok || !validStamp(marker) || newer(marker, maxClock) || t.validateValue(field, value) != nil {
+			valid = false
+			return false
+		}
+		count++
+		return true
+	})
+	return valid && count == len(fields) && coversBinary(spans, len(raw.data))
 }
 
 // mergeRecord patches the destination only for winning fields. Incoming payloads are
 // immutable; current field stamps change only after the replacement is prepared.
 func mergeRecord(current, incoming recordState, defs fields) (recordState, error) {
-	var raw, source rowPayload
+	var raw rowPayload
+	source := Row{payload: incoming.Payload}
 	for field, marker := range incoming.Fields {
 		if old, ok := current.Fields[field]; ok && !newer(marker, old) {
 			continue
 		}
-		var err error
-		if source.json == nil {
-			if source, err = decompressRowPayload(incoming.Payload, 0); err != nil {
-				return recordState{}, err
-			}
-		}
-		if err = raw.load(current.Payload); err != nil {
+		doc, err := source.decode()
+		if err != nil {
 			return recordState{}, err
 		}
-		value := gjson.GetBytes(source.json, jsonPath(field))
-		if !value.Exists() {
+		if err := raw.load(current.Payload, 0); err != nil {
+			return recordState{}, err
+		}
+		input := lookupJSON(doc, field)
+		if !input.Exists() {
 			return recordState{}, ErrInvalidSegment
 		}
+		// Preserve the stored literal, including dictionary indices.
+		// Binary offsets must be relocated into the destination.
+		value := cell{Type: TypeJSON, Text: input.Raw}
 		if d := defs[field]; d.kind.binary() {
-			c, ok := storedCell(value, d, source.data)
+			var ok bool
+			value, ok = storedCell(input, d, source.data)
 			if !ok {
 				return recordState{}, ErrInvalidSegment
 			}
-			err = raw.patch(field, c, defs)
-		} else {
-			raw.json, err = sjson.SetRawBytesOptions(raw.json, jsonPath(field), []byte(value.Raw), &sjson.Options{Optimistic: true, ReplaceInPlace: true})
 		}
-		if err != nil {
+		if err := raw.patch(field, value, defs); err != nil {
 			return recordState{}, err
 		}
 	}
 	if raw.json != nil {
-		current.Payload = raw.compress()
+		current.Payload = raw.freeze(cacheRows)
+		if current.Fields == nil {
+			current.Fields = make(map[string]stamp, len(incoming.Fields))
+		}
+		for field, marker := range incoming.Fields {
+			if newer(marker, current.Fields[field]) {
+				current.Fields[field] = marker
+			}
+		}
 	}
 	if newer(incoming.Existence, current.Existence) {
 		current.Exists, current.Existence = incoming.Exists, incoming.Existence
-	}
-	for field, marker := range incoming.Fields {
-		if old, ok := current.Fields[field]; !ok || newer(marker, old) {
-			if current.Fields == nil {
-				current.Fields = make(map[string]stamp)
-			}
-			current.Fields[field] = marker
-		}
 	}
 	return current, nil
 }

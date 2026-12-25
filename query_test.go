@@ -273,6 +273,27 @@ func TestRowMarshalJSON(t *testing.T) {
 		_, ok := row.Get[string]("name")
 		assert.False(t, ok)
 	})
+	t.Run("dictionary and binary edits", func(t *testing.T) {
+		const blob = "BLOB"
+		payload := rowPayload{json: []byte(`{"kind":0,"one":0,"two":2}`), data: []byte{1, 1, 1, 2}}
+		row := Row{schema: mustFields(Schema{"kind": "TEXT IN ('old','new')", "one": blob, "two": blob}), payload: payload.compress()}
+		original := row.Clone()
+		require.NoError(t, row.Set("kind", "new"))
+		raw, err := row.MarshalJSON()
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"kind":"new","one":"AQ==","two":"Ag=="}`, string(raw))
+
+		_, ok := row.Get[[]byte]("one")
+		require.True(t, ok)
+		require.NoError(t, row.Set("two", []byte{3}))
+		raw, err = row.MarshalJSON()
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"kind":"new","one":"AQ==","two":"Aw=="}`, string(raw))
+		raw, err = original.MarshalJSON()
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"kind":"old","one":"AQ==","two":"Ag=="}`, string(raw))
+	})
+
 	t.Run("cached output is owned", func(t *testing.T) {
 		row := Row{
 			schema:  mustFields(testSchema()),
@@ -695,9 +716,7 @@ func TestEachErrors(t *testing.T) {
 		require.NoError(t, err)
 		_, receipt := writeValues(t, table, ctx, "", map[string]any{"name": "present"})
 		require.NoError(t, receipt.Wait())
-		table.lastUsed.Store(-int64(24 * time.Hour))
-		table.maintain(ctx)
-		require.False(t, table.isActive())
+		hibernateTable(ctx, t, table)
 
 		failure := errors.New("storage unavailable")
 		store.storage = scanStore{objectStore: original, err: failure}
@@ -794,6 +813,8 @@ func TestLookupJSON(t *testing.T) {
 	long := strings.Repeat("ab,界", 100)
 	for _, doc := range []string{
 		`{"a":"` + long + `","x":42,"b":false}`,
+		`{"a":999999999999999,"x":9007199254740993,"b":0}`,
+		`{"a":1.25,"x":5e-12,"b":-0}`,
 		`{"a":"` + long + `\"tail","x":-0,"b":true}`,
 		`{"a":[{"x":1}],"x":{"x":3},"b":null}`,
 		`{"a": {"x":9},"x": [true,false],"b":2}`,
@@ -847,4 +868,183 @@ func TestProject(t *testing.T) {
 	reader.Reset(first)
 	reader.Project(columns, dst)
 	assert.Equal(t, int64(123), dst[2])
+}
+
+func TestReaderText(t *testing.T) {
+	defs := mustFields(Schema{"s": "TEXT IN ('open','closed')", "name": "TEXT"})
+	var reader RowReader
+	for _, tc := range []struct {
+		name, doc, field, text string
+		key                    int64
+		found                  bool
+	}{
+		{"dictionary", `{"s":1}`, "s", "closed", 2, true},
+		{"first", `{"s":0}`, "s", "open", 1, true},
+		{"text", `{"name":"me"}`, "name", "me", 0, true},
+		{"missing", `{}`, "s", "", 0, false},
+		{"bad index", `{"s":2}`, "s", "", 0, false},
+		{"missing schema", `{}`, "absentColumn", "", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader.Reset(Row{schema: defs, payload: codec.Compress([]byte(tc.doc))})
+			text, key, ok := reader.BorrowTextKey(tc.field)
+			assert.Equal(t, tc.found, ok)
+			assert.Equal(t, tc.text, text)
+			assert.Equal(t, tc.key, key)
+			equal, found := reader.TextEqual(tc.field, tc.text)
+			assert.Equal(t, tc.found, found)
+			assert.Equal(t, tc.found, equal)
+			equal, found = reader.TextEqual(tc.field, "unknown")
+			assert.Equal(t, tc.found, found)
+			assert.False(t, equal)
+		})
+	}
+}
+
+func TestMissingInteger(t *testing.T) {
+	var reader RowReader
+	defs := mustFields(Schema{"n": "INTEGER", "x": "REAL"})
+	reader.Reset(Row{schema: defs, payload: []byte(`{"x":1}`)})
+	allocs := testing.AllocsPerRun(100, func() {
+		if n, ok := reader.Get[int64]("n"); ok || n != 0 {
+			t.Fatalf("missing integer returned %d, %t", n, ok)
+		}
+	})
+	assert.Zero(t, allocs)
+}
+
+func TestReaderFallback(t *testing.T) {
+	defs := mustFields(Schema{
+		"s": "TEXT IN ('red','blue')", "name": "TEXT", "doc": "JSON",
+		"x": "REAL", "n": "INTEGER", "v": "VECTOR32(5)",
+	})
+	var reader RowReader
+	t.Run("projection", func(t *testing.T) {
+		reader.Reset(Row{schema: defs, payload: []byte(`{"s":0,"name":1,"extra":2,"x":3,"n":1}`)})
+		dst := make([]any, 2)
+		reader.Project(map[string]int{"s": 0, "name": 1}, dst)
+		assert.Equal(t, []any{"red", nil}, dst)
+		state, ok := reader.Get[string]("s")
+		assert.True(t, ok)
+		assert.Equal(t, "red", state)
+		n, ok := reader.Get[int64]("x")
+		assert.True(t, ok)
+		assert.Equal(t, int64(3), n)
+		_, ok = reader.Get[float64]("n")
+		assert.False(t, ok)
+		_, ok = reader.Get[string]("name")
+		assert.False(t, ok)
+		_, ok = reader.Get[bool]("x")
+		assert.False(t, ok)
+		_, ok = reader.Get[[]float32]("x")
+		assert.False(t, ok)
+		_, ok = reader.Get[[]float32]("v")
+		assert.False(t, ok)
+	})
+	t.Run("staged JSON", func(t *testing.T) {
+		row := Row{schema: defs}
+		for _, doc := range []string{"", "true"} {
+			if doc != "" {
+				require.NoError(t, row.Set("doc", rawJSON(doc)))
+			}
+			reader.Reset(row)
+			v, ok := reader.Get[gjson.Result]("doc")
+			assert.Equal(t, doc != "", ok)
+			assert.Equal(t, doc, v.Raw)
+			_, ok = reader.Get[gjson.Result]("x")
+			assert.False(t, ok)
+		}
+	})
+	t.Run("missing JSON", func(t *testing.T) {
+		reader.Reset(Row{schema: defs, payload: []byte(`{"x":1e9999,"v":0}`)})
+		_, ok := reader.Get[gjson.Result]("doc")
+		assert.False(t, ok)
+		_, ok = reader.Get[gjson.Result]("x")
+		assert.False(t, ok)
+		_, ok = reader.Get[float64]("x")
+		assert.False(t, ok)
+		_, ok = reader.Get[[]float32]("v")
+		assert.False(t, ok)
+	})
+}
+
+func TestReaderCorruption(t *testing.T) {
+	var reader RowReader
+	defs := mustFields(Schema{"name": "TEXT"})
+	row := Row{schema: defs, payload: []byte{0xff}}
+	reader.Reset(row)
+	_, ok := reader.BorrowText("name")
+	assert.False(t, ok)
+	_, ok = reader.Get[string]("name")
+	assert.False(t, ok)
+	dst := []any{true}
+	reader.Project(map[string]int{"name": 0}, dst)
+	assert.Nil(t, dst[0])
+	_, ok = row.Get[string]("name")
+	assert.False(t, ok)
+	_, err := row.MarshalJSON()
+	assert.Error(t, err)
+}
+
+func TestMarshalEdits(t *testing.T) {
+	const blob = "BLOB"
+	defs := mustFields(Schema{
+		"s": "TEXT IN ('red','blue')", "empty": "TEXT IN ('on','off')",
+		"img": blob, "icon": blob, "spare": blob,
+	})
+	r := Row{schema: defs, payload: []byte(`{"s":0,"img":0,"icon":2}`), data: []byte{1, 1, 1, 2}}
+	require.NoError(t, r.Set("img", []byte("x")))
+	require.NoError(t, r.Set("s", "blue"))
+	raw, err := r.MarshalJSON()
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"s":"blue","img":"eA==","icon":"Ag=="}`, string(raw))
+	r.data = r.data[:2]
+	_, err = r.MarshalJSON()
+	assert.ErrorIs(t, err, ErrInvalidValue)
+}
+
+func TestRealLimits(t *testing.T) {
+	for _, tc := range []struct {
+		value            float64
+		signed, unsigned bool
+	}{
+		{-0x1p63, true, false}, {-0.5, false, false}, {0, true, true},
+		{0x1p63, false, true}, {0x1p64, false, false},
+	} {
+		t.Run(strconv.FormatFloat(tc.value, 'g', -1, 64), func(t *testing.T) {
+			n, ok := numberAs[int64](tc.value)
+			assert.Equal(t, tc.signed, ok)
+			if ok {
+				assert.Equal(t, tc.value, float64(n))
+			}
+			u, ok := numberAs[uint64](tc.value)
+			assert.Equal(t, tc.unsigned, ok)
+			if ok {
+				assert.Equal(t, tc.value, float64(u))
+			}
+		})
+	}
+}
+
+func TestDocumentOwnership(t *testing.T) {
+	defs := mustFields(Schema{"doc": "JSON"})
+	var r RowReader
+	load := func(payload string) {
+		r.Reset(Row{schema: defs, payload: codec.Compress([]byte(payload))})
+	}
+	load(`{"doc":{"key":"first"}}`)
+	parsed, ok := r.Get[gjson.Result]("doc")
+	require.True(t, ok)
+	raw, ok := r.Get[jsontext.Value]("doc")
+	require.True(t, ok)
+	values, ok := r.Get[map[string]string]("doc")
+	require.True(t, ok)
+
+	load(`{"doc":{"key":"other"}}`)
+	next, ok := r.Get[gjson.Result]("doc")
+	require.True(t, ok)
+	assert.Equal(t, "other", next.Get("key").String())
+	assert.Equal(t, "first", parsed.Get("key").String())
+	assert.Equal(t, "first", values["key"])
+	assert.JSONEq(t, `{"key":"first"}`, string(raw))
 }

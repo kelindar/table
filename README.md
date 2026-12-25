@@ -234,15 +234,19 @@ Use the same model that produced the stored vectors.
 
 ## How do writers stay in sync?
 
-Active tables check S3 for changes every five seconds by default. To see
-the sale price sooner in another process, call `books.Refresh(ctx)` there
-after the first writer's receipt succeeds. If two writers change the same
-price, the latest timestamp wins. The writer ID breaks ties.
+By default, the store checks active tables for changes in S3 every five
+seconds. It skips busy tables until a later poll. To see the sale price
+sooner in another process, call `books.Refresh(ctx)` there after the first
+writer's receipt succeeds. If two writers change the same price, the latest
+timestamp wins. The writer ID breaks ties.
 
-There are two separate steps here. `store.Sync(ctx)` waits for your own
-writes to reach S3. `books.Refresh(ctx)` reads changes from S3. If you're
-checking why a price is out of date, `books.RefreshStatus()` gives you the
-last successful load or refresh time and the latest merge error.
+`store.Sync(ctx)` waits for your own writes to reach S3. It snapshots each
+open table's queue separately. A write accepted after its table's snapshot
+may need another `Sync`.
+
+`books.Refresh(ctx)` reads changes from S3. If a price is out of date,
+`books.RefreshStatus()` gives you the last successful load or refresh time
+and the latest merge error.
 
 ### Pending writes and recovery
 

@@ -8,6 +8,8 @@ import (
 )
 
 func TestRegistry(t *testing.T) {
+	_, ok := Nullable("not_a_reducer")
+	require.False(t, ok)
 	for s := range Functions() {
 		f := reducers.Lookup(strings.ToUpper(s.Name))
 		require.NotNil(t, f, s.Name)

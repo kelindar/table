@@ -26,3 +26,50 @@ func TestParse(t *testing.T) {
 		assert.Error(t, err, q)
 	}
 }
+
+func TestRejectedSQL(t *testing.T) {
+	for q, message := range map[string]string{
+		"SHOW STATS items":                 "expected SHOW STATS",
+		"SHOW CREATE t":                    "expected SHOW CREATE",
+		"SHOW invalid":                     "expected SHOW TABLES",
+		"CREATE INDEX t":                   "expected CREATE TABLE",
+		"CREATE TABLE IF EXISTS t(a TEXT)": "expected IF NOT EXISTS",
+		"CREATE TABLE t":                   "expected column list",
+		"EXPLAIN FORMAT XML SELECT 1":      "expected FORMAT JSON",
+		"SELECT *":                         "requires a table",
+		"SELECT wrong.n FROM items":        "unknown table reference",
+		"SELECT * FROM information_schema.tables WHERE _id=?": "unknown catalog column",
+		"INSERT INTO t(n) SELECT *":                           "requires a table",
+		"UPDATE t SET n=1 WHERE TRUE ORDER BY n":              "requires LIMIT",
+		"DELETE FROM t WHERE TRUE ORDER BY n":                 "expected LIMIT",
+		"DROP TABLE t":                                        "unsupported SQL statement",
+	} {
+		t.Run(q, func(t *testing.T) {
+			_, err := Parse(q)
+			assert.ErrorContains(t, err, message)
+		})
+	}
+}
+
+func TestGroupCache(t *testing.T) {
+	for _, tc := range []struct {
+		query    string
+		reusable bool
+	}{
+		{"SELECT DISTINCT n FROM t WHERE n > ? ORDER BY 1 LIMIT ? OFFSET ?", true},
+		{"SELECT sum(n) FROM t WHERE n > ? AND n < ? GROUP BY x HAVING sum(n)>2", true},
+		{"SELECT DISTINCT ? FROM t WHERE n = ?", false},
+		{"SELECT DISTINCT datetime('now') FROM t", false},
+		{"SELECT DISTINCT CURRENT_TIMESTAMP FROM t", false},
+		{"SELECT DISTINCT cosine_distance(vec, ?) FROM t", false},
+		{"SELECT count(*) FROM t WHERE n = ? GROUP BY ?", false},
+		{"SELECT count(*) FROM t WHERE n = ? GROUP BY x HAVING sum(n)>?", false},
+		{"SELECT sum(n) FROM t WHERE n = ? GROUP BY x ORDER BY sum(n)+?", false},
+		{"SELECT DISTINCT x FROM t WHERE EXISTS (SELECT 1 FROM u)", false},
+		{"SELECT n FROM t", false},
+	} {
+		stmt, err := Parse(tc.query)
+		require.NoError(t, err, tc.query)
+		assert.Equal(t, tc.reusable, stmt.CacheGroup, tc.query)
+	}
+}

@@ -41,6 +41,12 @@ func (t *Table) Refresh(ctx context.Context) error {
 func (t *Table) refresh(ctx context.Context) error {
 scan:
 	for {
+		// A concurrent upload may be absent from the listing. Stamp it
+		// with this generation so it survives the sweep below.
+		t.mu.Lock()
+		t.generation++
+		t.mu.Unlock()
+
 		// List before reading the pointer: a segment already pruned from this
 		// listing must be represented by the snapshot we are about to read.
 		entries, err := t.store.storage.List(ctx, t.key("segments"))
@@ -62,21 +68,9 @@ scan:
 				return err
 			}
 		}
-		known := make(map[string]struct{}, len(entries))
-		for _, entry := range entries {
-			switch err := ctx.Err(); {
-			case err != nil:
+		for _, name := range t.unseen(entries) {
+			if err := ctx.Err(); err != nil {
 				return err
-			case entry.IsDir():
-				continue
-			}
-			name := entry.Name()
-			if !strings.HasSuffix(name, ".bin") {
-				continue
-			}
-			known[name] = struct{}{}
-			if t.segmentKnown(name) {
-				continue
 			}
 			t.pollDelay = 0
 			seg, err := t.readSegment(ctx, name)
@@ -101,18 +95,16 @@ scan:
 					}
 					t.observe(m.Stamp)
 				}
-				t.known[name] = struct{}{}
+				t.known[name] = t.generation
 				return nil
 			}); err != nil {
 				return err
 			}
 		}
-		return t.call(ctx, func() error {
-			t.mu.Lock()
-			t.known = known
-			t.mu.Unlock()
-			return nil
-		})
+		t.mu.Lock()
+		maps.DeleteFunc(t.known, func(_ string, g uint64) bool { return g != t.generation })
+		t.mu.Unlock()
+		return ctx.Err()
 	}
 }
 
@@ -138,16 +130,9 @@ func (t *Table) readSegment(ctx context.Context, name string) (segment, error) {
 }
 
 func (t *Table) refreshCheckpoint(ctx context.Context, head checkpointPointer) error {
-	m, err := t.readManifest(ctx, head)
+	m, err := t.readManifest(ctx, head, cacheRows)
 	if err != nil {
 		return err
-	}
-	var merged map[string]struct{}
-	if len(m.Shards) > 0 {
-		merged = make(map[string]struct{}, len(m.Shards))
-	}
-	for _, s := range m.Shards {
-		merged[s.ID] = struct{}{}
 	}
 	if len(m.Shards) > 0 && !t.coversCheckpoint(m) {
 		if err := t.mergeShards(ctx, m); err != nil {
@@ -158,7 +143,7 @@ func (t *Table) refreshCheckpoint(ctx context.Context, head checkpointPointer) e
 		return err
 	}
 	// Serialized by the storage gate. Only cache a fully merged generation.
-	t.checkpoint, t.shards = head.ID, merged
+	t.checkpoint, t.shards = head.ID, m.Shards
 	return nil
 }
 
@@ -181,29 +166,43 @@ func (t *Table) coversCheckpoint(m manifest) bool {
 const maxShardReads = 4
 
 func (t *Table) mergeShards(ctx context.Context, m manifest) error {
+	changed := changedShards(t.shards, m.Shards)
+	switch len(changed) {
+	case 0:
+		return nil
+	case 1:
+		return t.mergeShard(ctx, m, changed[0])
+	}
 	group, ctx := errgroup.WithContext(ctx)
 	group.SetLimit(maxShardReads)
-	for i, s := range m.Shards {
+	for _, i := range changed {
 		if ctx.Err() != nil {
 			break
 		}
-		if _, ok := t.shards[s.ID]; ok {
-			continue
-		}
-		group.Go(func() error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			records, err := t.readShard(ctx, m, i)
-			if err != nil {
-				return err
-			}
-			return t.call(ctx, func() error {
-				return t.mergeCheckpoint(diskCheckpoint{Records: records, MaxClock: m.Meta.MaxClock})
-			})
-		})
+		group.Go(func() error { return t.mergeShard(ctx, m, i) })
 	}
 	return group.Wait()
+}
+
+func (t *Table) mergeShard(ctx context.Context, m manifest, i int) (err error) {
+	defer recoverStorage(&err)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	records, err := t.readShard(ctx, m, i, cacheRows)
+	if err != nil {
+		return err
+	}
+	return t.call(ctx, func() error {
+		return t.mergeCheckpoint(diskCheckpoint{Records: records, MaxClock: m.Meta.MaxClock})
+	})
+}
+
+// Storage workers cannot propagate panics back to the calling goroutine.
+func recoverStorage(err *error) {
+	if v := recover(); v != nil {
+		*err = fmt.Errorf("storage panic: %v", v)
+	}
 }
 
 // RefreshStatus reports the last successful load or refresh time and the latest
@@ -226,11 +225,24 @@ func (t *Table) recordRefresh(err error) {
 	t.mu.Unlock()
 }
 
-func (t *Table) segmentKnown(name string) bool {
-	t.mu.RLock()
-	_, known := t.known[name]
-	t.mu.RUnlock()
-	return known
+// Mark known segments together, then release the lock before any reads.
+// Unseen segments are recorded only after their mutations have been applied.
+func (t *Table) unseen(entries []fs.DirEntry) []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var names []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".bin") {
+			continue
+		}
+		if _, ok := t.known[name]; ok {
+			t.known[name] = t.generation
+		} else {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 func (t *Table) validateSegment(seg segment) error {
@@ -272,7 +284,7 @@ func (t *Table) validateMutation(m *mutation) error {
 func (t *Table) validateEdit(id string, value *cell) error {
 	if value.Type == legacyVector {
 		field := t.fields[id]
-		if !field.legacy || value.Number != 0 || value.Integer != 0 {
+		if field.kind != TypeVector32 || field.stored == "" || value.Number != 0 || value.Integer != 0 {
 			return ErrInvalidSegment
 		}
 		decoded, ok := binaryJSON(value.Text, field)
@@ -331,73 +343,61 @@ func validStamp(s stamp) bool {
 	return s.Physical > 0 && identity.Valid(s.Actor)
 }
 
-func (t *Table) prepare(items []queued) (batch, error) {
+func (t *Table) prepare(items []queued, size int64) (*batch, error) {
 	newID := identity.New
 	if t.store.newSegmentID != nil {
 		newID = t.store.newSegmentID
 	}
 	id, err := newID()
 	if err != nil {
-		return batch{}, err
+		return nil, err
 	}
-	mutations := make([]mutation, len(items))
-	for i := range items {
-		mutations[i] = items[i].mutation
+	seg := segmentOf[queued]{ID: id, SchemaHash: t.hash, Mutations: items}
+	var data []byte
+	if encode := t.store.encodeSegment; encode != nil {
+		data, err = encode(seg)
+	} else {
+		data, err = codec.PackSized(objectSegment, seg, int(size)+batchOverhead)
 	}
-	seg := segment{ID: id, SchemaHash: t.hash, Mutations: mutations}
-	encode := t.store.encodeSegment
-	if encode == nil {
-		encode = func(seg segment) ([]byte, error) { return codec.Pack(objectSegment, seg) }
-	}
-	data, err := encode(seg)
 	switch {
 	case err != nil:
-		return batch{}, err
+		return nil, err
 	case int64(len(data)) > t.batchLimit():
-		return batch{}, ErrTooLarge
+		return nil, ErrTooLarge
 	}
-	return batch{key: path.Join(t.key("segments"), id+".bin"), data: data, items: items}, nil
+	return &batch{key: path.Join(t.key("segments"), id+".bin"), data: data, items: items, size: size}, nil
 }
 
-func (t *Table) prepareBatches(items []queued) ([]batch, error) {
-	limit := t.batchLimit()
-	var batches []batch
-	start, size := 0, int64(0)
-	for end, item := range items {
-		if end > start && size+item.size+batchOverhead > limit {
-			var err error
-			batches, err = t.appendBatches(batches, items[start:end:end])
-			if err != nil {
-				return nil, err
-			}
-			start, size = end, 0
+// Publish the new batches together. On failure, the original queue stays
+// intact for retry and no prefix is uploaded twice.
+func (t *Table) prepareBatches() error {
+	batches := t.batches
+	limit := t.batchLimit() - batchOverhead
+	maxItems := len(t.queue)
+	for items := t.queue; len(items) > 0; {
+		end, size := 1, items[0].size
+		for end < min(len(items), maxItems) && size+items[end].size <= limit {
+			size += items[end].size
+			end++
 		}
-		size += item.size
-	}
-	if start < len(items) {
-		var err error
-		batches, err = t.appendBatches(batches, items[start:len(items):len(items)])
+		b, err := t.prepare(items[:end:end], size)
 		if err != nil {
-			return nil, err
+			// A segment can exceed the estimate. Retry with smaller groups.
+			if end > 1 && errors.Is(err, ErrTooLarge) {
+				maxItems = end / 2
+				continue
+			}
+			clear(t.batches[len(t.batches):cap(t.batches)])
+			return err
 		}
+		b.index = len(batches)
+		batches = append(batches, b)
+		items = items[end:]
 	}
-	return batches, nil
-}
-
-func (t *Table) appendBatches(batches []batch, items []queued) ([]batch, error) {
-	b, err := t.prepare(items)
-	switch {
-	case err == nil:
-		return append(batches, b), nil
-	case !errors.Is(err, ErrTooLarge) || len(items) == 1:
-		return nil, err
-	}
-	mid := len(items) / 2
-	batches, err = t.appendBatches(batches, items[:mid:mid])
-	if err != nil {
-		return nil, err
-	}
-	return t.appendBatches(batches, items[mid:])
+	t.batches = batches
+	t.queue = nil
+	t.queueBytes = 0
+	return nil
 }
 
 func (t *Table) loadSchema(ctx context.Context) error {
@@ -433,14 +433,8 @@ func decodeSchemaObject(data []byte) (Schema, fields, error) {
 		}
 		schema := make(Schema, len(old))
 		for id, k := range old {
-			switch k {
-			case TypeText:
-				schema[id] = "TEXT"
-			case TypeReal:
-				schema[id] = "REAL"
-			case TypeDateTime:
-				schema[id] = "DATETIME"
-			default:
+			schema[id] = legacyNames[k]
+			if schema[id] == "" {
 				return nil, nil, fmt.Errorf("%w: legacy field %q requires migration", ErrInvalidSchema, id)
 			}
 		}
@@ -450,44 +444,7 @@ func decodeSchemaObject(data []byte) (Schema, fields, error) {
 	if err := codec.Unpack(objectSchema, data, &schema); err != nil {
 		return nil, nil, fmt.Errorf("table: decode schema: %w", err)
 	}
-	// Only persisted schemas can use the original spelling. Keep its hash
-	// for WAL/segment replay while exposing VECTOR32 to callers.
-	var legacy []string
-	enums := make(map[string]string)
-	for id, decl := range schema {
-		switch decl {
-		case "NUMBER":
-			schema[id] = "REAL"
-		case "DATE":
-			schema[id] = "DATETIME"
-		}
-		if args, ok := strings.CutPrefix(decl, "ENUM("); ok {
-			schema[id] = "TEXT IN (" + args
-			enums[id] = decl
-		}
-		if args, ok := strings.CutPrefix(decl, "VECTOR("); ok {
-			legacy = append(legacy, id)
-			schema[id] = "VECTOR32(" + args
-		}
-	}
-	canonical, defs, err := schema.compile()
-	if err != nil {
-		return nil, nil, err
-	}
-	for id, decl := range enums {
-		d := defs[id]
-		if d.kind != dictionaryText {
-			return nil, nil, ErrInvalidSchema
-		}
-		d.legacyEnum = decl
-		defs[id] = d
-	}
-	for _, id := range legacy {
-		d := defs[id]
-		d.legacy = true
-		defs[id] = d
-	}
-	return canonical, defs, nil
+	return schema.compileWith(storedColumn)
 }
 
 func (s *Store) key(id, suffix string) string {

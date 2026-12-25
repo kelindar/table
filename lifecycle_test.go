@@ -11,6 +11,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// A receipt can wake its waiter while the upload callback still holds the
+// command lock. Maintenance intentionally skips a busy table.
+func hibernateTable(ctx context.Context, t *testing.T, table *Table) {
+	t.Helper()
+	require.NoError(t, table.commandMu.acquire(ctx))
+	table.lastUsed.Store(-int64(24 * time.Hour))
+	table.commandMu.Unlock()
+	table.maintain(ctx)
+	require.False(t, table.isActive())
+}
+
 func TestClosedReads(t *testing.T) {
 	for _, sleeping := range []bool{false, true} {
 		name := "active"
@@ -30,11 +41,7 @@ func TestClosedReads(t *testing.T) {
 			})
 			require.NoError(t, receipt.Wait())
 			if sleeping {
-				table.mu.Lock()
-				table.lastUsed.Store(-int64(24 * time.Hour))
-				table.mu.Unlock()
-				table.maintain(ctx)
-				require.False(t, table.isActive())
+				hibernateTable(ctx, t, table)
 			}
 
 			canceled, cancel := context.WithCancel(ctx)
@@ -86,9 +93,11 @@ func TestIdleReload(t *testing.T) {
 	require.NoError(t, receipt.Wait())
 	require.NoError(t, store.Sync(ctx))
 
-	table.mu.Lock()
+	table.commandMu.Lock()
 	table.lastUsed.Store(-int64(24 * time.Hour))
-	table.mu.Unlock()
+	table.maintain(ctx)
+	table.commandMu.Unlock()
+	require.True(t, table.isActive())
 	table.maintain(ctx)
 	assert.False(t, table.isActive())
 	assert.Nil(t, table.records)
@@ -109,11 +118,7 @@ func TestIdleClosed(t *testing.T) {
 	require.NoError(t, err)
 	table, err := store.Open(ctx, "items", testSchema())
 	require.NoError(t, err)
-	table.mu.Lock()
-	table.lastUsed.Store(-int64(24 * time.Hour))
-	table.mu.Unlock()
-	table.maintain(ctx)
-	require.False(t, table.isActive())
+	hibernateTable(ctx, t, table)
 	require.NoError(t, store.Close(ctx))
 	_, err = table.Read(ctx, "row")
 	assert.ErrorIs(t, err, ErrClosed)
@@ -135,11 +140,7 @@ func TestWakeClosing(t *testing.T) {
 	require.NoError(t, err)
 	table, err := store.Open(ctx, "items", testSchema())
 	require.NoError(t, err)
-	table.mu.Lock()
-	table.lastUsed.Store(-int64(24 * time.Hour))
-	table.mu.Unlock()
-	table.maintain(ctx)
-	require.False(t, table.isActive())
+	hibernateTable(ctx, t, table)
 
 	// Leave a recovered mutation in the sleeping table's log.
 	log, err := wal.Open(store.options.WALDir, store.prefix, table.id)
@@ -175,6 +176,18 @@ func TestWakeClosing(t *testing.T) {
 	_, err = recovered.Read(ctx, "recovered")
 	require.NoError(t, err)
 	require.NoError(t, reopened.Close(ctx))
+}
+
+func TestBusyPoll(t *testing.T) {
+	// A foreground operation already owns storage. The store's only
+	// maintenance loop must be free to move on to the next table.
+	table := &Table{records: make(map[string]recordState), storageGate: make(gate, 1), store: &Store{ctx: t.Context()}}
+	table.storageGate.Lock()
+	defer table.storageGate.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	table.maintain(ctx)
+	require.NoError(t, ctx.Err())
 }
 
 func TestIdlePolling(t *testing.T) {
@@ -222,9 +235,7 @@ func TestIdlePolling(t *testing.T) {
 	_, err = items.Read(ctx, row.ID())
 	require.NoError(t, err)
 	poll(2)
-	items.lastUsed.Store(-int64(24 * time.Hour))
-	items.maintain(ctx)
-	assert.False(t, items.isActive())
+	hibernateTable(ctx, t, items)
 }
 
 func TestCompactBacklog(t *testing.T) {
@@ -249,4 +260,22 @@ func TestCompactBacklog(t *testing.T) {
 	require.NoError(t, peer.Refresh(ctx))
 	require.NoError(t, peer.compactBacklog(ctx))
 	assert.Empty(t, peer.known)
+}
+
+func TestLoadPanic(t *testing.T) {
+	_, bucket := testBucket(t)
+	store, err := New("s3://table-test/open-panic", WithBucket(bucket), WithWAL(t.TempDir()))
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, store.Close(context.Background())) }()
+	storage := &panicListing{objectStore: store.storage}
+	store.storage = storage
+	storage.fail.Store(true)
+	require.PanicsWithValue(t, "listing unavailable", func() {
+		_, err := store.Open(t.Context(), "items", testSchema())
+		assert.NoError(t, err)
+	})
+	storage.fail.Store(false)
+	// The unpublished table must not keep the WAL locked.
+	_, err = store.Open(t.Context(), "items", testSchema())
+	require.NoError(t, err)
 }

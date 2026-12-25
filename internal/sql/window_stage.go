@@ -11,22 +11,14 @@ import (
 	ast "github.com/rqlite/sql"
 )
 
-func hasWindows(n *ast.SelectStatement) bool {
-	found := len(n.Windows) > 0
-	_, err := ast.Walk(ast.VisitFunc(func(node ast.Node) (ast.Node, error) {
-		if c, ok := node.(*ast.Call); ok && (c.Over != nil && c.Name.Name != "__table_order" || c.Name.Name == "__qualify") {
-			found = true
-		}
-		return node, nil
-	}), n)
-	return err == nil && found
-}
-
 type windowPlan struct {
 	inner, outer *ast.SelectStatement
 	defs         map[string]*ast.WindowDefinition
 	needed       map[string]bool
 	calls        []*ast.Call
+	source       *binder
+	reserved     map[*ast.Ident]bool
+	inWindow     bool
 }
 
 func hidden(kind string, i int) string { return fmt.Sprintf("\x00%s%d", kind, i) }
@@ -54,30 +46,65 @@ func splitWindow(n *ast.SelectStatement) (windowPlan, error) {
 	return p, nil
 }
 
-func (p *windowPlan) collect(b *binder) ast.VisitFunc {
-	return func(node ast.Node) (ast.Node, error) {
-		switch v := node.(type) {
-		case *ast.Ident:
-			if b.Has(v.Name) && !p.needed[v.Name] && b.schema != nil {
-				p.needed[v.Name] = true
-				p.inner.Columns = append(p.inner.Columns, &ast.ResultColumn{Expr: v})
-			}
-		case *ast.Call:
-			switch {
-			case v.Over != nil && v.Over.Name != nil:
-				d := p.defs[strings.ToLower(v.Over.Name.Name)]
-				if d == nil {
-					return nil, fmt.Errorf("unknown window %s", v.Over.Name.Name)
-				}
-				v.Over.Definition = d.Clone()
-			case v.Over == nil && aggregate.Name(v.Name.Name) != "":
-				name := hidden("aggregate", len(p.inner.Columns))
-				p.inner.Columns = append(p.inner.Columns, &ast.ResultColumn{Expr: v, Alias: &ast.Ident{Name: name}})
-				return &ast.Ident{Name: name}, nil
-			}
+// Collect source fields and move grouped aggregates into the inner query.
+// Identifier positions such as function names cannot hold a QUALIFY expression.
+func (p *windowPlan) Visit(node ast.Node) (ast.Visitor, ast.Node, error) {
+	switch v := node.(type) {
+	case *ast.QualifiedRef:
+		return nil, nil, fmt.Errorf("unknown table reference %s", v)
+	case *ast.QualifiedTableName:
+		return nil, node, nil
+	case *ast.Type:
+		p.reserved[v.Name] = true
+	case *ast.ResultColumn:
+		p.reserved[v.Alias] = true
+	case *ast.CollateExpr:
+		p.reserved[v.Collation.Name] = true
+	case *ast.Ident:
+		if !p.reserved[v] && p.source.Has(v.Name) && !p.needed[v.Name] {
+			p.needed[v.Name] = true
+			p.inner.Columns = append(p.inner.Columns, &ast.ResultColumn{Expr: v})
 		}
-		return node, nil
+	case *ast.Call:
+		return p.call(v)
 	}
+	return p, node, nil
+}
+
+func (p *windowPlan) call(v *ast.Call) (ast.Visitor, ast.Node, error) {
+	p.reserved[v.Name], p.reserved[v.Schema] = true, true
+	if v.Over != nil {
+		// Check before expanding a named window, which can reference itself.
+		if p.inWindow {
+			return nil, nil, fmt.Errorf("nested window function %s", v.Name.Name)
+		}
+		p.inWindow = true
+	}
+	switch {
+	case v.Over != nil && v.Over.Name != nil:
+		d := p.defs[strings.ToLower(v.Over.Name.Name)]
+		if d == nil {
+			return nil, nil, fmt.Errorf("unknown window %s", v.Over.Name.Name)
+		}
+		p.reserved[v.Over.Name] = true
+		v.Over.Definition = d.Clone()
+	case v.Over == nil && aggregate.Name(v.Name.Name) != "":
+		name := hidden("aggregate", len(p.inner.Columns))
+		p.inner.Columns = append(p.inner.Columns, &ast.ResultColumn{Expr: v, Alias: &ast.Ident{Name: name}})
+		return nil, &ast.Ident{Name: name}, nil
+	}
+	return p, v, nil
+}
+
+// Replace a window call only after visiting its input and sort expressions.
+func (p *windowPlan) VisitEnd(node ast.Node) (ast.Node, error) {
+	if c, ok := node.(*ast.Call); ok && c.Over != nil {
+		p.inWindow = false
+		name := hidden("window", len(p.calls))
+		p.calls = append(p.calls, c)
+		return &ast.Ident{Name: name}, nil
+	}
+	return node, nil
 }
 
 func (p *windowPlan) project(b *binder) error {
@@ -92,7 +119,9 @@ func (p *windowPlan) project(b *binder) error {
 			col.Alias = &ast.Ident{Name: col.Expr.String()}
 		}
 	}
-	if _, err := ast.Walk(p.collect(b), outer); err != nil {
+	p.source = b
+	p.reserved = make(map[*ast.Ident]bool)
+	if _, err := ast.Walk(p, outer); err != nil {
 		return err
 	}
 	switch {
@@ -102,22 +131,6 @@ func (p *windowPlan) project(b *binder) error {
 		inner.Columns = []*ast.ResultColumn{{Star: ast.Pos{Line: 1, Column: 1}}}
 	case len(inner.Columns) == 0:
 		inner.Columns = []*ast.ResultColumn{{Expr: &ast.NumberLit{Value: "1"}}}
-	}
-	return p.extract()
-}
-
-func (p *windowPlan) extract() error {
-	_, err := ast.Walk(ast.VisitFunc(func(node ast.Node) (ast.Node, error) {
-		if c, ok := node.(*ast.Call); ok && c.Over != nil {
-			name := hidden("window", len(p.calls))
-			p.calls = append(p.calls, c)
-
-			return &ast.Ident{Name: name}, nil
-		}
-		return node, nil
-	}), p.outer)
-	if err != nil {
-		return err
 	}
 	if len(p.calls) == 0 {
 		return fmt.Errorf("expected window function")
@@ -139,21 +152,8 @@ func (p *windowPlan) resolveAliases() error {
 	}
 	// Resolve only column references, never function or type names. A
 	// replacement may itself mention an output alias, so do not revisit it.
-	reserved := map[*ast.Ident]bool{}
-	_, err := ast.Walk(ast.VisitFunc(func(node ast.Node) (ast.Node, error) {
-		switch v := node.(type) {
-		case *ast.Call:
-			reserved[v.Name] = true
-		case *ast.Type:
-			reserved[v.Name] = true
-		}
-		return node, nil
-	}), outer.WhereExpr)
-	if err != nil {
-		return err
-	}
 	x, err := ast.Walk(ast.VisitEndFunc(func(node ast.Node) (ast.Node, error) {
-		if id, ok := node.(*ast.Ident); ok && !reserved[id] && aliases[id.Name] != nil {
+		if id, ok := node.(*ast.Ident); ok && !p.reserved[id] && aliases[id.Name] != nil {
 			return ast.CloneExpr(aliases[id.Name]), nil
 		}
 		return node, nil

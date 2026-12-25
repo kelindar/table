@@ -164,3 +164,21 @@ func TestEncodeVector(t *testing.T) {
 		check(t, 8, []float32{tiny, -tiny})
 	})
 }
+
+func TestPackedScalar(t *testing.T) {
+	query := []float32{1, -2, 0, 3}
+	for _, width := range []int{8, 16, 32} {
+		raw := make([]byte, packedSize(width, len(query)))
+		require.True(t, Pack(raw, []float32{3, -1, 4, 2}, width))
+		values := make([]float32, len(query))
+		Packed{raw, width}.Unpack(values)
+		var scale float32
+		if width == 8 {
+			scale = math.Float32frombits(binary.LittleEndian.Uint32(raw))
+			raw = raw[4:]
+		}
+		norm, dot := packedScalar(query, raw, width, scale)
+		assert.Equal(t, scalar(values, values), norm)
+		assert.Equal(t, scalar(query, values), dot)
+	}
+}

@@ -1,10 +1,10 @@
 package table
 
 import (
-	"cmp"
 	"fmt"
 	"math"
 	"regexp"
+	"regexp/syntax"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,9 +23,9 @@ func (d definition) accepts(c cell) bool { return d.check == nil || d.check(c) }
 
 // Only a standalone TEXT IN covers every possible value with a dictionary.
 type condition struct {
-	sql    string
-	test   predicate
-	labels []string
+	sql  string
+	test predicate
+	ids  map[string]int
 }
 
 var (
@@ -34,9 +34,9 @@ var (
 )
 
 type checkParser struct {
-	rest, field, column string
-	kind                Type
-	terms               int
+	rest, column string
+	kind         Type
+	terms        int
 }
 
 func (p *checkParser) next() string {
@@ -46,19 +46,27 @@ func (p *checkParser) next() string {
 }
 
 func (p *checkParser) take(word string) bool {
-	before := p.rest
-	if strings.EqualFold(p.next(), word) {
-		return true
+	if len(p.rest) < len(word) || !strings.EqualFold(p.rest[:len(word)], word) {
+		return false
 	}
-	p.rest = before
-	return false
+	// Only keywords need a boundary. OR must not match ORDER.
+	rest := p.rest[len(word):]
+	if len(word) > 1 && len(rest) > 0 && syntax.IsWordChar(rune(rest[0])) {
+		return false
+	}
+	p.rest = strings.TrimSpace(rest)
+	return true
 }
 
 func parseColumn(id, decl string) (string, definition) {
+	decl = strings.TrimSpace(decl)
+	if scalar, ok := scalarTypes[decl]; ok {
+		return decl, definition{kind: scalar.kind}
+	}
 	if name, d := parseType(decl); name != "" {
 		return name, d
 	}
-	p := checkParser{rest: decl, field: id, column: id}
+	p := checkParser{rest: decl, column: id}
 	name, d := parseType(p.next())
 	if name == "" || p.rest == "" || !utf8.ValidString(decl) {
 		return "", definition{}
@@ -68,9 +76,8 @@ func parseColumn(id, decl string) (string, definition) {
 	}
 	p.kind = d.kind
 	var c condition
-	var source string
 	if p.take("CHECK") {
-		source = p.rest
+		source := p.rest
 		if !p.take("(") {
 			return "", definition{}
 		}
@@ -78,16 +85,13 @@ func parseColumn(id, decl string) (string, definition) {
 		if c.test == nil || !p.take(")") || p.rest != "" {
 			return compiledCheck(id, name, d, source)
 		}
-	} else {
-		c = p.comparison(d.kind, p.column)
-	}
-	if c.test == nil || p.rest != "" {
+	} else if c = p.comparison(d.kind, p.column); c.test == nil || p.rest != "" {
 		return "", definition{}
 	}
-	if c.labels != nil {
-		d.kind, d.labels, d.ids = dictionaryText, c.labels, make(map[string]int, len(c.labels))
-		for i, label := range c.labels {
-			d.ids[label] = i
+	if c.ids != nil {
+		d.kind, d.ids, d.labels = dictionaryText, c.ids, make([]string, len(c.ids))
+		for label, i := range d.ids {
+			d.labels[i] = label
 		}
 	} else {
 		d.check = c.test
@@ -110,17 +114,13 @@ func (p *checkParser) expression(prec, depth int) condition {
 	} else {
 		left = p.term()
 	}
-	for left.test != nil {
-		switch {
-		case prec < 2 && p.take("AND"):
-			left = combine(left, p.expression(2, depth), true)
-		case prec < 1 && p.take("OR"):
-			left = combine(left, p.expression(1, depth), false)
-		default:
-			return left
-		}
+	for left.test != nil && prec < 2 && p.take("AND") {
+		left = combine(left, p.expression(2, depth), true)
 	}
-	return condition{}
+	for left.test != nil && prec == 0 && p.take("OR") {
+		left = combine(left, p.expression(1, depth), false)
+	}
+	return left
 }
 
 func combine(a, b condition, and bool) condition {
@@ -145,7 +145,7 @@ func (p *checkParser) term() condition {
 	if length {
 		first = p.next()
 	}
-	if first != p.column && first != `"`+strings.ReplaceAll(p.field, `"`, `""`)+`"` {
+	if first != p.column && first != `"`+p.column+`"` {
 		return condition{}
 	}
 	if !length {
@@ -167,34 +167,29 @@ func (p *checkParser) term() condition {
 	return result
 }
 
+var comparisons = map[string]sql.Token{
+	"=": sql.EQ, "!=": sql.NE, "<": sql.LT, "<=": sql.LE, ">": sql.GT, ">=": sql.GE,
+}
+
 func (p *checkParser) comparison(kind Type, lhs string) condition {
+	switch kind {
+	case TypeText:
+		return compareColumn(p, kind, lhs, func(c cell) string { return c.Text })
+	case TypeReal:
+		return compareColumn(p, kind, lhs, func(c cell) float64 { return c.Number })
+	case TypeInteger, TypeBoolean, TypeDateTime:
+		return compareColumn(p, kind, lhs, func(c cell) int64 { return c.Integer })
+	case TypeJSON, TypeBlob, TypeVector8, TypeVector16, TypeVector32, dictionaryText, legacyVector:
+		return condition{}
+	}
+	return condition{}
+}
+
+func compareColumn[T int64 | float64 | string](p *checkParser, kind Type, lhs string, key func(cell) T) condition {
 	op := strings.ToUpper(p.next())
 	prefix := lhs + " " + op + " "
 	if op == "IN" {
-		if !p.take("(") {
-			return condition{}
-		}
-		set := make(map[cell]bool)
-		var literals, labels []string
-		for {
-			s := p.next()
-			v, ok := literal(kind, s)
-			if !ok || set[v] {
-				return condition{}
-			}
-			set[v] = true
-			literals = append(literals, s)
-			if kind == TypeText {
-				labels = append(labels, v.Text)
-			}
-			if !p.take(",") {
-				break
-			}
-		}
-		if !p.take(")") {
-			return condition{}
-		}
-		return condition{sql: prefix + "(" + strings.Join(literals, ",") + ")", test: func(c cell) bool { return set[c] }, labels: labels}
+		return parseSet(p, kind, prefix, key)
 	}
 	s := p.next()
 	v, ok := literal(kind, s)
@@ -202,6 +197,7 @@ func (p *checkParser) comparison(kind Type, lhs string) condition {
 		return condition{}
 	}
 	result := condition{sql: prefix + s}
+	target := key(v)
 	switch op {
 	case "LIKE":
 		if kind != TypeText {
@@ -222,32 +218,49 @@ func (p *checkParser) comparison(kind Type, lhs string) condition {
 			return condition{}
 		}
 		result.sql += " AND " + end
-		result.test = func(c cell) bool { return compare(c, v) >= 0 && compare(c, hi) <= 0 }
-	case "=":
-		result.test = func(c cell) bool { return c == v }
-	case "!=":
-		result.test = func(c cell) bool { return c != v }
-	case "<":
-		result.test = func(c cell) bool { return compare(c, v) < 0 }
-	case "<=":
-		result.test = func(c cell) bool { return compare(c, v) <= 0 }
-	case ">":
-		result.test = func(c cell) bool { return compare(c, v) > 0 }
-	case ">=":
-		result.test = func(c cell) bool { return compare(c, v) >= 0 }
+		upper := key(hi)
+		result.test = func(c cell) bool { x := key(c); return x >= target && x <= upper }
+	default:
+		if cmp, ok := comparisons[op]; ok {
+			result.test = func(c cell) bool { return expr.Compare(cmp, key(c), target) }
+		}
 	}
 	return result
 }
 
-func compare(a, b cell) int {
-	switch a.Type {
-	case TypeReal:
-		return cmp.Compare(a.Number, b.Number)
-	case TypeText:
-		return strings.Compare(a.Text, b.Text)
-	default:
-		return cmp.Compare(a.Integer, b.Integer)
+// A standalone text IN reuses the lookup table as a dictionary.
+// Assign codes in declaration order so stored values remain stable.
+func parseSet[T comparable](p *checkParser, kind Type, prefix string, key func(cell) T) condition {
+	if !p.take("(") {
+		return condition{}
 	}
+	set := make(map[T]int)
+	var literals []string
+	for {
+		s := p.next()
+		v, ok := literal(kind, s)
+		k := key(v)
+		if _, duplicate := set[k]; !ok || duplicate {
+			return condition{}
+		}
+		set[k] = len(set)
+		literals = append(literals, s)
+		if !p.take(",") {
+			break
+		}
+	}
+	if !p.take(")") {
+		return condition{}
+	}
+	c := condition{sql: prefix + "(" + strings.Join(literals, ",") + ")"}
+	c.test = func(c cell) bool {
+		_, ok := set[key(c)]
+		return ok
+	}
+	if ids, ok := any(set).(map[string]int); ok {
+		c.ids = ids
+	}
+	return c
 }
 
 func literal(kind Type, s string) (cell, bool) {
@@ -263,7 +276,7 @@ func literal(kind Type, s string) (cell, bool) {
 			if err != nil {
 				return cell{}, false
 			}
-			return cellFrom(date, definition{kind: kind})
+			return dateCell(date)
 		}
 		c.Text = text
 		return c, true
@@ -288,7 +301,7 @@ func literal(kind Type, s string) (cell, bool) {
 // compiledCheck extends the native predicate fast paths without changing
 // their canonical declarations, schema hashes, or compact TEXT IN encoding.
 func compiledCheck(id, name string, d definition, source string) (string, definition) {
-	kind := map[Type]string{TypeInteger: "integer", TypeReal: "number", TypeBoolean: "boolean", TypeDateTime: "date", TypeText: "text", TypeBlob: "blob"}[d.kind]
+	kind := scalarTypes[name].checkKind
 	if kind == "" || !validCheck(source) {
 		return "", definition{}
 	}
@@ -317,7 +330,7 @@ func compiledCheck(id, name string, d definition, source string) (string, defini
 		return "", definition{}
 	}
 	// Definitions are shared by writers and replay. Each evaluation needs
-	// independent VM scratch space, but the bytecode is immutable.
+	// independent scratch space for the shared expression.
 	runners := sync.Pool{New: func() any { return program.Runner() }}
 	d.check = func(c cell) bool {
 		run := runners.Get().(func(any) (any, error))

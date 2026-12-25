@@ -13,8 +13,6 @@ func dateValue(v any) (time.Time, error) {
 		return n.UTC(), nil
 	case int64:
 		return time.Unix(n, 0).UTC(), nil
-	case int:
-		return time.Unix(int64(n), 0).UTC(), nil
 	case string:
 		// SQLite anchors a standalone clock time to 2000-01-01.
 		if len(n) >= 5 && n[2] == ':' {
@@ -215,9 +213,6 @@ func calendar(name string, a []any) (any, error) {
 		return int64(12*years + int(end.Month()-x.Month())), nil
 	default:
 		n, ok := a[2].(int64)
-		if i, isInt := a[2].(int); isInt {
-			n, ok = int64(i), true
-		}
 		if !ok || n < -1<<31 || n > 1<<31-1 {
 			return nil, fmt.Errorf("expected signed 32-bit date offset")
 		}

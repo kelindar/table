@@ -19,8 +19,10 @@ func mustFields(s Schema) fields {
 	return defs
 }
 
+const legacyVectorType = "VECTOR(2)"
+
 func TestSchemaTypes(t *testing.T) {
-	for _, decl := range []string{"ENUM", "enum()", "ENUM('a',)", "ENUM('a','a')", "ENUM('x' 'y')", "ENUM('a)", "ENUM(a)", "ENUM('a')x", "enum('a','\xff')", "vector", "VECTOR(2)", "VECTOR64(2)", "vector32(0)", "vector(0)", "VECTOR(-1)", "vector(1.5)", "vector(1,2)", "TEXT()", "select"} {
+	for _, decl := range []string{"ENUM", "enum()", "ENUM('a',)", "ENUM('a','a')", "ENUM('x' 'y')", "ENUM('a)", "ENUM(a)", "ENUM('a')x", "enum('a','\xff')", "vector", legacyVectorType, "VECTOR64(2)", "vector32(0)", "vector(0)", "VECTOR(-1)", "vector(1.5)", "vector(1,2)", "TEXT()", "select"} {
 		t.Run(decl, func(t *testing.T) {
 			_, _, err := Schema{"field": decl}.compile()
 			assert.ErrorIs(t, err, ErrInvalidSchema)
@@ -130,4 +132,22 @@ func TestTypedValidation(t *testing.T) {
 	r = Row{schema: defs, payload: []byte(`{"s":-1}`)}
 	_, err := r.MarshalJSON()
 	assert.ErrorIs(t, err, ErrInvalidValue)
+}
+
+func TestStoredSchema(t *testing.T) {
+	stored := Schema{"v": "VECTOR( 02 )", "s": "ENUM('on','off')"}
+	canonical, defs, err := decodeSchemaObject(mustPackSchema(t, stored))
+	require.NoError(t, err)
+	assert.Equal(t, Schema{"v": "VECTOR32(2)", "s": "TEXT CHECK (s IN ('on','off'))"}, canonical)
+	// Original vector hashes use the canonical dimension.
+	wire := Schema{"v": legacyVectorType, "s": stored["s"]}
+	assert.Equal(t, schemaHash(wire), defs.hash(canonical))
+	for _, name := range stored {
+		_, _, err := Schema{"field": name}.compile()
+		assert.ErrorIs(t, err, ErrInvalidSchema, name)
+	}
+	for _, bad := range []string{"ENUM('a','a')", "VECTOR(0)"} {
+		_, _, err := decodeSchemaObject(mustPackSchema(t, Schema{"x": bad}))
+		assert.ErrorIs(t, err, ErrInvalidSchema, bad)
+	}
 }

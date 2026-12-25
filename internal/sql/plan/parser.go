@@ -13,6 +13,9 @@ import (
 type Statement struct {
 	Name          string
 	names         []string
+	first         map[string]int // first placeholder for each named input
+	inputs        int
+	Offsets       []int // staged parameters in SQL text order
 	Window        *ast.SelectStatement
 	Edits         *Assignments
 	Schema        table.Schema
@@ -22,6 +25,7 @@ type Statement struct {
 	JSON, Complex bool
 	Catalog       bool
 	Grouped       bool
+	CacheGroup    bool // Group expressions are independent of execution-specific values.
 
 	Explain           bool
 	Analyze           bool
@@ -40,31 +44,32 @@ func Parse(text string) (Statement, error) {
 	switch {
 	case p.take("SHOW"):
 		s.Query = true
-		if p.take("FUNCTIONS") {
+		switch {
+		case p.take("FUNCTIONS"):
 			s.Show = "functions"
 			if p.take("FULL") {
 				s.Show = "signatures"
 			}
-		} else if p.take("CAPABILITIES") {
+		case p.take("CAPABILITIES"):
 			s.Show = "capabilities"
-		} else if p.take("STATS") {
+		case p.take("STATS"):
 			if !p.take("FROM") {
 				return s, fmt.Errorf("expected SHOW STATS FROM table")
 			}
 			s.Name = p.ident()
 			s.Show = "stats"
-		} else if p.take("TABLE") {
+		case p.take("TABLE"):
 			if !p.take("STATUS") {
 				return s, fmt.Errorf("expected SHOW TABLE STATUS")
 			}
 			s.Show = "status"
-		} else if p.take("CREATE") {
+		case p.take("CREATE"):
 			if !p.take("TABLE") {
 				return s, fmt.Errorf("expected SHOW CREATE TABLE")
 			}
 			s.ShowCreate = true
 			s.Name = p.ident()
-		} else if !p.take("TABLES") {
+		case !p.take("TABLES"):
 			return s, fmt.Errorf("expected SHOW TABLES")
 		}
 	case p.take("DESCRIBE") || p.take("DESC"):
@@ -127,17 +132,16 @@ func Parse(text string) (Statement, error) {
 			s.Explain = true
 			s.Node = ex.Stmt
 		}
-		if n, ok := s.Node.(*ast.SelectStatement); ok && composed(n) {
-			s.Query, s.Complex = true, true
-			return s, nil
-		}
-		if strings.Contains(text, ".") {
-			// Resolve qualified names once, before sharing a prepared AST.
-			if err = qualify(s.Node); err != nil {
+		if n, ok := s.Node.(*ast.SelectStatement); ok {
+			staged, grouped, reusable := inspect(n)
+			if staged {
+				s.Query, s.Complex = true, true
+				s.Offsets, err = bindOffsets(n, s.inputs)
 				return s, err
 			}
+			s.Grouped, s.CacheGroup = grouped, reusable && (grouped || n.Distinct.IsValid())
 		}
-		err = s.plan()
+		err = s.plan(strings.Contains(text, "."))
 		if s.Explain || s.Validate {
 			s.Query = true
 		}
@@ -156,104 +160,137 @@ func Parse(text string) (Statement, error) {
 	return s, nil
 }
 
-func (s *Statement) plan() error {
-	var source *ast.QualifiedTableName
+func (s *Statement) plan(qualified bool) error {
+	source, single := ast.StatementSource(s.Node).(*ast.QualifiedTableName)
+	// Resolve names before saving any expression pointers in the plan.
+	if qualified && single {
+		if err := qualify(s.Node, source.TableName()); err != nil {
+			return err
+		}
+	}
 	var where ast.Expr
+	var err error
 	switch n := s.Node.(type) {
 	case *ast.SelectStatement:
-		source, _ = n.Source.(*ast.QualifiedTableName)
 		s.Query = true
-		if len(n.Columns) == 0 || n.WithClause != nil || n.Compound != nil || len(n.Windows) > 0 || n.Values.IsValid() {
-			return fmt.Errorf("unsupported SELECT clause")
-		}
-		if n.Source == nil {
-			for _, c := range n.Columns {
-				if c.Star.IsValid() {
-					return fmt.Errorf("SELECT * requires a table")
-				}
-			}
-		} else if source == nil {
-			return fmt.Errorf("expected a single table")
-		}
-		where = n.WhereExpr
+		where, err = n.WhereExpr, s.planSelect(n, single)
 	case *ast.InsertStatement:
-		if n.WithClause != nil || n.Replace.IsValid() || n.InsertOr.IsValid() || n.Alias != nil || n.Schema != nil || len(n.Columns) == 0 || len(n.UpsertClauses) > 0 || len(n.ValueLists) == 0 && n.Select == nil {
-			return fmt.Errorf("expected INSERT INTO table (columns) VALUES or SELECT")
-		}
-		if n.Select != nil {
-			s.Source = &Statement{Node: n.Select}
-			if err := s.Source.plan(); err != nil {
-				return err
-			}
-		}
-		s.Name = n.Table.Name
-		if s.Name == "" {
-			return fmt.Errorf("empty table name")
-		}
-		s.Query = n.ReturningClause != nil
-		return nil
+		return s.planInsert(n, qualified)
 	case *ast.UpdateStatement:
-		source = n.Table
-		if len(n.Assignments) == 0 || n.WithClause != nil || n.UpdateOr.IsValid() || n.Source != nil {
-			return fmt.Errorf("unsupported UPDATE clause")
-		}
-		if n.WhereExpr == nil {
-			return fmt.Errorf("UPDATE requires WHERE (use WHERE TRUE for all rows)")
-		}
-		s.Edits = &Assignments{Cols: make([]*ast.Ident, len(n.Assignments)), Values: make([]ast.Expr, len(n.Assignments))}
-		for i, a := range n.Assignments {
-			if len(a.Columns) != 1 {
-				return fmt.Errorf("expected single column assignment")
-			}
-			s.Edits.Cols[i], s.Edits.Values[i] = a.Columns[0], a.Expr
-		}
-		where = n.WhereExpr
-		s.Query = n.ReturningClause != nil
+		where, err = n.WhereExpr, s.planUpdate(n)
 	case *ast.DeleteStatement:
-		source = n.Table
-		if n.LimitExpr != nil {
-			s.Window = &ast.SelectStatement{Columns: []*ast.ResultColumn{{Expr: &ast.Ident{Name: "_id"}}}, OrderingTerms: n.OrderingTerms, LimitExpr: n.LimitExpr, OffsetExpr: n.OffsetExpr, OffsetComma: n.OffsetComma}
-		}
-		if n.WithClause != nil || len(n.OrderingTerms) > 0 && n.LimitExpr == nil {
-			return fmt.Errorf("unsupported DELETE clause")
-		}
-		if n.WhereExpr == nil {
-			return fmt.Errorf("DELETE requires WHERE (use WHERE TRUE for all rows)")
-		}
-		where = n.WhereExpr
-		s.Query = n.ReturningClause != nil
+		where, err = n.WhereExpr, s.planDelete(n)
 	default:
 		return fmt.Errorf("unsupported SQL statement %T", s.Node)
 	}
-	if source != nil {
-		if source.Schema != nil && s.Query && strings.EqualFold(source.Schema.Name, "information_schema") {
-			if _, ok := s.Node.(*ast.SelectStatement); !ok {
-				return fmt.Errorf("read-only catalog")
-			}
-			s.Catalog = true
-		}
-		if source.Schema != nil && !s.Catalog || source.Index != nil || source.NotIndexed.IsValid() {
-			return fmt.Errorf("expected one table")
-		}
-		s.Name = source.Name.Name
-		if s.Name == "" {
-			return fmt.Errorf("empty table name")
-		}
-		if s.Catalog {
-			s.Name = strings.ToLower(s.Name)
-			if s.Name != "tables" && s.Name != "columns" && s.Name != "functions" {
-				return fmt.Errorf("unknown catalog table %q", s.Name)
-			}
-		}
-	}
-	if n, ok := s.Node.(*ast.SelectStatement); ok {
-		s.Grouped = grouped(n)
+	if err != nil {
+		return err
 	}
 	s.Access = planAccess(where)
-	if s.Catalog && s.Access.IDs != nil {
-		return fmt.Errorf("unknown catalog column _id")
+	if single {
+		return s.planTable(source)
 	}
 	return nil
+}
+
+func (s *Statement) planSelect(n *ast.SelectStatement, single bool) error {
+	if len(n.Columns) == 0 || n.WithClause != nil || n.Compound != nil || len(n.Windows) > 0 && !s.Complex || n.Values.IsValid() {
+		return fmt.Errorf("unsupported SELECT clause")
+	}
+	if n.Source == nil {
+		for _, c := range n.Columns {
+			if c.Star.IsValid() {
+				return fmt.Errorf("SELECT * requires a table")
+			}
+		}
+	} else if !single {
+		return fmt.Errorf("expected a single table")
+	}
+	return nil
+}
+
+func (s *Statement) planInsert(n *ast.InsertStatement, qualified bool) error {
+	if n.WithClause != nil || n.Replace.IsValid() || n.InsertOr.IsValid() || n.Alias != nil || n.Schema != nil || len(n.Columns) == 0 || len(n.UpsertClauses) > 0 || n.DefaultValues.IsValid() {
+		return fmt.Errorf("expected INSERT INTO table (columns) VALUES or SELECT")
+	}
+	s.Name = n.Table.Name
+	s.Query = n.ReturningClause != nil
+	if s.Name == "" {
+		return fmt.Errorf("empty table name")
+	}
+	if n.Select != nil {
+		s.Source = &Statement{Node: n.Select}
+		_, s.Source.Grouped, _ = inspect(n.Select)
+		return s.Source.plan(qualified)
+	}
+	if qualified {
+		return qualify(n, s.Name)
+	}
+	return nil
+}
+
+func (s *Statement) planUpdate(n *ast.UpdateStatement) error {
+	if len(n.Assignments) == 0 || n.WithClause != nil || n.UpdateOr.IsValid() || n.Source != nil {
+		return fmt.Errorf("unsupported UPDATE clause")
+	}
+	if n.WhereExpr == nil {
+		return fmt.Errorf("UPDATE requires WHERE (use WHERE TRUE for all rows)")
+	}
+	s.Edits = &Assignments{Cols: make([]*ast.Ident, len(n.Assignments)), Values: make([]ast.Expr, len(n.Assignments))}
+	for i, a := range n.Assignments {
+		if len(a.Columns) != 1 {
+			return fmt.Errorf("expected single column assignment")
+		}
+		s.Edits.Cols[i], s.Edits.Values[i] = a.Columns[0], a.Expr
+	}
+
+	s.Query = n.ReturningClause != nil
+	return nil
+}
+
+func (s *Statement) planDelete(n *ast.DeleteStatement) error {
+	if n.LimitExpr != nil {
+		s.Window = &ast.SelectStatement{Columns: []*ast.ResultColumn{{Expr: &ast.Ident{Name: "_id"}}}, OrderingTerms: n.OrderingTerms, LimitExpr: n.LimitExpr, OffsetExpr: n.OffsetExpr, OffsetComma: n.OffsetComma}
+	}
+	if n.WithClause != nil || len(n.OrderingTerms) > 0 && n.LimitExpr == nil {
+		return fmt.Errorf("unsupported DELETE clause")
+	}
+	if n.WhereExpr == nil {
+		return fmt.Errorf("DELETE requires WHERE (use WHERE TRUE for all rows)")
+	}
+
+	s.Query = n.ReturningClause != nil
+	return nil
+}
+
+func (s *Statement) planTable(source *ast.QualifiedTableName) error {
+	s.Name = source.Name.Name
+	if s.Name == "" {
+		return fmt.Errorf("empty table name")
+	}
+	if source.Index != nil || source.NotIndexed.IsValid() {
+		return fmt.Errorf("expected one table")
+	}
+	if source.Schema == nil {
+		return nil
+	}
+	if !s.Query || !strings.EqualFold(source.Schema.Name, "information_schema") {
+		return fmt.Errorf("expected one table")
+	}
+	if _, ok := s.Node.(*ast.SelectStatement); !ok {
+		return fmt.Errorf("read-only catalog")
+	}
+	s.Catalog = true
+	s.Name = strings.ToLower(s.Name)
+	switch s.Name {
+	case "tables", "columns", "functions":
+		if s.Access.IDs != nil {
+			return fmt.Errorf("unknown catalog column _id")
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown catalog table %q", s.Name)
+	}
 }
 
 type tokens struct {

@@ -3,13 +3,14 @@ package sql
 import (
 	"context"
 	"fmt"
+	"iter"
 	"math"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
 
 	"github.com/kelindar/table"
-	"github.com/kelindar/table/internal/expr"
 	"github.com/kelindar/table/internal/sql/aggregate"
 	"github.com/kelindar/table/internal/sql/plan"
 	"github.com/kelindar/table/internal/sql/record"
@@ -17,7 +18,7 @@ import (
 )
 
 // A prepared statement can share schema-bound column readers. Anything
-// containing parameters or VM scratch space stays local to the execution.
+// containing parameters or runner scratch space stays local to the execution.
 type projection struct {
 	once    sync.Once
 	wide    *widePlan
@@ -27,57 +28,40 @@ type projection struct {
 	err     error
 }
 
+// Prepare configures reusable readers and execution state before publication.
 func (s *Statement) Prepare() {
-	n, ok := s.Node.(*ast.SelectStatement)
-	if !ok {
-		switch s.Node.(type) {
-		case *ast.UpdateStatement, *ast.DeleteStatement, *ast.InsertStatement:
-			s.pool = &sync.Pool{New: newExecution}
+	switch n := s.Node.(type) {
+	case *ast.SelectStatement:
+		if s.Catalog || s.Complex {
+			return
 		}
-		return
-	}
-	if s.Catalog || s.Complex {
-		return
-	}
-	if s.Grouped {
-		// Runners are leased per execution. Never freeze a clock, parameter or
-		// embedding in a reusable aggregate plan.
-		s.cacheGroup = true
-		// WHERE and bounds are always rebound and never captured by the reducer.
-		body := *n
-		body.WhereExpr, body.LimitExpr, body.OffsetExpr = nil, nil, nil
-		ast.Walk(ast.VisitFunc(func(node ast.Node) (ast.Node, error) {
-			switch v := node.(type) {
-			case *ast.BindExpr, *ast.TimestampLit:
-				s.cacheGroup = false
-			case *ast.StringLit:
-				if strings.EqualFold(v.Value, "now") {
-					s.cacheGroup = false
-				}
-			case *ast.Call:
-				if expr.VectorFunction(v.Name.Name) {
-					s.cacheGroup = false
-				}
-			}
-			return node, nil
-		}), &body)
-	}
-	if !s.Grouped && !n.Distinct.IsValid() && directProjection(n) {
-		s.projection = &projection{}
-	}
-	// A direct lookup or plain projection has no VM state to lease.
-	if (s.projection != nil || plan.CountAll(n)) && s.Access.Before == nil && s.Access.After == nil && len(n.OrderingTerms) == 0 {
+		direct := s.prepareProjection(n)
+		if direct && s.Access.Before == nil && s.Access.After == nil && len(n.OrderingTerms) == 0 {
+			return
+		}
+	case *ast.UpdateStatement, *ast.DeleteStatement, *ast.InsertStatement:
+	default:
 		return
 	}
 	s.pool = &sync.Pool{New: newExecution}
 }
 
-func directProjection(n *ast.SelectStatement) bool {
+// prepareProjection installs shared column readers and reports whether
+// the projection needs no per-execution state. Even COUNT(*) needs state
+// when grouping or deduplicating its result.
+func (s *Statement) prepareProjection(n *ast.SelectStatement) bool {
+	if s.Grouped || n.Distinct.IsValid() {
+		return false
+	}
+	if plan.CountAll(n) {
+		return true
+	}
 	for _, col := range n.Columns {
 		if _, ok := col.Expr.(*ast.Ident); !ok && !col.Star.IsValid() {
 			return false
 		}
 	}
+	s.projection = &projection{}
 	return true
 }
 
@@ -97,148 +81,141 @@ func (p *projection) bind(ctx context.Context, b *binder, n *ast.SelectStatement
 	return p.fields, p.err
 }
 
-type scan struct {
-	match  record.Predicate
-	one    string
-	ids    []string
-	lookup bool
-}
-
-func (b *binder) bindAccess(ctx context.Context, p plan.Access) (scan, error) {
-	var s scan
-	var err error
-	if p.Before != nil {
-		s.match, err = b.Where(ctx, p.Before)
-		if err != nil {
-			return s, err
+// Bind each set in parameter order even when a previous intersection was empty.
+// Preserve the first set's order, which also determines the order of writes.
+func (b *binder) bindIDs(p plan.Access, ids []string) ([]string, error) {
+	if len(p.IDs) == 1 && len(p.Intersect) == 0 {
+		id, err := b.bindID(p.IDs[0])
+		if id == "" {
+			return ids, err
 		}
+		return append(ids, id), nil
 	}
-	if p.IDs == nil {
-		return s, nil
-	}
-	if b.schema == nil {
-		return s, fmt.Errorf("_id requires a table")
-	}
-	s.lookup = true
-	var seen map[string]bool
-	if len(p.IDs) > 1 {
-		seen = make(map[string]bool, len(p.IDs))
-	}
+	seen := make(map[string]bool, len(p.IDs))
+	seen[""] = true // NULL and empty IDs never match.
 	for _, x := range p.IDs {
-		v, err := b.Value(x)
+		id, err := b.bindID(x)
 		if err != nil {
-			return s, err
+			return nil, err
 		}
-		if v == nil || v == "" {
-			continue
-		}
-		id, ok := v.(string)
-		if !ok {
-			return s, table.ErrInvalidID
-		}
-		if seen == nil {
-			s.one = id
-		} else if !seen[id] {
+		if !seen[id] {
+			ids = append(ids, id)
 			seen[id] = true
-			s.ids = append(s.ids, id)
 		}
 	}
 	for _, set := range p.Intersect {
-		other, err := b.bindAccess(ctx, plan.Access{IDs: set})
-		if err != nil {
-			return s, err
+		clear(seen)
+		for _, x := range set {
+			id, err := b.bindID(x)
+			if err != nil {
+				return nil, err
+			}
+			seen[id] = true
 		}
-		if s.one != "" {
-			if other.one != s.one && !slices.Contains(other.ids, s.one) {
-				s.one = ""
-			}
-		} else if other.one != "" {
-			if slices.Contains(s.ids, other.one) {
-				s.one = other.one
-			}
-			s.ids = nil
-		} else {
-			matches := make(map[string]struct{}, len(other.ids))
-			for _, id := range other.ids {
-				matches[id] = struct{}{}
-			}
-			s.ids = slices.DeleteFunc(s.ids, func(id string) bool { _, ok := matches[id]; return !ok })
-		}
+		ids = slices.DeleteFunc(ids, func(id string) bool { return !seen[id] })
 	}
-	if p.After != nil {
-		right, err := b.Where(ctx, p.After)
-		if err != nil {
-			return s, err
-		}
-		if left := s.match; left != nil {
-			s.match = func(r *table.RowReader) bool { return left(r) && right(r) }
-		} else {
-			s.match = right
-		}
-	}
-	return s, nil
+	return ids, nil
 }
 
-func (s scan) each(ctx context.Context, t *table.Table, catalog *catalog, visit func(table.Row) bool) error {
-	if catalog != nil {
-		n := len(catalog.rows)
-		if d := catalog.data; d != nil {
-			n = len(d.Values) / len(d.Columns)
-		}
-		for i := range n {
-			catalog.current = i
-			if ctx.Err() != nil || !visit(table.Row{}) {
-				break
-			}
-		}
-		return ctx.Err()
+func (b *binder) bindID(x ast.Expr) (string, error) {
+	v, err := b.Value(x)
+	if err != nil || v == nil {
+		return "", err
 	}
-	if t == nil {
-		visit(table.Row{})
-		return ctx.Err()
+	id, ok := v.(string)
+	if !ok {
+		return "", table.ErrInvalidID
 	}
-	if s.lookup {
-		ids := s.ids
-		if s.one != "" {
-			ids = []string{s.one}
-		}
-		for _, id := range ids {
-			row, err := t.Read(ctx, id)
-			if table.IsNotFound(err) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			if !visit(row) {
-				break
-			}
-		}
-	} else {
-		for row, err := range t.Each(ctx) {
-			if err != nil {
-				return err
-			}
-			if !visit(row) {
-				break
+	return id, nil
+}
+
+// A nil ID slice scans the table. A non-nil empty slice matches nothing.
+// Keep the ID buffer separate from the predicate retained by a stream.
+func (b *binder) bindAccess(ctx context.Context, p plan.Access, scratch *[1]string) ([]string, error) {
+	b.match = nil
+	var err error
+	if p.Before != nil {
+		b.match, err = b.Where(ctx, p.Before)
+	}
+	if err != nil || p.IDs == nil {
+		return nil, err
+	}
+	if b.schema == nil {
+		return nil, fmt.Errorf("_id requires a table")
+	}
+	ids, err := b.bindIDs(p, scratch[:0])
+	if err != nil || p.After == nil {
+		return ids, err
+	}
+	left := b.match
+	b.match, err = b.Where(ctx, p.After)
+	if right := b.match; left != nil && err == nil {
+		b.match = func(r *table.RowReader) bool { return left(r) && right(r) }
+	}
+	return ids, err
+}
+
+// Every buffered SELECT iterates the same source. Without a FROM clause
+// there is one synthetic row, even when no columns are read.
+func rows(ctx context.Context, t *table.Table, c *catalog, ids []string) iter.Seq2[table.Row, error] {
+	return func(yield func(table.Row, error) bool) {
+		switch {
+		case t == nil && c == nil:
+			yield(table.Row{}, nil)
+		case t == nil:
+			c.visit(ctx, yield)
+		case ids == nil:
+			t.Each(ctx)(yield)
+		default:
+			for _, id := range ids {
+				row, err := t.Read(ctx, id)
+				if !table.IsNotFound(err) && !yield(row, err) {
+					return
+				}
 			}
 		}
 	}
-	return ctx.Err()
 }
 
 // A pool entry is exclusive to one execution, through Rows.Close for a
-// stream. Expr's bound readers and VM scratch are not safe to share.
+// stream. Bound readers and runner scratch are not safe to share.
 type execution struct {
 	binding binder
+	reader  table.RowReader
 	group   *aggregate.Plan
+	rank    *ranking
 	err     error
 	entries map[ast.Expr]cachedExpr
 	text    []*parameter
 }
 
+// Reads and writes lease the same scratch until the execution is released.
+func (e *execution) rowReader() *table.RowReader {
+	if e == nil {
+		return new(table.RowReader)
+	}
+	return &e.reader
+}
+
+// An ordered statement leases its buffers with the rest of the execution.
+// Bind the fields again on each run, since they can refer to new parameters.
+func (e *execution) ordering(width int) *ranking {
+	if e != nil && e.rank != nil {
+		return e.rank
+	}
+	r := &ranking{index: -1}
+	if width > 1 {
+		r.multi = &tupleOrder{fields: make(record.Order, width)}
+	}
+	if e != nil {
+		e.rank = r
+	}
+	return r
+}
+
 func (e *execution) reset() {
 	e.binding = binder{}
+	e.reader = table.RowReader{}
 	e.err = nil
 	if e.group != nil {
 		e.group.Reset()
@@ -248,6 +225,24 @@ func (e *execution) reset() {
 	}
 	clear(e.text)
 	e.text = e.text[:0]
+
+	// Release input references and keep only small heaps between queries.
+	r := e.rank
+	switch {
+	case r == nil:
+		return
+	case cap(r.hits) > 64 || r.multi != nil && cap(r.multi.keys) > 1024:
+		e.rank = nil
+		return
+	}
+	clear(r.hits)
+	r.hits = r.hits[:0]
+	r.first = record.SortField{}
+	if m := r.multi; m != nil {
+		clear(m.fields)
+		clear(m.keys[:cap(m.keys)])
+		m.keys = m.keys[:0]
+	}
 }
 
 func newExecution() any { return &execution{entries: make(map[ast.Expr]cachedExpr)} }
@@ -256,10 +251,44 @@ type parameter struct {
 	value   any
 	dynamic bool
 }
+
+func parameterReader[T string | int64 | float64](slot *parameter) func() (T, bool) {
+	return func() (T, bool) {
+		v, ok := slot.value.(T)
+		return v, ok
+	}
+}
+
 type cachedExpr struct {
 	retry bool
 	field record.Expression
 	args  []*parameter
+}
+
+// bind returns nil for values that cannot be retained in a reusable plan.
+func (c *cachedExpr) bind(e *execution, v any, dynamic bool) *parameter {
+	if c == nil {
+		return nil
+	}
+	switch value := v.(type) {
+	case string:
+		// Bound the strings retained by a specialized pattern.
+		if !dynamic {
+			if len(value) > 4096 || len(c.args) >= 8 {
+				return nil
+			}
+			v = strings.Clone(value)
+		}
+	case int64, float64, bool, nil:
+	default:
+		return nil
+	}
+	slot := &parameter{value: v, dynamic: dynamic}
+	c.args = append(c.args, slot)
+	if _, text := v.(string); text && dynamic {
+		e.text = append(e.text, slot)
+	}
+	return slot
 }
 
 func (c cachedExpr) matches(b *binder) bool {
@@ -274,42 +303,37 @@ func (c cachedExpr) matches(b *binder) bool {
 			}
 			continue
 		}
-		switch slot.value.(type) {
+		if reflect.TypeOf(slot.value) != reflect.TypeOf(v) {
+			return false
+		}
+		switch value := v.(type) {
 		case float64:
-			f, ok := v.(float64)
-			if !ok || math.IsNaN(f) || math.IsInf(f, 0) {
+			if math.IsNaN(value) || math.IsInf(value, 0) {
 				return false
 			}
 		case int64:
-			if i, ok := v.(int64); !ok || int64(float64(i)) != i {
+			if int64(float64(value)) != value {
 				return false
 			}
 		case string:
-			if _, ok := v.(string); !ok {
-				return false
-			}
 			b.execution.text = append(b.execution.text, slot)
-		case bool:
-			if _, ok := v.(bool); !ok {
-				return false
-			}
 		}
 		slot.value = v
 	}
 	return true
 }
 
-func (s *Statement) execute(ctx context.Context, b binder, t *table.Table, n *ast.SelectStatement) (Result, error) {
+func (s *Statement) execute(ctx context.Context, b binder, t *table.Table) (Result, error) {
 	if s.pool == nil {
 		local := b
-		return local.selectRows(ctx, t, n, s)
+		return s.dispatch(ctx, &local, t)
 	}
 	state := s.pool.Get().(*execution)
 	b.execution = state
 	b.evalErr = &state.err
 	// Keep the binder passed through aggregate.Binder in reusable storage.
 	state.binding = b
-	out, err := state.binding.selectRows(ctx, t, n, s)
+	out, err := s.dispatch(ctx, &state.binding, t)
 	if out.Next == nil || err != nil {
 		state.reset()
 		s.pool.Put(state)

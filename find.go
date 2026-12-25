@@ -59,17 +59,18 @@ func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Mat
 			if len(row.payload) == 0 {
 				continue
 			}
-			raw, err := buf.unpack(row.payload, row.maxRowBytes)
+			view := row
+			raw, err := view.unpack(&buf)
 			if err != nil {
 				yield(Match{}, err)
 				return
 			}
-			input := lookupJSON(raw.json, field)
+			input := lookupJSON(raw, field)
 			if !input.Exists() {
 				continue
 			}
 			if match != nil {
-				value, valid := storedCell(input, d, raw.data)
+				value, valid := storedCell(input, d, view.data)
 				if !valid {
 					yield(Match{}, invalidField(field))
 					return
@@ -79,7 +80,7 @@ func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Mat
 				}
 				continue
 			}
-			packed, valid := binaryField(input, d, raw.data)
+			packed, valid := binaryField(input, d, view.data)
 			if !valid {
 				yield(Match{}, invalidField(field))
 				return

@@ -19,6 +19,32 @@ type rowPayload struct {
 	data []byte
 }
 
+const inlineLimit = 64
+
+// Keep small scalar rows in their existing JSON allocation. Even an
+// incompressible row would otherwise pay for a frame on every lookup.
+// The caller gives up ownership of the buffer after publication.
+func (p rowPayload) freeze(mode checkpointMode) []byte {
+	if p.inline() {
+		return p.json
+	}
+	frame := p.compress()
+	// The encoder sometimes reserves more space than the original JSON.
+	// Use that allocation for fast reads without retaining a larger buffer.
+	// Checkpoint construction already needs the frame on disk.
+	if mode == cacheRows && len(p.data) == 0 && len(p.json) > inlineLimit && len(p.json) <= cap(frame) {
+		if cap(p.json) <= cap(frame) {
+			return p.json
+		}
+		return append(frame[:0], p.json...)
+	}
+	return frame
+}
+
+func (p rowPayload) inline() bool {
+	return len(p.data) == 0 && cap(p.json) <= inlineLimit
+}
+
 func (p rowPayload) compress() []byte {
 	return codec.Compress(codec.JoinRow(p.json, p.data))
 }
@@ -31,7 +57,7 @@ func splitRow(raw []byte) (rowPayload, error) {
 	return rowPayload{json: doc, data: data}, nil
 }
 
-func (p *rowPayload) load(payload []byte) error {
+func (p *rowPayload) load(payload []byte, maxBytes int64) error {
 	if p.json != nil {
 		return nil
 	}
@@ -39,8 +65,12 @@ func (p *rowPayload) load(payload []byte) error {
 		p.json = []byte("{}")
 		return nil
 	}
+	if payload[0] == '{' {
+		p.json = slices.Clone(payload)
+		return nil
+	}
 	var err error
-	*p, err = decompressRowPayload(payload, 0)
+	*p, err = decompressRowPayload(payload, maxBytes)
 	return err
 }
 
@@ -163,13 +193,7 @@ func (p *rowPayload) patchBlob(path string, ref gjson.Result, value string, defs
 			}
 			p.json = doc
 		}
-		if delta > 0 {
-			p.data = append(p.data, make([]byte, delta)...)
-		}
-		copy(p.data[end+delta:], p.data[end:])
-		if delta < 0 {
-			p.data = p.data[:len(p.data)+delta]
-		}
+		p.data = resizeField(p.data, end, delta)
 	}
 	copy(p.data[old.off:], header[:n])
 	copy(p.data[old.off+n:], value)

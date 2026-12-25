@@ -4,13 +4,11 @@ import (
 	"cmp"
 	"fmt"
 	"math"
-	"slices"
 
-	"github.com/expr-lang/expr/ast"
 	sql "github.com/rqlite/sql"
 )
 
-// Keep numeric subtrees unboxed until they cross into the VM or a result
+// Keep numeric subtrees unboxed until they cross into a function or result
 // column. A missing value short-circuits its right operand just like strict.
 type scalar struct {
 	i     int64
@@ -19,10 +17,10 @@ type scalar struct {
 	valid bool
 }
 
-type evaluator func(any) (scalar, error)
+type evaluator func(*frame) (scalar, error)
 
-func (v term) boxed(env any) (any, error) {
-	s, err := v.eval(env)
+func (v *term) boxed(f *frame) (any, error) {
+	s, err := v.eval(f)
 	if err != nil || !s.valid {
 		return nil, err
 	}
@@ -36,22 +34,8 @@ func (v term) boxed(env any) (any, error) {
 	}
 }
 
-// A mixed tree calls the typed subtree as one Expr function.
-// Keep this lazy so CASE and COALESCE evaluate only the selected branch.
-func (t *translator) node(v term) ast.Node {
-	if v.eval == nil {
-		return v.node
-	}
-	if t.env {
-		return t.call(func(args ...any) (any, error) { return v.boxed(args[0]) }, &ast.IdentifierNode{Value: "$env"})
-	}
-	return t.call(func(...any) (any, error) { return v.boxed(nil) })
-}
-
 func number(value any) scalar {
 	switch n := value.(type) {
-	case int:
-		return scalar{i: int64(n), valid: true}
 	case int64:
 		return scalar{i: n, valid: true}
 	case float64:
@@ -61,21 +45,41 @@ func number(value any) scalar {
 	}
 }
 
-func literalNumber(v term) scalar {
-	if c, ok := v.node.(*ast.ConstantNode); ok {
-		return number(c.Value)
+// Fixed numeric results from functions and CASE can feed the same arithmetic
+// as row readers. Keep literals separate so hot comparisons need no extra call.
+func (v term) operand() (evaluator, scalar) {
+	if v.run == nil {
+		return v.eval, number(v.value)
 	}
-	return scalar{}
+	read := v.run
+	return func(f *frame) (scalar, error) {
+		n, err := read(f)
+		return number(n), err
+	}, scalar{}
 }
 
 func (x scalar) compare(op sql.Token, y scalar, integer bool) bool {
 	if integer {
-		return compare(op, x.i, y.i)
+		return Compare(op, x.i, y.i)
 	}
-	return compare(op, x.f, y.f)
+	return Compare(op, x.f, y.f)
 }
 
-func compare[T int64 | float64](op sql.Token, x, y T) bool {
+func (x scalar) order(y scalar, xi, yi bool) int {
+	switch {
+	case xi && yi:
+		return cmp.Compare(x.i, y.i)
+	case xi:
+		return CompareReal(x.i, y.f)
+	case yi:
+		return -CompareReal(y.i, x.f)
+	default:
+		return cmp.Compare(x.f, y.f)
+	}
+}
+
+// Compare evaluates EQ, NE, LT, LE, GT or GE for ordered SQL values.
+func Compare[T int | int64 | float64 | string](op sql.Token, x, y T) bool {
 	switch op {
 	case sql.EQ:
 		return x == y
@@ -96,17 +100,17 @@ func fuse(op sql.Token, kind string, a, b term, reuse bool) evaluator {
 	if !numeric(a.kind) || !numeric(b.kind) {
 		return nil
 	}
-	left, right := a.eval, b.eval
-	l, r := literalNumber(a), literalNumber(b)
+	left, l := a.operand()
+	right, r := b.operand()
 	if left == nil && !l.valid || right == nil && !r.valid {
 		return nil
 	}
 	ai, bi := a.kind == "integer", b.kind == "integer"
-	return func(env any) (scalar, error) {
+	return func(f *frame) (scalar, error) {
 		x, y := l, r
 		var err error
 		if left != nil {
-			x, err = left(env)
+			x, err = left(f)
 			if err != nil || !x.valid {
 				return scalar{}, err
 			}
@@ -114,7 +118,7 @@ func fuse(op sql.Token, kind string, a, b term, reuse bool) evaluator {
 		if reuse {
 			y = x
 		} else if right != nil {
-			y, err = right(env)
+			y, err = right(f)
 			if err != nil || !y.valid {
 				return scalar{}, err
 			}
@@ -123,26 +127,13 @@ func fuse(op sql.Token, kind string, a, b term, reuse bool) evaluator {
 			return integer(op, x.i, y.i)
 		}
 		if kind == "ordering" {
-			var c int
-			switch {
-			case ai && bi:
-				c = cmp.Compare(x.i, y.i)
-			case ai:
-				c = CompareReal(x.i, y.f)
-			case bi:
-				c = -CompareReal(y.i, x.f)
-			default:
-				c = cmp.Compare(x.f, y.f)
-			}
+			c := x.order(y, ai, bi)
 			return scalar{i: int64(c), valid: true}, nil
 		}
 		if kind == "boolean" {
 			if ai != bi {
-				c := CompareReal(x.i, y.f)
-				if bi {
-					c = -CompareReal(y.i, x.f)
-				}
-				return scalar{truth: compare(op, int64(c), 0), valid: true}, nil
+				c := x.order(y, ai, bi)
+				return scalar{truth: Compare(op, c, 0), valid: true}, nil
 			}
 			return scalar{truth: x.compare(op, y, ai), valid: true}, nil
 		}
@@ -152,21 +143,48 @@ func fuse(op sql.Token, kind string, a, b term, reuse bool) evaluator {
 		if bi {
 			y.f = float64(y.i)
 		}
-		switch op {
-		case sql.PLUS:
-			x.f += y.f
-		case sql.MINUS:
-			x.f -= y.f
-		case sql.STAR:
-			x.f *= y.f
-		case sql.SLASH:
-			if y.f == 0 {
-				return scalar{}, nil
-			}
-			x.f /= y.f
-		}
-		return x, nil
+		return realOp(op, x.f, y.f)
 	}
+}
+
+// Boxed operands and typed readers use identical arithmetic.
+func arithmetic(op sql.Token, x, y any) (any, error) {
+	a, b := number(x), number(y)
+	if !a.valid || !b.valid {
+		return nil, fmt.Errorf("%s requires numeric values", op)
+	}
+	_, af := x.(float64)
+	_, bf := y.(float64)
+	if !af && !bf && op != sql.SLASH {
+		v, err := integer(op, a.i, b.i)
+		if !v.valid {
+			return nil, err
+		}
+		return v.i, nil
+	}
+	v, err := realOp(op, numberArg(x), numberArg(y))
+	if !v.valid {
+		return nil, err
+	}
+	return v.f, nil
+}
+
+func realOp(op sql.Token, x, y float64) (scalar, error) {
+	switch {
+	case op == sql.PLUS:
+		x += y
+	case op == sql.MINUS:
+		x -= y
+	case op == sql.STAR:
+		x *= y
+	case op == sql.SLASH && y == 0:
+		return scalar{}, nil
+	case op == sql.SLASH:
+		x /= y
+	default:
+		return scalar{}, fmt.Errorf("remainder requires integers")
+	}
+	return scalar{f: x, valid: true}, nil
 }
 
 // CompareReal compares an integer with a real without rounding a large integer.
@@ -183,55 +201,21 @@ func CompareReal(i int64, f float64) int {
 	return cmp.Compare(float64(i), f)
 }
 
-// Use a typed map for large lists so a probe never boxes its key.
-func contains[T comparable](values []T) func(T) bool {
-	if len(values) < 8 {
-		return func(x T) bool { return slices.Contains(values, x) }
-	}
-	set := make(map[T]struct{}, len(values))
-	for _, x := range values {
-		set[x] = struct{}{}
-	}
-	return func(x T) bool { _, ok := set[x]; return ok }
-}
-
-func membership(a term, values []any, missing, negate bool) evaluator {
-	keys := make([]scalar, len(values))
-	for i, v := range values {
-		keys[i] = number(v)
-	}
-	has := contains(keys)
-	return func(env any) (scalar, error) {
-		x, err := a.eval(env)
-		if err != nil || !x.valid {
-			return scalar{}, err
-		}
-		// Ignore scratch fields left by arithmetic.
-		if a.kind == "number" {
-			x.i = 0
-		} else {
-			x.f = 0
-		}
-		found := has(x)
-		return scalar{truth: found != negate, valid: found || !missing}, nil
-	}
-}
-
 // A constant range needs only one evaluation of its input. Dynamic and
-// NULL bounds keep the VM's three-valued AND semantics.
+// NULL bounds keep SQL's three-valued AND semantics.
 func between(a, lo, hi term, negate bool) evaluator {
 	if a.eval == nil || !numeric(a.kind) {
 		return nil
 	}
 	lo, _ = coerce(a.kind, lo)
 	hi, _ = coerce(a.kind, hi)
-	l, h := literalNumber(lo), literalNumber(hi)
+	l, h := number(lo.value), number(hi.value)
 	if !l.valid || !h.valid {
 		return nil
 	}
 	integer := a.kind == "integer"
-	return func(env any) (scalar, error) {
-		x, err := a.eval(env)
+	return func(f *frame) (scalar, error) {
+		x, err := a.eval(f)
 		if err != nil || !x.valid {
 			return scalar{}, err
 		}

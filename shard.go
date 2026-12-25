@@ -41,6 +41,30 @@ type shard struct {
 	ID  string
 }
 
+// Each manifest stores only the inclusive end of a range.
+func shardStart(shards []shard, i int) uint64 {
+	if i == 0 {
+		return 0
+	}
+	return shards[i-1].End + 1
+}
+
+// Walk both sorted manifests once. A split can shift every later index.
+// Reuse an immutable object only if both ends of its range still match.
+func changedShards(old, next []shard) []int {
+	var changed []int
+	j := 0
+	for i, part := range next {
+		for j < len(old) && old[j].End < part.End {
+			j++
+		}
+		if j == len(old) || old[j] != part || shardStart(old, j) != shardStart(next, i) {
+			changed = append(changed, i)
+		}
+	}
+	return changed
+}
+
 func shardIndex(shards []shard, id string) int {
 	hash := xxh3.HashString(id)
 	return sort.Search(len(shards), func(i int) bool { return shards[i].End >= hash })
@@ -70,12 +94,12 @@ func (p checkpointPointer) part(i uint32) string {
 	return fmt.Sprintf("%s.%d.bin", p.ID, i)
 }
 
-func (t *Table) readManifest(ctx context.Context, head checkpointPointer) (manifest, error) {
+func (t *Table) readManifest(ctx context.Context, head checkpointPointer, mode checkpointMode) (manifest, error) {
 	switch {
 	case head.ID == "":
 		return manifest{Meta: diskCheckpoint{SchemaHash: t.hash, Records: make(map[string]recordState)}}, nil
 	case head.Parts == 0:
-		c, err := t.readCheckpointObject(ctx, head.ID)
+		c, err := t.readCheckpointObject(ctx, head.ID, mode)
 		return manifest{Meta: c}, err
 	}
 	var data []byte
@@ -90,6 +114,10 @@ func (t *Table) readManifest(ctx context.Context, head checkpointPointer) (manif
 			data = append(data, part...)
 		}
 	}
+	return t.decodeManifest(data)
+}
+
+func (t *Table) decodeManifest(data []byte) (manifest, error) {
 	var m manifest
 	if err := codec.Unpack(objectManifest, data, &m); err != nil {
 		// Original v9 manifests end immediately after the shard list.
@@ -105,13 +133,14 @@ func (t *Table) readManifest(ctx context.Context, head checkpointPointer) (manif
 	if len(m.Meta.Records) != 0 || len(m.Shards) == 0 || m.Shards[len(m.Shards)-1].End != math.MaxUint64 {
 		return manifest{}, ErrInvalidSegment
 	}
-	if err := t.validateCheckpoint(m.Meta); err != nil {
+	if err := t.validateHeader(m.Meta); err != nil {
 		return manifest{}, err
 	}
 	m.Meta.Records = nil
 	seen := make(map[string]bool, len(m.Shards))
 	for i, s := range m.Shards {
-		if !identity.Valid(s.ID) || seen[s.ID] || i > 0 && s.End <= m.Shards[i-1].End {
+		switch {
+		case !identity.Valid(s.ID), seen[s.ID], i > 0 && s.End <= m.Shards[i-1].End:
 			return manifest{}, ErrInvalidSegment
 		}
 		seen[s.ID] = true
@@ -119,16 +148,17 @@ func (t *Table) readManifest(ctx context.Context, head checkpointPointer) (manif
 	return m, nil
 }
 
-func (t *Table) readShard(ctx context.Context, m manifest, i int) (map[string]recordState, error) {
-	c, err := t.readCheckpointObject(ctx, m.Shards[i].ID)
+func (t *Table) readShard(ctx context.Context, m manifest, i int, mode checkpointMode) (map[string]recordState, error) {
+	c, err := t.readCheckpointObject(ctx, m.Shards[i].ID, mode)
 	if err != nil {
 		return nil, err
 	}
 	if len(c.Coverage) != 0 || newer(c.MaxClock, m.Meta.MaxClock) {
 		return nil, ErrInvalidSegment
 	}
+	start, end := shardStart(m.Shards, i), m.Shards[i].End
 	for id := range c.Records {
-		if shardIndex(m.Shards, id) != i {
+		if h := xxh3.HashString(id); h < start || h > end {
 			return nil, ErrInvalidSegment
 		}
 	}
@@ -207,7 +237,7 @@ func (t *Table) writeShard(ctx context.Context, m *manifest, end uint64, records
 	limit := t.store.options.MaxObjectBytes
 	if inline && size <= min(limit, shardTarget) {
 		m.Meta.Records = records
-		return t.validateCheckpoint(m.Meta)
+		return t.validateCheckpoint(m.Meta, keepFrames)
 	}
 	if inline {
 		c.Coverage = nil
@@ -240,7 +270,7 @@ func (t *Table) writeShard(ctx context.Context, m *manifest, end uint64, records
 	if size > limit {
 		return ErrTooLarge
 	}
-	if err := t.validateCheckpoint(c); err != nil {
+	if err := t.validateCheckpoint(c, keepFrames); err != nil {
 		return err
 	}
 	data, err := codec.Pack(objectCheckpoint, c)

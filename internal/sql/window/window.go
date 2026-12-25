@@ -3,11 +3,11 @@
 package window
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/kelindar/table"
 	"github.com/kelindar/table/internal/sql/aggregate"
@@ -24,20 +24,15 @@ type Engine struct {
 	Meter   *limit.Meter
 	ids     []int
 	keys    []record.Value
-	dirs    []record.Direction
+	fields  record.Order
 	parts   int
 	spec    string
 	reader  table.RowReader
 }
 
 func (w *Engine) compare(i, j, start, end int) int {
-	width := len(w.dirs)
-	for k := start; k < end; k++ {
-		if c := w.dirs[k].Compare(w.keys[i*width+k], w.keys[j*width+k]); c != 0 {
-			return c
-		}
-	}
-	return 0
+	width := len(w.fields)
+	return w.fields[start:end].Compare(w.keys, i*width+start, j*width+start)
 }
 func (w *Engine) order(ctx context.Context, d *ast.WindowDefinition) error {
 	// Share ordering even when frame boundaries differ.
@@ -49,60 +44,32 @@ func (w *Engine) order(ctx context.Context, d *ast.WindowDefinition) error {
 	}
 	w.spec = spec
 	w.parts = len(d.Partitions)
-	width := w.parts + len(d.OrderingTerms)
-	fields, err := w.fields(ctx, d, width)
+	fields, err := aggregate.SortFields(ctx, w.Binder, d.Partitions, d.OrderingTerms)
 	if err != nil {
 		return err
 	}
-	if w.Meter != nil {
-		if err := w.Meter.Reserve(int64(w.Size) * int64(8+40*width)); err != nil {
-			return err
-		}
+	w.fields = fields
+	width := len(fields)
+	if err := w.Meter.Reserve(int64(w.Size) * int64(8+40*width)); err != nil {
+		return err
 	}
 	w.ids = slices.Grow(w.ids[:0], w.Size)[:w.Size]
-	w.keys = slices.Grow(w.keys[:0], w.Size*width)[:w.Size*width]
+	w.keys = slices.Grow(w.keys[:0], w.Size*width)
 	for i := range w.ids {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		*w.Current = i
 		w.ids[i] = i
-		for j, f := range fields {
-			w.keys[i*width+j] = record.ReadValue(f, &w.reader)
-		}
+		w.keys = w.fields.Append(w.keys, &w.reader)
 	}
 	if width > 0 {
-		w.sort(width)
+		// Preserve input order for peers without changing their rank.
+		record.Sort(w.Meter, w.ids, func(a, b int) int {
+			return cmp.Or(w.compare(a, b, 0, width), cmp.Compare(a, b))
+		})
 	}
 	return ctx.Err()
-}
-
-func (w *Engine) fields(ctx context.Context, d *ast.WindowDefinition, width int) ([]record.Expression, error) {
-	fields := make([]record.Expression, width)
-	w.dirs = make([]record.Direction, width)
-	for i := range width {
-		var x ast.Expr
-		if i < w.parts {
-			x = d.Partitions[i]
-		} else {
-			term := d.OrderingTerms[i-w.parts]
-			x = term.X
-			w.dirs[i] = record.Ordering(term)
-		}
-		x, fold, err := record.SortExpr(x)
-		if err != nil {
-			return nil, err
-		}
-		w.dirs[i].NoCase = fold
-		fields[i], err = w.Binder.Expr(ctx, x)
-		if err != nil {
-			return nil, err
-		}
-		if fields[i].Kind == "vector" {
-			return nil, fmt.Errorf("cannot order vectors")
-		}
-	}
-	return fields, nil
 }
 
 type frame struct {
@@ -140,21 +107,18 @@ func (w *Engine) frame(f *ast.FrameSpec) (frame, error) {
 }
 
 func (w *Engine) bound(x ast.Expr, unbounded, preceding bool) (int, error) {
-	distance := w.Size
-	if !unbounded {
-		if x == nil {
-			return 0, nil
-		}
-		n, err := w.offset(x)
-		if err != nil {
-			return 0, err
-		}
-		distance = n
+	var distance int
+	var err error
+	switch {
+	case unbounded:
+		distance = w.Size
+	case x != nil:
+		distance, err = w.offset(x)
 	}
 	if preceding {
-		return -distance, nil
+		distance = -distance
 	}
-	return distance, nil
+	return distance, err
 }
 
 const (
@@ -183,8 +147,10 @@ func (f *function) bind(ctx context.Context, c *ast.Call) error {
 		}
 		f.kind = "integer"
 		return nil
-	case "lag", lead, firstValue, lastValue:
-		return f.bindValue(ctx, c)
+	case "lag", lead:
+		return f.bindValue(ctx, c, 3)
+	case firstValue, lastValue:
+		return f.bindValue(ctx, c, 1)
 	}
 	if aggregate.Name(f.name) == "" {
 		return fmt.Errorf("unsupported window function %q", f.name)
@@ -201,11 +167,7 @@ func (f *function) bind(ctx context.Context, c *ast.Call) error {
 	return p.Bind(ctx, f.Binder, n)
 }
 
-func (f *function) bindValue(ctx context.Context, c *ast.Call) error {
-	arity := 3
-	if f.name == firstValue || f.name == lastValue {
-		arity = 1
-	}
+func (f *function) bindValue(ctx context.Context, c *ast.Call, arity int) error {
 	if len(c.Args) == 0 || len(c.Args) > arity || c.Filter != nil || c.Star.IsValid() {
 		return fmt.Errorf("invalid arguments to %s", f.name)
 	}
@@ -215,9 +177,8 @@ func (f *function) bindValue(ctx context.Context, c *ast.Call) error {
 		return err
 	}
 	f.kind = f.value.Kind
-	if len(c.Args) == 1 {
-		f.shift = 1
-	} else {
+	f.shift = 1
+	if len(c.Args) > 1 {
 		f.shift, err = f.offset(c.Args[1])
 		if err != nil {
 			return err
@@ -226,13 +187,8 @@ func (f *function) bindValue(ctx context.Context, c *ast.Call) error {
 	if f.name == "lag" {
 		f.shift = -f.shift
 	}
-	return f.bindFallback(ctx, c.Args)
-}
-
-func (f *function) bindFallback(ctx context.Context, args []ast.Expr) error {
-	var err error
-	if len(args) > 2 {
-		f.fallback, err = f.Binder.Expr(ctx, args[2])
+	if len(c.Args) > 2 {
+		f.fallback, err = f.Binder.Expr(ctx, c.Args[2])
 		if f.fallback.Kind != f.kind && f.fallback.Kind != "null" {
 			f.kind = "scalar"
 		}
@@ -257,10 +213,8 @@ func (w *Engine) Eval(ctx context.Context, c *ast.Call, d *ast.WindowDefinition)
 	if err = f.bind(ctx, c); err != nil {
 		return out, err
 	}
-	if w.Meter != nil {
-		if err = w.Meter.Reserve(16 * int64(w.Size)); err != nil {
-			return out, err
-		}
+	if err = w.Meter.Reserve(16 * int64(w.Size)); err != nil {
+		return out, err
 	}
 	out.Kinds = []string{f.kind}
 	out.Values = make([]any, w.Size)
@@ -377,20 +331,11 @@ func (p *partition) reduce(ctx context.Context, lo, hi int) (any, error) {
 	return p.result, nil
 }
 
-func (w *Engine) sort(width int) {
-	start := time.Now()
-	slices.SortStableFunc(w.ids, func(a, b int) int { return w.compare(a, b, 0, width) })
-	if w.Meter != nil && w.Meter.Verbose {
-		w.Meter.Sorted += w.Size
-		w.Meter.SortTime += time.Since(start)
-	}
-}
-
 func (p *partition) advance(i int) {
 	p.dense++
 	p.rank = i - p.begin + 1
 	p.peer++
-	for p.peer < p.end && p.compare(p.ids[i], p.ids[p.peer], p.parts, len(p.dirs)) == 0 {
+	for p.peer < p.end && p.compare(p.ids[i], p.ids[p.peer], p.parts, len(p.fields)) == 0 {
 		p.peer++
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/kelindar/table/internal/sql/aggregate"
 	"github.com/kelindar/table/internal/sql/function"
 	"github.com/kelindar/table/internal/sql/limit"
+	"github.com/kelindar/table/internal/sql/record"
 	ast "github.com/rqlite/sql"
 )
 
@@ -28,7 +29,10 @@ func (s *Statement) Run(ctx context.Context, e *Engine, args []driver.NamedValue
 		return s.run(ctx, e, args, query, nil)
 	}
 	m := &limit.Meter{Options: e.Options, Verbose: s.Verbose}
-	start := time.Now()
+	var start time.Time
+	if s.Analyze {
+		start = time.Now()
+	}
 	out, err := s.run(ctx, e, args, query, m)
 	if err != nil {
 		return Result{}, err
@@ -47,7 +51,7 @@ func (s *Statement) Run(ctx context.Context, e *Engine, args []driver.NamedValue
 		defer out.Release()
 	}
 	if out.Next != nil {
-		scanStart := time.Now()
+		scanStart := m.Start()
 		row := make([]driver.Value, len(out.Columns))
 		for {
 			err := out.Next(row)
@@ -58,7 +62,9 @@ func (s *Statement) Run(ctx context.Context, e *Engine, args []driver.NamedValue
 				return Result{}, err
 			}
 		}
-		m.ScanTime = time.Since(scanStart)
+		if !scanStart.IsZero() {
+			m.ScanTime += time.Since(scanStart)
+		}
 	}
 	report := Result{Columns: []string{planColumn, "scanned", "matched", "returned", "elapsed_ns"}, Kinds: []string{kindText, kindInteger, kindInteger, kindInteger, kindInteger}, Values: []any{s.explainPlan().Values[0], int64(m.Scanned), int64(m.Matched), int64(m.Returned), time.Since(start).Nanoseconds()}}
 	if s.Verbose {
@@ -129,14 +135,22 @@ func (s Statement) inspect(ctx context.Context, e *Engine) (Result, error) {
 
 // Hits share immutable storage payloads. Charge the retained row reference
 // and the comparison keys, independently of storage cache residency.
-func (r *ranking) cost(h hit) int64 {
-	size := int64(160)
-	if m := r.multi; m != nil {
-		for _, v := range m.keys[h.slot : h.slot+len(m.fields)] {
-			size += 40 + int64(len(v.Text))
-		}
-	} else {
-		size += limit.RowBytes([]any{h.key})
+func (r *ranking) reserve(meter *limit.Meter, h *hit) error {
+	if meter == nil {
+		return nil
 	}
-	return size
+	if len(r.hits) == r.keep {
+		return meter.Reserve(r.cost(h) - r.cost(&r.hits[0]))
+	}
+	if err := meter.Reserve(r.cost(h)); err != nil {
+		return err
+	}
+	return meter.Buffer(len(r.hits) + 1)
+}
+
+func (r *ranking) cost(h *hit) int64 {
+	if m := r.multi; m != nil {
+		return 160 + record.KeyBytes(m.keys[h.slot:h.slot+len(m.fields)])
+	}
+	return 176 + int64(len(h.key.Text))
 }

@@ -195,10 +195,8 @@ func TestTableConcurrentReads(t *testing.T) {
 	}
 
 	var wg sync.WaitGroup
-	for i := 0; i < 4; i++ {
-		wg.Add(1)
-		go func(offset int) {
-			defer wg.Done()
+	for offset := range 4 {
+		wg.Go(func() {
 			for j := 0; j < 100; j++ {
 				id := ids[(offset+j)%len(ids)]
 				_, err := table.Read(ctx, id)
@@ -214,7 +212,7 @@ func TestTableConcurrentReads(t *testing.T) {
 				}
 				assert.Equal(t, 1, seen)
 			}
-		}(i)
+		})
 	}
 	wg.Wait()
 }
@@ -403,7 +401,7 @@ func BenchmarkWriteAdmission(b *testing.B) {
 	table.store.options = options
 	table.queue = make([]queued, 0, 1)
 	table.start()
-	defer table.timer.Stop()
+	defer table.stopFlush()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -442,7 +440,7 @@ func BenchmarkWriteRows(b *testing.B) {
 			}
 			require.NoError(b, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, Existence: existenceVisible, Values: values}))
 			table.start()
-			defer table.timer.Stop()
+			defer table.stopFlush()
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
@@ -543,4 +541,50 @@ func TestCursorChanges(t *testing.T) {
 	count, err = items.Count(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, 226, count)
+}
+
+func TestCursorBoundary(t *testing.T) {
+	for _, n := range []int{0, 1, 63, 64, 65, 128, 129} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			items := &Table{store: &Store{started: time.Now()}, records: make(map[string]recordState)}
+			var want []string
+			for i := range n {
+				id := fmt.Sprint(i)
+				items.records[id] = recordState{Exists: i%3 != 0}
+				if i%3 != 0 {
+					want = append(want, id)
+				}
+			}
+			items.visible = len(want)
+			ctx, cancel := context.WithCancel(t.Context())
+			next, stop, err := items.Cursor(ctx)
+			cancel()
+			require.NoError(t, err)
+			defer stop()
+
+			// Flip every tombstone and visible row before the first read.
+			items.mu.Lock()
+			for id, r := range items.records {
+				items.track(id, r, !r.Exists)
+				r.Exists = !r.Exists
+				items.records[id] = r
+			}
+			items.mu.Unlock()
+			var got []string
+			for row, ok := next(); ok; row, ok = next() {
+				got = append(got, row.ID())
+			}
+			assert.ElementsMatch(t, want, got)
+			stop()
+			_, ok := next()
+			assert.False(t, ok)
+			assert.Empty(t, items.cursors)
+
+			next, stop, err = items.Cursor(t.Context())
+			require.NoError(t, err)
+			stop()
+			_, ok = next()
+			assert.False(t, ok)
+		})
+	}
 }

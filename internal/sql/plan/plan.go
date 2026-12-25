@@ -2,6 +2,7 @@ package plan
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/kelindar/table/internal/sql/aggregate"
@@ -16,16 +17,6 @@ type Access struct {
 	Intersect     [][]ast.Expr
 }
 
-func and(x, y ast.Expr) ast.Expr {
-	if x == nil {
-		return y
-	}
-	if y == nil {
-		return x
-	}
-	return &ast.BinaryExpr{X: x, Op: ast.AND, Y: y}
-}
-
 func planAccess(x ast.Expr) Access {
 	if p, ok := x.(*ast.ParenExpr); ok {
 		return planAccess(p.X)
@@ -34,48 +25,91 @@ func planAccess(x ast.Expr) Access {
 	if !ok {
 		return Access{Before: x}
 	}
-	id := func(x ast.Expr) bool { v, ok := x.(*ast.Ident); return ok && v.Name == "_id" }
+	if n.Op != ast.AND {
+		if ids := collectIDs(nil, n); ids != nil {
+			return Access{IDs: ids}
+		}
+		return Access{Before: x}
+	}
+	left := planAccess(n.X)
+	if left.After != nil {
+		// A residual predicate separates this lookup from any further IDs.
+		left.After = &ast.BinaryExpr{X: left.After, Op: ast.AND, Y: n.Y}
+		return left
+	}
+	right := planAccess(n.Y)
+	switch {
+	case left.IDs == nil && right.IDs == nil:
+		return Access{Before: x}
+	case left.IDs == nil:
+		if right.Before == nil {
+			right.Before = n.X
+		} else {
+			right.Before = &ast.BinaryExpr{X: n.X, Op: ast.AND, Y: right.Before}
+		}
+		return right
+	case right.Before != nil:
+		left.After = n.Y
+	default:
+		left.Intersect = append(left.Intersect, right.IDs)
+		left.Intersect = append(left.Intersect, right.Intersect...)
+		left.After = right.After
+	}
+	return left
+}
+
+// A union can use point lookups only if every arm is an ID constraint.
+// Append in source order, including nested ORs, without copying each prefix.
+func collectIDs(ids []ast.Expr, x ast.Expr) []ast.Expr {
+	if p, ok := x.(*ast.ParenExpr); ok {
+		return collectIDs(ids, p.X)
+	}
+	n, ok := x.(*ast.BinaryExpr)
+	if !ok {
+		return nil
+	}
 	switch n.Op {
 	case ast.OR:
-		left, right := planAccess(n.X), planAccess(n.Y)
-		if left.Intersect == nil && right.Intersect == nil && left.IDs != nil && right.IDs != nil && left.Before == nil && left.After == nil && right.Before == nil && right.After == nil {
-			return Access{IDs: append(append([]ast.Expr(nil), left.IDs...), right.IDs...)}
-		}
-	case ast.AND:
-		if p := planAccess(n.X); p.IDs != nil {
-			if p.After == nil {
-				if right := planAccess(n.Y); right.IDs != nil && right.Before == nil {
-					p.Intersect = append(p.Intersect, right.IDs)
-					p.Intersect = append(p.Intersect, right.Intersect...)
-					p.After = right.After
-					return p
-				}
-			}
-			p.After = and(p.After, n.Y)
-			return p
-		}
-		if p := planAccess(n.Y); p.IDs != nil {
-			p.Before = and(n.X, p.Before)
-			return p
+		if ids = collectIDs(ids, n.X); ids != nil {
+			return collectIDs(ids, n.Y)
 		}
 	case ast.EQ:
-		if id(n.X) && IsValue(n.Y) {
-			return Access{IDs: []ast.Expr{n.Y}}
+		column, key := n.X, n.Y
+		if isID(key) {
+			column, key = key, column
 		}
-		if id(n.Y) && IsValue(n.X) {
-			return Access{IDs: []ast.Expr{n.X}}
+		if !isID(column) || !IsValue(key) {
+			return nil
 		}
+		if ids == nil {
+			return []ast.Expr{key}
+		}
+		return append(ids, key)
 	case ast.IN:
-		if list, ok := n.Y.(*ast.ExprList); id(n.X) && ok && len(list.Exprs) > 0 {
-			for _, v := range list.Exprs {
-				if !IsValue(v) {
-					return Access{Before: x}
-				}
-			}
-			return Access{IDs: list.Exprs}
+		return appendIDList(ids, n)
+	}
+	return nil
+}
+
+func isID(x ast.Expr) bool {
+	v, ok := x.(*ast.Ident)
+	return ok && v.Name == "_id"
+}
+
+func appendIDList(ids []ast.Expr, n *ast.BinaryExpr) []ast.Expr {
+	list, ok := n.Y.(*ast.ExprList)
+	if !isID(n.X) || !ok || len(list.Exprs) == 0 {
+		return nil
+	}
+	for _, v := range list.Exprs {
+		if !IsValue(v) {
+			return nil
 		}
 	}
-	return Access{Before: x}
+	if ids == nil {
+		return slices.Clip(list.Exprs) // A later append must not write into the AST.
+	}
+	return append(ids, list.Exprs...)
 }
 
 func (s Statement) Description() string {
@@ -120,13 +154,12 @@ func (s Statement) Description() string {
 		if n.Distinct.IsValid() {
 			steps = append(steps, "DISTINCT")
 		}
-		if len(n.OrderingTerms) > 0 {
-			if n.LimitExpr != nil {
-				steps = append(steps, "TOP N")
-			} else {
-				steps = append(steps, "SORT")
-			}
-		} else if !s.Grouped && !n.Distinct.IsValid() && !CountAll(n) && s.Access.IDs == nil && s.Name != "" && !s.Catalog {
+		switch {
+		case len(n.OrderingTerms) > 0 && n.LimitExpr != nil:
+			steps = append(steps, "TOP N")
+		case len(n.OrderingTerms) > 0:
+			steps = append(steps, "SORT")
+		case !s.Grouped && !n.Distinct.IsValid() && !CountAll(n) && s.Access.IDs == nil && s.Name != "" && !s.Catalog:
 			steps = append(steps, "STREAM")
 		}
 		if n.LimitExpr != nil {
@@ -158,28 +191,7 @@ func CountAll(n *ast.SelectStatement) bool {
 	return ok && strings.EqualFold(c.Name.Name, "count") && c.Star.IsValid() && c.Schema == nil && c.Filter == nil && c.Over == nil && !c.Distinct.IsValid()
 }
 
-func qualify(node ast.Statement) error {
-	var source *ast.QualifiedTableName
-	switch n := node.(type) {
-	case *ast.SelectStatement:
-		source, _ = n.Source.(*ast.QualifiedTableName)
-	case *ast.UpdateStatement:
-		source = n.Table
-	case *ast.DeleteStatement:
-		source = n.Table
-	case *ast.InsertStatement:
-		if n.Select != nil {
-			return qualify(n.Select)
-		}
-		source = &ast.QualifiedTableName{Name: n.Table}
-	}
-	if source == nil {
-		return nil
-	}
-	name := source.Name.Name
-	if source.Alias != nil {
-		name = source.Alias.Name
-	}
+func qualify(node ast.Statement, name string) error {
 	_, err := ast.Walk(ast.VisitFunc(func(node ast.Node) (ast.Node, error) {
 		if c, ok := node.(*ast.ResultColumn); ok {
 			if ref, ok := c.Expr.(*ast.QualifiedRef); ok && ref.Star.IsValid() && ref.Schema == nil && ref.Table.Name == name {
@@ -212,33 +224,6 @@ func IsValue(x ast.Expr) bool {
 		return true
 	}
 	return false
-}
-
-// Inspect once during parsing. Walk writes children back into the AST,
-// so it must not run while prepared statements are being executed.
-func grouped(n *ast.SelectStatement) bool {
-	if len(n.GroupByExprs) > 0 || n.HavingExpr != nil {
-		return true
-	}
-	if len(n.Columns) == 1 && !n.Distinct.IsValid() && len(n.OrderingTerms) == 0 {
-		if c, ok := n.Columns[0].Expr.(*ast.Call); ok && strings.EqualFold(c.Name.Name, "count") && c.Star.IsValid() && c.Schema == nil && c.Filter == nil && c.Over == nil && !c.Distinct.IsValid() {
-			return false
-		}
-	}
-	found := false
-	visit := ast.VisitFunc(func(node ast.Node) (ast.Node, error) {
-		if c, ok := node.(*ast.Call); ok && aggregate.Name(c.Name.Name) != "" {
-			found = true
-		}
-		return node, nil
-	})
-	for _, col := range n.Columns {
-		ast.Walk(visit, col)
-	}
-	for _, order := range n.OrderingTerms {
-		ast.Walk(visit, order.X)
-	}
-	return found
 }
 
 // Nullable follows the source expression, including an aliased row ID.

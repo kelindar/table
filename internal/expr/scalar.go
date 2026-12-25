@@ -7,109 +7,152 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
-	"github.com/expr-lang/expr/ast"
 	"github.com/kelindar/table/internal/simd"
 	sql "github.com/rqlite/sql"
 	"github.com/tidwall/gjson"
 )
 
-func bindMath(t *translator, name string, args []term) (term, error) {
-	size := len(args)
-	kind := "number"
-	var fn evaluatorFunc
-	switch name {
-	case "abs":
-		if size != 1 || (!numeric(args[0].kind) && args[0].kind != "null") {
-			return term{}, fmt.Errorf("abs expects a number")
-		}
-		kind = args[0].kind
-		if read := args[0].eval; read != nil {
-			return term{kind: kind, eval: func(env any) (scalar, error) {
-				v, err := read(env)
-				if err != nil || !v.valid {
-					return v, err
-				}
-				switch {
-				case kind == "number":
-					v.f = math.Abs(v.f)
-				case v.i == math.MinInt64:
-					return scalar{}, fmt.Errorf("integer overflow in abs")
-				case v.i < 0:
-					v.i = -v.i
-				}
-				return v, nil
-			}}, nil
-		}
-		fn = func(a []any) (any, error) {
-			if f, ok := a[0].(float64); ok {
-				return math.Abs(f), nil
-			}
-			n := asInteger(a[0])
-			if n == math.MinInt64 {
-				return nil, fmt.Errorf("integer overflow in abs")
-			}
-			if n < 0 {
-				n = -n
-			}
-			return n, nil
-		}
-	case "round":
-		if size < 1 || size > 2 || (!numeric(args[0].kind) && args[0].kind != "null") || size == 2 && args[1].kind != "integer" && args[1].kind != "null" {
-			return term{}, fmt.Errorf("round expects a number and optional integer precision")
-		}
-		kind = "number"
-		fn = func(a []any) (any, error) {
-			v, ok := a[0].(float64)
-			if !ok {
-				v = float64(asInteger(a[0]))
-			}
-			digits := 0
-			if len(a) == 2 {
-				digits = int(max(-308, min(308, asInteger(a[1]))))
-			}
-			scale := math.Pow10(digits)
-			if math.IsInf(v*scale, 0) {
-				return v, nil
-			}
-			return math.Round(v*scale) / scale, nil
-		}
+const (
+	kindNull    = "null"
+	kindBoolean = "boolean"
+	kindText    = "text"
+	kindNumber  = "number"
+	kindInteger = "integer"
+)
+
+func bindAbs(_ *translator, _ string, args []term) (term, error) {
+	kind := args[0].kind
+	if !numeric(kind) && kind != kindNull {
+		return term{}, fmt.Errorf("abs expects a number")
 	}
-	return t.invoke(kind, args, fn), nil
+	read, constant := args[0].operand()
+	return term{kind: kind, eval: func(f *frame) (scalar, error) {
+		v := constant
+		var err error
+		if read != nil {
+			v, err = read(f)
+		}
+		switch {
+		case err != nil || !v.valid:
+			return v, err
+		case kind == kindNumber:
+			v.f = math.Abs(v.f)
+		default:
+			v.i, err = absInteger(v.i)
+			v.valid = err == nil
+		}
+		return v, err
+	}}, nil
 }
+
+func absInteger(n int64) (int64, error) {
+	switch {
+	case n == math.MinInt64:
+		return 0, fmt.Errorf("integer overflow in abs")
+	case n < 0:
+		return -n, nil
+	default:
+		return n, nil
+	}
+}
+
+func bindRound(t *translator, _ string, args []term) (term, error) {
+	if (!numeric(args[0].kind) && args[0].kind != kindNull) || len(args) == 2 && args[1].kind != kindInteger && args[1].kind != kindNull {
+		return term{}, fmt.Errorf("round expects a number and optional integer precision")
+	}
+	return t.invoke(kindNumber, args, func(a []any) (any, error) {
+		v := numberArg(a[0])
+		digits := 0
+		if len(a) == 2 {
+			n, ok := a[1].(int64)
+			if !ok {
+				return nil, fmt.Errorf("expected integer precision")
+			}
+			digits = int(max(-308, min(308, n)))
+		}
+		scale := math.Pow10(digits)
+		if math.IsInf(v*scale, 0) {
+			return v, nil
+		}
+		return math.Round(v*scale) / scale, nil
+	}), nil
+}
+
 func bindText(t *translator, name string, args []term) (term, error) {
 	for i, a := range args {
 		want := "text"
 		if i > 0 && (name == "substr" || name == "substring") {
 			want = "integer"
 		}
-		if a.kind != want && a.kind != "null" && a.kind != "scalar" {
+		if !a.accepts(want) && a.kind != kindScalar {
 			return term{}, fmt.Errorf("%s expects %s at argument %d", name, want, i+1)
 		}
 	}
-	return t.invoke("text", args, named(name, textCall)), nil
+	return t.invoke(kindText, args, named(name, textCall)), nil
 }
 
-func (t *translator) invoke(kind string, args []term, fn func([]any) (any, error)) term {
-	nodes := make([]ast.Node, len(args))
-	for i, v := range args {
-		nodes[i] = t.node(v)
-	}
-	return term{kind: kind, node: t.call(func(a ...any) (any, error) {
-		for _, v := range a {
-			if v == nil {
-				return nil, nil
+func (t *translator) invoke(kind string, args []term, fn evaluatorFunc) term {
+	return t.call(kind, args, true, fn)
+}
+
+// SQL functions evaluate arguments in order, including arguments after
+// a NULL. Only strict functions skip the call itself when any input is NULL.
+func (t *translator) call(kind string, args []term, strict bool, fn evaluatorFunc) term {
+	start := t.slots
+	t.slots += len(args)
+	return term{kind: kind, run: func(f *frame) (any, error) {
+		values := f.slots[start : start+len(args) : start+len(args)]
+		missing := false
+		for i, arg := range args {
+			v, err := arg.read(f)
+			if err != nil {
+				return nil, err
 			}
+			values[i] = v
+			missing = missing || v == nil
 		}
-		return fn(a)
-	}, nodes...)}
+		if strict && missing {
+			return nil, nil
+		}
+		return fn(values)
+	}}
 }
 
-func asInteger(v any) int64 {
-	if n, ok := v.(int); ok {
-		return int64(n)
+func substring(s string, start, length int64, bounded bool) string {
+	size := int64(len(s))
+	ascii := start < 0 && simd.IsASCII(s)
+	if start < 0 {
+		if !ascii {
+			size = int64(simd.RuneCount(s))
+		}
+		start += size
+	} else {
+		start--
 	}
-	return v.(int64)
+	end := size
+	if bounded {
+		if length < 0 {
+			end = start
+			start = max(0, start) + length
+		} else {
+			end = min(start, size) + min(length, math.MaxInt64-size)
+		}
+	}
+	start = max(0, min(start, size))
+	end = max(start, min(end, size))
+	// A byte length is an upper bound on the rune count. Convert
+	// offsets only within the requested prefix and copy just the result.
+	if ascii || simd.IsASCII(s[:end]) {
+		return strings.Clone(s[start:end])
+	}
+	tail := s[PrefixBytes(s, start):]
+	part := tail[:PrefixBytes(tail, end-start)]
+	if !utf8.ValidString(part) {
+		return string([]rune(part))
+	}
+	return strings.Clone(part)
 }
 
 func textCall(name string, a []any) (any, error) {
@@ -118,50 +161,15 @@ func textCall(name string, a []any) (any, error) {
 		return nil, fmt.Errorf("%s expects text", name)
 	}
 	if name == "substr" || name == "substring" {
-		for _, index := range a[1:] {
-			switch index.(type) {
-			case int, int64:
-			default:
-				return nil, fmt.Errorf("substr expects integer offsets")
-			}
+		start, ok := a[1].(int64)
+		var length int64
+		if ok && len(a) == 3 {
+			length, ok = a[2].(int64)
 		}
-		start := asInteger(a[1])
-		size := int64(len(s))
-		// For a bounded positive range only the prefix through its end
-		// must be ASCII. Non-ASCII bytes beyond it cannot affect the slice.
-		prefix := s
-		if len(a) == 3 && start > 0 && start <= size {
-			if n := asInteger(a[2]); n >= 0 && n <= size-(start-1) {
-				prefix = s[:start-1+n]
-			}
+		if !ok {
+			return nil, fmt.Errorf("substr expects integer offsets")
 		}
-		var runes []rune
-		ascii := simd.IsASCII(prefix)
-		if !ascii {
-			runes = []rune(s)
-			size = int64(len(runes))
-		}
-		if start < 0 {
-			start += size
-		} else {
-			start--
-		}
-		end := size
-		if len(a) == 3 {
-			length := asInteger(a[2])
-			if length < 0 {
-				end = start
-				start = max(0, start) + length
-			} else {
-				end = min(start, size) + min(length, math.MaxInt64-size)
-			}
-		}
-		start = max(0, min(start, size))
-		end = max(start, min(end, size))
-		if ascii {
-			return strings.Clone(s[start:end]), nil
-		}
-		return string(runes[start:end]), nil
+		return substring(s, start, length, len(a) == 3), nil
 	}
 	cut := " "
 	if len(a) > 1 {
@@ -189,9 +197,6 @@ func textCall(name string, a []any) (any, error) {
 	}
 }
 
-func (t *translator) cast(c *sql.CastExpr) (term, error) {
-	return t.convert(c, false)
-}
 func (t *translator) convert(c *sql.CastExpr, try bool) (term, error) {
 	v, err := t.translate(c.X)
 	if err != nil {
@@ -220,8 +225,8 @@ func (t *translator) convert(c *sql.CastExpr, try bool) (term, error) {
 		if kind == v.kind {
 			return v, nil
 		}
-		return term{kind: kind, eval: func(env any) (scalar, error) {
-			n, err := v.eval(env)
+		return term{kind: kind, eval: func(f *frame) (scalar, error) {
+			n, err := v.eval(f)
 			if err != nil || !n.valid {
 				return scalar{}, err
 			}
@@ -319,18 +324,18 @@ func jsonCall(name string, a []any) (any, error) {
 	return jsonPathValue(name, gjson.Parse(raw), path)
 }
 
-// A literal path on a stored JSON field needs no VM argument slice or
+// A literal path on a stored JSON field needs no argument slice or
 // repeated validation. The row reader owns the cached document.
 func (t *translator) extract(name, kind string, args []term) term {
 	if read := args[0].document; read != nil && len(args) == 2 {
-		if path, ok := args[1].node.(*ast.ConstantNode); ok && path.Value != nil {
-			return term{kind: kind, node: t.call(func(...any) (any, error) {
+		if path, ok := args[1].literal(); ok && path != nil {
+			return term{kind: kind, run: func(*frame) (any, error) {
 				v, ok := read()
 				if !ok {
 					return nil, nil
 				}
-				return jsonPathValue(name, v, path.Value)
-			})}
+				return jsonPathValue(name, v, path)
+			}}
 		}
 	}
 	return t.invoke(kind, args, named(name, jsonCall))

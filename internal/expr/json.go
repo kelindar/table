@@ -7,7 +7,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/expr-lang/expr/ast"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -20,23 +19,11 @@ func (t *translator) document(name string, args []term) (term, error) {
 			return term{}, fmt.Errorf("json_object requires key/value pairs")
 		}
 	case "json_set", "json_insert", "json_replace":
-		if n < 3 || n%2 == 0 {
+		if n%2 == 0 {
 			return term{}, fmt.Errorf("json_set requires a document and path/value pairs")
 		}
-	case "json_patch":
-		if n != 2 {
-			return term{}, fmt.Errorf("json_patch requires two documents")
-		}
-	case "json_remove":
-		if n < 2 {
-			return term{}, fmt.Errorf("json_remove requires a document and paths")
-		}
 	}
-	nodes := make([]ast.Node, n)
-	for i, arg := range args {
-		nodes[i] = t.node(arg)
-	}
-	return term{kind: "json", node: t.call(func(a ...any) (any, error) {
+	return t.call("json", args, false, func(a []any) (any, error) {
 		for i, v := range a {
 			if data, ok := v.([]byte); ok && args[i].kind == "json" {
 				a[i] = json.RawMessage(data)
@@ -130,7 +117,7 @@ func (t *translator) document(name string, args []term) (term, error) {
 			}
 		}
 		return doc, nil
-	}, nodes...)}, nil
+	}), nil
 }
 
 func documentBytes(v any) ([]byte, error) {
@@ -230,9 +217,6 @@ func mutationPath(path string, doc []byte, remove bool) (string, error) {
 }
 
 func jsonQuery(name string, a []any) (any, error) {
-	if name == "json_exists" {
-		return jsonCall(name, a)
-	}
 	data, err := documentBytes(a[0])
 	if err != nil {
 		return nil, err

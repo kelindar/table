@@ -35,14 +35,18 @@ func TestScalarCalls(t *testing.T) {
 }
 
 func TestSubstring(t *testing.T) {
+	const asciiPrefix = "abc界"
 	for _, tc := range []struct {
 		input         string
 		start, length int64
 		want          string
 	}{
 		{"abcdef", 2, 3, "bcd"}, {"abcdef", -3, 2, "de"}, {"abcdef", 4, -2, "bc"},
-		{"abcdef", 0, 2, "a"}, {"abc界", 1, 3, "abc"}, {"abc界", 3, 2, "c界"},
+		{"abcdef", 0, 2, "a"}, {asciiPrefix, 1, 3, "abc"}, {asciiPrefix, 3, 2, "c界"},
 		{"éa🔥b", -2, 2, "🔥b"}, {"a\xffb", 2, 1, "�"}, {"abc", 1, math.MaxInt64, "abc"},
+		{"aé界🔥", 4, -2, "é界"}, {"aé界🔥", -6, 3, "a"},
+		{"ab界🔥", 6, -3, "界🔥"}, {"é界", 2, math.MaxInt64, "界"},
+		{"abc\xff\xffd", 3, 3, "c��"}, {asciiPrefix, 9, 2, ""},
 		{"abcdef", math.MaxInt64, 5, ""}, {"a", math.MinInt64, 1, ""},
 	} {
 		for _, name := range []string{"substring", "substr"} {

@@ -10,7 +10,7 @@ import (
 )
 
 // Compare the typed readers with ordinary boxed inputs, which force the
-// same SQL tree through the Expr VM.
+// same SQL tree through general evaluation.
 func TestNumericParity(t *testing.T) {
 	var n int64
 	var price float64
@@ -41,14 +41,16 @@ func TestNumericParity(t *testing.T) {
 		"n IN (1,2,4,NULL)", "price NOT IN (0,1.5)", "n = n", "price > price/2",
 		"n * 2 IS NULL", "coalesce(n + 1, 9)", "CASE WHEN n > 0 THEN n ELSE n - 1 END",
 		"CASE WHEN n < 0 THEN FALSE ELSE n * 2 >= 3 END", "n > 0 AND price > 0",
+		"abs(coalesce(n,0)) + 1", "2 * CASE WHEN n < 0 THEN -n ELSE n END", "abs(n - 1) BETWEEN n AND price",
+		"n IN (price,NULL,n + 1)", "NOT (n < price OR n > 100)", "(n,price) NOT IN ((NULL,0),(1,2))",
 	} {
 		t.Run(source, func(t *testing.T) {
 			tree := sql.MustParseExprString(source)
 			fast, err := Compile(tree, bind(true))
 			require.NoError(t, err)
-			vm, err := Compile(tree, bind(false))
+			boxed, err := Compile(tree, bind(false))
 			require.NoError(t, err)
-			run, reference := fast.Runner(), vm.Runner()
+			run, reference := fast.Runner(), boxed.Runner()
 			for _, row := range []struct {
 				i  int64
 				f  float64
@@ -57,9 +59,9 @@ func TestNumericParity(t *testing.T) {
 				{1, 2, false}, {0, 0, true}, {4, 1.5, true}, {-3, -1.25, true}, {1<<53 + 1, 5, true}, {math.MaxInt64, math.MaxFloat64, true}, {math.MinInt64, 4, true}, {8, 1, true},
 			} {
 				n, price, present = row.i, row.f, row.ok
-				want, vmErr := reference(nil)
+				want, boxedErr := reference(nil)
 				got, err := run(nil)
-				if vmErr != nil {
+				if boxedErr != nil {
 					assert.Error(t, err, row)
 					continue
 				}
@@ -71,7 +73,12 @@ func TestNumericParity(t *testing.T) {
 }
 
 func TestPredicateAllocations(t *testing.T) {
-	for _, source := range []string{"score * 2 >= 1800", "CASE WHEN score * 2 >= 1800 THEN TRUE ELSE FALSE END", "score + 1 BETWEEN 900 AND 1100", "score * 2 IN (1800,1900)"} {
+	for _, source := range []string{
+		"score * 2 >= 1800", "CASE WHEN score * 2 >= 1800 THEN TRUE ELSE FALSE END",
+		"score + 1 BETWEEN 900 AND 1100", "score * 2 IN (1800,1900)",
+		"CASE WHEN TRUE THEN score * 2 ELSE score END >= 1800",
+		"coalesce(NULL, score * 2, score) >= 1800", "iif(FALSE, score, score * 2) >= 1800",
+	} {
 		t.Run(source, func(t *testing.T) {
 			var reads int
 			p, err := Compile(sql.MustParseExprString(source), func(sql.Expr) (Input, error) {
@@ -108,6 +115,97 @@ func TestNumericBranches(t *testing.T) {
 				} else {
 					assert.Equal(t, input.(int64)+1, got)
 				}
+			}
+		})
+	}
+}
+
+func TestBranchReader(t *testing.T) {
+	for _, source := range []string{
+		"CASE WHEN n IS NULL THEN NULL ELSE n + 1 END",
+		"coalesce(NULL, n + 1)", "ifnull(n + 1, NULL)", "iif(TRUE, n + 1, NULL)",
+	} {
+		t.Run(source, func(t *testing.T) {
+			var n int64
+			var present bool
+			p, err := Compile(sql.MustParseExprString(source), func(sql.Expr) (Input, error) {
+				return Input{Kind: kindInteger, Integer: func() (int64, bool) { return n, present }}, nil
+			})
+			require.NoError(t, err)
+			read := p.Numeric()
+			require.NotNil(t, read)
+			n, present = math.MaxInt64, true
+			_, _, _, err = read()
+			assert.ErrorContains(t, err, "overflow")
+			present = false
+			_, _, valid, err := read()
+			require.NoError(t, err)
+			assert.False(t, valid)
+			n, present = 1<<53, true
+			value, _, valid, err := read()
+			require.NoError(t, err)
+			assert.True(t, valid)
+			assert.Equal(t, n+1, value)
+		})
+	}
+}
+
+func TestNumericCasts(t *testing.T) {
+	for _, tc := range []struct {
+		query string
+		want  any
+	}{
+		{"abs(n)", int64(4)}, {"abs(f)", 4.25}, {"cast(n as real)", -4.0},
+		{"cast(n as integer)", int64(-4)}, {"cast(f as integer)", int64(-4)},
+		{"n*n", int64(16)}, {"f*f", 18.0625},
+		{"abs(CASE WHEN n < 0 THEN n END)", int64(4)}, {"coalesce(n, NULL) * 2", int64(-8)},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			var present bool
+			p, err := Compile(sql.MustParseExprString(tc.query), func(x sql.Expr) (Input, error) {
+				if id, ok := x.(*sql.Ident); ok && id.Name == "f" {
+					return Input{Kind: "number", Real: func() (float64, bool) { return -4.25, present }}, nil
+				}
+				return Input{Kind: "integer", Integer: func() (int64, bool) { return -4, present }}, nil
+			})
+			require.NoError(t, err)
+			run := p.Numeric()
+			require.NotNil(t, run)
+			_, _, ok, err := run()
+			require.NoError(t, err)
+			assert.False(t, ok)
+			present = true
+			i, f, ok, err := run()
+			require.NoError(t, err)
+			assert.True(t, ok)
+			if p.Kind == "integer" {
+				assert.Equal(t, tc.want, i)
+			} else {
+				assert.Equal(t, tc.want, f)
+			}
+		})
+	}
+}
+
+func TestNumericLimits(t *testing.T) {
+	bind := func(x sql.Expr) (Input, error) {
+		if id, ok := x.(*sql.Ident); ok && id.Name == "n" {
+			return Input{Kind: "integer", Integer: func() (int64, bool) { return math.MinInt64, true }}, nil
+		}
+		return Input{Kind: "number", Real: func() (float64, bool) { return math.MaxFloat64, true }}, nil
+	}
+	for _, query := range []string{"abs(n)", "cast(f as int)", "f*f", "__try_cast(cast(f as int))"} {
+		t.Run(query, func(t *testing.T) {
+			p, err := Compile(sql.MustParseExprString(query), bind)
+			require.NoError(t, err)
+			run := p.Numeric()
+			require.NotNil(t, run)
+			_, _, ok, err := run()
+			if query == "__try_cast(cast(f as int))" {
+				require.NoError(t, err)
+				assert.False(t, ok)
+			} else {
+				assert.Error(t, err)
 			}
 		})
 	}

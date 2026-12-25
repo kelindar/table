@@ -215,7 +215,7 @@ func BenchmarkSQL(b *testing.B) {
 			})
 	})
 
-	// These predicates select the same 100 rows. CASE keeps the VM in
+	// These predicates select the same 100 rows. CASE keeps conditional evaluation in
 	// the loop even when the arithmetic predicate can run directly.
 	for _, tc := range []struct {
 		name, query      string

@@ -1,6 +1,8 @@
 package expr
 
 import (
+	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -34,6 +36,33 @@ func TestCompile(t *testing.T) {
 	}
 }
 
+func TestRunners(t *testing.T) {
+	const query = `CASE WHEN x IS NULL THEN NULL ELSE
+		concat_ws(':', lower(x),
+			coalesce(nullif(upper(x), 'BAD'), cast(9223372036854775807 + 1 AS text)))
+		END`
+	p, err := Compile(sql.MustParseExprString(query), func(sql.Expr) (Input, error) {
+		return Input{Kind: kindText, Env: true}, nil
+	})
+	require.NoError(t, err)
+	for input, want := range map[string]string{"One": "one:ONE", "Two": "two:TWO", "三": "三:三"} {
+		t.Run(input, func(t *testing.T) {
+			t.Parallel()
+			run := p.Runner()
+			for range 3 {
+				_, err := run("bad")
+				require.ErrorContains(t, err, "overflow")
+				got, err := run(input)
+				require.NoError(t, err)
+				assert.Equal(t, want, got)
+				got, err = run(nil)
+				require.NoError(t, err)
+				assert.Nil(t, got)
+			}
+		})
+	}
+}
+
 func TestCaseCalls(t *testing.T) {
 	for _, fn := range []string{"lower", "upper"} {
 		p, err := Compile(sql.MustParseExprString(fn+"(x)"), func(sql.Expr) (Input, error) { return Input{Kind: "text", Env: true}, nil })
@@ -51,8 +80,7 @@ func TestCaseCalls(t *testing.T) {
 		got, err := run(nil)
 		require.NoError(t, err)
 		assert.Nil(t, got)
-		// With a preboxed argument the VM only boxes the result and allocates
-		// the changed string, exactly as for the original built-in.
+		// With a preboxed argument only the result box and changed string allocate.
 		var mixed any = strings.Repeat("Ab", 128)
 		var same any = convert(mixed.(string))
 		assert.LessOrEqual(t, testing.AllocsPerRun(100, func() { run(mixed) }), 2.0)
@@ -76,5 +104,63 @@ func BenchmarkCase(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+func TestExpressions(t *testing.T) {
+	data, err := os.ReadFile("testdata/expressions.tsv")
+	require.NoError(t, err)
+	for line := range strings.Lines(string(data)) {
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		want, source, ok := strings.Cut(strings.TrimRight(line, "\r\n"), "\t")
+		require.True(t, ok, line)
+		t.Run(source, func(t *testing.T) {
+			expr, err := sql.ParseExprString(source)
+			require.NoError(t, err)
+			p, err := Compile(expr, nil)
+			var got any
+			if err == nil {
+				got, err = p.Runner()(nil)
+			}
+			if message, fail := strings.CutPrefix(want, "error: "); fail {
+				assert.ErrorContains(t, err, message)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, want, fmt.Sprint(got))
+		})
+	}
+}
+
+func TestSharedOperands(t *testing.T) {
+	for _, tc := range []struct {
+		query string
+		want  any
+		reads int
+	}{
+		{"CASE x WHEN 1 THEN 10 WHEN 2 THEN 20 END", int64(20), 1},
+		{"x BETWEEN 1 AND 3", true, 1},
+		{"x NOT IN (abs(1),abs(3))", true, 1},
+		{"x IS NOT 2", false, 1},
+		{"nullif(x,3)", int64(2), 1},
+		{"(x,1) < (2,3)", true, 1},
+		{"CASE WHEN true THEN 1 WHEN x=2 THEN x END", int64(1), 0},
+		{"coalesce(1,x)", int64(1), 0},
+		{"false AND x=2", false, 0},
+		{"true OR x=2", true, 0},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			reads := 0
+			p, err := Compile(sql.MustParseExprString(tc.query), func(sql.Expr) (Input, error) {
+				return Input{Kind: kindInteger, Read: func() any { reads++; return int64(2) }}, nil
+			})
+			require.NoError(t, err)
+			value, err := p.Runner()(nil)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, value)
+			assert.Equal(t, tc.reads, reads)
+		})
 	}
 }

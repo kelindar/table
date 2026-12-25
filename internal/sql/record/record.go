@@ -16,7 +16,16 @@ import (
 	"github.com/kelindar/table"
 	"github.com/kelindar/table/internal/expr"
 	"github.com/kelindar/table/internal/simd"
+	"github.com/kelindar/table/internal/sql/limit"
 	ast "github.com/rqlite/sql"
+)
+
+const (
+	textKind    = "text"
+	integerKind = "integer"
+	numberKind  = "number"
+	booleanKind = "boolean"
+	vectorKind  = "vector"
 )
 
 type Expression struct {
@@ -26,39 +35,42 @@ type Expression struct {
 	Integer    func(*table.RowReader) (int64, bool)
 }
 
-// Box numbers only when returning a result to database/sql.
-func (f Expression) Value(row *table.RowReader) any {
-	if f.Integer != nil {
-		v, ok := f.Integer(row)
-		if !ok {
-			return nil
-		}
-		return v
-	}
-	if f.Number == nil {
-		return f.Read(row)
-	}
-	v, ok := f.Number(row)
+// Box preserves SQL NULL when adapting a typed reader to database/sql.
+func Box[T any](v T, ok bool) any {
 	if !ok {
 		return nil
 	}
 	return v
 }
 
+// Value reads the result for database/sql, boxing numbers only at output.
+func (f Expression) Value(row *table.RowReader) any {
+	switch {
+	case f.Integer != nil:
+		return Box(f.Integer(row))
+	case f.Number != nil:
+		return Box(f.Number(row))
+	default:
+		return f.Read(row)
+	}
+}
+
+// Missing tests SQL NULL without materializing text, vectors or numbers.
 func (f Expression) Missing(r *table.RowReader) bool {
-	if f.Number != nil {
-		_, ok := f.Number(r)
-		return !ok
+	var ok bool
+	switch {
+	case f.Number != nil:
+		_, ok = f.Number(r)
+	case f.Integer != nil:
+		_, ok = f.Integer(r)
+	case f.Kind == textKind && f.Name != "":
+		_, ok = Text(r, f.Name)
+	case f.Kind == vectorKind && f.Name != "":
+		_, ok = r.Get[simd.Packed](f.Name)
+	default:
+		return f.Read(r) == nil
 	}
-	if f.Integer != nil {
-		_, ok := f.Integer(r)
-		return !ok
-	}
-	if f.Kind == "vector" && f.Name != "" {
-		_, ok := r.Get[simd.Packed](f.Name)
-		return !ok
-	}
-	return f.Read(r) == nil
+	return !ok
 }
 
 // Each slot has a fixed SQL type. Keep numbers unboxed and use comparable
@@ -71,6 +83,46 @@ type Value struct {
 	Tag   byte
 }
 
+// KeySet tracks distinct scalar values. A duplicate never consumes budget.
+type KeySet map[Value]struct{}
+
+// Add reserves space for a new key and reports whether it was inserted.
+func (s *KeySet) Add(v Value, m *limit.Meter) (bool, error) {
+	if _, seen := (*s)[v]; seen {
+		return false, nil
+	}
+	if err := m.Key(len(*s)+1, int64(48+len(v.Text))); err != nil {
+		return false, err
+	}
+	if *s == nil {
+		*s = make(KeySet)
+	}
+	(*s)[v] = struct{}{}
+	return true, nil
+}
+
+// KeyBytes charges each buffered value and the bytes it references.
+func KeyBytes(key []Value) int64 {
+	size := int64(40 * len(key))
+	for _, v := range key {
+		size += int64(len(v.Text))
+	}
+	return size
+}
+
+// Text borrows a column for a predicate. The synthetic row ID is always present.
+func Text(r *table.RowReader, name string) (string, bool) {
+	if name == "_id" {
+		return r.ID(), true
+	}
+	return r.BorrowText(name)
+}
+
+// DirectText identifies fields that can borrow their bytes from a row.
+func (f Expression) DirectText() bool {
+	return f.Kind == textKind && f.Name != "" && f.Name != "_id"
+}
+
 func ReadValue(f Expression, r *table.RowReader) Value {
 	switch {
 	case f.Number != nil:
@@ -79,7 +131,7 @@ func ReadValue(f Expression, r *table.RowReader) Value {
 	case f.Integer != nil:
 		n, ok := f.Integer(r)
 		return Value{Int: n, Valid: ok}
-	case f.Kind == "text" && f.Name != "" && f.Name != "_id":
+	case f.DirectText():
 		s, ok := r.Get[string](f.Name)
 		return Value{Text: s, Valid: ok}
 	}
@@ -114,7 +166,8 @@ func ScalarValue(x any) Value {
 		}
 	case time.Time:
 		v.Tag = DateTag
-		v.Int = x.UnixNano()
+		// SQL expressions can produce dates outside the UnixNano range.
+		v.Int, v.Real = x.Unix(), float64(x.Nanosecond())
 	case string:
 		v.Tag = TextTag
 		v.Text = x
@@ -132,27 +185,65 @@ func ScalarValue(x any) Value {
 	return v
 }
 
+// Direct text columns omit the tag. Blobs and vectors also use the Text
+// slot, but their bytes must never go through Unicode case folding.
+func (v *Value) foldText(nocase bool) bool {
+	return nocase && (v.Tag == 0 || v.Tag == TextTag)
+}
+
+// Key compares integral reals with integers without rounding large integers.
+// Keep the original value for projection, including its type and spelling.
+func (v Value) Key(fold bool) Value {
+	if v.Tag == RealTag && v.Real >= -1<<63 && v.Real < 1<<63 && float64(int64(v.Real)) == v.Real {
+		return Value{Valid: true, Int: int64(v.Real), Tag: IntegerTag}
+	}
+	if v.foldText(fold) {
+		v.Text = strings.ToLower(v.Text)
+	}
+	return v
+}
+
+// AppendKey delimits each component of a group or set key, including NULL.
+func (v Value) AppendKey(buf []byte, fold bool) []byte {
+	if !v.Valid {
+		return append(buf, 0)
+	}
+	if v.Tag == RealTag || fold {
+		v = v.Key(fold)
+	}
+	// The high bit marks a nonzero real. Both signs of zero are omitted.
+	tag := v.Tag + 1
+	if v.Real != 0 {
+		buf = binary.LittleEndian.AppendUint64(append(buf, tag|0x80), math.Float64bits(v.Real))
+	} else {
+		buf = append(buf, tag)
+	}
+	buf = binary.AppendVarint(buf, v.Int)
+	buf = binary.AppendUvarint(buf, uint64(len(v.Text)))
+	return append(buf, v.Text...)
+}
+
 func (v Value) Result(kind string) any {
 	if !v.Valid {
 		return nil
 	}
 	if kind == "scalar" {
-		kind = [...]string{"null", "integer", "number", "boolean", "text", "date", "blob", "vector"}[v.Tag]
+		kind = [...]string{"null", integerKind, numberKind, booleanKind, textKind, "date", "blob", vectorKind}[v.Tag]
 	}
 	switch kind {
-	case "integer":
+	case integerKind:
 		return v.Int
-	case "number":
+	case numberKind:
 		return v.Real
-	case "boolean":
+	case booleanKind:
 		return v.Int != 0
 	case "date":
-		return time.Unix(0, v.Int).UTC()
-	case "text":
+		return time.Unix(v.Int, int64(v.Real)).UTC()
+	case textKind:
 		return v.Text
 	case "blob", "json":
 		return []byte(v.Text)
-	case "vector":
+	case vectorKind:
 		vec := make([]float32, len(v.Text)/4)
 		for i := range vec {
 			vec[i] = math.Float32frombits(binary.LittleEndian.Uint32([]byte(v.Text[i*4 : i*4+4])))
@@ -168,13 +259,13 @@ func (v Value) AppendJSON(dst []byte, kind string) ([]byte, error) {
 		return append(dst, "null"...), nil
 	}
 	switch kind {
-	case "text":
+	case textKind:
 		return jsontext.AppendQuote(dst, v.Text)
-	case "integer":
+	case integerKind:
 		return strconv.AppendInt(dst, v.Int, 10), nil
-	case "number":
+	case numberKind:
 		return strconv.AppendFloat(dst, v.Real, 'g', -1, 64), nil
-	case "boolean":
+	case booleanKind:
 		return strconv.AppendBool(dst, v.Int != 0), nil
 	case "json":
 		return append(dst, v.Text...), nil
@@ -201,6 +292,25 @@ func Ordering(term *ast.OrderingTerm) Direction {
 	return Direction{Desc: desc, NullsLast: term.NullsLast.IsValid() || desc && !term.NullsFirst.IsValid()}
 }
 
+// Resolve binds the direction, collation and optional output position of
+// a SELECT ordering term before resolving aliases or compiling expressions.
+func (d *Direction) Resolve(term *ast.OrderingTerm, columns []string, collations Collations) (ast.Expr, int, error) {
+	*d = Ordering(term)
+	x, fold, err := SortExpr(term.X)
+	if err != nil {
+		return nil, -1, err
+	}
+	pos, err := Position(x, len(columns))
+	if id, ok := x.(*ast.Ident); ok {
+		pos = slices.Index(columns, id.Name)
+	}
+	if pos >= 0 && fold == 0 {
+		fold = collations.At(pos)
+	}
+	d.NoCase = fold == expr.NoCase
+	return x, pos, err
+}
+
 // missing compares a pair with at least one NULL.
 func (d Direction) Missing(aValid, bValid bool) int {
 	if aValid == bValid {
@@ -212,31 +322,30 @@ func (d Direction) Missing(aValid, bValid bool) int {
 	return 1
 }
 
-func (d Direction) Compare(a, b Value) int {
+// Compare orders two keys without copying their scalar and text fields.
+func (d Direction) Compare(a, b *Value) int {
 	if !a.Valid || !b.Valid {
 		return d.Missing(a.Valid, b.Valid)
 	}
+	if d.Desc {
+		a, b = b, a
+	}
 	// JSON scalar expressions can mix types within one column.
-	var c int
 	switch {
 	case a.Tag == IntegerTag && b.Tag == RealTag:
-		c = expr.CompareReal(a.Int, b.Real)
+		return expr.CompareReal(a.Int, b.Real)
 	case b.Tag == IntegerTag && a.Tag == RealTag:
-		c = -expr.CompareReal(b.Int, a.Real)
-	default:
-		c = cmp.Or(cmp.Compare(a.Tag, b.Tag), cmp.Compare(a.Real, b.Real), cmp.Compare(a.Int, b.Int))
-		if c == 0 {
-			if d.NoCase {
-				c = strings.Compare(strings.ToLower(a.Text), strings.ToLower(b.Text))
-			} else {
-				c = strings.Compare(a.Text, b.Text)
-			}
-		}
+		return -expr.CompareReal(b.Int, a.Real)
+	case a.Tag != b.Tag:
+		return cmp.Compare(a.Tag, b.Tag)
+	case a.Int != b.Int:
+		return cmp.Compare(a.Int, b.Int)
+	case a.Real != b.Real:
+		return cmp.Compare(a.Real, b.Real)
+	case a.foldText(d.NoCase):
+		return expr.CompareNoCase(a.Text, b.Text)
 	}
-	if d.Desc {
-		return -c
-	}
-	return c
+	return strings.Compare(a.Text, b.Text)
 }
 
 type SortField struct {
@@ -244,14 +353,68 @@ type SortField struct {
 	Direction
 }
 
+// Order stores each tuple contiguously so sorting only moves row indices.
+type Order []SortField
+
+// Append evaluates one row into the flat key buffer.
+func (o Order) Append(keys []Value, row *table.RowReader) []Value {
+	keys = slices.Grow(keys, len(o))
+	for i := range o {
+		keys = append(keys, ReadValue(o[i].Expression, row))
+	}
+	return keys
+}
+
+// Compare two tuples starting at offsets a and b. Callers decide how to break ties.
+func (o Order) Compare(keys []Value, a, b int) int {
+	for i := range o {
+		if c := o[i].Compare(&keys[a+i], &keys[b+i]); c != 0 {
+			return c
+		}
+	}
+	return 0
+}
+
+// Sort accumulates the cost of every ordering stage in a verbose plan.
+func Sort[T any](m *limit.Meter, rows []T, compare func(T, T) int) {
+	if start := m.Start(); !start.IsZero() {
+		defer func() {
+			m.Sorted += len(rows)
+			m.SortTime += time.Since(start)
+		}()
+	}
+	slices.SortFunc(rows, compare)
+}
+
+// Columns allocates names and kinds together, with independent append capacity.
+func Columns(width int) (names, kinds []string) {
+	meta := make([]string, 2*width)
+	return meta[:0:width], meta[width:width]
+}
+
+// ColumnName resolves an output name without formatting aliased expressions.
+func ColumnName(col *ast.ResultColumn, name string) string {
+	if col.Alias != nil {
+		return col.Alias.Name
+	}
+	if name != "" {
+		return name
+	}
+	if id, ok := col.Expr.(*ast.Ident); ok {
+		return id.Name
+	}
+	return col.Expr.String()
+}
+
 // Result owns all values and holds no locks.
 type Result struct {
-	Columns  []string
-	Kinds    []string
-	Values   []any // Row-major, with len(Columns) entries per row.
-	Affected int64
-	Next     func([]driver.Value) error
-	Release  func()
+	Collations Collations
+	Columns    []string
+	Kinds      []string
+	Values     []any // Row-major, with len(Columns) entries per row.
+	Affected   int64
+	Next       func([]driver.Value) error
+	Release    func()
 }
 
 type Predicate func(*table.RowReader) bool
@@ -278,16 +441,41 @@ func Position(x ast.Expr, width int) (int, error) {
 	return v - 1, nil
 }
 
-func SortExpr(x ast.Expr) (ast.Expr, bool, error) {
-	if c, ok := x.(*ast.CollateExpr); ok {
-		switch strings.ToLower(c.Collation.Name.Name) {
-		case "nocase":
-			return c.X, true, nil
-		case "binary":
-			return c.X, false, nil
+// Collations is nil for a projection with no explicit collations.
+type Collations []expr.Collation
+
+// At returns zero if the projection has no explicit collation.
+func (c Collations) At(i int) expr.Collation {
+	if c == nil {
+		return 0
+	}
+	return c[i]
+}
+
+// Set allocates the projection metadata only for an explicit collation.
+func (c *Collations) Set(i, width int, value expr.Collation) {
+	if value == 0 {
+		return
+	}
+	if *c == nil {
+		*c = make(Collations, width)
+	}
+	(*c)[i] = value
+}
+
+// SortExpr separates an explicit collation from its operand. Parentheses
+// around a COLLATE clause do not change which comparison it applies to.
+func SortExpr(x ast.Expr) (ast.Expr, expr.Collation, error) {
+	inner := x
+	for {
+		switch n := inner.(type) {
+		case *ast.ParenExpr:
+			inner = n.X
+		case *ast.CollateExpr:
+			c, err := expr.ParseCollation(n.Collation.Name.Name)
+			return n.X, c, err
 		default:
-			return nil, false, fmt.Errorf("unsupported collation %q", c.Collation.Name.Name)
+			return x, 0, nil
 		}
 	}
-	return x, false, nil
 }

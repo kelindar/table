@@ -2,12 +2,10 @@ package aggregate
 
 import (
 	"cmp"
-	"container/heap"
 	"context"
-	"slices"
-	"time"
 
-	"github.com/kelindar/table/internal/sql/limit"
+	"github.com/kelindar/table/internal/expr"
+	"github.com/kelindar/table/internal/heap"
 	"github.com/kelindar/table/internal/sql/record"
 )
 
@@ -15,102 +13,60 @@ func (p *Plan) Finish(ctx context.Context, out record.Result, offset, limit int)
 	if p.block != nil {
 		p.flushReal()
 	}
-	width := len(p.fields)
-	keep := min(p.Rows, offset) + min(limit, max(0, p.Rows-offset))
-	var ranks *groupRanks
+	if limit == 0 {
+		return out, ctx.Err()
+	}
+	size := min(limit, max(0, p.Rows-offset))
+	ranks := groupRanks{plan: p}
 	if len(p.order) > 0 {
-		if p.meter != nil {
-			if err := p.meter.Reserve(int64(keep+1) * int64(16+40*len(p.order))); err != nil {
-				return record.Result{}, err
-			}
+		keep := min(p.Rows, offset) + size
+		keys := (keep + 1) * len(p.sortReads)
+		if err := p.meter.Reserve(16*int64(keep) + 40*int64(keys)); err != nil {
+			return record.Result{}, err
 		}
-		ranks = &groupRanks{order: p.order, ids: make([]int, 0, keep), slots: make([]int, keep+1), keys: make([]record.Value, (keep+1)*len(p.order))}
+		ranks.hits = make([]groupRank, 0, keep)
+		ranks.keys = make([]record.Value, keys)
 	}
-	var seen groupIndex
-	var key []record.Value
 	if p.distinct {
-		key = make([]record.Value, width)
+		// Scanning is complete. Group keys now live in keyData, so reuse
+		// the input index to deduplicate the projected tuples.
+		clear(p.index.multi)
 	}
-	out.Values = make([]any, 0, min(p.Rows, limit)*width)
+	out.Values = make([]any, 0, size*len(p.fields))
 	for i := range p.Rows {
 		if err := ctx.Err(); err != nil {
 			return record.Result{}, err
 		}
-		p.current = i
-		if len(p.orders) > 0 {
-			for j, a := range p.aggregates {
-				if a.order > 0 {
-					state := &p.states[i*len(p.aggregates)+j]
-					var start time.Time
-					if p.meter != nil && p.meter.Verbose && state.buffer != nil {
-						start = time.Now()
-						p.meter.Sorted += len(state.buffer.rows)
-					}
-					if err := state.flush(a, p.orders[a.order-1]); err != nil {
-						return record.Result{}, err
-					}
-					if !start.IsZero() {
-						p.meter.SortTime += time.Since(start)
-					}
-					if p.meter != nil {
-						if err := p.meter.Reserve(int64(len(state.data))); err != nil {
-							return record.Result{}, err
-						}
-					}
-				}
-			}
-		}
-		if p.having.Read != nil && p.having.Read() != true {
-			if p.err != nil {
-				return record.Result{}, p.err
-			}
-			continue
-		}
-		if p.distinct {
-			for j, f := range p.fields {
-				key[j] = record.ScalarValue(f.Read())
-			}
-			if p.err != nil {
-				return record.Result{}, p.err
-			}
-			if _, fresh := seen.find(key); !fresh {
-				continue
-			}
-		}
-		if ranks != nil {
-			ranks.add(p, i, keep)
-			if p.err != nil {
-				return record.Result{}, p.err
-			}
-			continue
-		}
-		if offset > 0 {
-			offset--
-			continue
-		}
-		if err := p.emit(&out); err != nil {
+		include, err := p.include(i)
+		switch {
+		case err != nil:
 			return record.Result{}, err
-		}
-		limit--
-		if limit == 0 {
-			break
+		case !include:
+			continue
+		case ranks.hits != nil:
+			ranks.add()
+			if p.err != nil {
+				return record.Result{}, p.err
+			}
+		case offset > 0:
+			offset--
+		default:
+			if err := p.emit(&out); err != nil {
+				return record.Result{}, err
+			}
+			limit--
+			if limit == 0 {
+				return out, ctx.Err()
+			}
 		}
 	}
-	if ranks != nil && len(ranks.ids) > offset {
-		var start time.Time
-		if p.meter != nil && p.meter.Verbose {
-			start = time.Now()
-			p.meter.Sorted += len(ranks.ids)
-		}
-		slices.SortFunc(ranks.ids, ranks.compare)
-		if !start.IsZero() {
-			p.meter.SortTime += time.Since(start)
-		}
-		for _, slot := range ranks.ids[offset:] {
+	if len(ranks.hits) > offset {
+		record.Sort(p.meter, ranks.hits, ranks.compare)
+		for _, hit := range ranks.hits[offset:] {
 			if err := ctx.Err(); err != nil {
 				return record.Result{}, err
 			}
-			p.current = ranks.slots[slot]
+			p.current = hit.group
 			if err := p.emit(&out); err != nil {
 				return record.Result{}, err
 			}
@@ -119,62 +75,95 @@ func (p *Plan) Finish(ctx context.Context, out record.Result, offset, limit int)
 	return out, ctx.Err()
 }
 
+// Finish ordered aggregates before HAVING and deduplicate only the groups
+// that survive. Projection collations can differ from the grouping keys.
+func (p *Plan) include(i int) (bool, error) {
+	p.current = i
+	if len(p.orders) > 0 {
+		for j := range p.aggregates {
+			a := &p.aggregates[j]
+			if a.order == 0 {
+				continue
+			}
+			state := &p.states[i*len(p.aggregates)+j]
+			if err := state.flush(a, p.orders[a.order-1], p.meter); err != nil {
+				return false, err
+			}
+		}
+	}
+	if p.having.Read != nil && p.having.Read() != true {
+		return false, p.err
+	}
+	if !p.distinct {
+		return true, p.err
+	}
+	buf := p.index.buf[:0]
+	for j, f := range p.fields {
+		buf = record.ScalarValue(f.Read()).AppendKey(buf, p.Collations.At(j) == expr.NoCase)
+	}
+	if p.err != nil {
+		return false, p.err
+	}
+	index, fresh := p.index.insert(buf)
+	if !fresh {
+		return false, nil
+	}
+	return true, p.meter.Key(index+1, int64(32+len(buf)))
+}
+
 func (p *Plan) emit(out *record.Result) error {
 	for _, f := range p.fields {
 		out.Values = append(out.Values, f.Read())
 	}
-	if p.meter != nil && p.err == nil {
-		return p.meter.Reserve(limit.RowBytes(out.Values[len(out.Values)-len(p.fields):]))
+	if p.err != nil {
+		return p.err
 	}
-	return p.err
+	return p.meter.Retain(out.Values, len(p.fields))
 }
 
-// Heap indices point into fixed slots. The final slot holds the incoming
-// candidate. Only the winning groups need their output columns evaluated.
+// A rank pairs a group with its first computed sort key. When a group is
+// evicted, the next candidate can overwrite its keys in place.
+type groupRank struct {
+	group, base int
+}
+
 type groupRanks struct {
-	order      []groupOrder
-	ids, slots []int
-	keys       []record.Value
+	plan *Plan
+	hits []groupRank
+	keys []record.Value
+	next int
 }
 
-func (r *groupRanks) add(p *Plan, index, keep int) {
-	pos := len(r.ids)
-	width := len(r.order)
-	r.slots[pos] = index
-	for i, term := range r.order {
-		if term.key >= 0 {
-			r.keys[pos*width+i] = p.keyData[index*len(p.keys)+term.key]
-		} else {
-			r.keys[pos*width+i] = record.ScalarValue(term.read())
-		}
+func (r *groupRanks) add() {
+	p := r.plan
+	hit := groupRank{group: p.current, base: r.next}
+	for i, read := range p.sortReads {
+		r.keys[hit.base+i] = record.ScalarValue(read())
 	}
-	if pos < keep {
-		r.ids = append(r.ids, pos)
-		if len(r.ids) == keep && keep < p.Rows {
-			heap.Init(r)
+	if len(r.hits) < cap(r.hits) {
+		r.hits = append(r.hits, hit)
+		r.next += len(p.sortReads)
+		if len(r.hits) == cap(r.hits) && len(r.hits) < p.Rows {
+			heap.Init(r.hits, r.worse)
 		}
-	} else if r.compare(pos, r.ids[0]) < 0 {
-		slot := r.ids[0]
-		r.slots[slot] = index
-		copy(r.keys[slot*width:], r.keys[pos*width:])
-		heap.Fix(r, 0)
+	} else if r.compare(hit, r.hits[0]) < 0 {
+		r.next, r.hits[0] = r.hits[0].base, hit
+		heap.Down(r.hits, 0, r.worse)
 	}
 }
-func (r *groupRanks) compare(a, b int) int {
-	for i, term := range r.order {
-		if c := term.Compare(r.keys[a*len(r.order)+i], r.keys[b*len(r.order)+i]); c != 0 {
+
+func (r *groupRanks) compare(a, b groupRank) int {
+	p := r.plan
+	for _, term := range p.order {
+		keys, x, y := p.keyData, a.group*len(p.keys), b.group*len(p.keys)
+		if term.computed {
+			keys, x, y = r.keys, a.base, b.base
+		}
+		if c := term.Compare(&keys[x+term.key], &keys[y+term.key]); c != 0 {
 			return c
 		}
 	}
-	return cmp.Compare(r.slots[a], r.slots[b])
+	return cmp.Compare(a.group, b.group)
 }
-func (r *groupRanks) Len() int           { return len(r.ids) }
-func (r *groupRanks) Less(i, j int) bool { return r.compare(r.ids[i], r.ids[j]) > 0 }
-func (r *groupRanks) Swap(i, j int)      { r.ids[i], r.ids[j] = r.ids[j], r.ids[i] }
-func (r *groupRanks) Push(v any)         { r.ids = append(r.ids, v.(int)) }
-func (r *groupRanks) Pop() any {
-	last := len(r.ids) - 1
-	v := r.ids[last]
-	r.ids = r.ids[:last]
-	return v
-}
+
+func (r *groupRanks) worse(i, j int) bool { return r.compare(r.hits[i], r.hits[j]) > 0 }

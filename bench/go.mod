@@ -12,9 +12,7 @@ require (
 
 require (
 	github.com/ebitengine/purego v0.11.3 // indirect
-	github.com/expr-lang/expr v1.17.8 // indirect
 	github.com/go-ole/go-ole v1.3.0 // indirect
-	github.com/kelindar/async v1.6.0 // indirect
 	github.com/kelindar/binary v1.2.3 // indirect
 	github.com/klauspost/compress v1.21.0 // indirect
 	github.com/lufia/plan9stats v0.0.0-20261101121723-be84dd9509a0 // indirect

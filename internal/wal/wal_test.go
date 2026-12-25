@@ -651,3 +651,67 @@ func testWALDir(root string) string {
 func segmentPath(root string, index int) string {
 	return filepath.Join(testWALDir(root), fmt.Sprintf("%020d", index))
 }
+
+func TestReplayCancellation(t *testing.T) {
+	log, err := Open(t.TempDir(), "prefix", "items")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, log.Close()) })
+	for _, v := range []string{"first", "second"} {
+		_, err = log.Append([]byte(v))
+		require.NoError(t, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var seen []string
+	apply := func(_ Position, data []byte) error {
+		seen = append(seen, string(data))
+		cancel()
+		return nil
+	}
+	assert.ErrorIs(t, log.Replay(ctx, apply), context.Canceled)
+	assert.ErrorIs(t, log.Replay(ctx, apply), context.Canceled)
+	assert.Equal(t, []string{"first"}, seen)
+	require.NoError(t, log.Replay(t.Context(), apply))
+	assert.Equal(t, []string{"first", "first", "second"}, seen)
+}
+
+func TestFailedCommit(t *testing.T) {
+	log, err := Open(t.TempDir(), "prefix", "items")
+	require.NoError(t, err)
+	_, err = log.Append([]byte("ok"))
+	require.NoError(t, err)
+
+	// Simulate losing the backing log after a successful commit.
+	require.NoError(t, log.log.Close())
+	require.ErrorContains(t, log.Replay(t.Context(), nil), "first index")
+	require.ErrorContains(t, log.Trim(Position{}, 0), "last index")
+	_, failure := log.Append([]byte("pending"))
+	require.ErrorContains(t, failure, "append WAL")
+	_, err = log.Stage([]byte("retry"))
+	assert.ErrorIs(t, err, failure)
+	assert.ErrorIs(t, log.Trim(Position{}, 0), failure)
+	assert.Equal(t, int64(2), log.Bytes())
+	require.NoError(t, log.Close())
+	assert.Error(t, log.Replay(t.Context(), nil))
+}
+
+func TestOpenFailures(t *testing.T) {
+	for _, tc := range []struct{ fault, want string }{
+		{"root", "create WAL directory"}, {"table", "create WAL directory"}, {"lock", "open WAL lock"},
+	} {
+		t.Run(tc.fault, func(t *testing.T) {
+			root := t.TempDir()
+			switch tc.fault {
+			case "root":
+				root = filepath.Join(root, "file")
+				require.NoError(t, os.WriteFile(root, nil, 0o600))
+			case "table":
+				require.NoError(t, os.WriteFile(testWALDir(root), nil, 0o600))
+			case "lock":
+				require.NoError(t, os.MkdirAll(filepath.Join(testWALDir(root), ".lock"), 0o700))
+			}
+			_, err := Open(root, "prefix", "items")
+			assert.ErrorContains(t, err, tc.want)
+		})
+	}
+}

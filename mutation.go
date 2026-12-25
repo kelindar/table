@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"math"
 	"time"
 
@@ -132,33 +133,34 @@ func (t *Table) edit(ctx context.Context, id string, action func() Receipt) Rece
 
 func (t *Table) admit(ctx context.Context, id string, action func() Receipt) (receipt Receipt, group *writeGroup) {
 	for {
-		if t.store.options.WALDir != "" {
-			t.waiting.Add(1)
-			t.commandMu.Lock()
-			t.waiting.Add(-1)
-		} else {
-			t.commandMu.Lock()
+		if err := t.lockWriter(ctx); err != nil {
+			return Receipt{err: err}, nil
 		}
 		if t.records != nil {
 			break
 		}
 		t.commandMu.Unlock()
-		if err := t.ensureActive(ctx); err != nil {
+		if err := t.runActive(ctx, nil); err != nil {
 			return Receipt{err: err}, nil
 		}
 	}
-	defer t.commandMu.Unlock()
 	defer func() {
-		// Only defer a sync to an existing waiter. An abort or panic also
-		// finishes earlier writers, even if this caller never joined them.
-		if group == nil || t.waiting.Load() == 0 || len(t.staged) >= maxGroupWrites {
-			t.commitGroup()
+		// Transfer ownership only if a writer is actually receiving it.
+		// Otherwise, including cancellation or panic, finish the group.
+		if group != nil && len(t.staged) < maxGroupWrites {
+			select {
+			case t.handoff <- struct{}{}:
+				return
+			default:
+			}
 		}
+		t.commitGroup()
+		t.commandMu.Unlock()
 	}()
 
 	// A callback must see the previous edit to its row.
 	for i := range t.staged {
-		if t.staged[i].mutation.ID == id {
+		if t.staged[i].Mutation.ID == id {
 			t.commitGroup()
 			break
 		}
@@ -278,7 +280,7 @@ func (t *Table) commit(ctx context.Context, m mutation) Receipt {
 			return Receipt{err: ErrBackpressure}
 		}
 	}
-	rowPayload, _, err := t.fields.prepareMutation(t.records[m.ID], m)
+	rowPayload, _, err := t.fields.prepareMutation(t.records[m.ID], m, cacheRows)
 	if err != nil {
 		return Receipt{err: err}
 	}
@@ -298,7 +300,7 @@ func (t *Table) commit(ctx context.Context, m mutation) Receipt {
 		return Receipt{err: err}
 	}
 	receipt := newReceipt()
-	item := stagedWrite{queued{mutation: m, done: receipt.done, size: size, pos: pos}, rowPayload}
+	item := stagedWrite{queued{Mutation: m, done: receipt.done, size: size, pos: pos}, rowPayload}
 	if grouped {
 		if t.group == nil {
 			t.group = &writeGroup{done: make(chan struct{})}
@@ -316,7 +318,7 @@ func (t *Table) publish(writes []stagedWrite) {
 	t.mu.Lock()
 	for i := range writes {
 		item := &writes[i]
-		t.installRow(item.mutation, item.payload)
+		t.installRow(item.Mutation, item.payload)
 		t.enqueue(item.queued)
 	}
 	t.mu.Unlock()
@@ -336,7 +338,7 @@ func (t *Table) enqueue(item queued) {
 }
 
 func (t *Table) apply(m mutation) error {
-	payload, changed, err := t.fields.prepareMutation(t.records[m.ID], m)
+	payload, changed, err := t.fields.prepareMutation(t.records[m.ID], m, cacheRows)
 	if err == nil && changed {
 		t.installRow(m, payload)
 	}
@@ -354,7 +356,7 @@ func (t *Table) installRow(m mutation, payload []byte) {
 }
 
 func (defs fields) applyMutation(records map[string]recordState, m mutation) error {
-	payload, changed, err := defs.prepareMutation(records[m.ID], m)
+	payload, changed, err := defs.prepareMutation(records[m.ID], m, keepFrames)
 	if err != nil || !changed {
 		return err
 	}
@@ -362,35 +364,39 @@ func (defs fields) applyMutation(records map[string]recordState, m mutation) err
 	return nil
 }
 
-// prepareMutation reports whether any field or the existence stamp advances.
-func (defs fields) prepareMutation(current recordState, m mutation) ([]byte, bool, error) {
-	var raw rowPayload
-	patch := func(field string, value cell) error {
-		if old, ok := current.Fields[field]; ok && !newer(m.Stamp, old) {
-			return nil
+// Rows and mutations keep the first edit inline until a second field is set.
+func edits(field string, value cell, values map[string]cell) iter.Seq2[string, cell] {
+	return func(yield func(string, cell) bool) {
+		if field != "" {
+			yield(field, value)
+			return
 		}
-		if err := raw.load(current.Payload); err != nil {
-			return fmt.Errorf("table: decode row payload: %w", err)
+		for name, v := range values {
+			if !yield(name, v) {
+				return
+			}
+		}
+	}
+}
+
+// prepareMutation reports whether any field or the existence stamp advances.
+func (defs fields) prepareMutation(current recordState, m mutation, mode checkpointMode) ([]byte, bool, error) {
+	var raw rowPayload
+	for field, value := range edits(m.Field, m.Value, m.Values) {
+		if old, ok := current.Fields[field]; ok && !newer(m.Stamp, old) {
+			continue
+		}
+		if err := raw.load(current.Payload, 0); err != nil {
+			return nil, false, fmt.Errorf("table: decode row payload: %w", err)
 		}
 		if err := raw.patch(field, value, defs); err != nil {
-			return fmt.Errorf("table: patch row field %q: %w", field, err)
-		}
-		return nil
-	}
-	if m.Field != "" {
-		if err := patch(m.Field, m.Value); err != nil {
-			return nil, false, err
-		}
-	}
-	for field, value := range m.Values {
-		if err := patch(field, value); err != nil {
-			return nil, false, err
+			return nil, false, fmt.Errorf("table: patch row field %q: %w", field, err)
 		}
 	}
 	if raw.json == nil {
 		return current.Payload, m.Existence != existenceUnchanged && newer(m.Stamp, current.Existence), nil
 	}
-	return raw.compress(), true, nil
+	return raw.freeze(mode), true, nil
 }
 
 func installMutation(records map[string]recordState, m mutation, payload []byte) {
@@ -402,12 +408,7 @@ func installMutation(records map[string]recordState, m mutation, payload []byte)
 	if r.Fields == nil && (m.Field != "" || len(m.Values) > 0) {
 		r.Fields = make(map[string]stamp)
 	}
-	if m.Field != "" {
-		if old, ok := r.Fields[m.Field]; !ok || newer(m.Stamp, old) {
-			r.Fields[m.Field] = m.Stamp
-		}
-	}
-	for field := range m.Values {
+	for field := range edits(m.Field, m.Value, m.Values) {
 		if old, ok := r.Fields[field]; !ok || newer(m.Stamp, old) {
 			r.Fields[field] = m.Stamp
 		}

@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -14,14 +15,15 @@ import (
 // Bound outstanding receipts so a bulk statement can share uploads
 // without retaining one receipt for every row in the table.
 type batch struct {
+	b         *binder
+	edit      edits
 	out       Result
 	returning []record.Expression
-	reader    table.RowReader
-	pending   []table.Receipt
+	reader    *table.RowReader
 }
 
-func (b *binder) batch(ctx context.Context, c *ast.ReturningClause) (batch, error) {
-	var w batch
+func (b *binder) batch(ctx context.Context, c *ast.ReturningClause, edit edits) (batch, error) {
+	w := batch{b: b, edit: edit, reader: b.execution.rowReader()}
 	if c != nil {
 		fields, err := b.Project(ctx, c.Columns, &w.out)
 		if err != nil {
@@ -32,282 +34,313 @@ func (b *binder) batch(ctx context.Context, c *ast.ReturningClause) (batch, erro
 	return w, b.done()
 }
 
-func (w *batch) project(b *binder, r table.Row) error {
-	if w.returning == nil {
-		return nil
-	}
-	w.reader.Reset(r)
-	w.out.AppendRow(&w.reader, w.returning)
-	w.reader.Reset(table.Row{})
-	return b.err()
-}
-
-func (w *batch) flush() error {
-	var first error
-	for _, r := range w.pending {
+// Drain every receipt, even when admission failed partway through a batch.
+func (w *batch) flush(pending []table.Receipt, cause error) (Result, error) {
+	for _, r := range pending {
 		if err := r.Wait(); err != nil {
-			if first == nil {
-				first = err
-			}
+			cause = cmp.Or(cause, err)
 		} else {
 			w.out.Affected++
 		}
 	}
-	w.pending = w.pending[:0]
-	return first
+	if cause == nil {
+		return w.out, nil
+	}
+	if w.out.Affected > 0 {
+		cause = fmt.Errorf("bulk write failed (confirmed rows: %d): %w", w.out.Affected, cause)
+	}
+	return Result{}, cause
 }
 
-func (w *batch) add(receipt table.Receipt) error {
-	w.pending = append(w.pending, receipt)
-	if len(w.pending) == 128 {
-		return w.flush()
+// Assignments and the predicate see the same row before any edits.
+// DELETE has no assignments and returns that original row.
+func (w *batch) apply(row *table.Row, tuple int) error {
+	defer w.reader.Reset(table.Row{}) // Release the borrowed row before the callback returns.
+	w.reader.Reset(*row)
+	if keep, err := w.b.accept(w.reader); !keep {
+		return cmp.Or(err, errSkip)
+	}
+	if err := w.edit.apply(w.b, w.reader, row, tuple); err != nil {
+		return err
+	}
+	if w.returning != nil {
+		w.reader.Reset(*row)
+		w.out.AppendRow(w.reader, w.returning)
+	}
+	return w.b.err()
+}
+
+// INSERT consumes one tuple per row. UPDATE reuses one list for every ID.
+func (w *batch) submit(ctx context.Context, t *table.Table, ids []string, i int) (table.Receipt, bool) {
+	if w.edit.columns == nil {
+		var admitted bool
+		r := t.DeleteIf(ctx, ids[i], func(row table.Row) error {
+			err := w.apply(&row, 0)
+			admitted = err == nil
+			return err
+		})
+		return r, admitted
+	}
+	id := ""
+	if ids != nil {
+		id, i = ids[i], 0
+	}
+	row, r := t.Write(ctx, id, func(row *table.Row) error { return w.apply(row, i) })
+	return r, row.ID() != ""
+}
+
+func (w *batch) write(ctx context.Context, t *table.Table, ids []string, count int) (Result, error) {
+	pending := make([]table.Receipt, 0, min(count, 128))
+	for i := range count {
+		receipt, admitted := w.submit(ctx, t, ids, i)
+		if !admitted {
+			failure := receipt.Wait()
+			if ids != nil && (table.IsNotFound(failure) || errors.Is(failure, errSkip)) {
+				continue
+			}
+			return w.flush(pending, failure)
+		}
+		pending = append(pending, receipt)
+		if len(pending) == cap(pending) && i+1 < count {
+			if _, err := w.flush(pending, nil); err != nil {
+				return Result{}, err
+			}
+			pending = pending[:0]
+		}
+	}
+	return w.flush(pending, nil)
+}
+
+// A single row-major buffer holds INSERT tuples or one UPDATE assignment list.
+// Expressions overwrite their slots before any edits are applied to the row.
+type edits struct {
+	columns  []*ast.Ident
+	values   []any
+	computed []record.Expression
+}
+
+func (b *binder) edits(cols []*ast.Ident) (edits, error) {
+	seen := make(map[string]bool, len(cols))
+	for _, c := range cols {
+		if b.schema[c.Name] == "" || seen[c.Name] {
+			return edits{}, fmt.Errorf("invalid or duplicate column %q", c.Name)
+		}
+		seen[c.Name] = true
+	}
+	return edits{columns: cols}, nil
+}
+
+func (e *edits) bind(ctx context.Context, b *binder, lists []*ast.ExprList) error {
+	width := len(e.columns)
+	for _, list := range lists {
+		if len(list.Exprs) != width {
+			return fmt.Errorf("column and value counts differ")
+		}
+	}
+	e.values = make([]any, width*len(lists))
+	for i, list := range lists {
+		if err := e.bindRow(ctx, b, i*width, list.Exprs); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func (w *batch) finish(err error) (Result, error) {
-	if wait := w.flush(); err == nil {
-		err = wait
-	}
-	if err != nil {
-		if w.out.Affected > 0 {
-			err = fmt.Errorf("bulk write failed (confirmed rows: %d): %w", w.out.Affected, err)
+func (e *edits) bindRow(ctx context.Context, b *binder, start int, xs []ast.Expr) error {
+	for j, x := range xs {
+		k := start + j
+		if plan.IsValue(x) {
+			v, err := b.Value(x)
+			if err != nil {
+				return err
+			}
+			if v == nil {
+				return nullField(e.columns[j].Name)
+			}
+			e.values[k] = v
+			continue
 		}
-		return Result{}, err
+		if e.computed == nil {
+			e.computed = make([]record.Expression, len(e.values))
+		}
+		f, err := b.Expr(ctx, x)
+		if err != nil {
+			return err
+		}
+		e.computed[k] = f
 	}
-	return w.out, nil
+	return nil
+}
+
+func nullField(name string) error {
+	return fmt.Errorf("cannot store SQL NULL in %q: %w", name, table.ErrInvalidValue)
+}
+
+// Evaluate all expressions against the pre-update image. Abort before any
+// values are staged if one expression fails or produces NULL.
+func (e *edits) evaluate(b *binder, reader *table.RowReader, start int) error {
+	for j, f := range e.computed[start : start+len(e.columns)] {
+		if f.Kind == "" {
+			continue
+		}
+		v := f.Value(reader)
+		if err := b.err(); err != nil {
+			return err
+		}
+		if v == nil {
+			return nullField(e.columns[j].Name)
+		}
+		e.values[start+j] = v
+	}
+	return nil
+}
+
+func (e *edits) apply(b *binder, reader *table.RowReader, row *table.Row, i int) error {
+	start := i * len(e.columns)
+	if e.computed != nil {
+		if err := e.evaluate(b, reader, start); err != nil {
+			return err
+		}
+	}
+	values := e.values[start:]
+	for j, c := range e.columns {
+		v := values[j]
+		if v == nil {
+			return nullField(c.Name)
+		}
+		if text, ok := v.(string); ok && b.schema[c.Name] == "JSON" {
+			v = []byte(text)
+		}
+		if err := row.Set(c.Name, v); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (b *binder) insert(ctx context.Context, t *table.Table, n *ast.InsertStatement, source *plan.Statement) (Result, error) {
-	if source == nil {
-		if err := b.checkWrites(len(n.ValueLists), n.ReturningClause); err != nil {
-			return Result{}, err
-		}
+	if err := b.checkWrites(len(n.ValueLists), n.ReturningClause); err != nil {
+		return Result{}, err
 	}
-	var edits []func(*table.Row) error
-	var selected Result
-	if source == nil {
-		edits = make([]func(*table.Row) error, len(n.ValueLists))
-		for i, list := range n.ValueLists {
-			edit, err := b.values(ctx, n.Columns, list.Exprs, false)
-			if err != nil {
-				return Result{}, err
-			}
-			edits[i] = edit
-		}
-	} else {
-		var from *table.Table
-		var err error
-		input := binder{validate: b.validate, store: b.store, args: b.args, buffer: true}
-		if source.Catalog {
-			if err = input.loadCatalog(ctx, source.Name); err != nil {
-				return Result{}, err
-			}
-		} else if source.Name != "" {
-			from, err = b.store.Open(ctx, source.Name, nil)
-			if err != nil {
-				return Result{}, err
-			}
-			input.schema = from.Schema()
-		}
-		// Evaluate the source before writing, including for a self-insert.
-		selected, err = input.selectRows(ctx, from, source.Node.(*ast.SelectStatement), &Statement{Statement: *source})
-		if err != nil {
-			return Result{}, err
-		}
-		b.args, b.now = input.args, input.now
-		if len(selected.Columns) != len(n.Columns) {
-			return Result{}, fmt.Errorf("column and value counts differ")
-		}
-		seen := make(map[string]bool)
-		for _, c := range n.Columns {
-			if b.schema[c.Name] == "" || seen[c.Name] {
-				return Result{}, fmt.Errorf("invalid or duplicate column %q", c.Name)
-			}
-			seen[c.Name] = true
-		}
-	}
-	w, err := b.batch(ctx, n.ReturningClause)
+	edits, err := b.edits(n.Columns)
 	if err != nil {
 		return Result{}, err
 	}
-	size := len(edits)
 	if source != nil {
-		size = len(selected.Values) / len(n.Columns)
+		err = edits.selectFrom(ctx, b, n, source)
+	} else {
+		schema := b.schema
+		b.schema = nil // VALUES expressions cannot reference the destination row.
+		err = edits.bind(ctx, b, n.ValueLists)
+		b.schema = schema
 	}
-	if err := b.checkWrites(size, n.ReturningClause); err != nil || b.validate {
+	if err != nil {
 		return Result{}, err
 	}
-	for i := range size {
-		row, r := t.Insert(ctx, func(row *table.Row) error {
-			if source == nil {
-				if err := edits[i](row); err != nil {
-					return err
-				}
-			} else {
-				for j, c := range n.Columns {
-					v := selected.Values[i*len(n.Columns)+j]
-					if v == nil {
-						return table.ErrInvalidValue
-					}
-					if text, ok := v.(string); ok && b.schema[c.Name] == "JSON" {
-						v = []byte(text)
-					}
-					if err := row.Set(c.Name, v); err != nil {
-						return err
-					}
-				}
-			}
-			return w.project(b, *row)
-		})
-		if row.ID() == "" {
-			return w.finish(r.Wait())
-		}
-		if err := w.add(r); err != nil {
-			return w.finish(err)
+	w, err := b.batch(ctx, n.ReturningClause, edits)
+	if err != nil || b.validate {
+		return Result{}, err
+	}
+	return w.write(ctx, t, nil, len(edits.values)/len(n.Columns))
+}
+
+// Materialize the source before writing, including for a self-insert.
+func (e *edits) selectFrom(ctx context.Context, b *binder, n *ast.InsertStatement, source *plan.Statement) error {
+	input := binder{validate: b.validate, engine: b.engine, args: b.args, mode: nestedSelect}
+	from, err := input.openSource(ctx, source)
+	if err != nil {
+		return err
+	}
+	selected, err := input.selectRows(ctx, from, n.Select, &Statement{Statement: *source})
+	if err != nil {
+		return err
+	}
+	b.args, b.now = input.args, input.now
+	if len(selected.Columns) != len(e.columns) {
+		return fmt.Errorf("column and value counts differ")
+	}
+	e.values = selected.Values
+	return b.checkWrites(len(e.values)/len(e.columns), n.ReturningClause)
+}
+
+// An ordered write binds WHERE during SELECT. Keep the predicate for
+// rechecking candidates after the read lock has been released.
+func (b *binder) writeIDs(ctx context.Context, t *table.Table, access plan.Access, window *ast.SelectStatement, scratch *[1]string) ([]string, error) {
+	if window == nil {
+		return b.bindAccess(ctx, access, scratch)
+	}
+	b.mode = writeCandidates
+	selected, err := b.selectRows(ctx, t, window, &Statement{Statement: plan.Statement{Access: access}})
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, len(selected.Values))
+	for i, id := range selected.Values {
+		var ok bool
+		if ids[i], ok = id.(string); !ok {
+			return nil, table.ErrInvalidID
 		}
 	}
-	return w.finish(nil)
+	return ids, nil
 }
 
 var errSkip = errors.New("row no longer matches")
 
 func (b *binder) change(ctx context.Context, t *table.Table, access plan.Access, set *plan.Assignments, returning *ast.ReturningClause, window *ast.SelectStatement) (Result, error) {
-	var edit func(*table.Row) error
+	var edit edits
 	if set != nil {
 		var err error
-		edit, err = b.values(ctx, set.Cols, set.Values, true)
+		edit, err = b.edits(set.Cols)
 		if err != nil {
 			return Result{}, err
 		}
-	}
-	scan, err := b.bindAccess(ctx, access)
-	if err != nil {
-		return Result{}, err
-	}
-	if window != nil {
-		// Reuse SELECT ranking and limits, then recheck the bound predicate under the writer lock.
-		input := *b
-		input.selection = &scan
-		input.buffer = true
-		selected, err := input.selectRows(ctx, t, window, &Statement{})
-		if err != nil {
+		if err := edit.bind(ctx, b, []*ast.ExprList{{Exprs: set.Values}}); err != nil {
 			return Result{}, err
 		}
-		b.args = input.args
-		scan.lookup = true
-		scan.one = ""
-		scan.ids = make([]string, len(selected.Values))
-		for i, id := range selected.Values {
-			scan.ids[i] = id.(string)
-		}
 	}
-	w, err := b.batch(ctx, returning)
+	ids, err := b.writeIDs(ctx, t, access, window, new([1]string))
 	if err != nil {
 		return Result{}, err
 	}
-	if b.validate {
-		return Result{}, nil
+	w, err := b.batch(ctx, returning, edit)
+	if err != nil || b.validate {
+		return Result{}, err
 	}
-	matches := func(row table.Row) bool {
-		if scan.match == nil {
-			return true
-		}
-		w.reader.Reset(row)
-		keep := scan.match(&w.reader)
-		w.reader.Reset(table.Row{})
-		return keep
-	}
-	ids := scan.ids
-	if scan.one != "" {
-		ids = []string{scan.one}
-	}
-	if !scan.lookup {
+	if ids == nil {
 		// Each holds a read lock. Collect only IDs and release it before writes.
 		for row, err := range t.Each(ctx) {
 			if err != nil {
 				return Result{}, err
 			}
-			if matches(row) {
-				if err := b.checkWrites(len(ids)+1, returning); err != nil {
-					return Result{}, err
-				}
-				ids = append(ids, row.ID())
+			w.reader.Reset(row)
+			keep, err := b.accept(w.reader)
+			switch {
+			case err != nil:
+				return Result{}, err
+			case !keep:
+				continue
 			}
-			if err := b.err(); err != nil {
+			if err := b.checkWrites(len(ids)+1, returning); err != nil {
 				return Result{}, err
 			}
+			ids = append(ids, row.ID())
 		}
 	}
 	if err := b.checkWrites(len(ids), returning); err != nil {
 		return Result{}, err
 	}
-	apply := func(row *table.Row) error {
-		ok := matches(*row)
-		if err := b.err(); err != nil {
-			return err
-		}
-		if !ok {
-			return errSkip
-		}
-		if edit != nil {
-			if err := edit(row); err != nil {
-				return err
-			}
-		}
-		return w.project(b, *row)
-	}
-	for _, id := range ids {
-		var receipt table.Receipt
-		var admitted bool
-		if edit == nil {
-			receipt = t.DeleteIf(ctx, id, func(row table.Row) error {
-				if err := apply(&row); err != nil {
-					return err
-				}
-				admitted = true
-				return nil
-			})
-		} else {
-			var row table.Row
-			row, receipt = t.Write(ctx, id, apply)
-			admitted = row.ID() != ""
-		}
-		if !admitted {
-			err := receipt.Wait()
-			if table.IsNotFound(err) || errors.Is(err, errSkip) {
-				continue
-			}
-			return w.finish(err)
-		}
-		if err := w.add(receipt); err != nil {
-			return w.finish(err)
-		}
-	}
-	return w.finish(nil)
-}
-
-func (s *Statement) write(ctx context.Context, b *binder, t *table.Table) (Result, error) {
-	switch n := s.Node.(type) {
-	case *ast.InsertStatement:
-		return b.insert(ctx, t, n, s.Source)
-	case *ast.UpdateStatement:
-		return b.change(ctx, t, s.Access, s.Edits, n.ReturningClause, s.Window)
-	case *ast.DeleteStatement:
-		return b.change(ctx, t, s.Access, nil, n.ReturningClause, s.Window)
-	}
-	return Result{}, fmt.Errorf("expected write statement")
+	return w.write(ctx, t, ids, len(ids))
 }
 
 // Check candidates before issuing the first receipt, even for direct ID lists.
 func (b *binder) checkWrites(rows int, returning *ast.ReturningClause) error {
-	if b.options == nil {
+	if b.engine == nil {
 		return nil
 	}
-	if n := b.options.MaxAffectedRows; n > 0 && rows > n {
+	if n := b.engine.Options.MaxAffectedRows; n > 0 && rows > n {
 		return Failure("limit", fmt.Errorf("write exceeds %d candidate rows", n))
 	}
-	if n := b.options.MaxReturningRows; returning != nil && n > 0 && rows > n {
+	if n := b.engine.Options.MaxReturningRows; returning != nil && n > 0 && rows > n {
 		return Failure("limit", fmt.Errorf("RETURNING exceeds %d rows", n))
 	}
 	return nil

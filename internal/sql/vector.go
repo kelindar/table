@@ -17,17 +17,17 @@ import (
 func (b *binder) vector(ctx context.Context, n *ast.Call) (record.Expression, error) {
 	name := strings.ToLower(n.Name.Name)
 	unary := strings.HasPrefix(name, "vector_")
-	if unary && len(n.Args) != 1 || !unary && len(n.Args) != 2 {
+	switch {
+	case unary && len(n.Args) != 1 || !unary && len(n.Args) != 2:
 		return record.Expression{}, fmt.Errorf("invalid arguments to %s", name)
-	}
-	if n.Filter != nil || n.Over != nil || n.Distinct.IsValid() || n.Schema != nil || n.All.IsValid() || n.Star.IsValid() {
+	case n.Filter != nil || n.Over != nil || n.Distinct.IsValid() || n.Schema != nil || n.All.IsValid() || n.Star.IsValid():
 		return record.Expression{}, fmt.Errorf("unsupported function %q", n.Name.Name)
 	}
 	col, ok := n.Args[0].(*ast.Ident)
-	if !ok || !strings.HasPrefix(b.schema[col.Name], "VECTOR") {
+	switch {
+	case !ok || !strings.HasPrefix(b.schema[col.Name], "VECTOR"):
 		return record.Expression{}, fmt.Errorf("expected vector column")
-	}
-	if unary {
+	case unary:
 		return vectorUnary(name, col.Name), nil
 	}
 	arg, err := b.Value(n.Args[1])
@@ -39,7 +39,9 @@ func (b *binder) vector(ctx context.Context, n *ast.Call) (record.Expression, er
 		metricName = "cosine_distance"
 	}
 	if previous := b.distance; previous != nil && previous.name == metricName && previous.column == col.Name && previous.equal(arg) {
-		previous.reader.shared = true
+		// An ordered write can see different versions of the same ID in
+		// the scan, the locked predicate and RETURNING. Only reuse the query.
+		previous.reader.shared = b.mode != writeCandidates
 		return previous.reader.metric(name), nil
 	}
 	v, _ := arg.([]float32)
@@ -47,7 +49,7 @@ func (b *binder) vector(ctx context.Context, n *ast.Call) (record.Expression, er
 		if b.validate {
 			return record.Expression{Kind: "number", Number: func(*table.RowReader) (float64, bool) { return 0, false }}, nil
 		}
-		v, err = b.store.EmbedText(ctx, text)
+		v, err = b.engine.Store.EmbedText(ctx, text)
 		if err != nil {
 			return record.Expression{}, err
 		}
@@ -80,10 +82,10 @@ func (b *binder) vector(ctx context.Context, n *ast.Call) (record.Expression, er
 		return reader.metric(name), nil
 	}
 	q, valid := simd.NewCosine(v)
-	if !valid {
+	switch {
+	case !valid:
 		return record.Expression{}, fmt.Errorf("%s: %w", name, table.ErrInvalidValue)
-	}
-	if name == "cosine_similarity" && !b.shareDistance {
+	case name == "cosine_similarity" && !b.shareDistance:
 		return record.Expression{Kind: "number", Number: func(r *table.RowReader) (float64, bool) {
 			d, ok := readDistance(r, col.Name, q)
 			if !ok {
@@ -91,8 +93,7 @@ func (b *binder) vector(ctx context.Context, n *ast.Call) (record.Expression, er
 			}
 			return 1 - d, true
 		}}, nil
-	}
-	if !b.shareDistance {
+	case !b.shareDistance:
 		return record.Expression{Name: "cosine_distance", Kind: "number", Number: func(r *table.RowReader) (float64, bool) { return readDistance(r, col.Name, q) }}, nil
 	}
 	reader := &distanceReader{column: col.Name, query: q}

@@ -3,44 +3,44 @@ package upload
 
 import (
 	"context"
-	"errors"
 	"math/rand"
+	"sync"
 	"time"
-
-	"github.com/kelindar/async"
 )
 
-// ErrBackpressure reports a full pending-work queue.
-var ErrBackpressure = errors.New("table: pending writes full")
-
-// Pool owns a bounded worker queue. Stop must follow completion of all producers.
+// Pool runs uploads on a fixed number of workers. Stop owns their lifetime.
 type Pool struct {
-	tasks   chan async.Task[struct{}]
-	consume async.Awaiter
+	tasks   chan func()
+	workers sync.WaitGroup
 }
 
-// New starts workers using ctx for their lifetime.
-func New(ctx context.Context, workers int) *Pool {
-	tasks := make(chan async.Task[struct{}], workers)
-	return &Pool{tasks: tasks, consume: async.Consume(ctx, workers, tasks)}
+// New starts a fixed number of workers with a bounded waiting queue.
+func New(workers, backlog int) *Pool {
+	p := &Pool{tasks: make(chan func(), backlog)}
+	for range workers {
+		p.workers.Go(func() {
+			for upload := range p.tasks {
+				upload()
+			}
+		})
+	}
+	return p
 }
 
-// Enqueue submits work without waiting for queue capacity.
-func (p *Pool) Enqueue(ctx context.Context, task async.Task[struct{}]) error {
+// TryEnqueue must not block while the caller holds the table's command lock.
+func (p *Pool) TryEnqueue(upload func()) bool {
 	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case p.tasks <- task:
-		return nil
+	case p.tasks <- upload:
+		return true
 	default:
-		return ErrBackpressure
+		return false
 	}
 }
 
-// Stop closes the queue and waits for all tasks. Call exactly once after draining.
-func (p *Pool) Stop() error {
+// Stop drains accepted uploads. Call once after all producers have stopped.
+func (p *Pool) Stop() {
 	close(p.tasks)
-	return p.consume.Wait()
+	p.workers.Wait()
 }
 
 // Delay returns capped exponential backoff with jitter.

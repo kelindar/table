@@ -9,6 +9,12 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+// borrowJSON is a read-only view for scanning. Copy any strings that
+// outlive the input, including keys and values returned by gjson.
+func borrowJSON(data []byte) string {
+	return unsafe.String(unsafe.SliceData(data), len(data))
+}
+
 // compactField holds byte offsets in a flat object, excluding the key
 // quotes and including the value quotes. It retains no input bytes.
 type compactField struct {
@@ -23,8 +29,7 @@ func scanCompact(data []byte, fields []compactField) int {
 	if len(data) < 7 || data[0] != '{' || data[len(data)-1] != '}' {
 		return 0
 	}
-	// This view is read-only and never escapes validation.
-	raw := unsafe.String(unsafe.SliceData(data), len(data))
+	raw := borrowJSON(data)
 	n := 0
 	for pos := 1; pos < len(data)-1; {
 		if n == len(fields) || data[pos] != '"' {

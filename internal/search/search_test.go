@@ -2,6 +2,7 @@ package search
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -58,6 +59,61 @@ func BenchmarkText(b *testing.B) {
 		b.Run(pattern, func(b *testing.B) {
 			for b.Loop() {
 				match(s)
+			}
+		})
+	}
+}
+
+func TestPattern(t *testing.T) {
+	for _, tc := range []struct {
+		pattern, escape, input string
+		fold, want             bool
+	}{
+		{"a_%", "", "a\n", false, true},
+		{"a!_%", "!", "A_2", true, true},
+		{"a!_%", "!", "ab", true, false},
+		{"_!%", "!", "界%", false, true},
+		{"abc!", "!", "abc", false, false},
+	} {
+		t.Run(tc.pattern, func(t *testing.T) {
+			match, err := Pattern(tc.pattern, tc.escape, tc.fold)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, match(tc.input))
+		})
+	}
+}
+
+func TestGlob(t *testing.T) {
+	for pattern, want := range map[string]bool{
+		"a?*": true, "a[0-9]?": true, "a[^0-9]*": false, "a[3][]]": true, "a[3": false,
+	} {
+		t.Run(pattern, func(t *testing.T) {
+			match, err := Glob(pattern)
+			require.NoError(t, err)
+			assert.Equal(t, want, match("a3]"))
+		})
+	}
+	_, err := Glob("[z-a]")
+	assert.Error(t, err)
+}
+
+func BenchmarkNearest(b *testing.B) {
+	const count = 1024
+	input := make([]Hit, count)
+	for i := range input {
+		input[i] = Hit{ID: strconv.Itoa(i), Distance: float64(i * 157 % count)}
+	}
+	for _, n := range []int{1, 10, count} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			hits := make([]Hit, count)
+			b.ReportAllocs()
+			for b.Loop() {
+				copy(hits, input)
+				for hit := range Nearest(hits) {
+					if hit.Distance == float64(n-1) {
+						break
+					}
+				}
 			}
 		})
 	}

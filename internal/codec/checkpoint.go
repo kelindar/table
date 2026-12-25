@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"math"
 	"reflect"
 
 	kbinary "github.com/kelindar/binary"
@@ -39,9 +40,7 @@ func (*Checkpoint) GetBinaryCodec() kbinary.Codec { return checkpointCodec{} }
 
 func (checkpointCodec) EncodeTo(e *kbinary.Encoder, value reflect.Value) error {
 	checkpoint := value.Interface().(Checkpoint)
-	if err := e.Encode(checkpoint.SchemaHash); err != nil {
-		return err
-	}
+	e.WriteUvarint(checkpoint.SchemaHash)
 	if err := e.Encode(checkpoint.Coverage); err != nil {
 		return err
 	}
@@ -72,82 +71,88 @@ func (checkpointCodec) EncodeTo(e *kbinary.Encoder, value reflect.Value) error {
 
 func (checkpointCodec) DecodeTo(d *kbinary.Decoder, value reflect.Value) error {
 	checkpoint := value.Addr().Interface().(*Checkpoint)
-	if err := d.Decode(&checkpoint.SchemaHash); err != nil {
+	var err error
+	if checkpoint.SchemaHash, err = d.ReadUvarint(); err != nil {
 		return err
 	}
 	if err := d.Decode(&checkpoint.Coverage); err != nil {
 		return err
 	}
-	if err := d.Decode(&checkpoint.MaxClock); err != nil {
+	// Field IDs and actors repeat across rows. Own each distinct string once.
+	intern := make(map[string]string)
+	if checkpoint.MaxClock, err = readCheckpointStamp(d, intern, ""); err != nil {
 		return err
 	}
-	count, err := readCheckpointCount(d, 8)
+	records, count, err := checkpointMap[Record](d, 8)
 	if err != nil {
 		return err
 	}
-	capacity := 0
-	if d.Available() >= 0 {
-		capacity = count
-	}
-	checkpoint.Records = make(map[string]Record, capacity)
-
-	// Field IDs and actors repeat across rows; own each distinct string once.
-	strings := map[string]string{checkpoint.MaxClock.Actor: checkpoint.MaxClock.Actor}
 	for range count {
-		key, err := readCheckpointKey(d)
+		// The one-byte existence flag immediately follows the row ID.
+		length, err := d.ReadUint16()
 		if err != nil {
 			return err
 		}
-		id := string(key)
-		var record Record
-		if record.Exists, err = d.ReadBool(); err != nil {
+		header, err := d.Slice(int(length) + 1)
+		switch {
+		case err != nil:
+			return err
+		case header[length] > 1:
+			return fmt.Errorf("table: invalid checkpoint existence flag")
+		}
+		id := string(header[:length])
+		record := Record{Exists: header[length] == 1}
+		if record.Existence, err = readCheckpointStamp(d, intern, checkpoint.MaxClock.Actor); err != nil {
 			return err
 		}
-		if record.Existence, err = readCheckpointStamp(d, strings); err != nil {
+		var fields int
+		if record.Fields, fields, err = checkpointMap[Stamp](d, 5); err != nil {
 			return err
 		}
-		fields, err := readCheckpointCount(d, 5)
-		if err != nil {
-			return err
-		}
-		capacity := 0
-		if d.Available() >= 0 {
-			capacity = fields
-		}
-		record.Fields = make(map[string]Stamp, capacity)
 		for range fields {
 			key, err := readCheckpointKey(d)
 			if err != nil {
 				return err
 			}
-			field := checkpointString(strings, key)
-			marker, err := readCheckpointStamp(d, strings)
+			field := checkpointString(intern, key)
+			marker, err := readCheckpointStamp(d, intern, checkpoint.MaxClock.Actor)
 			if err != nil {
 				return err
 			}
 			record.Fields[field] = marker
 		}
-		payload, err := d.ReadSlice()
-		if err != nil {
-			return err
+		if len(record.Fields) != fields {
+			return fmt.Errorf("table: duplicate checkpoint field")
 		}
-		if len(payload) > 0 {
+		payload, err := d.ReadSlice()
+		switch {
+		case err != nil:
+			return err
+		case len(payload) > 0:
 			record.Payload = bytes.Clone(payload)
 		}
-		checkpoint.Records[id] = record
+		records[id] = record
 	}
+	if len(records) != count {
+		return fmt.Errorf("table: duplicate checkpoint row")
+	}
+	checkpoint.Records = records
 	return nil
 }
 
-func readCheckpointCount(d *kbinary.Decoder, minBytes int) (int, error) {
+// Only preallocate when the remaining input can hold every entry.
+func checkpointMap[T any](d *kbinary.Decoder, minBytes int) (map[string]T, int, error) {
 	count, err := d.ReadUvarint()
-	switch {
+	var capacity int
+	switch available := d.Available(); {
 	case err != nil:
-		return 0, err
-	case count > uint64(^uint(0)>>1) || d.Available() >= 0 && count > uint64(d.Available()/minBytes):
-		return 0, io.ErrUnexpectedEOF
+		return nil, 0, err
+	case count > math.MaxInt || available >= 0 && count > uint64(available/minBytes):
+		return nil, 0, io.ErrUnexpectedEOF
+	case available >= 0:
+		capacity = int(count)
 	}
-	return int(count), nil
+	return make(map[string]T, capacity), int(count), nil
 }
 
 func readCheckpointKey(d *kbinary.Decoder) ([]byte, error) {
@@ -167,20 +172,27 @@ func checkpointString(strings map[string]string, raw []byte) string {
 	return value
 }
 
-func readCheckpointStamp(d *kbinary.Decoder, strings map[string]string) (Stamp, error) {
+func readCheckpointStamp(d *kbinary.Decoder, strings map[string]string, actor string) (Stamp, error) {
 	physical, err := d.ReadVarint()
 	if err != nil {
 		return Stamp{}, err
 	}
 	logical, err := d.ReadUvarint()
+	switch {
+	case err != nil:
+		return Stamp{}, err
+	case logical > math.MaxUint32:
+		return Stamp{}, fmt.Errorf("table: checkpoint logical clock overflow")
+	}
+	raw, err := d.ReadSlice()
 	if err != nil {
 		return Stamp{}, err
 	}
-	actor, err := d.ReadSlice()
-	if err != nil {
-		return Stamp{}, err
+	// A single-writer checkpoint can reuse the header actor directly.
+	if actor != string(raw) {
+		actor = checkpointString(strings, raw)
 	}
-	return Stamp{Physical: physical, Logical: uint32(logical), Actor: checkpointString(strings, actor)}, nil
+	return Stamp{Physical: physical, Logical: uint32(logical), Actor: actor}, nil
 }
 
 func writeCheckpointStamp(e *kbinary.Encoder, marker Stamp) {

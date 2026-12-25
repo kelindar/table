@@ -3,6 +3,7 @@ package sql_test
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"math"
 	"strings"
@@ -151,6 +152,37 @@ func TestRegisteredDriver(t *testing.T) {
 	assert.Equal(t, "things", name)
 	require.NoError(t, reader.QueryRow("SELECT name FROM things").Scan(&name))
 	assert.Equal(t, "blue", name)
+
+	t.Run("standalone connection", func(t *testing.T) {
+		conn, err := reader.Driver().Open("s3://example/shared")
+		require.NoError(t, err)
+		defer func() { assert.NoError(t, conn.Close()) }()
+		query, err := conn.Prepare("SELECT name FROM things WHERE name=?")
+		require.NoError(t, err)
+		assert.Equal(t, 1, query.NumInput())
+		assert.NoError(t, query.Close())
+	})
+
+	t.Run("cancel before connect", func(t *testing.T) {
+		d, ok := reader.Driver().(driver.DriverContext)
+		require.True(t, ok)
+		c, err := d.OpenConnector("s3://example/shared")
+		require.NoError(t, err)
+		pool := sql.OpenDB(c)
+		defer func() { assert.NoError(t, pool.Close()) }()
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, err = c.Connect(ctx)
+		assert.ErrorIs(t, err, context.Canceled)
+	})
+}
+
+func TestConnectionErrors(t *testing.T) {
+	db := tablesql.Open(nil)
+	defer func() { assert.NoError(t, db.Close()) }()
+	assert.ErrorContains(t, db.Ping(), "nil store")
+	_, err := db.Driver().Open("invalid")
+	assert.ErrorContains(t, err, "expected s3://")
 }
 
 type embedder struct{ calls int }
@@ -554,6 +586,34 @@ func TestOrderBy(t *testing.T) {
 	}
 }
 
+func TestDateOrder(t *testing.T) {
+	db, _ := database(t)
+	_, err := db.Exec("CREATE TABLE moments (stamp TEXT)")
+	require.NoError(t, err)
+	first := time.Date(1500, 1, 1, 0, 0, 0, 99, time.UTC)
+	last := time.Date(2500, 1, 1, 0, 0, 0, 2, time.UTC)
+	for _, d := range []time.Time{last, first, last.Add(-1), first} {
+		_, err := db.Exec("INSERT INTO moments (stamp) VALUES (?)", d.Format(time.RFC3339Nano))
+		require.NoError(t, err)
+	}
+	for _, q := range []string{
+		"SELECT CAST(stamp AS DATETIME) AS d FROM moments ORDER BY d DESC LIMIT 1",
+		"SELECT CAST(stamp AS DATETIME) AS d FROM moments ORDER BY d DESC, stamp LIMIT 1",
+		"SELECT MAX(CAST(stamp AS DATETIME)) FROM moments",
+	} {
+		var got time.Time
+		require.NoError(t, db.QueryRow(q).Scan(&got), q)
+		assert.Equal(t, last, got, q)
+	}
+	var count int
+	require.NoError(t, db.QueryRow("SELECT COUNT(DISTINCT CAST(stamp AS DATETIME)) FROM moments").Scan(&count))
+	assert.Equal(t, 3, count)
+	zone := last.In(time.FixedZone("East", 7200))
+	var got time.Time
+	require.NoError(t, db.QueryRow("SELECT ? AS d ORDER BY d", zone).Scan(&got))
+	assert.Equal(t, zone, got)
+}
+
 func TestOrderHeap(t *testing.T) {
 	db, _ := database(t)
 	_, err := db.Exec("CREATE TABLE scores (n INTEGER)")
@@ -721,6 +781,23 @@ func TestColumnTypes(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, stmt.QueryRow().Scan(&name))
 	require.Equal(t, "books", name)
+	t.Run("catalog star", func(t *testing.T) {
+		rows, err := db.Query("SELECT * FROM information_schema.columns WHERE ordinal_position=1")
+		require.NoError(t, err)
+		defer func() { assert.NoError(t, rows.Close()) }()
+		names, err := rows.Columns()
+		require.NoError(t, err)
+		assert.Equal(t, []string{"column_name", "data_type", "is_nullable", "ordinal_position", "table_name", "table_schema"}, names)
+		require.True(t, rows.Next())
+		var column, typ, nullable, owner, schema string
+		var ordinal int64
+		require.NoError(t, rows.Scan(&column, &typ, &nullable, &ordinal, &owner, &schema))
+		assert.Equal(t, []string{"_id", "TEXT", "NO", "books", "main"}, []string{column, typ, nullable, owner, schema})
+		assert.Equal(t, int64(1), ordinal)
+		assert.False(t, rows.Next())
+		require.NoError(t, rows.Err())
+		require.ErrorContains(t, db.QueryRow("SELECT missing FROM information_schema.tables").Scan(&column), "unknown catalog column")
+	})
 	rows, err := db.Query("SELECT column_name,ordinal_position FROM information_schema.columns WHERE table_name=? ORDER BY ordinal_position DESC", "books")
 	require.NoError(t, err)
 	defer rows.Close()
@@ -925,6 +1002,41 @@ func TestSubsetPlans(t *testing.T) {
 	assert.Equal(t, 6, n)
 }
 
+func TestIDSelection(t *testing.T) {
+	db, _ := database(t)
+	_, err := db.Exec("CREATE TABLE docs(n INTEGER)")
+	require.NoError(t, err)
+	rows, err := db.Query("INSERT INTO docs(n) VALUES(1),(2),(3) RETURNING _id")
+	require.NoError(t, err)
+	ids := collectRows(t, rows)
+	require.Len(t, ids, 3)
+	a, b := ids[0]["_id"], ids[1]["_id"]
+
+	for _, query := range []string{
+		"UPDATE docs SET n=0 WHERE _id=NULL",
+		"DELETE FROM docs WHERE _id IN ('',NULL)",
+		"DELETE FROM docs WHERE _id=? AND _id=? ORDER BY n LIMIT 1",
+	} {
+		var args []any
+		if strings.Contains(query, "?") {
+			args = []any{a, b}
+		}
+		res, err := db.Exec(query, args...)
+		require.NoError(t, err)
+		n, err := res.RowsAffected()
+		require.NoError(t, err)
+		assert.Zero(t, n, query)
+	}
+
+	var n int
+	require.NoError(t, db.QueryRow("UPDATE docs SET n=n+? WHERE n>? AND _id IN (?,?,?,NULL) AND _id=? AND n<? ORDER BY n LIMIT ? RETURNING n", 10, 0, b, a, b, b, 3, 1).Scan(&n))
+	assert.Equal(t, 12, n)
+	require.NoError(t, db.QueryRow("SELECT sum(n) FROM docs").Scan(&n))
+	assert.Equal(t, 16, n)
+	err = db.QueryRow("SELECT n FROM docs WHERE _id=NULL AND _id=?", 42).Scan(&n)
+	assert.ErrorIs(t, err, table.ErrInvalidID)
+}
+
 func TestSQLAnalytics(t *testing.T) {
 	db, _ := database(t)
 	for _, q := range []string{
@@ -1038,6 +1150,11 @@ func TestAgentControls(t *testing.T) {
 	assert.Equal(t, 3.0, details[0]["groups"])
 	assert.Equal(t, 3.0, details[0]["sorted"])
 	assert.Positive(t, details[0]["peak_buffered_bytes"])
+	rows, err = db.Query("EXPLAIN ANALYZE VERBOSE SELECT row_number() OVER (ORDER BY n) AS rn FROM facts ORDER BY rn DESC")
+	require.NoError(t, err)
+	details = collectRows(t, rows)
+	require.Len(t, details, 1)
+	assert.Equal(t, 8.0, details[0]["sorted"]) // Four rows each for the window and final ORDER BY.
 	rows, err = db.Query("SELECT word,_id AS id FROM facts")
 	require.NoError(t, err)
 	types, err := rows.ColumnTypes()
@@ -1055,6 +1172,8 @@ func TestAgentControls(t *testing.T) {
 		{"SELECT median(n) FROM facts", tablesql.Options{MaxBufferedBytes: 112}},
 		{"SELECT group_concat(word ORDER BY n) FROM facts", tablesql.Options{MaxBufferedBytes: 170}},
 		{"SELECT n FROM facts ORDER BY n", tablesql.Options{MaxBufferedBytes: 100}},
+		{"SELECT group_concat(word ORDER BY n) FROM facts", tablesql.Options{MaxBufferedRows: 2}},
+		{"SHOW STATS FROM facts", tablesql.Options{MaxGroups: 2}},
 		{"SHOW STATS FROM facts", tablesql.Options{MaxScannedRows: 1}},
 	} {
 		limited := tablesql.OpenWithOptions(store, tc.opts)
@@ -1122,5 +1241,33 @@ func TestGroupReuse(t *testing.T) {
 	}
 	for range 8 {
 		assert.NoError(t, <-done)
+	}
+}
+
+func TestNumericFilters(t *testing.T) {
+	db, _ := database(t)
+	_, err := db.Exec("CREATE TABLE measures (i INTEGER, f REAL)")
+	require.NoError(t, err)
+	const exact = int64(1 << 53)
+	_, err = db.Exec("INSERT INTO measures(i,f) VALUES(?,?)", exact+1, float64(exact))
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		test string
+		arg  any
+		want bool
+	}{
+		{"i=?", float64(exact), false},
+		{"i>?", float64(exact), true},
+		{"f=?", exact + 1, false},
+		{"f<?", exact + 1, true},
+		{"f=?", exact, true},
+		{"i=?", exact + 1, true},
+	} {
+		var projected bool
+		var count int
+		require.NoError(t, db.QueryRow("SELECT "+tc.test+" FROM measures", tc.arg).Scan(&projected))
+		require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM measures WHERE "+tc.test, tc.arg).Scan(&count))
+		assert.Equal(t, tc.want, projected, tc.test)
+		assert.Equal(t, tc.want, count == 1, tc.test)
 	}
 }

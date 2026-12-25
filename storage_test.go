@@ -37,7 +37,7 @@ func TestSyncError(t *testing.T) {
 	server.EnableErrorSimulation(mock.ErrorSimulation{InternalErrors: true})
 	row, receipt := writeValues(t, table, ctx, "", nil)
 	waitCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
-	assert.ErrorIs(t, receipt.wait(waitCtx), context.DeadlineExceeded)
+	assert.ErrorIs(t, waitFor(waitCtx, receipt.done), context.DeadlineExceeded)
 	assert.ErrorIs(t, store.Sync(waitCtx), context.DeadlineExceeded)
 	cancel()
 	id := row.ID()
@@ -67,7 +67,7 @@ func TestCloseRetry(t *testing.T) {
 	server.EnableErrorSimulation(mock.ErrorSimulation{InternalErrors: true})
 	_, receipt := writeValues(t, table, ctx, "", nil)
 	waitCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
-	assert.ErrorIs(t, receipt.wait(waitCtx), context.DeadlineExceeded)
+	assert.ErrorIs(t, waitFor(waitCtx, receipt.done), context.DeadlineExceeded)
 	assert.ErrorIs(t, store.Close(waitCtx), context.DeadlineExceeded)
 	cancel()
 	row, rejected := table.Insert(ctx, func(*Row) error { return nil })
@@ -89,33 +89,29 @@ func TestCloseAdmission(t *testing.T) {
 	const n = 256
 	start := make(chan struct{})
 	var wg sync.WaitGroup
-	var mu sync.Mutex
-	ids := make([]string, 0, n)
-	receipts := make([]Receipt, 0, n)
-	for i := 0; i < n; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	receipts := make([]Receipt, n)
+	for i := range receipts {
+		wg.Go(func() {
 			<-start
-			row, receipt := table.Write(ctx, "", func(*Row) error { return nil })
-			if receipt.err != nil {
-				return
-			}
-			mu.Lock()
-			ids = append(ids, row.ID())
-			receipts = append(receipts, receipt)
-			mu.Unlock()
-		}()
+			_, receipts[i] = table.Write(ctx, "", func(*Row) error { return nil })
+		})
 	}
 	close(start)
-	require.NoError(t, store.Close(ctx))
+	err = store.Close(ctx)
 	wg.Wait()
+	require.NoError(t, err)
+	accepted := 0
 	for _, receipt := range receipts {
+		if errors.Is(receipt.err, ErrClosed) {
+			continue
+		}
 		require.NoError(t, receipt.Wait())
+		accepted++
 	}
 
 	other, err := New("s3://table-test/close", WithBucket(bucket))
 	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, other.Close(ctx)) })
 	reloaded, err := other.Open(ctx, "items", nil)
 	require.NoError(t, err)
 	seen := 0
@@ -123,7 +119,7 @@ func TestCloseAdmission(t *testing.T) {
 		require.NoError(t, err)
 		seen++
 	}
-	assert.Equal(t, len(ids), seen)
+	assert.Equal(t, accepted, seen)
 }
 
 func TestRetryDrain(t *testing.T) {
@@ -145,24 +141,15 @@ func TestRetryDrain(t *testing.T) {
 	}
 
 	var flush sync.WaitGroup
-	flush.Add(tableCount)
-	flushErrs := make(chan error, tableCount)
 	for _, table := range tables {
-		go func(table *Table) {
-			defer flush.Done()
-			flushErrs <- table.call(ctx, func() error { return table.flushQueued() })
-		}(table)
+		flush.Go(func() { assert.NoError(t, table.call(ctx, table.flushQueued)) })
 	}
 	flush.Wait()
-	close(flushErrs)
-	for err := range flushErrs {
-		require.NoError(t, err)
-	}
 
 	waitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	for _, receipt := range receipts {
-		require.NoError(t, receipt.wait(waitCtx))
+		require.NoError(t, waitFor(waitCtx, receipt.done))
 	}
 	require.NoError(t, store.Close(ctx))
 }
@@ -181,126 +168,94 @@ func TestConcurrentLifecycle(t *testing.T) {
 	reader, err := readerStore.Open(ctx, "items", nil)
 	require.NoError(t, err)
 
+	// All writers must admit one increment before shutdown can race the rest.
 	const writers, updates = 4, 20
 	start := make(chan struct{})
-	continueWrites := make(chan struct{})
-	firstWrites := make(chan struct{}, writers)
-	stopRefresh := make(chan struct{})
-	refreshErrs := make(chan error, 1)
-	var writerWG sync.WaitGroup
-	var receiptMu sync.Mutex
-	receipts := make([]Receipt, 0, writers*updates+1)
-	receipts = append(receipts, receipt)
-	var successful int
-	for range writers {
-		writerWG.Add(1)
-		go func() {
-			defer writerWG.Done()
+	resume := make(chan struct{})
+	ready := make(chan error, writers)
+	var pending [writers][]Receipt
+	var group sync.WaitGroup
+	for w := range writers {
+		group.Go(func() {
 			<-start
-			for i := 0; i < updates; i++ {
-				_, next := writer.Write(ctx, row.ID(), func(row *Row) error {
-					value, ok := row.Get[int]("score")
+			for i := range updates {
+				_, next := writer.Write(ctx, row.ID(), func(r *Row) error {
+					value, ok := r.Get[int]("score")
 					if !ok {
 						return ErrInvalidValue
 					}
-					return row.Set("score", value+1)
+					return r.Set("score", value+1)
 				})
-				switch {
-				case errors.Is(next.err, ErrClosed):
-					return
-				case next.err != nil:
-					refreshErrs <- next.err
-					return
-				}
-				receiptMu.Lock()
-				receipts = append(receipts, next)
-				successful++
-				receiptMu.Unlock()
 				if i == 0 {
-					firstWrites <- struct{}{}
-					<-continueWrites
+					ready <- next.err
+					select {
+					case <-resume:
+					case <-t.Context().Done():
+						return
+					}
 				}
+				if errors.Is(next.err, ErrClosed) {
+					return
+				}
+				pending[w] = append(pending[w], next)
 			}
-		}()
+		})
 	}
 	close(start)
 	for range writers {
 		select {
-		case <-firstWrites:
-		case err := <-refreshErrs:
-			t.Fatalf("first concurrent write: %v", err)
+		case err := <-ready:
+			require.NoError(t, err)
 		case <-time.After(3 * time.Second):
 			t.Fatal("writers did not reach the synchronization barrier")
 		}
 	}
-	refreshing := make(chan struct{})
-	var refreshWG sync.WaitGroup
-	refreshWG.Add(1)
-	go func() {
-		defer refreshWG.Done()
-		for {
+
+	// Keep refresh and sync running while the writers race Close.
+	stop := make(chan struct{})
+	var background sync.WaitGroup
+	background.Go(func() {
+		err := reader.Refresh(ctx)
+		ready <- err
+		for err == nil {
 			select {
-			case <-stopRefresh:
+			case <-stop:
 				return
-			default:
-			}
-			if err := reader.Refresh(ctx); err != nil {
-				select {
-				case refreshErrs <- err:
-				default:
-				}
-				return
-			}
-			select {
-			case refreshing <- struct{}{}:
-			default:
-			}
-			time.Sleep(time.Millisecond)
-		}
-	}()
-	<-refreshing
-	syncStarted := make(chan struct{})
-	syncDone := make(chan struct{})
-	go func() {
-		defer close(syncDone)
-		close(syncStarted)
-		for {
-			err := writerStore.Sync(ctx)
-			switch {
-			case errors.Is(err, ErrClosed):
-				return
-			case err != nil:
-				select {
-				case refreshErrs <- err:
-				default:
-				}
-				return
-			}
-			select {
-			case <-stopRefresh:
-				return
-			default:
+			case <-time.After(time.Millisecond):
+				err = reader.Refresh(ctx)
 			}
 		}
-	}()
-	<-syncStarted
-	close(continueWrites)
-	closeDone := make(chan error, 1)
-	go func() { closeDone <- writerStore.Close(ctx) }()
-	writerWG.Wait()
-	require.NoError(t, <-closeDone)
-	close(stopRefresh)
-	refreshWG.Wait()
-	<-syncDone
-	select {
-	case err := <-refreshErrs:
-		if !errors.Is(err, ErrClosed) {
-			require.NoError(t, err)
+		assert.NoError(t, err)
+	})
+	background.Go(func() {
+		err := writerStore.Sync(ctx)
+		ready <- err
+		for err == nil {
+			select {
+			case <-stop:
+				return
+			default:
+				err = writerStore.Sync(ctx)
+			}
 		}
-	default:
+		assert.ErrorIs(t, err, ErrClosed)
+	})
+	for range 2 {
+		assert.NoError(t, <-ready)
 	}
-	for _, receipt := range receipts {
-		require.NoError(t, receipt.Wait())
+	close(resume)
+	err = writerStore.Close(ctx)
+	group.Wait()
+	close(stop)
+	background.Wait()
+	require.NoError(t, err)
+	require.NoError(t, receipt.Wait())
+	successful := 0
+	for _, receipts := range pending {
+		for _, r := range receipts {
+			require.NoError(t, r.Wait())
+		}
+		successful += len(receipts)
 	}
 	require.NoError(t, reader.Refresh(ctx))
 	local, err := writer.Read(ctx, row.ID())
@@ -449,8 +404,7 @@ func TestAcceptedRetry(t *testing.T) {
 		var pending int
 		err := table.call(ctx, func() error {
 			err := table.flushQueued()
-			table.timer.Stop()
-			table.flushAt = time.Time{}
+			table.stopFlush()
 			pending = table.pending
 			return err
 		})
@@ -474,7 +428,7 @@ func TestAcceptedRetry(t *testing.T) {
 	require.NoError(t, store.Sync(ctx))
 	require.NoError(t, receipt.Wait())
 
-	store.encodeSegment = func(segment) ([]byte, error) {
+	store.encodeSegment = func(segmentOf[queued]) ([]byte, error) {
 		return nil, errors.New("temporary encoding failure")
 	}
 	third, receipt := writeValues(t, table, ctx, "", nil)
@@ -516,7 +470,7 @@ func TestReceiptDurable(t *testing.T) {
 		t.Fatal("upload did not start")
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, time.Millisecond)
-	assert.ErrorIs(t, receipt.wait(waitCtx), context.DeadlineExceeded)
+	assert.ErrorIs(t, waitFor(waitCtx, receipt.done), context.DeadlineExceeded)
 	select {
 	case <-receipt.done:
 		t.Fatal("receipt completed before upload")
@@ -532,7 +486,7 @@ func TestReceiptDurable(t *testing.T) {
 	assert.Len(t, server.ListObjects("response-loss/tables/items/segments/"), 1)
 
 	waitCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
-	require.NoError(t, receipt.wait(waitCtx))
+	require.NoError(t, waitFor(waitCtx, receipt.done))
 	segmentWrites := 0
 	for _, request := range server.GetRequestLog() {
 		if request.Method == http.MethodPut && strings.Contains(request.Path, "/segments/") {
@@ -568,20 +522,19 @@ func TestQueueDeadline(t *testing.T) {
 	flushNow := func() error {
 		return table.call(ctx, func() error {
 			err := table.flushQueued()
-			table.timer.Stop()
-			table.flushAt = time.Time{}
+			table.stopFlush()
 			return err
 		})
 	}
-	receipts := make([]Receipt, 0, maxUploads*2+1)
+	receipts := make([]Receipt, 0, maxUploads+uploadBacklog+1)
 	flushDone := make(chan error, 1)
-	for i := 0; i < maxUploads*2+1; i++ {
+	for i := 0; i < maxUploads+uploadBacklog+1; i++ {
 		_, receipt := table.Write(ctx, "", func(row *Row) error {
 			return row.Set("name", fmt.Sprintf("row-%d", i))
 		})
 		require.NoError(t, receipt.err)
 		receipts = append(receipts, receipt)
-		if i == maxUploads*2 {
+		if i == maxUploads+uploadBacklog {
 			go func() {
 				flushDone <- flushNow()
 			}()
@@ -622,34 +575,53 @@ func TestQueueDeadline(t *testing.T) {
 }
 
 func TestStorageContext(t *testing.T) {
-	stall := &stalledRequest{entered: make(chan struct{}, 1)}
-	_, bucket := testFaultBucket(t, stall.handle)
-	ctx := context.Background()
-	store, err := New("s3://table-test/storage-context", WithBucket(bucket))
+	ctx := t.Context()
+	// The handler cancels the request only after it reaches the server.
+	// A timeout before arrival must not count as in-flight cancellation.
+	arrivals := make(chan context.CancelFunc, 1)
+	_, bucket := testFaultBucket(t, func(_ *mock.Server, _ http.ResponseWriter, req *http.Request) bool {
+		select {
+		case cancel := <-arrivals:
+			cancel()
+			<-req.Context().Done()
+			return true
+		default:
+			return false
+		}
+	})
+	store, err := New("s3://table-test/storage-context", WithBucket(bucket), WithRefreshInterval(time.Hour), WithFlushInterval(time.Hour))
 	require.NoError(t, err)
 	table, err := store.Open(ctx, "items", testSchema())
 	require.NoError(t, err)
-	stall.active.Store(true)
+	for _, tc := range []struct {
+		name    string
+		request func(context.Context) error
+	}{
+		{"OpenContext", func(ctx context.Context) error {
+			_, err := bucket.OpenContext(ctx, "storage-context/tables/items/schema.bin")
+			return err
+		}},
+		{"List", func(ctx context.Context) error {
+			var failures []error
+			for entry, err := range bucket.List(ctx, "storage-context/tables/items/segments") {
+				assert.Nil(t, entry)
+				failures = append(failures, err)
+			}
+			require.Len(t, failures, 1)
+			return failures[0]
+		}},
+	} {
+		expired, cancel := context.WithDeadline(ctx, time.Now())
+		assert.ErrorIs(t, tc.request(expired), context.DeadlineExceeded, tc.name)
+		cancel()
 
-	readCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
-	_, err = bucket.OpenContext(readCtx, "storage-context/tables/items/schema.bin")
-	assert.ErrorIs(t, err, context.DeadlineExceeded)
-	assert.Len(t, stall.entered, 1)
-	<-stall.entered
-	cancel()
-
-	listCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
-	var count int
-	for entry, err := range bucket.List(listCtx, "storage-context/tables/items/segments") {
-		assert.Nil(t, entry)
-		assert.ErrorIs(t, err, context.DeadlineExceeded)
-		count++
+		request, stop := context.WithTimeout(ctx, 3*time.Second)
+		arrivals <- stop
+		err := tc.request(request)
+		stop()
+		require.ErrorIs(t, err, context.Canceled, tc.name)
+		require.Empty(t, arrivals)
 	}
-	assert.Equal(t, 1, count)
-	assert.Len(t, stall.entered, 1)
-	<-stall.entered
-	cancel()
-	stall.active.Store(false)
 
 	writeCtx, cancel := context.WithCancel(ctx)
 	_, receipt := table.Write(writeCtx, "", func(*Row) error { return nil })
@@ -795,7 +767,7 @@ func TestBatchSizeFlush(t *testing.T) {
 	_, second := table.Write(ctx, "", func(*Row) error { return nil })
 	require.NoError(t, second.err)
 	waitCtx, cancel := context.WithTimeout(ctx, time.Second)
-	err = second.wait(waitCtx)
+	err = waitFor(waitCtx, second.done)
 	cancel()
 	if err != nil {
 		require.NoError(t, store.Close(ctx))
@@ -1041,23 +1013,6 @@ func testFaultBucket(t testing.TB, hook func(*mock.Server, http.ResponseWriter, 
 	return server, s3.NewBucket(key, "table-test")
 }
 
-type stalledRequest struct {
-	active  atomic.Bool
-	entered chan struct{}
-}
-
-func (s *stalledRequest) handle(_ *mock.Server, _ http.ResponseWriter, req *http.Request) bool {
-	if !s.active.Load() {
-		return false
-	}
-	select {
-	case s.entered <- struct{}{}:
-	default:
-	}
-	<-req.Context().Done()
-	return true
-}
-
 func closeRequest(w http.ResponseWriter) {
 	conn, _, err := w.(http.Hijacker).Hijack()
 	if err == nil {
@@ -1204,7 +1159,7 @@ func TestStorageQueue(t *testing.T) {
 
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	assert.ErrorIs(t, table.sync(canceled), context.Canceled)
+	assert.ErrorIs(t, store.Sync(canceled), context.Canceled)
 
 	require.NoError(t, store.reservePending(1, 0))
 	receipt := newReceipt()
@@ -1252,10 +1207,10 @@ func TestStorageFailureBranches(t *testing.T) {
 		t.Fatal("upload did not stall")
 	}
 	deadline, cancel := context.WithTimeout(ctx, time.Millisecond)
-	assert.ErrorIs(t, table.sync(deadline), context.DeadlineExceeded)
+	assert.ErrorIs(t, store.Sync(deadline), context.DeadlineExceeded)
 	cancel()
 	close(objects.release)
-	require.NoError(t, table.sync(ctx))
+	require.NoError(t, store.Sync(ctx))
 	require.NoError(t, receipt.Wait())
 
 	emptyStore, err := New("s3://table-test/missing-list", WithBucket(bucket))
@@ -1293,7 +1248,7 @@ func TestStorageDirectBranches(t *testing.T) {
 	_, err = emptyStore.Open(ctx, "items", nil)
 	assert.ErrorIs(t, err, ErrNotFound)
 
-	assert.ErrorIs(t, table.sync(&countContext{cancelAt: 3}), context.Canceled)
+	assert.ErrorIs(t, store.Sync(&countContext{cancelAt: 3}), context.Canceled)
 
 	server.EnableErrorSimulation(mock.ErrorSimulation{InternalErrors: true})
 	_, err = store.Open(ctx, "other", testSchema())
@@ -1664,4 +1619,171 @@ func (s countedStore) Replace(ctx context.Context, key, etag string, data []byte
 func (s countedStore) Delete(ctx context.Context, key string) error {
 	s.requests.Add(1)
 	return s.objectStore.Delete(ctx, key)
+}
+
+type failingFinalization struct {
+	objectStore
+	cancel context.CancelFunc
+	calls  int
+}
+
+func (s *failingFinalization) List(ctx context.Context, _ string) ([]fs.DirEntry, error) {
+	s.calls++
+	if s.calls == 1 {
+		return nil, fs.ErrPermission
+	}
+	s.cancel()
+	return nil, ctx.Err()
+}
+
+func TestCloseCheckpoint(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx := t.Context()
+	store, err := New("s3://table-test/close-checkpoint", WithBucket(bucket), WithRefreshInterval(time.Hour))
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, store.Close(context.Background())) }()
+	for _, id := range []string{"one", "two"} {
+		items, err := store.Open(ctx, id, testSchema())
+		require.NoError(t, err)
+		_, receipt := writeValues(t, items, ctx, "", nil)
+		require.NoError(t, receipt.Wait())
+	}
+	// Fail the first checkpoint, then cancel the second, in either table order.
+	request, cancel := context.WithCancel(ctx)
+	defer cancel()
+	objects := &failingFinalization{objectStore: store.storage, cancel: cancel}
+	store.storage = objects
+	err = store.Close(request)
+	store.storage = objects.objectStore
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, storeClosing, store.state.Load())
+	require.NoError(t, store.Close(ctx))
+}
+
+func TestCloseDuringWrite(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx := t.Context()
+	store, err := New("s3://table-test/close-write", WithBucket(bucket))
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, store.Close(context.Background())) }()
+	items, err := store.Open(ctx, "items", testSchema())
+	require.NoError(t, err)
+	entered, release := make(chan struct{}), make(chan struct{})
+	written := make(chan Receipt, 1)
+	go func() {
+		_, r := items.Write(ctx, "", func(*Row) error {
+			close(entered)
+			<-release
+			return nil
+		})
+		written <- r
+	}()
+	<-entered
+	request, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	closed := make(chan error, 1)
+	go func() { closed <- store.Close(request) }()
+	select {
+	case err := <-closed:
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(3 * time.Second):
+		t.Error("Close waited for the write callback past its deadline")
+	}
+	close(release)
+	receipt := <-written
+	require.NoError(t, store.Close(ctx))
+	require.NoError(t, receipt.Wait())
+}
+
+func TestSplitRetry(t *testing.T) {
+	opts, err := (options{}).defaults()
+	require.NoError(t, err)
+	store := &Store{options: opts}
+	previous := &batch{running: true}
+	items := &Table{store: store, batches: make([]*batch, 1, 2)}
+	items.batches[0] = previous
+	for i := range 7 {
+		items.enqueue(queued{Mutation: mutation{ID: strconv.Itoa(i)}, size: int64(i + 1)})
+	}
+	original := items.queue
+	// Split twice, then fail after growing the slice of prepared batches.
+	fail := true
+	store.encodeSegment = func(seg segmentOf[queued]) ([]byte, error) {
+		switch {
+		case len(seg.Mutations) > 2:
+			return nil, ErrTooLarge
+		case fail && seg.Mutations[0].Mutation.ID == "2":
+			return nil, fs.ErrPermission
+		}
+		return []byte{1}, nil
+	}
+	require.ErrorIs(t, items.prepareBatches(), fs.ErrPermission)
+	assert.Equal(t, []*batch{previous}, items.batches)
+	assert.Nil(t, items.batches[:2][1])
+	assert.Equal(t, original, items.queue)
+	assert.Equal(t, int64(28), items.queueBytes)
+
+	fail = false
+	require.NoError(t, items.prepareBatches())
+	assert.Empty(t, items.queue)
+	assert.Zero(t, items.queueBytes)
+	var recovered []queued
+	var size int64
+	for i, b := range items.batches[1:] {
+		assert.Equal(t, i+1, b.index)
+		recovered = append(recovered, b.items...)
+		size += b.size
+	}
+	assert.Equal(t, original, recovered)
+	assert.Equal(t, items.pendingBytes, size)
+}
+
+func TestRefreshUpload(t *testing.T) {
+	for mode, publish := range map[string]bool{"segment only": false, "peer checkpoint": true} {
+		t.Run(mode, func(t *testing.T) {
+			server, bucket := testBucket(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			store, err := New("s3://table-test/overlap", WithBucket(bucket), WithRefreshInterval(time.Hour))
+			require.NoError(t, err)
+			defer func() { assert.NoError(t, store.Close(context.Background())) }()
+			items, err := store.Open(ctx, "items", testSchema())
+			require.NoError(t, err)
+
+			// Pause after the listing is captured, then finish a local upload.
+			barrier := &checkpointListBarrier{objectStore: store.storage, entered: make(chan struct{}), release: make(chan struct{})}
+			store.storage = barrier
+			refreshed := make(chan error, 1)
+			go func() { refreshed <- items.Refresh(ctx) }()
+			select {
+			case <-barrier.entered:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			_, receipt := writeValues(t, items, ctx, "", map[string]any{"name": "new"})
+			require.NoError(t, store.Sync(ctx))
+			require.NoError(t, receipt.Wait())
+			if publish {
+				// A peer can publish the new segment in a checkpoint before
+				// our refresh reads the head that follows the older listing.
+				peer, err := New("s3://table-test/overlap", WithBucket(bucket), WithRefreshInterval(time.Hour))
+				require.NoError(t, err)
+				defer func() { assert.NoError(t, peer.Close(context.Background())) }()
+				other, err := peer.Open(ctx, "items", nil)
+				require.NoError(t, err)
+				require.NoError(t, other.Checkpoint(ctx))
+			}
+			close(barrier.release)
+			require.NoError(t, <-refreshed)
+
+			// The next refresh must not download the writer's own segment.
+			start := len(server.GetRequestLog())
+			require.NoError(t, items.Refresh(ctx))
+			for _, req := range server.GetRequestLog()[start:] {
+				if req.Method == "GET" {
+					assert.NotContains(t, req.Path, "/segments/")
+				}
+			}
+		})
+	}
 }
