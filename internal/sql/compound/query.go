@@ -109,13 +109,9 @@ func (q *Query) compound(ctx context.Context, n *ast.SelectStatement) (Result, e
 		if err != nil {
 			return Result{}, err
 		}
-		if prior == nil {
-			out = d
-			if next.Compound != nil {
-				err = setCollations(&out, next)
-			}
-		} else {
-			out, err = combine(ctx, prior, out, d, q.Meter)
+		out, err = combine(ctx, prior, out, d, q.Meter)
+		if err == nil && prior == nil && next.Compound != nil {
+			err = setCollations(&out, next)
 		}
 		if err != nil {
 			return Result{}, err
@@ -176,7 +172,7 @@ func (q *Query) values(ctx context.Context, n *ast.SelectStatement) (Result, err
 		row.Columns[i] = &ast.ResultColumn{Alias: &ast.Ident{Name: "column" + strconv.Itoa(i+1)}}
 	}
 	var out Result
-	for i, list := range n.ValueLists {
+	for _, list := range n.ValueLists {
 		if len(list.Exprs) != width {
 			return Result{}, fmt.Errorf("different column counts in compound query")
 		}
@@ -187,11 +183,7 @@ func (q *Query) values(ctx context.Context, n *ast.SelectStatement) (Result, err
 		if err != nil {
 			return Result{}, err
 		}
-		if i == 0 {
-			out = d
-			continue
-		}
-		out, err = combine(ctx, &ast.SelectStatement{UnionAll: n.Values}, out, d, q.Meter)
+		out, err = combine(ctx, nil, out, d, q.Meter)
 		if err != nil {
 			return Result{}, err
 		}

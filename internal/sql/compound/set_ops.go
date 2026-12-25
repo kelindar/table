@@ -40,7 +40,12 @@ func setCollations(out *Result, next *ast.SelectStatement) error {
 	return nil
 }
 
+// The first input supplies the column names. Subsequent VALUES tuples
+// append like UNION ALL without needing an explicit set operator.
 func combine(ctx context.Context, op *ast.SelectStatement, a, b Result, m *limit.Meter) (Result, error) {
+	if a.Columns == nil {
+		return b, nil
+	}
 	w := len(a.Columns)
 	if w != len(b.Columns) {
 		return Result{}, fmt.Errorf("different column counts in compound query")
@@ -57,7 +62,7 @@ func combine(ctx context.Context, op *ast.SelectStatement, a, b Result, m *limit
 			a.Kinds[i] = "scalar"
 		}
 	}
-	if op.UnionAll.IsValid() {
+	if op == nil || op.UnionAll.IsValid() {
 		if err := m.Buffer((len(a.Values) + len(b.Values)) / w); err != nil {
 			return Result{}, err
 		}
