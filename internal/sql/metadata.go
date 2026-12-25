@@ -3,6 +3,7 @@ package sql
 import (
 	"context"
 	"maps"
+	"math"
 	"slices"
 
 	"github.com/kelindar/table"
@@ -60,11 +61,13 @@ func columnStats(ctx context.Context, e *Engine, name string) (Result, error) {
 				if !c.high.Valid || dir.Compare(&v, &c.high) > 0 {
 					c.high = v
 				}
-				x := v.Real
-				if c.field.Kind == kindInteger {
-					x = float64(v.Int)
+				n := float64(int64(m.Scanned) - c.nulls)
+				switch c.field.Kind {
+				case kindInteger:
+					c.mean = runningMean(c.mean, float64(v.Int), n)
+				case kindNumber:
+					c.mean = runningMean(c.mean, v.Real, n)
 				}
-				c.mean += (x - c.mean) / float64(int64(m.Scanned)-c.nulls)
 			}
 			fresh, err := c.seen.Add(v, &m)
 			if err != nil {
@@ -89,4 +92,14 @@ func columnStats(ctx context.Context, e *Engine, name string) (Result, error) {
 		out.Values = append(out.Values, names[i], b.schema[names[i]], int64(m.Scanned), c.nulls, int64(len(c.seen)), c.low.Result(c.field.Kind), c.high.Result(c.field.Kind), avg)
 	}
 	return out, nil
+}
+
+// Opposite signs can overflow the difference even when both values are finite.
+// In that case scale each term separately to keep the average in range.
+func runningMean(mean, x, count float64) float64 {
+	delta := x - mean
+	if math.IsInf(delta, 0) {
+		return (mean - mean/count) + x/count
+	}
+	return mean + delta/count
 }

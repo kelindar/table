@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -70,4 +71,16 @@ func TestTableDescription(t *testing.T) {
 	data, ok := plan.Values[0].([]byte)
 	require.True(t, ok)
 	assert.JSONEq(t, `{"table":"docs","steps":["SEARCH docs USING _id (1 keys)"],"id_keys":1}`, string(data))
+}
+
+func TestExtremeMean(t *testing.T) {
+	engine, _ := testEngine(t)
+	_, err := runSQL(t, engine, "CREATE TABLE extremes (x REAL)")
+	require.NoError(t, err)
+	_, err = runSQL(t, engine, "INSERT INTO extremes(x) VALUES (1.7976931348623157e308),(-1.7976931348623157e308)")
+	require.NoError(t, err)
+	out, err := runSQL(t, engine, "SHOW STATS FROM extremes")
+	require.NoError(t, err)
+	require.Len(t, out.Values, 8)
+	assert.Equal(t, []any{-math.MaxFloat64, math.MaxFloat64, 0.0}, out.Values[5:])
 }
