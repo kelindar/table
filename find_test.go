@@ -19,10 +19,8 @@ func TestFind(t *testing.T) {
 	_, bucket := testBucket(t)
 	schema := Schema{"v.8": "VECTOR8(2)", "v16": "VECTOR16(2)", "v32": "VECTOR32(2)", "name": "TEXT", "score": "REAL", "status": "TEXT IN ('active','done')", "date": "DATETIME"}
 	open := func() (*Store, *Table) {
-		s, err := New("s3://table-test/find", WithBucket(bucket))
-		require.NoError(t, err)
-		tbl, err := s.Open(ctx, "items", schema)
-		require.NoError(t, err)
+		s := mustStore(t, "s3://table-test/find", WithBucket(bucket))
+		tbl := mustOpen(ctx, t, s, "items", schema)
 		return s, tbl
 	}
 	s, items := open()
@@ -191,11 +189,9 @@ func TestEmbedder(t *testing.T) {
 			return []float32{0, 1}, nil
 		}
 	})
-	s, err := New("s3://table-test/embed", WithBucket(bucket), WithEmbedder(model))
-	require.NoError(t, err)
+	s := mustStore(t, "s3://table-test/embed", WithBucket(bucket), WithEmbedder(model))
 	defer func() { assert.NoError(t, s.Close(context.Background())) }()
-	tbl, err := s.Open(ctx, "items", Schema{"e": "VECTOR8(2)", "name": "TEXT"})
-	require.NoError(t, err)
+	tbl := mustOpen(ctx, t, s, "items", Schema{"e": "VECTOR8(2)", "name": "TEXT"})
 	var clone Row
 	tea, receipt := tbl.Insert(ctx, func(r *Row) error {
 		if err := r.Set("name", "tea"); err != nil {
@@ -256,8 +252,7 @@ func TestEmbedder(t *testing.T) {
 				return r.Set("e", tc.query)
 			})
 			assert.ErrorIs(t, receipt.Wait(), tc.want)
-			original, err := tbl.Read(ctx, tea.ID())
-			require.NoError(t, err)
+			original := mustRead(ctx, t, tbl, tea.ID())
 			name, _ := original.Get[string]("name")
 			assert.Equal(t, "tea", name)
 		})
@@ -275,11 +270,9 @@ func TestEmbedder(t *testing.T) {
 func TestEmbedderDisabled(t *testing.T) {
 	ctx := t.Context()
 	_, bucket := testBucket(t)
-	s, err := New("s3://table-test/no-model", WithBucket(bucket), WithEmbedder(testEmbedder(nil)), WithEmbedder(nil))
-	require.NoError(t, err)
+	s := mustStore(t, "s3://table-test/no-model", WithBucket(bucket), WithEmbedder(testEmbedder(nil)), WithEmbedder(nil))
 	defer func() { assert.NoError(t, s.Close(ctx)) }()
-	tbl, err := s.Open(ctx, "items", Schema{"e": "VECTOR16(2)"})
-	require.NoError(t, err)
+	tbl := mustOpen(ctx, t, s, "items", Schema{"e": "VECTOR16(2)"})
 	_, receipt := tbl.Insert(ctx, func(row *Row) error { return row.Set("e", "text") })
 	assert.ErrorIs(t, receipt.Wait(), ErrInvalidValue)
 	for _, err := range tbl.Find(ctx, "e", "text") {

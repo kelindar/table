@@ -6,14 +6,12 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 func TestOptions(t *testing.T) {
 	t.Run("defaults", func(t *testing.T) {
 		_, bucket := testBucket(t)
-		store, err := New("s3://table-test", WithBucket(bucket), WithFlushInterval(0))
-		require.NoError(t, err)
+		store := mustStore(t, "s3://table-test", WithBucket(bucket), WithFlushInterval(0))
 		t.Cleanup(func() { assert.NoError(t, store.Close(context.Background())) })
 		assert.Equal(t, options{
 			Bucket: bucket, FlushInterval: 10 * time.Millisecond, RefreshInterval: 5 * time.Second,
@@ -31,8 +29,7 @@ func TestOptions(t *testing.T) {
 			WithMaxBatchBytes(512), WithPending(3, 2048), WithStorePending(6, 4096),
 			WithMaxValueBytes(100), WithMaxObjectBytes(8192), WithRefreshInterval(time.Hour),
 		}
-		first, err := New("s3://table-test/first", opts...)
-		require.NoError(t, err)
+		first := mustStore(t, "s3://table-test/first", opts...)
 		t.Cleanup(func() { assert.NoError(t, first.Close(context.Background())) })
 		assert.Equal(t, options{
 			Bucket: bucket, FlushInterval: time.Second, WALDir: dir,
@@ -42,8 +39,7 @@ func TestOptions(t *testing.T) {
 		}, first.options)
 
 		overrides := append(append([]Option(nil), opts...), WithFlushInterval(25*time.Millisecond), WithPending(0, 0), WithoutWAL())
-		second, err := New("s3://table-test/second", overrides...)
-		require.NoError(t, err)
+		second := mustStore(t, "s3://table-test/second", overrides...)
 		t.Cleanup(func() { assert.NoError(t, second.Close(context.Background())) })
 		assert.Equal(t, 25*time.Millisecond, second.options.FlushInterval)
 		assert.Equal(t, 4096, second.options.MaxPendingWrites)
@@ -59,8 +55,7 @@ func TestOptions(t *testing.T) {
 
 	t.Run("paired zero values", func(t *testing.T) {
 		_, bucket := testBucket(t)
-		store, err := New("s3://table-test/zero-values", WithBucket(bucket), WithPending(23, 0), WithStorePending(0, 12345))
-		require.NoError(t, err)
+		store := mustStore(t, "s3://table-test/zero-values", WithBucket(bucket), WithPending(23, 0), WithStorePending(0, 12345))
 		t.Cleanup(func() { assert.NoError(t, store.Close(context.Background())) })
 		assert.Equal(t, 23, store.options.MaxPendingWrites)
 		assert.Equal(t, int64(64<<20), store.options.MaxPendingBytes)
@@ -70,11 +65,10 @@ func TestOptions(t *testing.T) {
 
 	t.Run("paired ordering", func(t *testing.T) {
 		_, bucket := testBucket(t)
-		store, err := New("s3://table-test/paired-ordering", WithBucket(bucket),
+		store := mustStore(t, "s3://table-test/paired-ordering", WithBucket(bucket),
 			WithPending(1, 2), WithPending(3, 0),
 			WithStorePending(4, 5), WithStorePending(0, 6),
 		)
-		require.NoError(t, err)
 		t.Cleanup(func() { assert.NoError(t, store.Close(context.Background())) })
 		assert.Equal(t, 3, store.options.MaxPendingWrites)
 		assert.Equal(t, int64(64<<20), store.options.MaxPendingBytes)
@@ -85,19 +79,16 @@ func TestOptions(t *testing.T) {
 	t.Run("WAL ordering", func(t *testing.T) {
 		_, bucket := testBucket(t)
 		disabledDir := t.TempDir()
-		disabled, err := New("s3://table-test/wal-disabled", WithBucket(bucket), WithWAL(disabledDir), WithoutWAL())
-		require.NoError(t, err)
+		disabled := mustStore(t, "s3://table-test/wal-disabled", WithBucket(bucket), WithWAL(disabledDir), WithoutWAL())
 		t.Cleanup(func() { assert.NoError(t, disabled.Close(context.Background())) })
 		assert.Empty(t, disabled.options.WALDir)
 
 		enabledDir := t.TempDir()
-		enabled, err := New("s3://table-test/wal-enabled", WithBucket(bucket), WithoutWAL(), WithWAL(enabledDir))
-		require.NoError(t, err)
+		enabled := mustStore(t, "s3://table-test/wal-enabled", WithBucket(bucket), WithoutWAL(), WithWAL(enabledDir))
 		t.Cleanup(func() { assert.NoError(t, enabled.Close(context.Background())) })
 		assert.Equal(t, enabledDir, enabled.options.WALDir)
 
-		empty, err := New("s3://table-test/wal-empty", WithBucket(bucket), WithWAL(enabledDir), WithWAL(""))
-		require.NoError(t, err)
+		empty := mustStore(t, "s3://table-test/wal-empty", WithBucket(bucket), WithWAL(enabledDir), WithWAL(""))
 		t.Cleanup(func() { assert.NoError(t, empty.Close(context.Background())) })
 		assert.Empty(t, empty.options.WALDir)
 	})

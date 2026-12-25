@@ -32,11 +32,9 @@ func TestClosedReads(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			_, bucket := testBucket(t)
 			ctx := context.Background()
-			store, err := New("s3://table-test/closed-reads", WithBucket(bucket), WithRefreshInterval(time.Hour))
-			require.NoError(t, err)
+			store := mustStore(t, "s3://table-test/closed-reads", WithBucket(bucket), WithRefreshInterval(time.Hour))
 			t.Cleanup(func() { assert.NoError(t, store.Close(ctx)) })
-			table, err := store.Open(ctx, "items", testSchema())
-			require.NoError(t, err)
+			table := mustOpen(ctx, t, store, "items", testSchema())
 			created, receipt := table.Insert(ctx, func(row *Row) error {
 				return row.Set("name", "retained")
 			})
@@ -86,10 +84,8 @@ func TestClosedReads(t *testing.T) {
 func TestIdleReload(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New("s3://table-test/idle-reload", WithBucket(bucket), WithRefreshInterval(time.Hour))
-	require.NoError(t, err)
-	table, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/idle-reload", WithBucket(bucket), WithRefreshInterval(time.Hour))
+	table := mustOpen(ctx, t, store, "items", testSchema())
 	row, receipt := writeValues(t, table, ctx, "", map[string]any{"name": "saved"})
 	require.NoError(t, receipt.Wait())
 	require.NoError(t, store.Flush(ctx))
@@ -103,8 +99,7 @@ func TestIdleReload(t *testing.T) {
 	assert.False(t, table.isActive())
 	assert.Nil(t, table.records)
 
-	reloaded, err := table.Read(ctx, row.ID())
-	require.NoError(t, err)
+	reloaded := mustRead(ctx, t, table, row.ID())
 	name, ok := reloaded.Get[string]("name")
 	assert.True(t, ok)
 	assert.Equal(t, "saved", name)
@@ -115,13 +110,11 @@ func TestIdleReload(t *testing.T) {
 func TestIdleClosed(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New("s3://table-test/idle-closed", WithBucket(bucket), WithRefreshInterval(time.Hour))
-	require.NoError(t, err)
-	table, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/idle-closed", WithBucket(bucket), WithRefreshInterval(time.Hour))
+	table := mustOpen(ctx, t, store, "items", testSchema())
 	hibernateTable(ctx, t, table)
 	require.NoError(t, store.Close(ctx))
-	_, err = table.Read(ctx, "row")
+	_, err := table.Read(ctx, "row")
 	assert.ErrorIs(t, err, ErrClosed)
 	_, receipt := table.Write(ctx, "", func(*Row) error { t.Fatal("callback after close"); return nil })
 	assert.ErrorIs(t, receipt.err, ErrClosed)
@@ -137,10 +130,8 @@ func TestWakeClosing(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	options := []Option{WithBucket(bucket), WithWAL(t.TempDir()), WithRefreshInterval(time.Hour)}
-	store, err := New("s3://table-test/wake-closing", options...)
-	require.NoError(t, err)
-	table, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/wake-closing", options...)
+	table := mustOpen(ctx, t, store, "items", testSchema())
 	hibernateTable(ctx, t, table)
 
 	// Leave a recovered mutation in the sleeping table's log.
@@ -170,12 +161,9 @@ func TestWakeClosing(t *testing.T) {
 	assert.Zero(t, store.pending)
 	assert.Zero(t, store.pendingBytes)
 
-	reopened, err := New("s3://table-test/wake-closing", options...)
-	require.NoError(t, err)
-	recovered, err := reopened.Open(ctx, "items", nil)
-	require.NoError(t, err)
-	_, err = recovered.Read(ctx, "recovered")
-	require.NoError(t, err)
+	reopened := mustStore(t, "s3://table-test/wake-closing", options...)
+	recovered := mustOpen(ctx, t, reopened, "items", nil)
+	mustRead(ctx, t, recovered, "recovered")
 	require.NoError(t, reopened.Close(ctx))
 }
 
@@ -194,13 +182,11 @@ func TestBusyPoll(t *testing.T) {
 func TestIdlePolling(t *testing.T) {
 	ctx := t.Context()
 	_, bucket := testBucket(t)
-	store, err := New("s3://table-test/poll", WithBucket(bucket), WithRefreshInterval(time.Hour))
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/poll", WithBucket(bucket), WithRefreshInterval(time.Hour))
 	t.Cleanup(func() { assert.NoError(t, store.Close(context.Background())) })
 	calls := new(objectCalls)
 	store.storage = countedStore{store.storage, calls}
-	items, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	items := mustOpen(ctx, t, store, "items", testSchema())
 	poll := func(want int64) {
 		t.Helper()
 		calls.requests.Store(0)
@@ -224,17 +210,14 @@ func TestIdlePolling(t *testing.T) {
 	poll(2)
 	poll(0)
 
-	other, err := New("s3://table-test/poll", WithBucket(bucket), WithRefreshInterval(time.Hour))
-	require.NoError(t, err)
+	other := mustStore(t, "s3://table-test/poll", WithBucket(bucket), WithRefreshInterval(time.Hour))
 	t.Cleanup(func() { assert.NoError(t, other.Close(context.Background())) })
-	writer, err := other.Open(ctx, "items", nil)
-	require.NoError(t, err)
+	writer := mustOpen(ctx, t, other, "items", nil)
 	row, r := writeValues(t, writer, ctx, "", map[string]any{"score": 1})
 	require.NoError(t, r.Wait())
 	poll(3)
 	poll(2)
-	_, err = items.Read(ctx, row.ID())
-	require.NoError(t, err)
+	mustRead(ctx, t, items, row.ID())
 	poll(2)
 	hibernateTable(ctx, t, items)
 }
@@ -265,8 +248,7 @@ func TestCompactBacklog(t *testing.T) {
 
 func TestLoadPanic(t *testing.T) {
 	_, bucket := testBucket(t)
-	store, err := New("s3://table-test/open-panic", WithBucket(bucket), WithWAL(t.TempDir()))
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/open-panic", WithBucket(bucket), WithWAL(t.TempDir()))
 	defer func() { assert.NoError(t, store.Close(context.Background())) }()
 	storage := &panicListing{objectStore: store.storage}
 	store.storage = storage
@@ -277,6 +259,5 @@ func TestLoadPanic(t *testing.T) {
 	})
 	storage.fail.Store(false)
 	// The unpublished table must not keep the WAL locked.
-	_, err = store.Open(t.Context(), "items", testSchema())
-	require.NoError(t, err)
+	mustOpen(t.Context(), t, store, "items", testSchema())
 }

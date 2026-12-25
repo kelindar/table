@@ -130,10 +130,8 @@ func TestCoordinatorWork(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	store, err := New("s3://table-test/coordinator-work", WithBucket(bucket), WithRefreshInterval(time.Hour))
-	require.NoError(t, err)
-	table, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/coordinator-work", WithBucket(bucket), WithRefreshInterval(time.Hour))
+	table := mustOpen(ctx, t, store, "items", testSchema())
 	original := store.storage
 	blocked := &blockedList{objectStore: original, entered: make(chan struct{}), release: make(chan struct{})}
 	store.storage = blocked
@@ -149,8 +147,7 @@ func TestCoordinatorWork(t *testing.T) {
 	row, receipt := table.Write(ctx, "", func(row *Row) error { return row.Set("name", "admitted") })
 	require.NoError(t, receipt.Wait())
 	require.NoError(t, store.Flush(ctx))
-	_, err = table.Read(ctx, row.ID())
-	require.NoError(t, err)
+	mustRead(ctx, t, table, row.ID())
 	cancelRefresh()
 	assert.ErrorIs(t, <-refreshed, context.Canceled)
 	store.storage = original
@@ -161,10 +158,8 @@ func TestCoordinatorCancel(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	store, err := New("s3://table-test/coordinator-cancel", WithBucket(bucket), WithRefreshInterval(time.Hour))
-	require.NoError(t, err)
-	table, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/coordinator-cancel", WithBucket(bucket), WithRefreshInterval(time.Hour))
+	table := mustOpen(ctx, t, store, "items", testSchema())
 	entered, release := make(chan struct{}), make(chan struct{})
 	first := make(chan error, 1)
 	go func() {
@@ -350,11 +345,9 @@ func TestFlushSnapshot(t *testing.T) {
 			_, bucket := testBucket(t)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			store, err := New("s3://table-test/flush-snapshot", WithBucket(bucket), WithWAL(t.TempDir()),
+			store := mustStore(t, "s3://table-test/flush-snapshot", WithBucket(bucket), WithWAL(t.TempDir()),
 				WithPending(0, 512), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
-			require.NoError(t, err)
-			table, err := store.Open(ctx, "items", testSchema())
-			require.NoError(t, err)
+			table := mustOpen(ctx, t, store, "items", testSchema())
 			firstKey, secondKey := table.key("segments/1.bin"), table.key("segments/2.bin")
 			ready := make(chan struct{})
 			close(ready)
@@ -424,10 +417,8 @@ func TestUploadPanic(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	store, err := New("s3://table-test/panic", WithBucket(bucket), WithWAL(t.TempDir()), WithFlushInterval(time.Hour))
-	require.NoError(t, err)
-	items, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/panic", WithBucket(bucket), WithWAL(t.TempDir()), WithFlushInterval(time.Hour))
+	items := mustOpen(ctx, t, store, "items", testSchema())
 	storage := &panicUploads{objectStore: store.storage}
 	store.storage = storage
 	defer func() { storage.recovered.Store(true); assert.NoError(t, store.Close(ctx)) }()
@@ -481,15 +472,13 @@ func TestFlushTables(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	store, err := New("s3://table-test/flush-tables", WithBucket(bucket), WithRefreshInterval(time.Hour), WithFlushInterval(time.Hour))
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/flush-tables", WithBucket(bucket), WithRefreshInterval(time.Hour), WithFlushInterval(time.Hour))
 	release := make(chan struct{})
 	defer func() { close(release); assert.NoError(t, store.Close(context.Background())) }()
 	store.newSegmentID = func() (string, error) { return segmentID, nil }
 	blocked := &blockedBatches{objectStore: store.storage, started: make(chan string, 2), release: make(map[string]chan struct{})}
 	for _, id := range []string{"orders", "customers"} {
-		table, err := store.Open(ctx, id, testSchema())
-		require.NoError(t, err)
+		table := mustOpen(ctx, t, store, id, testSchema())
 		blocked.release[table.key("segments/"+segmentID+".bin")] = release
 		_, receipt := table.Insert(ctx, func(*Row) error { return nil })
 		require.NoError(t, receipt.err)
@@ -506,8 +495,7 @@ func TestFlushTables(t *testing.T) {
 	// An admitted Flush must not hold the store lock while uploads block.
 	open, cancelOpen := context.WithTimeout(ctx, time.Second)
 	defer cancelOpen()
-	_, err = store.Open(open, "invoices", testSchema())
-	require.NoError(t, err)
+	mustOpen(open, t, store, "invoices", testSchema())
 	require.Empty(t, result, "Flush returned before the uploads completed")
 	stop()
 	require.ErrorIs(t, <-result, context.Canceled)

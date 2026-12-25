@@ -17,6 +17,27 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func mustStore(t testing.TB, location string, opts ...Option) *Store {
+	t.Helper()
+	store, err := New(location, opts...)
+	require.NoError(t, err, "creating store %s", location)
+	return store
+}
+
+func mustOpen(ctx context.Context, t testing.TB, store *Store, name string, schema Schema) *Table {
+	t.Helper()
+	table, err := store.Open(ctx, name, schema)
+	require.NoError(t, err, "opening table %s", name)
+	return table
+}
+
+func mustRead(ctx context.Context, t testing.TB, table *Table, id string) Row {
+	t.Helper()
+	row, err := table.Read(ctx, id)
+	require.NoError(t, err, "reading row %s", id)
+	return row
+}
+
 func testBucket(t testing.TB) (*mock.Server, *s3.Bucket) {
 	t.Helper()
 	server := mock.New("table-test", "us-east-1")
@@ -59,18 +80,15 @@ func writeValues(t *testing.T, table *Table, ctx context.Context, id string, val
 
 func TestTableCrud(t *testing.T) {
 	_, bucket := testBucket(t)
-	store, err := New("s3://table-test/tests", WithBucket(bucket))
-	require.NoError(t, err)
-	table, err := store.Open(context.Background(), "items", testSchema())
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/tests", WithBucket(bucket))
+	table := mustOpen(context.Background(), t, store, "items", testSchema())
 
 	ctx := context.Background()
 	created, receipt := writeValues(t, table, ctx, "", map[string]any{"name": "one", "score": 1})
 	require.NoError(t, receipt.Wait())
 	id := created.ID()
 
-	record, err := table.Read(ctx, id)
-	require.NoError(t, err)
+	record := mustRead(ctx, t, table, id)
 	name, ok := record.Get[string]("name")
 	assert.True(t, ok)
 	assert.Equal(t, "one", name)
@@ -79,22 +97,19 @@ func TestTableCrud(t *testing.T) {
 	require.NoError(t, receipt.Wait())
 	receipt = table.Delete(ctx, id)
 	require.NoError(t, receipt.Wait())
-	_, err = table.Read(ctx, id)
+	_, err := table.Read(ctx, id)
 	assert.ErrorIs(t, err, ErrNotFound)
 
 	receipt = table.Restore(ctx, id)
 	require.NoError(t, receipt.Wait())
-	_, err = table.Read(ctx, id)
-	require.NoError(t, err)
+	mustRead(ctx, t, table, id)
 	require.NoError(t, store.Close(context.Background()))
 }
 
 func TestTableValidation(t *testing.T) {
 	_, bucket := testBucket(t)
-	store, err := New("s3://table-test/tests", WithBucket(bucket))
-	require.NoError(t, err)
-	table, err := store.Open(context.Background(), "items", testSchema())
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/tests", WithBucket(bucket))
+	table := mustOpen(context.Background(), t, store, "items", testSchema())
 	_, receipt := table.Write(context.Background(), "", func(row *Row) error {
 		return row.Set("score", "wrong")
 	})
@@ -108,10 +123,8 @@ func TestTableValidation(t *testing.T) {
 func TestTableReads(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New("s3://table-test/reads", WithBucket(bucket))
-	require.NoError(t, err)
-	table, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/reads", WithBucket(bucket))
+	table := mustOpen(ctx, t, store, "items", testSchema())
 
 	missing, err := table.Read(ctx, "missing")
 	assert.ErrorIs(t, err, ErrNotFound)
@@ -141,15 +154,13 @@ func TestTableReads(t *testing.T) {
 	require.NoError(t, r.Wait())
 	id2 := row2.ID()
 
-	record, err := table.Read(ctx, id1)
-	require.NoError(t, err)
+	record := mustRead(ctx, t, table, id1)
 	_, receipt := writeValues(t, table, ctx, id1, map[string]any{"name": "changed"})
 	require.NoError(t, receipt.Wait())
 	name, ok := record.Get[string]("name")
 	require.True(t, ok)
 	assert.Equal(t, "one", name)
-	again, err := table.Read(ctx, id1)
-	require.NoError(t, err)
+	again := mustRead(ctx, t, table, id1)
 	name, ok = again.Get[string]("name")
 	require.True(t, ok)
 	assert.Equal(t, "changed", name)
@@ -191,10 +202,8 @@ func TestTableReads(t *testing.T) {
 func TestTableConcurrentReads(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New("s3://table-test/readers", WithBucket(bucket))
-	require.NoError(t, err)
-	table, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/readers", WithBucket(bucket))
+	table := mustOpen(ctx, t, store, "items", testSchema())
 	ids := make([]string, 32)
 	for i := range ids {
 		row, receipt := writeValues(t, table, ctx, "", map[string]any{"score": float64(i)})
@@ -470,11 +479,9 @@ func BenchmarkWriteRows(b *testing.B) {
 func TestSnapshotCursor(t *testing.T) {
 	ctx := t.Context()
 	_, bucket := testBucket(t)
-	store, err := New("s3://table-test/snapshot", WithBucket(bucket))
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/snapshot", WithBucket(bucket))
 	defer store.Close(context.Background())
-	items, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	items := mustOpen(ctx, t, store, "items", testSchema())
 	created, r := writeValues(t, items, ctx, "", map[string]any{"name": "one"})
 	require.NoError(t, r.Wait())
 	next, err := items.Snapshot(ctx, 0)
@@ -508,11 +515,9 @@ func TestSnapshotCursor(t *testing.T) {
 func TestCursorChanges(t *testing.T) {
 	ctx := t.Context()
 	_, bucket := testBucket(t)
-	store, err := New("s3://table-test/view", WithBucket(bucket))
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/view", WithBucket(bucket))
 	defer store.Close(context.Background())
-	items, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	items := mustOpen(ctx, t, store, "items", testSchema())
 	ids := make([]string, 150)
 	for i := range ids {
 		row, _ := writeValues(t, items, ctx, "", map[string]any{"name": "old"})

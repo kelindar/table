@@ -232,10 +232,8 @@ func TestTableWALRecovery(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
 	options := []Option{WithBucket(bucket), WithWAL(t.TempDir()), WithFlushInterval(time.Hour)}
-	writerStore, err := New("s3://table-test/wal-recovery", options...)
-	require.NoError(t, err)
-	writer, err := writerStore.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	writerStore := mustStore(t, "s3://table-test/wal-recovery", options...)
+	writer := mustOpen(ctx, t, writerStore, "items", testSchema())
 	row, receipt := writer.Write(ctx, "", func(row *Row) error {
 		return row.Set("name", "recovered")
 	})
@@ -243,12 +241,9 @@ func TestTableWALRecovery(t *testing.T) {
 	require.NotNil(t, receipt.done)
 	require.NoError(t, writer.wal.Close())
 
-	readerStore, err := New("s3://table-test/wal-recovery", options...)
-	require.NoError(t, err)
-	reader, err := readerStore.Open(ctx, "items", nil)
-	require.NoError(t, err)
-	recovered, err := reader.Read(ctx, row.ID())
-	require.NoError(t, err)
+	readerStore := mustStore(t, "s3://table-test/wal-recovery", options...)
+	reader := mustOpen(ctx, t, readerStore, "items", nil)
+	recovered := mustRead(ctx, t, reader, row.ID())
 	name, ok := recovered.Get[string]("name")
 	assert.True(t, ok)
 	assert.Equal(t, "recovered", name)
@@ -262,10 +257,8 @@ func TestWALBackpressure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	opts := []Option{WithBucket(bucket), WithWAL(t.TempDir()), WithStorePending(2, 1<<20)}
-	writer, err := New("s3://table-test/wal-budget", opts...)
-	require.NoError(t, err)
-	items, err := writer.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	writer := mustStore(t, "s3://table-test/wal-budget", opts...)
+	items := mustOpen(ctx, t, writer, "items", testSchema())
 
 	// Simulate a crash with the first upload outstanding and two later writes durable.
 	var entries []queued
@@ -283,8 +276,7 @@ func TestWALBackpressure(t *testing.T) {
 	require.NoError(t, writer.storage.Write(ctx, durable.key, durable.data))
 	require.NoError(t, writer.Close(ctx))
 
-	reader, err := New("s3://table-test/wal-budget", opts...)
-	require.NoError(t, err)
+	reader := mustStore(t, "s3://table-test/wal-budget", opts...)
 	defer func() { assert.NoError(t, reader.Close(ctx)) }()
 	var uploaded []mutation
 	reader.encodeSegment = func(seg segmentOf[queued]) ([]byte, error) {
@@ -293,14 +285,12 @@ func TestWALBackpressure(t *testing.T) {
 		}
 		return codec.Pack(objectSegment, seg)
 	}
-	items, err = reader.Open(ctx, "items", nil)
-	require.NoError(t, err)
+	items = mustOpen(ctx, t, reader, "items", nil)
 	require.NoError(t, reader.Flush(ctx))
 	require.Len(t, uploaded, 1)
 	assert.Equal(t, "pending", uploaded[0].ID)
 	for _, entry := range entries {
-		row, err := items.Read(ctx, entry.Mutation.ID)
-		require.NoError(t, err)
+		row := mustRead(ctx, t, items, entry.Mutation.ID)
 		name, ok := row.Get[string]("name")
 		assert.True(t, ok)
 		assert.Equal(t, entry.Mutation.ID, name)
@@ -329,12 +319,10 @@ func TestWALGrowth(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	const limit = 512
-	store, err := New("s3://table-test/wal-growth", WithBucket(bucket), WithWAL(t.TempDir()),
+	store := mustStore(t, "s3://table-test/wal-growth", WithBucket(bucket), WithWAL(t.TempDir()),
 		WithPending(0, limit), WithFlushInterval(time.Millisecond))
-	require.NoError(t, err)
 	defer func() { assert.NoError(t, store.Close(ctx)) }()
-	items, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	items := mustOpen(ctx, t, store, "items", testSchema())
 	delay := &delayedUpload{objectStore: store.storage, release: make(chan struct{})}
 	store.storage = delay
 	release := sync.OnceFunc(func() { close(delay.release) })
@@ -366,11 +354,9 @@ func TestWALGrowth(t *testing.T) {
 func TestWALRollback(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New("s3://table-test/wal-rollback", WithBucket(bucket), WithWAL(t.TempDir()), WithFlushInterval(time.Hour))
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/wal-rollback", WithBucket(bucket), WithWAL(t.TempDir()), WithFlushInterval(time.Hour))
 	t.Cleanup(func() { assert.NoError(t, store.Close(ctx)) })
-	table, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	table := mustOpen(ctx, t, store, "items", testSchema())
 	row, receipt := table.Write(ctx, "", func(row *Row) error {
 		return row.Set("name", "original")
 	})
@@ -383,8 +369,7 @@ func TestWALRollback(t *testing.T) {
 	require.Error(t, receipt.err)
 	assert.Nil(t, receipt.done)
 	assert.Equal(t, pending, table.pending)
-	current, err := table.Read(ctx, row.ID())
-	require.NoError(t, err)
+	current := mustRead(ctx, t, table, row.ID())
 	name, ok := current.Get[string]("name")
 	assert.True(t, ok)
 	assert.Equal(t, "original", name)
@@ -549,10 +534,8 @@ func TestTrimStatus(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	root := t.TempDir()
-	store, err := New("s3://table-test/trim", WithBucket(bucket), WithWAL(root), WithFlushInterval(time.Hour))
-	require.NoError(t, err)
-	items, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/trim", WithBucket(bucket), WithWAL(root), WithFlushInterval(time.Hour))
+	items := mustOpen(ctx, t, store, "items", testSchema())
 	defer func() { assert.NoError(t, store.Close(ctx)) }()
 	_, r := writeValues(t, items, ctx, "", nil)
 	// Block the replacement's rename without interfering with the upload.
@@ -611,10 +594,8 @@ func TestSimulation(t *testing.T) {
 	dir := t.TempDir()
 	open := func(root string) (*Store, *Table) {
 		t.Helper()
-		store, err := New(simulationURI, WithBucket(bucket), WithWAL(root))
-		require.NoError(t, err)
-		items, err := store.Open(ctx, "items", testSchema())
-		require.NoError(t, err)
+		store := mustStore(t, simulationURI, WithBucket(bucket), WithWAL(root))
+		items := mustOpen(ctx, t, store, "items", testSchema())
 		return store, items
 	}
 	store, items := open("")
@@ -714,10 +695,8 @@ func runSimulationRound(t *testing.T, dir string) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	bucket := testBucketAt(os.Getenv("TABLE_SIM_URL"))
-	store, err := New(simulationURI, WithBucket(bucket), WithWAL(dir), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
-	require.NoError(t, err)
-	items, err := store.Open(ctx, "items", nil)
-	require.NoError(t, err)
+	store := mustStore(t, simulationURI, WithBucket(bucket), WithWAL(dir), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
+	items := mustOpen(ctx, t, store, "items", nil)
 	checkScores(t, ctx, items, plan.Before)
 	require.NoError(t, store.Flush(ctx))
 
@@ -862,10 +841,8 @@ func TestGroupCrash(t *testing.T) {
 			// Extra rows may have synced before the kill.
 			check := func(root string, expected map[string]string) {
 				t.Helper()
-				store, err := New(crashURI, WithBucket(bucket), WithWAL(root))
-				require.NoError(t, err)
-				items, err := store.Open(ctx, "items", nil)
-				require.NoError(t, err)
+				store := mustStore(t, crashURI, WithBucket(bucket), WithWAL(root))
+				items := mustOpen(ctx, t, store, "items", nil)
 				for id, want := range expected {
 					row, err := items.Read(ctx, id)
 					require.NoError(t, err, id)
@@ -892,11 +869,9 @@ func runCrashWriter(t *testing.T, dir string) {
 	if os.Getenv("TABLE_CRASH_MODE") == "uploading" {
 		interval = time.Millisecond
 	}
-	store, err := New(crashURI, WithBucket(bucket), WithWAL(dir), WithFlushInterval(interval))
-	require.NoError(t, err)
+	store := mustStore(t, crashURI, WithBucket(bucket), WithWAL(dir), WithFlushInterval(interval))
 	ctx := t.Context()
-	items, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	items := mustOpen(ctx, t, store, "items", testSchema())
 	var wg sync.WaitGroup
 	for worker := range 32 {
 		wg.Go(func() {

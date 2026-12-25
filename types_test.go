@@ -91,8 +91,7 @@ func TestTypedRows(t *testing.T) {
 	ctx := context.Background()
 	_, bucket := testBucket(t)
 	open := func() *Store {
-		s, err := New("s3://table-test/typed", WithBucket(bucket))
-		require.NoError(t, err)
+		s := mustStore(t, "s3://table-test/typed", WithBucket(bucket))
 		return s
 	}
 	store := open()
@@ -101,8 +100,7 @@ func TestTypedRows(t *testing.T) {
 	require.NoError(t, err)
 	canonical := Schema{"v": vec32Pair, "s": "TEXT CHECK (s IN ('it''s, ok','Done'))"}
 	assert.Equal(t, canonical, tbl.Schema())
-	_, err = store.Open(ctx, "items", canonical)
-	require.NoError(t, err)
+	mustOpen(ctx, t, store, "items", canonical)
 	for _, other := range []Schema{{"s": "TEXT IN ('Done','it''s, ok')", "v": vec32Pair}, {"s": canonical["s"], "v": "VECTOR32(3)"}} {
 		_, err = store.Open(ctx, "items", other)
 		assert.ErrorIs(t, err, ErrInvalidSchema)
@@ -118,8 +116,7 @@ func TestTypedRows(t *testing.T) {
 	require.NoError(t, receipt.Wait())
 	input[0] = 3
 	assertTypedRow(t, created)
-	row, err := tbl.Read(ctx, created.ID())
-	require.NoError(t, err)
+	row := mustRead(ctx, t, tbl, created.ID())
 	raw, err := row.decode()
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"s":1,"v":0}`, string(raw))
@@ -128,10 +125,8 @@ func TestTypedRows(t *testing.T) {
 	require.NoError(t, tbl.prune(ctx))
 	require.NoError(t, store.Close(ctx))
 	store = open()
-	tbl, err = store.Open(ctx, "items", nil)
-	require.NoError(t, err)
-	row, err = tbl.Read(ctx, created.ID())
-	require.NoError(t, err)
+	tbl = mustOpen(ctx, t, store, "items", nil)
+	row = mustRead(ctx, t, tbl, created.ID())
 	assertTypedRow(t, row)
 	require.NoError(t, store.Close(ctx))
 }
@@ -261,14 +256,11 @@ func TestEnumUpgrade(t *testing.T) {
 	data, err := codec.Pack(objectSegment, segment{ID: "old", SchemaHash: schemaHash(legacy), Mutations: []mutation{m}})
 	require.NoError(t, err)
 	server.PutObject("upgrade/tables/items/segments/old.bin", data)
-	s, err := New("s3://table-test/upgrade", WithBucket(bucket))
-	require.NoError(t, err)
+	s := mustStore(t, "s3://table-test/upgrade", WithBucket(bucket))
 	defer func() { assert.NoError(t, s.Close(ctx)) }()
-	tbl, err := s.Open(ctx, "items", Schema{statusField: "TEXT IN ('new','done')"})
-	require.NoError(t, err)
+	tbl := mustOpen(ctx, t, s, "items", Schema{statusField: "TEXT IN ('new','done')"})
 	assert.Equal(t, "TEXT CHECK (status IN ('new','done'))", tbl.Schema()[statusField])
-	row, err := tbl.Read(ctx, "row")
-	require.NoError(t, err)
+	row := mustRead(ctx, t, tbl, "row")
 	label, ok := row.Get[string](statusField)
 	assert.True(t, ok)
 	assert.Equal(t, "done", label)

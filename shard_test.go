@@ -18,11 +18,9 @@ import (
 
 func openShards(t *testing.T, url string) *Table {
 	t.Helper()
-	store, err := New("s3://table-test/sharded", WithBucket(testBucketAt(url)), WithMaxObjectBytes(512), WithRefreshInterval(time.Hour), WithFlushInterval(time.Hour))
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/sharded", WithBucket(testBucketAt(url)), WithMaxObjectBytes(512), WithRefreshInterval(time.Hour), WithFlushInterval(time.Hour))
 	t.Cleanup(func() { assert.NoError(t, store.Close(context.Background())) })
-	items, err := store.Open(t.Context(), "items", testSchema())
-	require.NoError(t, err)
+	items := mustOpen(t.Context(), t, store, "items", testSchema())
 	return items
 }
 

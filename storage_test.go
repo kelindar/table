@@ -32,10 +32,8 @@ import (
 func TestFlushError(t *testing.T) {
 	server, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New("s3://table-test/tests", WithBucket(bucket))
-	require.NoError(t, err)
-	table, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/tests", WithBucket(bucket))
+	table := mustOpen(ctx, t, store, "items", testSchema())
 	server.EnableErrorSimulation(mock.ErrorSimulation{InternalErrors: true})
 	row, receipt := writeValues(t, table, ctx, "", nil)
 	waitCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
@@ -47,12 +45,9 @@ func TestFlushError(t *testing.T) {
 	require.NoError(t, receipt.Wait())
 	require.NoError(t, store.Flush(ctx))
 
-	other, err := New("s3://table-test/tests", WithBucket(bucket))
-	require.NoError(t, err)
-	reloaded, err := other.Open(ctx, "items", nil)
-	require.NoError(t, err)
-	record, err := reloaded.Read(ctx, id)
-	require.NoError(t, err)
+	other := mustStore(t, "s3://table-test/tests", WithBucket(bucket))
+	reloaded := mustOpen(ctx, t, other, "items", nil)
+	record := mustRead(ctx, t, reloaded, id)
 	_, ok := record.Get[string]("name")
 	assert.False(t, ok)
 	require.NoError(t, other.Close(ctx))
@@ -62,10 +57,8 @@ func TestFlushError(t *testing.T) {
 func TestCloseRetry(t *testing.T) {
 	server, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New("s3://table-test/close-retry", WithBucket(bucket))
-	require.NoError(t, err)
-	table, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/close-retry", WithBucket(bucket))
+	table := mustOpen(ctx, t, store, "items", testSchema())
 	server.EnableErrorSimulation(mock.ErrorSimulation{InternalErrors: true})
 	_, receipt := writeValues(t, table, ctx, "", nil)
 	waitCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
@@ -83,10 +76,8 @@ func TestCloseRetry(t *testing.T) {
 func TestCloseAdmission(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New("s3://table-test/close", WithBucket(bucket))
-	require.NoError(t, err)
-	table, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/close", WithBucket(bucket))
+	table := mustOpen(ctx, t, store, "items", testSchema())
 
 	const n = 256
 	start := make(chan struct{})
@@ -99,7 +90,7 @@ func TestCloseAdmission(t *testing.T) {
 		})
 	}
 	close(start)
-	err = store.Close(ctx)
+	err := store.Close(ctx)
 	wg.Wait()
 	require.NoError(t, err)
 	accepted := 0
@@ -111,11 +102,9 @@ func TestCloseAdmission(t *testing.T) {
 		accepted++
 	}
 
-	other, err := New("s3://table-test/close", WithBucket(bucket))
-	require.NoError(t, err)
+	other := mustStore(t, "s3://table-test/close", WithBucket(bucket))
 	t.Cleanup(func() { assert.NoError(t, other.Close(ctx)) })
-	reloaded, err := other.Open(ctx, "items", nil)
-	require.NoError(t, err)
+	reloaded := mustOpen(ctx, t, other, "items", nil)
 	seen := 0
 	for _, err := range reloaded.Each(ctx) {
 		require.NoError(t, err)
@@ -159,16 +148,12 @@ func TestRetryDrain(t *testing.T) {
 func TestConcurrentLifecycle(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	writerStore, err := New("s3://table-test/concurrent-shutdown", WithBucket(bucket), WithWAL(t.TempDir()))
-	require.NoError(t, err)
-	writer, err := writerStore.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	writerStore := mustStore(t, "s3://table-test/concurrent-shutdown", WithBucket(bucket), WithWAL(t.TempDir()))
+	writer := mustOpen(ctx, t, writerStore, "items", testSchema())
 	row, receipt := writeValues(t, writer, ctx, "", map[string]any{"score": 0})
 	require.NoError(t, receipt.Wait())
-	readerStore, err := New("s3://table-test/concurrent-shutdown", WithBucket(bucket))
-	require.NoError(t, err)
-	reader, err := readerStore.Open(ctx, "items", nil)
-	require.NoError(t, err)
+	readerStore := mustStore(t, "s3://table-test/concurrent-shutdown", WithBucket(bucket))
+	reader := mustOpen(ctx, t, readerStore, "items", nil)
 
 	// All writers must admit one increment before shutdown can race the rest.
 	const writers, updates = 4, 20
@@ -246,7 +231,7 @@ func TestConcurrentLifecycle(t *testing.T) {
 		assert.NoError(t, <-ready)
 	}
 	close(resume)
-	err = writerStore.Close(ctx)
+	err := writerStore.Close(ctx)
 	group.Wait()
 	close(stop)
 	background.Wait()
@@ -260,13 +245,11 @@ func TestConcurrentLifecycle(t *testing.T) {
 		successful += len(receipts)
 	}
 	require.NoError(t, reader.Refresh(ctx))
-	local, err := writer.Read(ctx, row.ID())
-	require.NoError(t, err)
+	local := mustRead(ctx, t, writer, row.ID())
 	localScore, ok := local.Get[int]("score")
 	require.True(t, ok)
 	assert.Equal(t, successful, localScore)
-	remote, err := reader.Read(ctx, row.ID())
-	require.NoError(t, err)
+	remote := mustRead(ctx, t, reader, row.ID())
 	remoteScore, ok := remote.Get[int]("score")
 	require.True(t, ok)
 	assert.Equal(t, localScore, remoteScore)
@@ -276,10 +259,8 @@ func TestConcurrentLifecycle(t *testing.T) {
 func TestPendingLimit(t *testing.T) {
 	server, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New("s3://table-test/limit", WithBucket(bucket))
-	require.NoError(t, err)
-	table, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/limit", WithBucket(bucket))
+	table := mustOpen(ctx, t, store, "items", testSchema())
 	server.EnableErrorSimulation(mock.ErrorSimulation{InternalErrors: true})
 	for i := 0; i < maxPending; i++ {
 		_, receipt := table.Write(ctx, "", func(*Row) error { return nil })
@@ -298,18 +279,15 @@ func TestStorageSchemaObjects(t *testing.T) {
 	valid, err := codec.Pack(objectSchema, schema)
 	require.NoError(t, err)
 	server.PutObject("legacy/tables/items/schema.bin", valid)
-	store, err := New("s3://table-test/legacy", WithBucket(bucket))
-	require.NoError(t, err)
-	table, err := store.Open(ctx, "items", nil)
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/legacy", WithBucket(bucket))
+	table := mustOpen(ctx, t, store, "items", nil)
 	assert.Equal(t, "items", table.ID())
 
 	bad, err := codec.Pack(objectSchema, schema)
 	require.NoError(t, err)
 	bad[10]++
 	server.PutObject("bad/tables/items/schema.bin", bad)
-	badStore, err := New("s3://table-test/bad", WithBucket(bucket))
-	require.NoError(t, err)
+	badStore := mustStore(t, "s3://table-test/bad", WithBucket(bucket))
 	_, err = badStore.Open(ctx, "items", schema)
 	assert.Error(t, err)
 	data, err := badStore.storage.Read(ctx, badStore.key("items", "schema.bin"))
@@ -398,10 +376,8 @@ func TestOpenAtomic(t *testing.T) {
 func TestAcceptedRetry(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New("s3://table-test/accepted-retry", WithBucket(bucket), WithFlushInterval(time.Hour))
-	require.NoError(t, err)
-	table, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/accepted-retry", WithBucket(bucket), WithFlushInterval(time.Hour))
+	table := mustOpen(ctx, t, store, "items", testSchema())
 	flushNow := func() (int, error) {
 		var pending int
 		err := table.call(ctx, func() error {
@@ -441,10 +417,8 @@ func TestAcceptedRetry(t *testing.T) {
 	require.NoError(t, store.Flush(ctx))
 	require.NoError(t, receipt.Wait())
 
-	readerStore, err := New("s3://table-test/accepted-retry", WithBucket(bucket))
-	require.NoError(t, err)
-	reader, err := readerStore.Open(ctx, "items", nil)
-	require.NoError(t, err)
+	readerStore := mustStore(t, "s3://table-test/accepted-retry", WithBucket(bucket))
+	reader := mustOpen(ctx, t, readerStore, "items", nil)
 	for _, row := range []Row{first, second, third} {
 		_, err := reader.Read(ctx, row.ID())
 		require.NoError(t, err, "accepted row %q was lost", row.ID())
@@ -461,10 +435,8 @@ func TestReceiptDurable(t *testing.T) {
 	}
 	server, bucket := testFaultBucket(t, lostResponse.handle)
 	ctx := context.Background()
-	store, err := New("s3://table-test/response-loss", WithBucket(bucket))
-	require.NoError(t, err)
-	table, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/response-loss", WithBucket(bucket))
+	table := mustOpen(ctx, t, store, "items", testSchema())
 	row, receipt := writeValues(t, table, ctx, "", nil)
 	select {
 	case <-lostResponse.entered:
@@ -498,12 +470,9 @@ func TestReceiptDurable(t *testing.T) {
 	assert.Equal(t, 2, segmentWrites)
 	require.NoError(t, store.Flush(waitCtx))
 	cancel()
-	readerStore, err := New("s3://table-test/response-loss", WithBucket(bucket))
-	require.NoError(t, err)
-	reader, err := readerStore.Open(ctx, "items", nil)
-	require.NoError(t, err)
-	_, err = reader.Read(ctx, row.ID())
-	require.NoError(t, err)
+	readerStore := mustStore(t, "s3://table-test/response-loss", WithBucket(bucket))
+	reader := mustOpen(ctx, t, readerStore, "items", nil)
+	mustRead(ctx, t, reader, row.ID())
 	require.NoError(t, readerStore.Close(ctx))
 	require.NoError(t, store.Close(ctx))
 }
@@ -511,10 +480,8 @@ func TestReceiptDurable(t *testing.T) {
 func TestQueueDeadline(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New("s3://table-test/queue-deadline", WithBucket(bucket), WithFlushInterval(time.Hour))
-	require.NoError(t, err)
-	table, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/queue-deadline", WithBucket(bucket), WithFlushInterval(time.Hour))
+	table := mustOpen(ctx, t, store, "items", testSchema())
 	objects := &stalledObjects{
 		objectStore: store.storage,
 		entered:     make(chan struct{}, maxUploads),
@@ -591,10 +558,8 @@ func TestStorageContext(t *testing.T) {
 			return false
 		}
 	})
-	store, err := New("s3://table-test/storage-context", WithBucket(bucket), WithRefreshInterval(time.Hour), WithFlushInterval(time.Hour))
-	require.NoError(t, err)
-	table, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/storage-context", WithBucket(bucket), WithRefreshInterval(time.Hour), WithFlushInterval(time.Hour))
+	table := mustOpen(ctx, t, store, "items", testSchema())
 	for _, tc := range []struct {
 		name    string
 		request func(context.Context) error
@@ -640,10 +605,8 @@ func TestStorageContext(t *testing.T) {
 func TestSegmentAtomic(t *testing.T) {
 	server, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New("s3://table-test/segment-atomic", WithBucket(bucket))
-	require.NoError(t, err)
-	table, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/segment-atomic", WithBucket(bucket))
+	table := mustOpen(ctx, t, store, "items", testSchema())
 	first := mutation{
 		ID: "valid-row", Stamp: stamp{Physical: 1, Actor: "a"}, Existence: existenceVisible,
 		Field: nameField, Value: cell{Type: column.Text, Text: validName},
@@ -667,8 +630,7 @@ func TestSegmentAtomic(t *testing.T) {
 	require.NoError(t, err)
 	server.PutObject(key, data)
 	require.NoError(t, table.Refresh(ctx))
-	_, err = table.Read(ctx, "valid-row")
-	require.NoError(t, err)
+	mustRead(ctx, t, table, "valid-row")
 	assert.Contains(t, table.known, "atomic.bin")
 	require.NoError(t, store.Close(ctx))
 }
@@ -719,10 +681,8 @@ func TestResourceLimits(t *testing.T) {
 		WithPending(16, 8192), WithStorePending(20, 16384),
 		WithMaxValueBytes(4), WithMaxObjectBytes(512),
 	}
-	store, err := New("s3://table-test/resource-limits", opts...)
-	require.NoError(t, err)
-	table, err := store.Open(ctx, "items", Schema{"name": "TEXT"})
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/resource-limits", opts...)
+	table := mustOpen(ctx, t, store, "items", Schema{"name": "TEXT"})
 	_, rejected := table.Write(ctx, "", func(row *Row) error { return row.Set("name", "12345") })
 	assert.ErrorIs(t, rejected.Wait(), ErrTooLarge)
 	assert.Empty(t, table.records)
@@ -748,7 +708,7 @@ func TestResourceLimits(t *testing.T) {
 	}
 
 	server.PutObject("resource-limits/tables/items/segments/oversized.bin", make([]byte, store.options.MaxObjectBytes+1))
-	_, err = store.storage.Read(ctx, "resource-limits/tables/items/segments/oversized.bin")
+	_, err := store.storage.Read(ctx, "resource-limits/tables/items/segments/oversized.bin")
 	assert.ErrorIs(t, err, ErrTooLarge)
 	require.NoError(t, store.Close(ctx))
 }
@@ -756,10 +716,8 @@ func TestResourceLimits(t *testing.T) {
 func TestBatchSizeFlush(t *testing.T) {
 	server, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New("s3://table-test/batch-size", WithBucket(bucket), WithFlushInterval(time.Hour))
-	require.NoError(t, err)
-	table, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/batch-size", WithBucket(bucket), WithFlushInterval(time.Hour))
+	table := mustOpen(ctx, t, store, "items", testSchema())
 	_, first := table.Write(ctx, "", func(*Row) error { return nil })
 	require.NoError(t, first.err)
 	table.mu.Lock()
@@ -769,7 +727,7 @@ func TestBatchSizeFlush(t *testing.T) {
 	_, second := table.Write(ctx, "", func(*Row) error { return nil })
 	require.NoError(t, second.err)
 	waitCtx, cancel := context.WithTimeout(ctx, time.Second)
-	err = wait.For(waitCtx, second.done)
+	err := wait.For(waitCtx, second.done)
 	cancel()
 	if err != nil {
 		require.NoError(t, store.Close(ctx))
@@ -822,12 +780,9 @@ func TestPendingLimits(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
 	opts := []Option{WithBucket(bucket), WithFlushInterval(time.Hour), WithPending(2, 0), WithStorePending(3, 0)}
-	store, err := New("s3://table-test/pending-limits", opts...)
-	require.NoError(t, err)
-	first, err := store.Open(ctx, "first", testSchema())
-	require.NoError(t, err)
-	second, err := store.Open(ctx, "second", testSchema())
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/pending-limits", opts...)
+	first := mustOpen(ctx, t, store, "first", testSchema())
+	second := mustOpen(ctx, t, store, "second", testSchema())
 	for range 2 {
 		_, receipt := first.Write(ctx, "", func(*Row) error { return nil })
 		require.NoError(t, receipt.err)
@@ -845,10 +800,8 @@ func TestPendingLimits(t *testing.T) {
 func TestPendingBytes(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New("s3://table-test/pending-bytes", WithBucket(bucket), WithPending(0, 1), WithStorePending(0, 1))
-	require.NoError(t, err)
-	table, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/pending-bytes", WithBucket(bucket), WithPending(0, 1), WithStorePending(0, 1))
+	table := mustOpen(ctx, t, store, "items", testSchema())
 	_, rejected := table.Write(ctx, "", func(*Row) error { return nil })
 	assert.ErrorIs(t, rejected.Wait(), ErrBackpressure)
 	assert.Empty(t, table.records)
@@ -860,10 +813,8 @@ func TestPendingBytes(t *testing.T) {
 func TestWriteNoop(t *testing.T) {
 	server, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New("s3://table-test/noop", WithBucket(bucket), WithFlushInterval(time.Hour))
-	require.NoError(t, err)
-	table, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/noop", WithBucket(bucket), WithFlushInterval(time.Hour))
+	table := mustOpen(ctx, t, store, "items", testSchema())
 	row, receipt := writeValues(t, table, ctx, "", map[string]any{"name": "same"})
 	require.NoError(t, store.Flush(ctx))
 	require.NoError(t, receipt.Wait())
@@ -949,12 +900,10 @@ func TestFlushRefresh(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	open := func() (*Store, *Table) {
-		store, err := New("s3://table-test/directions", WithBucket(bucket),
+		store := mustStore(t, "s3://table-test/directions", WithBucket(bucket),
 			WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
-		require.NoError(t, err)
 		t.Cleanup(func() { assert.NoError(t, store.Close(context.Background())) })
-		items, err := store.Open(ctx, "items", testSchema())
-		require.NoError(t, err)
+		items := mustOpen(ctx, t, store, "items", testSchema())
 		return store, items
 	}
 	writerStore, writer := open()
@@ -970,23 +919,18 @@ func TestFlushRefresh(t *testing.T) {
 	_, err := reader.Read(ctx, row.ID())
 	require.ErrorIs(t, err, ErrNotFound)
 	require.NoError(t, reader.Refresh(ctx))
-	_, err = reader.Read(ctx, row.ID())
-	require.NoError(t, err)
+	mustRead(ctx, t, reader, row.ID())
 }
 
 func TestPeriodicRefreshStats(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	writerStore, err := New("s3://table-test/periodic-refresh", WithBucket(bucket))
-	require.NoError(t, err)
-	writer, err := writerStore.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
-	readerStore, err := New("s3://table-test/periodic-refresh", WithBucket(bucket), WithRefreshInterval(15*time.Millisecond))
-	require.NoError(t, err)
+	writerStore := mustStore(t, "s3://table-test/periodic-refresh", WithBucket(bucket))
+	writer := mustOpen(ctx, t, writerStore, "items", testSchema())
+	readerStore := mustStore(t, "s3://table-test/periodic-refresh", WithBucket(bucket), WithRefreshInterval(15*time.Millisecond))
 	counting := &countRefreshList{objectStore: readerStore.storage}
 	readerStore.storage = counting
-	reader, err := readerStore.Open(ctx, "items", nil)
-	require.NoError(t, err)
+	reader := mustOpen(ctx, t, readerStore, "items", nil)
 	row, receipt := writeValues(t, writer, ctx, "", map[string]any{"name": "remote"})
 	require.NoError(t, receipt.Wait())
 
@@ -1130,10 +1074,8 @@ func (b *createBarrier) handle(_ *mock.Server, _ http.ResponseWriter, req *http.
 func TestStorageRefreshErrors(t *testing.T) {
 	server, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New("s3://table-test/refresh-errors", WithBucket(bucket))
-	require.NoError(t, err)
-	table, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/refresh-errors", WithBucket(bucket))
+	table := mustOpen(ctx, t, store, "items", testSchema())
 	assert.NoError(t, table.Refresh(ctx))
 
 	server.PutObject("refresh-errors/tables/items/segments/ignore.txt", []byte("ignore"))
@@ -1174,10 +1116,8 @@ func TestStorageRefreshErrors(t *testing.T) {
 func TestStorageQueue(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New("s3://table-test/queue", WithBucket(bucket))
-	require.NoError(t, err)
-	table, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/queue", WithBucket(bucket))
+	table := mustOpen(ctx, t, store, "items", testSchema())
 
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
@@ -1205,10 +1145,8 @@ func TestStorageQueue(t *testing.T) {
 func TestStorageFailureBranches(t *testing.T) {
 	server, bucket := testBucket(t)
 	ctx := context.Background()
-	store, err := New("s3://table-test/failures", WithBucket(bucket))
-	require.NoError(t, err)
-	table, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/failures", WithBucket(bucket))
+	table := mustOpen(ctx, t, store, "items", testSchema())
 
 	server.EnableErrorSimulation(mock.ErrorSimulation{InternalErrors: true})
 	assert.Error(t, table.loadSchema(ctx))
@@ -1235,10 +1173,9 @@ func TestStorageFailureBranches(t *testing.T) {
 	require.NoError(t, store.Flush(ctx))
 	require.NoError(t, receipt.Wait())
 
-	emptyStore, err := New("s3://table-test/missing-list", WithBucket(bucket))
-	require.NoError(t, err)
+	emptyStore := mustStore(t, "s3://table-test/missing-list", WithBucket(bucket))
 	server.EnableErrorSimulation(mock.ErrorSimulation{InternalErrors: true})
-	_, err = emptyStore.Open(ctx, "items", nil)
+	_, err := emptyStore.Open(ctx, "items", nil)
 	assert.Error(t, err)
 	server.DisableErrorSimulation()
 
@@ -1250,8 +1187,7 @@ func TestStorageDirectBranches(t *testing.T) {
 	ctx := context.Background()
 	store, err := New("s3://table-test/direct", WithBucket(bucket))
 	require.NoError(t, err)
-	table, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	table := mustOpen(ctx, t, store, "items", testSchema())
 
 	assert.ErrorIs(t, table.loadSchema(&countContext{cancelAt: 1}), context.Canceled)
 	assert.ErrorIs(t, table.loadSchema(&countContext{cancelAt: 1}), context.Canceled)
@@ -1265,8 +1201,7 @@ func TestStorageDirectBranches(t *testing.T) {
 	assert.ErrorIs(t, table.loadSchema(ctx), ErrInvalidSchema)
 
 	server.PutObject("empty/tables/items/schemas/nested/file.bin", []byte("ignored"))
-	emptyStore, err := New("s3://table-test/empty", WithBucket(bucket))
-	require.NoError(t, err)
+	emptyStore := mustStore(t, "s3://table-test/empty", WithBucket(bucket))
 	_, err = emptyStore.Open(ctx, "items", nil)
 	assert.ErrorIs(t, err, ErrNotFound)
 
@@ -1293,14 +1228,10 @@ func TestStorageTransportFailures(t *testing.T) {
 		return true
 	})
 	ctx := context.Background()
-	store, err := New("s3://table-test/transport", WithBucket(bucket))
-	require.NoError(t, err)
-	table, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
-	readerStore, err := New("s3://table-test/transport", WithBucket(bucket), WithRefreshInterval(time.Hour))
-	require.NoError(t, err)
-	reader, err := readerStore.Open(ctx, "items", nil)
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/transport", WithBucket(bucket))
+	table := mustOpen(ctx, t, store, "items", testSchema())
+	readerStore := mustStore(t, "s3://table-test/transport", WithBucket(bucket), WithRefreshInterval(time.Hour))
+	reader := mustOpen(ctx, t, readerStore, "items", nil)
 	_, receipt := writeValues(t, table, ctx, "", nil)
 	require.NoError(t, receipt.Wait())
 
@@ -1315,7 +1246,7 @@ func TestStorageTransportFailures(t *testing.T) {
 		faultMu.Unlock()
 	}
 	setFailure("", "/segments/", -1)
-	err = reader.Refresh(ctx)
+	err := reader.Refresh(ctx)
 	assert.Error(t, err)
 	setFailure("", "/segments/", 1)
 	assert.Error(t, reader.Refresh(ctx))
@@ -1337,24 +1268,21 @@ func TestStorageTransportFailures(t *testing.T) {
 	assert.Error(t, table.loadSchema(ctx))
 	clearFailure()
 
-	writeStore, err := New("s3://table-test/write-fail", WithBucket(bucket))
-	require.NoError(t, err)
+	writeStore := mustStore(t, "s3://table-test/write-fail", WithBucket(bucket))
 	setFailure(http.MethodPut, "write-fail/", 0)
 	_, err = writeStore.Open(ctx, "items", testSchema())
 	assert.Error(t, err)
 	clearFailure()
 
 	server.PutObject("read-fail/tables/items/schema.bin", mustPackSchema(t, testSchema()))
-	readStore, err := New("s3://table-test/read-fail", WithBucket(bucket))
-	require.NoError(t, err)
+	readStore := mustStore(t, "s3://table-test/read-fail", WithBucket(bucket))
 	setFailure("", "/schema.bin", -1)
 	_, err = readStore.Open(ctx, "items", nil)
 	assert.Error(t, err)
 	clearFailure()
 
 	server.PutObject("bad-list/tables/items/schema.bin", []byte("bad"))
-	badList, err := New("s3://table-test/bad-list", WithBucket(bucket))
-	require.NoError(t, err)
+	badList := mustStore(t, "s3://table-test/bad-list", WithBucket(bucket))
 	_, err = badList.Open(ctx, "items", nil)
 	assert.Error(t, err)
 
@@ -1418,13 +1346,11 @@ func TestStorageSchemaPath(t *testing.T) {
 	require.NoError(t, err)
 	server.PutObject("listing/tables/items/schemas/schema.bin", data)
 	server.PutObject("listing/tables/items/schemas/nested/file.bin", data)
-	store, err := New("s3://table-test/listing", WithBucket(bucket))
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/listing", WithBucket(bucket))
 	_, err = store.Open(ctx, "items", nil)
 	assert.ErrorIs(t, err, ErrNotFound)
 	server.PutObject("listing/tables/items/schema.bin", data)
-	table, err := store.Open(ctx, "items", nil)
-	require.NoError(t, err)
+	table := mustOpen(ctx, t, store, "items", nil)
 	assert.Equal(t, schema, table.Schema())
 
 	entries, err := fs.ReadDir(bucket, path.Join("listing", "tables", "items", "schemas"))
@@ -1435,10 +1361,8 @@ func TestStorageSchemaPath(t *testing.T) {
 
 func TestStorageTimeout(t *testing.T) {
 	_, bucket := testBucket(t)
-	store, err := New("s3://table-test/timeout", WithBucket(bucket))
-	require.NoError(t, err)
-	_, err = store.Open(context.Background(), "items", testSchema())
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/timeout", WithBucket(bucket))
+	mustOpen(context.Background(), t, store, "items", testSchema())
 	ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
 	defer cancel()
 	<-ctx.Done()
@@ -1661,12 +1585,10 @@ func (s *failingFinalization) List(ctx context.Context, _ string) ([]fs.DirEntry
 func TestCloseCheckpoint(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := t.Context()
-	store, err := New("s3://table-test/close-checkpoint", WithBucket(bucket), WithRefreshInterval(time.Hour))
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/close-checkpoint", WithBucket(bucket), WithRefreshInterval(time.Hour))
 	defer func() { assert.NoError(t, store.Close(context.Background())) }()
 	for _, id := range []string{"one", "two"} {
-		items, err := store.Open(ctx, id, testSchema())
-		require.NoError(t, err)
+		items := mustOpen(ctx, t, store, id, testSchema())
 		_, receipt := writeValues(t, items, ctx, "", nil)
 		require.NoError(t, receipt.Wait())
 	}
@@ -1675,7 +1597,7 @@ func TestCloseCheckpoint(t *testing.T) {
 	defer cancel()
 	objects := &failingFinalization{objectStore: store.storage, cancel: cancel}
 	store.storage = objects
-	err = store.Close(request)
+	err := store.Close(request)
 	store.storage = objects.objectStore
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.Equal(t, storeClosing, store.state.Load())
@@ -1685,11 +1607,9 @@ func TestCloseCheckpoint(t *testing.T) {
 func TestCloseDuringWrite(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := t.Context()
-	store, err := New("s3://table-test/close-write", WithBucket(bucket))
-	require.NoError(t, err)
+	store := mustStore(t, "s3://table-test/close-write", WithBucket(bucket))
 	defer func() { assert.NoError(t, store.Close(context.Background())) }()
-	items, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
+	items := mustOpen(ctx, t, store, "items", testSchema())
 	entered, release := make(chan struct{}), make(chan struct{})
 	written := make(chan Receipt, 1)
 	go func() {
@@ -1766,11 +1686,9 @@ func TestRefreshUpload(t *testing.T) {
 			server, bucket := testBucket(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			store, err := New("s3://table-test/overlap", WithBucket(bucket), WithRefreshInterval(time.Hour))
-			require.NoError(t, err)
+			store := mustStore(t, "s3://table-test/overlap", WithBucket(bucket), WithRefreshInterval(time.Hour))
 			defer func() { assert.NoError(t, store.Close(context.Background())) }()
-			items, err := store.Open(ctx, "items", testSchema())
-			require.NoError(t, err)
+			items := mustOpen(ctx, t, store, "items", testSchema())
 
 			// Pause after the listing is captured, then finish a local upload.
 			barrier := &checkpointListBarrier{objectStore: store.storage, entered: make(chan struct{}), release: make(chan struct{})}
@@ -1788,11 +1706,9 @@ func TestRefreshUpload(t *testing.T) {
 			if publish {
 				// A peer can publish the new segment in a checkpoint before
 				// our refresh reads the head that follows the older listing.
-				peer, err := New("s3://table-test/overlap", WithBucket(bucket), WithRefreshInterval(time.Hour))
-				require.NoError(t, err)
+				peer := mustStore(t, "s3://table-test/overlap", WithBucket(bucket), WithRefreshInterval(time.Hour))
 				defer func() { assert.NoError(t, peer.Close(context.Background())) }()
-				other, err := peer.Open(ctx, "items", nil)
-				require.NoError(t, err)
+				other := mustOpen(ctx, t, peer, "items", nil)
 				require.NoError(t, other.writeCheckpoint(ctx))
 			}
 			close(barrier.release)

@@ -93,14 +93,12 @@ func TestBinaryRows(t *testing.T) {
 	ctx := t.Context()
 	_, bucket := testBucket(t)
 	open := func() *Store {
-		s, err := New("s3://table-test/binary", WithBucket(bucket), WithWAL(t.TempDir()))
-		require.NoError(t, err)
+		s := mustStore(t, "s3://table-test/binary", WithBucket(bucket), WithWAL(t.TempDir()))
 		return s
 	}
 	s := open()
 	schema := Schema{"name": "TEXT", "a": "vector8(3)", "b": "Vector16(3)", "c.x": "VECTOR32(3)"}
-	tbl, err := s.Open(ctx, "items", schema)
-	require.NoError(t, err)
+	tbl := mustOpen(ctx, t, s, "items", schema)
 	a := []float32{-1, 0, 1}
 	b := []float32{0.1, -0.2, 1}
 	c := []float32{1, -2, math.SmallestNonzeroFloat32}
@@ -139,8 +137,7 @@ func TestBinaryRows(t *testing.T) {
 		}
 	}
 	verify(row)
-	stored, err := tbl.Read(ctx, id)
-	require.NoError(t, err)
+	stored := mustRead(ctx, t, tbl, id)
 	verify(stored)
 	raw, err := stored.MarshalJSON()
 	require.NoError(t, err)
@@ -155,10 +152,8 @@ func TestBinaryRows(t *testing.T) {
 	require.NoError(t, tbl.prune(ctx))
 	require.NoError(t, s.Close(ctx))
 	s = open()
-	tbl, err = s.Open(ctx, "items", nil)
-	require.NoError(t, err)
-	stored, err = tbl.Read(ctx, id)
-	require.NoError(t, err)
+	tbl = mustOpen(ctx, t, s, "items", nil)
+	stored = mustRead(ctx, t, tbl, id)
 	verify(stored)
 	name, ok := stored.Get[string]("name")
 	require.True(t, ok)
@@ -279,15 +274,12 @@ func TestVectorUpgrade(t *testing.T) {
 	data, err := codec.Pack(objectSegment, segment{ID: "old", SchemaHash: schemaHash(schema), Mutations: []mutation{m}})
 	require.NoError(t, err)
 	server.PutObject("upgrade/tables/items/segments/old.bin", data)
-	s, err := New("s3://table-test/upgrade", WithBucket(bucket))
-	require.NoError(t, err)
+	s := mustStore(t, "s3://table-test/upgrade", WithBucket(bucket))
 	_, err = s.Open(ctx, "items", schema)
 	assert.ErrorIs(t, err, ErrInvalidSchema)
-	tbl, err := s.Open(ctx, "items", nil)
-	require.NoError(t, err)
+	tbl := mustOpen(ctx, t, s, "items", nil)
 	assert.Equal(t, "VECTOR32(1)", tbl.Schema()["e"])
-	row, err := tbl.Read(ctx, "row")
-	require.NoError(t, err)
+	row := mustRead(ctx, t, tbl, "row")
 	value, ok := row.Get[[]float32]("e")
 	require.True(t, ok)
 	assert.Equal(t, []float32{1}, value)
@@ -296,12 +288,9 @@ func TestVectorUpgrade(t *testing.T) {
 	require.NoError(t, tbl.writeCheckpoint(ctx))
 	require.NoError(t, tbl.prune(ctx))
 	require.NoError(t, s.Close(ctx))
-	s, err = New("s3://table-test/upgrade", WithBucket(bucket))
-	require.NoError(t, err)
-	tbl, err = s.Open(ctx, "items", Schema{"e": "VECTOR32(1)", "name": "TEXT"})
-	require.NoError(t, err)
-	row, err = tbl.Read(ctx, "row")
-	require.NoError(t, err)
+	s = mustStore(t, "s3://table-test/upgrade", WithBucket(bucket))
+	tbl = mustOpen(ctx, t, s, "items", Schema{"e": "VECTOR32(1)", "name": "TEXT"})
+	row = mustRead(ctx, t, tbl, "row")
 	raw, err := row.MarshalJSON()
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"name":"abc","e":"AAAAQA=="}`, string(raw))
@@ -318,10 +307,8 @@ func TestRowLimits(t *testing.T) {
 	}
 	open := func(defs Schema) (*Store, *Table) {
 		t.Helper()
-		st, err := New("s3://table-test/row-limits", opts...)
-		require.NoError(t, err)
-		tbl, err := st.Open(ctx, "items", defs)
-		require.NoError(t, err)
+		st := mustStore(t, "s3://table-test/row-limits", opts...)
+		tbl := mustOpen(ctx, t, st, "items", defs)
 		return st, tbl
 	}
 	writer, table := open(schema)
@@ -344,16 +331,14 @@ func TestRowLimits(t *testing.T) {
 	require.NoError(t, other.Flush(ctx))
 	for _, target := range []*Table{table, concurrent} {
 		require.NoError(t, target.Refresh(ctx))
-		row, err := target.Read(ctx, created.ID())
-		require.NoError(t, err)
+		row := mustRead(ctx, t, target, created.ID())
 		checkMergedRow(t, row, schema, value, writer.options.MaxObjectBytes)
 	}
 	require.NoError(t, table.prune(ctx))
 	require.NoError(t, writer.Close(ctx))
 	require.NoError(t, other.Close(ctx))
 	reopened, loaded := open(nil)
-	row, err := loaded.Read(ctx, created.ID())
-	require.NoError(t, err)
+	row := mustRead(ctx, t, loaded, created.ID())
 	checkMergedRow(t, row, schema, value, reopened.options.MaxObjectBytes)
 	require.NoError(t, reopened.Close(ctx))
 }
@@ -370,13 +355,10 @@ func TestRowExpansion(t *testing.T) {
 		t.Run(tc.kind, func(t *testing.T) {
 			_, bucket := testBucket(t)
 			ctx := context.Background()
-			store, err := New("s3://table-test/expansion", WithBucket(bucket), WithMaxObjectBytes(256), WithMaxValueBytes(100))
-			require.NoError(t, err)
-			table, err := store.Open(ctx, "items", Schema{valueField: tc.kind})
-			require.NoError(t, err)
+			store := mustStore(t, "s3://table-test/expansion", WithBucket(bucket), WithMaxObjectBytes(256), WithMaxValueBytes(100))
+			table := mustOpen(ctx, t, store, "items", Schema{valueField: tc.kind})
 			created, _ := writeValues(t, table, ctx, "", map[string]any{valueField: tc.value})
-			row, err := table.Read(ctx, created.ID())
-			require.NoError(t, err)
+			row := mustRead(ctx, t, table, created.ID())
 			actual, ok := row.Get[any](valueField)
 			assert.True(t, ok)
 			assert.Equal(t, tc.value, actual)
@@ -400,10 +382,8 @@ func TestScalarRows(t *testing.T) {
 	_, bucket := testBucket(t)
 	schema := Schema{balanceField: "integer", "ok": "boolean", photoField: "blob", metaField: "json", priceField: "real", whenField: "datetime", "v": vec16Pair}
 	open := func() (*Store, *Table) {
-		s, err := New("s3://table-test/scalars", WithBucket(bucket), WithWAL(t.TempDir()))
-		require.NoError(t, err)
-		tbl, err := s.Open(ctx, "items", schema)
-		require.NoError(t, err)
+		s := mustStore(t, "s3://table-test/scalars", WithBucket(bucket), WithWAL(t.TempDir()))
+		tbl := mustOpen(ctx, t, s, "items", schema)
 		return s, tbl
 	}
 	s, tbl := open()
@@ -417,8 +397,7 @@ func TestScalarRows(t *testing.T) {
 	blob[0] = 0
 	meta[0] = '!'
 	checkScalarRow(t, row)
-	stored, err := tbl.Read(ctx, id)
-	require.NoError(t, err)
+	stored := mustRead(ctx, t, tbl, id)
 	checkScalarRow(t, stored)
 	checkScalarRoundTrip(t, &stored)
 	require.NoError(t, tbl.writeCheckpoint(ctx))
@@ -426,8 +405,7 @@ func TestScalarRows(t *testing.T) {
 	require.NoError(t, s.Close(ctx))
 	s, tbl = open()
 	defer func() { assert.NoError(t, s.Close(ctx)) }()
-	stored, err = tbl.Read(ctx, id)
-	require.NoError(t, err)
+	stored = mustRead(ctx, t, tbl, id)
 	checkScalarRow(t, stored)
 	for field, q := range map[string]any{balanceField: uint64(math.MaxInt64), "ok": false, metaField: map[string]any{"a": int64(math.MaxInt64), "z": []any{true, nil}}, photoField: []byte{255, 0, 1}, priceField: 1.25, whenField: date} {
 		var ids []string
