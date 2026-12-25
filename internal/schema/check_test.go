@@ -68,3 +68,23 @@ func FuzzColumnCheck(f *testing.F) {
 		}
 	})
 }
+
+func TestPredicates(t *testing.T) {
+	for _, tc := range []struct {
+		decl    string
+		yes, no Cell
+	}{
+		{"INTEGER CHECK (x % 2 = 0)", Cell{Type: Integer, Integer: 2}, Cell{Type: Integer, Integer: 1}},
+		{"REAL BETWEEN 1 AND 2", Cell{Type: Real, Number: 1.5}, Cell{Type: Real, Number: 3}},
+		{"INTEGER IN (1,3)", Cell{Type: Integer, Integer: 3}, Cell{Type: Integer, Integer: 2}},
+		{"TEXT CHECK (length(x) = 1 OR x LIKE 'abc%')", Cell{Type: Text, Text: "\u754c"}, Cell{Type: Text, Text: "ab"}},
+		{"BLOB CHECK (length(x) = 2)", Cell{Type: Blob, Text: "ab"}, Cell{Type: Blob, Text: "abc"}},
+	} {
+		t.Run(tc.decl, func(t *testing.T) {
+			_, d := parseColumn("x", tc.decl)
+			require.NotZero(t, d.Kind)
+			assert.True(t, d.Accepts(tc.yes))
+			assert.False(t, d.Accepts(tc.no))
+		})
+	}
+}

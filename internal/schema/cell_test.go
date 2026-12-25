@@ -5,8 +5,11 @@ import (
 	"math"
 	"strconv"
 	"testing"
+	"time"
 
+	"github.com/kelindar/table/internal/simd"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestConversion(t *testing.T) {
@@ -38,5 +41,51 @@ func TestRealLimits(t *testing.T) {
 				assert.Equal(t, tc.value, float64(u))
 			}
 		})
+	}
+}
+
+func TestNativeValues(t *testing.T) {
+	text, ok := (Definition{Kind: Text}).TextCell("abc")
+	require.True(t, ok)
+	assert.Equal(t, "abc", Definition{}.Resolve(text).Value())
+	assert.Equal(t, true, (Cell{Type: Boolean, Integer: 1}).Value())
+	assert.Equal(t, int64(42), (Cell{Type: Integer, Integer: 42}).Value())
+	date, ok := DateCell(time.Unix(0, 42))
+	require.True(t, ok)
+	assert.Equal(t, time.Unix(0, 42).UTC(), date.Value())
+	nanos, ok := date.As[int64]()
+	assert.True(t, ok)
+	assert.Equal(t, int64(42), nanos)
+	number := Cell{Type: Real, Number: 42}
+	assert.Equal(t, 42.0, number.Value())
+	n, ok := number.As[uint]()
+	assert.True(t, ok)
+	assert.Equal(t, uint(42), n)
+	x, ok := number.As[float32]()
+	assert.True(t, ok)
+	assert.Equal(t, float32(42), x)
+	raw, ok := (Cell{Type: JSON, Text: "[1]"}).As[jsontext.Value]()
+	assert.True(t, ok)
+	assert.JSONEq(t, "[1]", string(raw))
+}
+
+func TestPackedValues(t *testing.T) {
+	blob := Cell{Type: Blob, Text: "abc"}
+	assert.Equal(t, []byte("abc"), blob.Value())
+	raw, ok := blob.As[jsontext.Value]()
+	require.True(t, ok)
+	assert.Equal(t, "\"YWJj\"", string(raw))
+	_, ok = blob.As[string]()
+	assert.False(t, ok)
+	for _, decl := range []string{"VECTOR8(2)", "VECTOR16(2)", "VECTOR32(2)"} {
+		_, d := parseType(decl)
+		v := []float32{1, -1}
+		packed, ok := d.Kind.VectorWidth().Encode(v, d.Dims)
+		require.True(t, ok)
+		c := Cell{Type: d.Kind, Text: packed}
+		assert.Equal(t, v, c.Value())
+		p, ok := c.As[simd.Packed]()
+		require.True(t, ok)
+		assert.Equal(t, packed, string(p.Data))
 	}
 }
