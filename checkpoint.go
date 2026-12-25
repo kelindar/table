@@ -46,8 +46,7 @@ func (t *Table) checkpointObjects(ctx context.Context) ([]string, error) {
 		case next == nil:
 			return plan.prunable(), nil
 		}
-		root.Head, err = t.writeManifest(ctx, *next)
-		if err != nil {
+		if err := t.writeCurrent(ctx, &root, *next, plan.names); err != nil {
 			return nil, err
 		}
 		advanced, err := t.publishRoot(ctx, etag, root)
@@ -61,6 +60,23 @@ func (t *Table) checkpointObjects(ctx context.Context) ([]string, error) {
 		}
 	}
 	return nil, errCheckpointConflict
+}
+
+// Coverage includes segments held by older pins. Keeping it in every
+// historical manifest would repeat those names once per generation.
+// Only the current root needs the list for replay and pruning.
+func (t *Table) writeCurrent(ctx context.Context, root *tableRoot, next checkpoint.Manifest, names []string) error {
+	root.Coverage = checkpoint.Pointer{}
+	if len(next.Meta.Coverage) == 0 && len(names) > 0 {
+		p, err := t.writeParts(ctx, objectCoverage, names)
+		if err != nil {
+			return err
+		}
+		root.Coverage = p
+	}
+	head, err := t.writeManifest(ctx, next)
+	root.Head = head
+	return err
 }
 
 // One listing and one version index serve both checkpointing and cleanup.
@@ -137,7 +153,7 @@ func (t *Table) retain(ctx context.Context, plan *compaction, root tableRoot, pr
 
 func (t *Table) buildCheckpoint(ctx context.Context, root tableRoot, objects int, plan *compaction) (*checkpoint.Manifest, error) {
 	head := root.Head
-	previous, err := t.readManifest(ctx, head, keepFrames)
+	previous, err := t.readCurrent(ctx, root, keepFrames)
 	if err != nil {
 		return nil, err
 	}
@@ -148,11 +164,19 @@ func (t *Table) buildCheckpoint(ctx context.Context, root tableRoot, objects int
 	if err != nil {
 		return nil, err
 	}
-	objects -= plan.extra(head, previous.Shards)
+	objects -= int(root.Coverage.Parts) + plan.extra(head, previous.Shards)
 	if head.Unchanged(previous, plan.names, objects) {
 		return nil, nil
 	}
-	next := checkpoint.Manifest{ParentID: head.ID, Meta: diskCheckpoint{SchemaHash: t.hash, Coverage: plan.names, MaxClock: previous.Meta.MaxClock}}
+	next := checkpoint.Manifest{ParentID: head.ID, Meta: diskCheckpoint{SchemaHash: t.hash, MaxClock: previous.Meta.MaxClock}}
+	// Keep small lists inline to avoid another round trip on small tables.
+	if root.Index.ID == "" || len(plan.names) < checkpointSegmentLimit {
+		next.Meta.Coverage = plan.names
+	}
+	return t.applySegments(ctx, previous, next, plan.names)
+}
+
+func (t *Table) applySegments(ctx context.Context, previous checkpoint.Manifest, next checkpoint.Manifest, names []string) (*checkpoint.Manifest, error) {
 
 	// Load only ranges touched by new durable mutations. An empty table
 	// and a legacy checkpoint both start with one full-range partition.
@@ -162,7 +186,7 @@ func (t *Table) buildCheckpoint(ctx context.Context, root tableRoot, objects int
 	}
 	dirty := make([]map[string]recordState, len(previous.Shards))
 	dirty[0] = previous.Meta.Records
-	for _, name := range next.Meta.Coverage {
+	for _, name := range names {
 		if _, covered := slices.BinarySearch(previous.Meta.Coverage, name); covered {
 			continue
 		}
@@ -363,13 +387,8 @@ func (t *Table) validateHeader(checkpoint diskCheckpoint) error {
 		return ErrInvalidSegment
 	}
 
-	// Coverage is owned by this decoded or newly built checkpoint.
-	slices.Sort(checkpoint.Coverage)
-	for i, name := range checkpoint.Coverage {
-		id := strings.TrimSuffix(name, ".bin")
-		if !strings.HasSuffix(name, ".bin") || validateID(id) != nil || i > 0 && checkpoint.Coverage[i-1] == name {
-			return ErrInvalidSegment
-		}
+	if err := validateCoverage(checkpoint.Coverage); err != nil {
+		return err
 	}
 	switch {
 	case checkpoint.MaxClock.Physical == 0:
@@ -378,6 +397,18 @@ func (t *Table) validateHeader(checkpoint diskCheckpoint) error {
 		}
 	case !validStamp(checkpoint.MaxClock):
 		return ErrInvalidSegment
+	}
+	return nil
+}
+
+func validateCoverage(names []string) error {
+	// Coverage is owned by this decoded or newly built checkpoint.
+	slices.Sort(names)
+	for i, name := range names {
+		id := strings.TrimSuffix(name, ".bin")
+		if !strings.HasSuffix(name, ".bin") || validateID(id) != nil || i > 0 && names[i-1] == name {
+			return ErrInvalidSegment
+		}
 	}
 	return nil
 }

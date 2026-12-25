@@ -636,7 +636,6 @@ func TestVersionLegacy(t *testing.T) {
 	server, _ := testBucket(t)
 	server.SetRequestLogging(false)
 	items := openShards(t, server.URL())
-	root := tableRoot{Last: 5}
 	legacy := make(map[Version]snapshot)
 	var id string
 	for _, v := range []Version{1, 3, 5} {
@@ -649,10 +648,13 @@ func TestVersionLegacy(t *testing.T) {
 	}
 	index, err := items.writeParts(ctx, objectVersions, legacy)
 	require.NoError(t, err)
-	root.Index = index
-	ok, err := items.publishRoot(ctx, "", root)
+	data, err := codec.Pack(objectRoot, struct {
+		Head  checkpoint.Pointer
+		Last  Version
+		Index checkpoint.Pointer
+	}{Last: 5, Index: index})
 	require.NoError(t, err)
-	require.True(t, ok)
+	server.PutObject(items.key("checkpoint.bin"), data)
 	peer := openShards(t, server.URL())
 	checkScores(t, ctx, historical(t, peer, 3), map[string]int64{id: 3})
 	_, err = peer.Version(ctx, 4)
@@ -811,4 +813,45 @@ func TestVersionAmbiguity(t *testing.T) {
 	require.NoError(t, peer.compact(ctx))
 	checkScores(t, ctx, historical(t, peer, first), nil)
 	checkScores(t, ctx, historical(t, peer, 2), nil)
+}
+
+// Coverage is live bookkeeping. Sharing an old checkpoint must never
+// require keeping its old coverage parts after a newer publication.
+func TestVersionCoverage(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	items := openShards(t, server.URL())
+	var id string
+	for i := range checkpointSegmentLimit {
+		row, _ := writeValues(t, items, ctx, id, map[string]any{scoreField: i})
+		id = row.ID()
+		require.NoError(t, items.store.Flush(ctx))
+	}
+	v := pin(t, items)
+	require.NoError(t, items.compact(ctx))
+	root, _, err := items.readRoot(ctx)
+	require.NoError(t, err)
+	require.Greater(t, root.Coverage.Parts, uint32(1))
+	m, err := items.readManifest(ctx, root.Head, keepFrames)
+	require.NoError(t, err)
+	assert.Empty(t, m.Meta.Coverage)
+	peer := openShards(t, server.URL())
+	checkScores(t, ctx, peer, map[string]int64{id: checkpointSegmentLimit - 1})
+	writeValues(t, peer, ctx, id, map[string]any{scoreField: 123})
+	delta := pin(t, peer)
+	require.NoError(t, peer.compact(ctx))
+	for i := range root.Coverage.Parts {
+		_, ok := server.GetObject(items.key("checkpoints/" + root.Coverage.Part(i)))
+		require.False(t, ok)
+	}
+	require.NoError(t, items.Refresh(ctx))
+	checkScores(t, ctx, historical(t, items, v), map[string]int64{id: checkpointSegmentLimit - 1})
+	checkScores(t, ctx, historical(t, items, delta), map[string]int64{id: 123})
+	require.NoError(t, items.Unpin(ctx, v))
+	require.NoError(t, items.compact(ctx))
+	names, err := items.segmentNames(ctx)
+	require.NoError(t, err)
+	assert.Len(t, names, 1)
+	checkScores(t, ctx, historical(t, peer, delta), map[string]int64{id: 123})
 }

@@ -76,7 +76,7 @@ scan:
 		changed := head.ID != "" && head.ID != t.checkpoint
 		if changed {
 			t.pollDelay = 0
-			retry, err := t.retryCheckpoint(ctx, etag, t.refreshCheckpoint(ctx, head))
+			retry, err := t.retryCheckpoint(ctx, etag, t.refreshCheckpoint(ctx, root))
 			if retry {
 				continue
 			}
@@ -149,8 +149,8 @@ func (t *Table) readSegment(ctx context.Context, name string) (segment, error) {
 	return seg, nil
 }
 
-func (t *Table) refreshCheckpoint(ctx context.Context, head checkpoint.Pointer) error {
-	m, err := t.readManifest(ctx, head, cacheRows)
+func (t *Table) refreshCheckpoint(ctx context.Context, root tableRoot) error {
+	m, err := t.readCurrent(ctx, root, cacheRows)
 	if err != nil {
 		return err
 	}
@@ -163,7 +163,7 @@ func (t *Table) refreshCheckpoint(ctx context.Context, head checkpoint.Pointer) 
 		return err
 	}
 	// Serialized by the storage gate. Only cache a fully merged generation.
-	t.checkpoint, t.shards = head.ID, m.Shards
+	t.checkpoint, t.shards = root.Head.ID, m.Shards
 	return nil
 }
 

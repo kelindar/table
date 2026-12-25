@@ -51,7 +51,7 @@ func (t *Table) readCheckpointVersion(ctx context.Context) (checkpoint.Manifest,
 	if err != nil || root.Head.ID == "" {
 		return checkpoint.Manifest{}, false, err
 	}
-	m, err := t.readManifest(ctx, root.Head, keepFrames)
+	m, err := t.readCurrent(ctx, root, keepFrames)
 	if err != nil {
 		return checkpoint.Manifest{}, false, err
 	}

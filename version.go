@@ -20,18 +20,25 @@ const (
 	objectRoot     = 8
 	objectVersions = 9 // Original index with a full segment list per pin.
 	objectHistory  = 10
+	objectLiveRoot = 11
+	objectCoverage = 12
 )
 
 // checkpoint.bin is the single publication point for both compaction and
 // retention. Last survives removal of the final entry and prevents ABA.
 type tableRoot struct {
-	Head  checkpoint.Pointer
-	Last  Version
-	Index checkpoint.Pointer
+	Head     checkpoint.Pointer
+	Last     Version
+	Index    checkpoint.Pointer
+	Coverage checkpoint.Pointer // Live-only, never retained by a pin.
 }
 
 func (root tableRoot) validIndex() bool {
-	return root.Last != 0 && (root.Index == (checkpoint.Pointer{}) || root.Index.Parts > 0 && identity.Valid(root.Index.ID))
+	return root.Last != 0 && validParts(root.Index) && validParts(root.Coverage) && (root.Coverage.ID == "" || root.Head.ID != "")
+}
+
+func validParts(p checkpoint.Pointer) bool {
+	return p == (checkpoint.Pointer{}) || p.Parts > 0 && identity.Valid(p.ID)
 }
 
 type snapshot struct {
@@ -118,7 +125,7 @@ func (t *Table) publishRoot(ctx context.Context, etag string, root tableRoot) (b
 	var err error
 	switch {
 	case root.Last != 0:
-		data, err = codec.Pack(objectRoot, root)
+		data, err = codec.Pack(objectLiveRoot, root)
 	case root.Head.Parts != 0:
 		data, err = codec.Pack(checkpoint.ShardedPointerTag, root.Head)
 	default:
@@ -292,7 +299,7 @@ func (t *Table) updateIndex(ctx context.Context, root *tableRoot, remove Version
 	case root.Last == math.MaxUint64:
 		return ErrTooLarge
 	default:
-		names, err := t.uncovered(ctx, root.Head)
+		names, err := t.uncovered(ctx, *root)
 		if err != nil {
 			return err
 		}
@@ -308,12 +315,12 @@ func (t *Table) updateIndex(ctx context.Context, root *tableRoot, remove Version
 
 // Only the coverage prefix of an inline checkpoint is needed. Never
 // decode its rows or read a shard to pin a version.
-func (t *Table) uncovered(ctx context.Context, head checkpoint.Pointer) ([]string, error) {
+func (t *Table) uncovered(ctx context.Context, root tableRoot) ([]string, error) {
 	names, err := t.segmentNames(ctx)
-	if err != nil || head.ID == "" || len(names) == 0 {
+	if err != nil || root.Head.ID == "" || len(names) == 0 {
 		return names, err
 	}
-	coverage, err := t.coverage(ctx, head)
+	coverage, err := t.coverage(ctx, root)
 	if err != nil {
 		return nil, err
 	}
@@ -323,7 +330,19 @@ func (t *Table) uncovered(ctx context.Context, head checkpoint.Pointer) ([]strin
 	}), nil
 }
 
-func (t *Table) coverage(ctx context.Context, head checkpoint.Pointer) ([]string, error) {
+func (t *Table) coverage(ctx context.Context, root tableRoot) ([]string, error) {
+	if root.Coverage.ID != "" {
+		data, err := t.readParts(ctx, root.Coverage)
+		if err != nil {
+			return nil, err
+		}
+		var names []string
+		if err := codec.Unpack(objectCoverage, data, &names); err != nil {
+			return nil, err
+		}
+		return names, validateCoverage(names)
+	}
+	head := root.Head
 	if head.Parts != 0 {
 		m, err := t.readManifest(ctx, head, keepFrames)
 		return m.Meta.Coverage, err
@@ -339,8 +358,7 @@ func (t *Table) coverage(ctx context.Context, head checkpoint.Pointer) ([]string
 	if err := codec.Unpack(objectCheckpoint, data, &header); err != nil {
 		return nil, err
 	}
-	slices.Sort(header.Coverage)
-	return header.Coverage, nil
+	return header.Coverage, validateCoverage(header.Coverage)
 }
 
 // Version loads v as a read-only table. A missing or released version
@@ -376,7 +394,7 @@ func (t *Table) openVersion(ctx context.Context, root tableRoot, v Version) (*Ta
 	slices.Sort(names)
 	view := t.emptyView()
 	view.historical = true
-	if err := view.refreshCheckpoint(ctx, p.Head); err != nil {
+	if err := view.refreshCheckpoint(ctx, tableRoot{Head: p.Head}); err != nil {
 		return nil, err
 	}
 	for _, name := range names {
