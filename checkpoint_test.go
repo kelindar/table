@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 	"testing/fstest"
+	"testing/synctest"
 	"time"
 
 	"github.com/kelindar/table/internal/checkpoint"
@@ -64,13 +65,27 @@ func (t *Table) readCheckpointVersion(ctx context.Context) (checkpoint.Manifest,
 // checkpoint before each read of the referenced object.
 type movingCheckpoint struct {
 	objectStore
+	schema  []byte
 	version int
+}
+
+func (s *movingCheckpoint) Read(_ context.Context, key string) ([]byte, error) {
+	if strings.HasSuffix(key, "/schema.bin") {
+		return s.schema, nil
+	}
+	return nil, fs.ErrNotExist
+}
+
+func (*movingCheckpoint) List(context.Context, string) ([]fs.DirEntry, error) {
+	return nil, nil
 }
 
 func (s *movingCheckpoint) ReadVersion(context.Context, string) ([]byte, string, error) {
 	s.version++
 	id := fmt.Sprint(s.version)
-	data, err := codec.Pack(objectCheckpointPointer, id)
+	data, err := codec.Pack(objectLiveRoot, tableRoot{
+		Head: checkpoint.Pointer{ID: id}, Last: 1, Index: checkpoint.Pointer{ID: "index" + id, Parts: 1},
+	})
 	return data, id, err
 }
 
@@ -83,10 +98,27 @@ func TestCheckpointContention(t *testing.T) {
 	require.NoError(t, receipt.Wait())
 
 	original := store.storage
-	store.storage = &movingCheckpoint{objectStore: original}
-	err := items.runActive(ctx, items.compact)
+	schema, err := original.Read(ctx, items.key("schema.bin"))
+	require.NoError(t, err)
+	store.storage = &movingCheckpoint{schema: schema}
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		_, err := items.checkpointObjects(t.Context())
+		require.ErrorIs(t, err, errCheckpointConflict)
+		assert.Positive(t, time.Since(start))
+		// A continuously changing root must yield to cancellation between reads.
+		for _, publish := range []bool{false, true} {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+			if publish {
+				_, err = items.changeVersion(ctx, 0)
+			} else {
+				_, err = items.checkpointObjects(ctx)
+			}
+			cancel()
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+		}
+	})
 	store.storage = original
-	require.ErrorIs(t, err, errCheckpointConflict)
 	const path = "contention/tables/items/segments/"
 	require.NotEmpty(t, server.ListObjects(path))
 	require.NoError(t, store.Close(ctx))

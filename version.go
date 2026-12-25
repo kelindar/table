@@ -10,7 +10,6 @@ import (
 	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/identity"
-	"github.com/kelindar/table/internal/upload"
 )
 
 // Version identifies an immutable snapshot within one table. Zero is invalid.
@@ -298,7 +297,10 @@ func (t *Table) Unpin(ctx context.Context, v Version) error {
 // Each attempt lists segments after reading the root. If a checkpoint
 // advances and prunes any of them, our conditional write must fail.
 func (t *Table) changeVersion(ctx context.Context, remove Version) (Version, error) {
-	for attempt := 0; attempt < 16; attempt++ {
+	for attempt := 0; ; attempt++ {
+		if err := publicationAttempt(ctx, attempt); err != nil {
+			return 0, err
+		}
 		if t.store.state.Load() != storeOpen {
 			return 0, ErrClosed
 		}
@@ -328,11 +330,7 @@ func (t *Table) changeVersion(ctx context.Context, remove Version) (Version, err
 		}
 		t.discardIndex(ctx, root.Index)
 		t.discardIndex(ctx, change.after)
-		if !upload.Wait(ctx, upload.Delay(attempt)) {
-			return 0, ctx.Err()
-		}
 	}
-	return 0, errCheckpointConflict
 }
 
 // After a definitive CAS result, one index can never become reachable

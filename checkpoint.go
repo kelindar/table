@@ -17,6 +17,19 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+// A stale read and a rejected conditional write both mean another writer
+// advanced the root. Back off before rebuilding either kind of publication.
+func publicationAttempt(ctx context.Context, attempt int) error {
+	switch {
+	case attempt >= 16:
+		return errCheckpointConflict
+	case attempt == 0 || upload.Wait(ctx, upload.Delay(attempt-1)):
+		return nil
+	default:
+		return ctx.Err()
+	}
+}
+
 // Build from durable objects and return the matching cleanup plan.
 // A pin racing publication either wins the CAS (and we retry), or sees
 // the new checkpoint and excludes its covered segments.
@@ -24,7 +37,10 @@ func (t *Table) checkpointObjects(ctx context.Context) (*compaction, error) {
 	if err := t.loadSchema(ctx); err != nil {
 		return nil, err
 	}
-	for attempt := 0; attempt < 16; attempt++ {
+	for attempt := 0; ; attempt++ {
+		if err := publicationAttempt(ctx, attempt); err != nil {
+			return nil, err
+		}
 		// The listing must precede the root read so we never collect objects
 		// belonging to a newer publication.
 		candidates, err := t.list(ctx, "checkpoints")
@@ -55,11 +71,8 @@ func (t *Table) checkpointObjects(ctx context.Context) (*compaction, error) {
 			return nil, fmt.Errorf("table: advance checkpoint pointer: %w", err)
 		case advanced:
 			return &plan, t.collect(ctx, candidates, plan.live, root.Head, next.Shards)
-		case !upload.Wait(ctx, upload.Delay(attempt)):
-			return nil, ctx.Err()
 		}
 	}
-	return nil, errCheckpointConflict
 }
 
 // Coverage includes segments held by older pins. Keeping it in every
