@@ -987,9 +987,11 @@ func TestVersionDirectory(t *testing.T) {
 
 func TestVersionPageSize(t *testing.T) {
 	head := checkpoint.Pointer{ID: "same-generation"}
-	pins := versions{{Head: head, Pins: make([]boundary, pageSize), Segments: make([]string, checkpointSegmentLimit+1)}}
+	pins := versions{{Head: head, Pins: make([]boundary, pageSize), Segments: make([]string, pageSize/8+1)}}
 	assert.False(t, pins.full(head))
 	assert.True(t, pins.full(checkpoint.Pointer{ID: "next"}))
+	pins[0].Pins = append(pins[0].Pins, make([]boundary, 8)...)
+	assert.True(t, pins.full(head))
 	pins[0].Segments = nil
 	assert.True(t, pins.full(head))
 }

@@ -413,20 +413,18 @@ func (t *Table) releasePin(ctx context.Context, c *catalog, v Version, change *p
 const pageSize = 256
 
 func (pins versions) full(head checkpoint.Pointer) bool {
-	// Repeated pins may never advance the checkpoint. Allow a small
-	// prefix to repeat across pages, but never copy an unbounded listing.
-	if len(pins) == 0 {
-		return false
-	}
-	last := pins[len(pins)-1]
-	if last.Head == head && len(last.Segments) > checkpointSegmentLimit {
-		return false
-	}
 	n := 0
 	for _, g := range pins {
 		n += len(g.Pins)
 	}
-	return n >= pageSize
+	if n < pageSize {
+		return false
+	}
+	// A new page on the same checkpoint repeats its segment prefix.
+	// Charge at most one repeated name per eight pins, even after a
+	// large burst of writes followed by a long run of identical pins.
+	last := pins[len(pins)-1]
+	return last.Head != head || len(last.Segments) <= n/8
 }
 
 // Only the coverage prefix of an inline checkpoint is needed. Never
