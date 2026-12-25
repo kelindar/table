@@ -56,10 +56,11 @@ func TestNullPlacement(t *testing.T) {
 }
 
 func TestOrderAllocations(t *testing.T) {
-	m := tupleOrder{fields: []record.SortField{
+	var m ranking
+	m.tail = record.Order{
 		{Expression: record.Expression{Number: func(*table.RowReader) (float64, bool) { return 900.5, true }}},
 		{Expression: record.Expression{Integer: func(*table.RowReader) (int64, bool) { return 1 << 60, true }}},
-	}}
+	}
 	root := m.read(nil)
 	allocs := testing.AllocsPerRun(100, func() {
 		for i := range 1000 {
@@ -69,6 +70,17 @@ func TestOrderAllocations(t *testing.T) {
 	})
 	assert.Zero(t, allocs)
 	assert.Len(t, m.keys, 2)
+
+	// Reuse small buffers after clearing values. Drop either oversized array.
+	var e execution
+	m.release(&e)
+	assert.Zero(t, m.keys[0])
+	assert.Equal(t, cap(m.keys), cap(e.order.keys))
+	for _, large := range []orderBuffer{{hits: make([]hit, 65)}, {keys: make([]record.Value, 1025)}} {
+		e.order = large
+		large.release(&e)
+		assert.Zero(t, e.order)
+	}
 }
 
 // Long labels force buffer reuse when rows contain compressed payloads.
@@ -82,17 +94,22 @@ func TestRankReuse(t *testing.T) {
 	ins := mustParse(t, "INSERT INTO ranks(tag,n) VALUES (?,1),(?,1),(?,1),(?,1)")
 	_, err := ins.Run(t.Context(), e, []driver.NamedValue{{Value: labels[2]}, {Value: labels[1]}, {Value: labels[3]}, {Value: labels[0]}}, false)
 	require.NoError(t, err)
-	stmt := mustPrepare(t, "SELECT tag FROM ranks ORDER BY n, tag LIMIT ? OFFSET ?")
+	orders := []Statement{
+		mustPrepare(t, "SELECT tag FROM ranks ORDER BY n, tag LIMIT ? OFFSET ?"),
+		mustPrepare(t, "SELECT tag FROM ranks ORDER BY tag, n LIMIT ? OFFSET ?"),
+	}
 	for _, name := range []string{"one", "two", "three", "four"} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			for range 4 {
-				for _, size := range []int{1, 4, 0, 128, 3, 2} {
-					offset := size % 3
-					args := []driver.NamedValue{{Value: int64(size)}, {Value: int64(offset)}}
-					out, err := stmt.Run(t.Context(), e, args, true)
-					require.NoError(t, err)
-					assert.True(t, slices.Equal(labels[offset:min(offset+size, len(labels))], out.Values), "size %d: %v", size, out.Values)
+			for i := range orders {
+				for range 4 {
+					for _, size := range []int{1, 4, 0, 128, 3, 2} {
+						offset := size % 3
+						args := []driver.NamedValue{{Value: int64(size)}, {Value: int64(offset)}}
+						out, err := orders[i].Run(t.Context(), e, args, true)
+						require.NoError(t, err)
+						assert.True(t, slices.Equal(labels[offset:min(offset+size, len(labels))], out.Values), "size %d: %v", size, out.Values)
+					}
 				}
 			}
 		})

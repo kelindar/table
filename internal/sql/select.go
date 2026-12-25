@@ -78,19 +78,19 @@ type hit struct {
 	slot       int
 }
 
-// A single sort key stays inline. Multiple keys use one flat buffer
-// indexed by slot so heap swaps never have to move tuples.
+// Keep the leading key in each hit. Further terms only break ties and
+// live in a flat buffer so swapping hits never moves the tuples.
 type ranking struct {
-	hits        []hit
+	orderBuffer
 	first       record.SortField
 	keep, index int
 	borrow      bool
-	multi       *tupleOrder
 }
 
-type tupleOrder struct {
-	fields record.Order
-	keys   []record.Value
+type orderBuffer struct {
+	hits []hit
+	tail record.Order
+	keys []record.Value
 }
 
 func (r *ranking) order(a, b hit) int { return r.compare(&a, &b) }
@@ -101,32 +101,28 @@ func (r *ranking) compare(a, b *hit) int {
 
 // A candidate only needs a key and a tie-breaker until it wins a slot.
 func (r *ranking) compareKey(key *record.Value, slot int, id string, b *hit) int {
-	if m := r.multi; m != nil {
-		if c := m.fields.Compare(m.keys, slot, b.slot); c != 0 {
-			return c
-		}
-	} else if c := r.first.Compare(key, &b.key); c != 0 {
+	if c := r.first.Compare(key, &b.key); c != 0 {
+		return c
+	}
+	if c := r.tail.Compare(r.keys, slot, b.slot); c != 0 {
 		return c
 	}
 	return strings.Compare(id, b.row.ID())
 }
 
 // Keep one scratch tuple beyond the heap for incoming candidates.
-func (m *tupleOrder) read(reader *table.RowReader) int {
-	slot := len(m.keys)
-	m.keys = m.fields.Append(m.keys, reader)
+func (r *ranking) read(reader *table.RowReader) int {
+	slot := len(r.keys)
+	r.keys = r.tail.Append(r.keys, reader)
 	return slot
 }
 
 // Reuse the evicted slot on replacement and release the scratch space.
-func (m *tupleOrder) finish(candidate, root int, keep bool) {
-	if m == nil {
-		return
-	}
+func (r *ranking) finish(candidate, root int, keep bool) {
 	if keep {
-		copy(m.keys[root:], m.keys[candidate:])
+		copy(r.keys[root:], r.keys[candidate:])
 	}
-	m.keys = m.keys[:candidate]
+	r.keys = r.keys[:candidate]
 }
 
 func (r *ranking) worse(i, j int) bool { return r.compare(&r.hits[i], &r.hits[j]) > 0 }
@@ -136,7 +132,7 @@ type selection struct {
 	out                 Result
 	fields              []record.Expression
 	groups              *aggregate.Plan
-	ranked              *ranking
+	ranked              ranking
 	counting, distinct  bool
 	count               int64
 	limit, offset, keep int
@@ -145,6 +141,10 @@ type selection struct {
 func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectStatement, stmt *Statement) (Result, error) {
 	b.shareDistance = b.mode == writeCandidates || n.WhereExpr != nil || len(n.Columns) > 1 || len(n.OrderingTerms) > 1
 	var s selection
+	if len(n.OrderingTerms) > 0 && b.execution != nil {
+		s.ranked.orderBuffer = b.execution.order
+		defer s.ranked.release(b.execution)
+	}
 	ids, err := s.bind(ctx, b, n, stmt, new([1]string))
 	if err != nil {
 		return s.out, err
@@ -160,14 +160,14 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 		return s.out, err
 	}
 	reader := b.rowReader()
-	if t != nil && ids == nil && s.fields != nil && s.ranked == nil && b.mode == directSelect {
+	if t != nil && ids == nil && s.fields != nil && len(n.OrderingTerms) == 0 && b.mode == directSelect {
 		// The driver owns the bound readers until Close. Release the input
 		// arguments and vector search cache once binding is complete.
 		b.args, b.distance = nil, nil
 		stream := rowStream{reader: reader, binder: b, fields: s.fields, limit: s.limit, offset: s.offset}
 		return stream.open(ctx, t, s.out, stmt.projection, s.keep)
 	}
-	if s.ranked != nil {
+	if s.groups == nil && len(n.OrderingTerms) > 0 {
 		if err := s.ranked.init(ctx, b, t, ids != nil, s.keep); err != nil {
 			return s.out, err
 		}
@@ -209,7 +209,7 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 	}
 	if s.groups == nil {
 		if len(n.OrderingTerms) > 0 {
-			s.ranked, err = b.bindOrder(ctx, n.OrderingTerms, s.fields, &s.out)
+			err = s.bindOrder(ctx, b, n.OrderingTerms)
 		}
 		return ids, err
 	}
@@ -284,7 +284,7 @@ func (s *selection) add(b *binder, row *table.Row, reader *table.RowReader) erro
 		return b.meter.Buffer(s.groups.Rows)
 	case s.counting:
 		s.count++
-	case s.ranked != nil:
+	case s.ranked.keep > 0:
 		return s.ranked.add(b, row, reader)
 	case s.offset > 0:
 		s.offset--
@@ -307,7 +307,7 @@ func (s *selection) finish(ctx context.Context, b *binder, reader *table.RowRead
 		return s.groups.Finish(ctx, s.out, s.offset, s.limit)
 	case s.counting && s.offset == 0:
 		s.out.Values = []any{s.count}
-	case s.ranked != nil && len(s.ranked.hits) > s.offset:
+	case len(s.ranked.hits) > s.offset:
 		return s.sorted(ctx, b, reader)
 	}
 	return s.out, ctx.Err()
@@ -345,21 +345,26 @@ func (s *selection) sorted(ctx context.Context, b *binder, reader *table.RowRead
 	return s.out, ctx.Err()
 }
 
-func (b *binder) bindOrder(ctx context.Context, terms []*ast.OrderingTerm, fields []record.Expression, out *Result) (*ranking, error) {
-	ranked := b.execution.ordering(len(terms))
+func (s *selection) bindOrder(ctx context.Context, b *binder, terms []*ast.OrderingTerm) error {
+	r := &s.ranked
+	r.tail = slices.Grow(r.tail[:0], len(terms)-1)[:len(terms)-1]
+	r.index = -1
 	for i, term := range terms {
-		field, idx, err := b.sortField(ctx, term, fields, out)
+		field, idx, err := b.sortField(ctx, term, s.fields, &s.out)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if ranked.multi != nil {
-			ranked.multi.fields[i] = field
+		if i > 0 {
+			r.tail[i-1] = field
 			continue
 		}
-		ranked.first, ranked.index = field, idx
-		ranked.borrow = field.DirectText()
+		r.first = field
+		r.borrow = field.DirectText()
+		if len(terms) == 1 {
+			r.index = idx
+		}
 	}
-	return ranked, nil
+	return nil
 }
 
 // Resolve column positions and output aliases before binding a new expression.
@@ -409,9 +414,7 @@ func (r *ranking) init(ctx context.Context, b *binder, t *table.Table, lookup bo
 		r.keep = math.MaxInt
 	}
 	r.hits = slices.Grow(r.hits, size)
-	if m := r.multi; m != nil {
-		m.keys = slices.Grow(m.keys, (size+1)*len(m.fields))
-	}
+	r.keys = slices.Grow(r.keys, (size+1)*len(r.tail))
 	return nil
 }
 
@@ -419,10 +422,7 @@ func (r *ranking) init(ctx context.Context, b *binder, t *table.Table, lookup bo
 func (r *ranking) add(b *binder, row *table.Row, reader *table.RowReader) error {
 	var key record.Value
 	var slot int
-	m := r.multi
 	switch {
-	case m != nil:
-		slot = m.read(reader)
 	case r.first.Number != nil:
 		key.Real, key.Valid = r.first.Number(reader)
 	case r.borrow:
@@ -430,9 +430,12 @@ func (r *ranking) add(b *binder, row *table.Row, reader *table.RowReader) error 
 	default:
 		key = record.ReadValue(r.first.Expression, reader)
 	}
+	if len(r.tail) > 0 {
+		slot = r.read(reader)
+	}
 	full := len(r.hits) == r.keep
 	if full && r.compareKey(&key, slot, row.ID(), &r.hits[0]) >= 0 {
-		m.finish(slot, r.hits[0].slot, false)
+		r.finish(slot, r.hits[0].slot, false)
 		return nil
 	}
 	h := hit{key: key, slot: slot}
@@ -447,7 +450,7 @@ func (r *ranking) add(b *binder, row *table.Row, reader *table.RowReader) error 
 	}
 	h.row = row.Clone()
 	if full {
-		m.finish(h.slot, r.hits[0].slot, true)
+		r.finish(h.slot, r.hits[0].slot, true)
 		h.slot = r.hits[0].slot
 		r.hits[0] = h
 		heap.Down(r.hits, 0, r.worse)

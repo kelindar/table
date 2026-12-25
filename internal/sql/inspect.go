@@ -119,8 +119,8 @@ func (r *ranking) reserve(meter *limit.Meter, h *hit) error {
 }
 
 func (r *ranking) cost(h *hit) int64 {
-	if m := r.multi; m != nil {
-		return 160 + record.KeyBytes(m.keys[h.slot:h.slot+len(m.fields)])
+	if len(r.tail) == 0 {
+		return 176 + int64(len(h.key.Text))
 	}
-	return 176 + int64(len(h.key.Text))
+	return 200 + int64(len(h.key.Text)) + record.KeyBytes(r.keys[h.slot:h.slot+len(r.tail)])
 }

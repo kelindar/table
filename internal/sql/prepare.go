@@ -195,7 +195,7 @@ type execution struct {
 	binding binder
 	reader  table.RowReader
 	group   *aggregate.Plan
-	rank    *ranking
+	order   orderBuffer
 	entries map[ast.Expr]cachedExpr
 	text    []*parameter
 }
@@ -208,20 +208,17 @@ func (b *binder) rowReader() *table.RowReader {
 	return b.reader
 }
 
-// An ordered statement leases its buffers with the rest of the execution.
-// Bind the fields again on each run, since they can refer to new parameters.
-func (e *execution) ordering(width int) *ranking {
-	if e != nil && e.rank != nil {
-		return e.rank
+// Only the backing arrays survive an execution. Bound expressions and
+// rows can refer to arguments and snapshots, so release them on every exit.
+func (o *orderBuffer) release(e *execution) {
+	if cap(o.hits) > 64 || cap(o.keys) > 1024 {
+		e.order = orderBuffer{}
+		return
 	}
-	r := &ranking{index: -1}
-	if width > 1 {
-		r.multi = &tupleOrder{fields: make(record.Order, width)}
-	}
-	if e != nil {
-		e.rank = r
-	}
-	return r
+	clear(o.hits)
+	clear(o.tail)
+	clear(o.keys[:cap(o.keys)])
+	e.order = orderBuffer{hits: o.hits[:0], tail: o.tail, keys: o.keys[:0]}
 }
 
 func (e *execution) reset() {
@@ -235,24 +232,6 @@ func (e *execution) reset() {
 	}
 	clear(e.text)
 	e.text = e.text[:0]
-
-	// Release input references and keep only small heaps between queries.
-	r := e.rank
-	switch {
-	case r == nil:
-		return
-	case cap(r.hits) > 64 || r.multi != nil && cap(r.multi.keys) > 1024:
-		e.rank = nil
-		return
-	}
-	clear(r.hits)
-	r.hits = r.hits[:0]
-	r.first = record.SortField{}
-	if m := r.multi; m != nil {
-		clear(m.fields)
-		clear(m.keys[:cap(m.keys)])
-		m.keys = m.keys[:0]
-	}
 }
 
 func newExecution() any { return &execution{entries: make(map[ast.Expr]cachedExpr)} }
