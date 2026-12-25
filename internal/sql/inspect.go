@@ -105,22 +105,25 @@ func (s Statement) inspect(ctx context.Context, e *Engine) (Result, error) {
 
 // Hits share immutable storage payloads. Charge the retained row reference
 // and the comparison keys, independently of storage cache residency.
-func (r *ranking) reserve(meter *limit.Meter, h *hit) error {
+func (r *ranking) reserve(meter *limit.Meter, slot int) error {
 	if meter == nil {
 		return nil
 	}
-	if len(r.hits) == r.keep {
-		return meter.Reserve(r.cost(h) - r.cost(&r.hits[0]))
+	if len(r.ranks) == r.keep {
+		return meter.Reserve(r.cost(slot) - r.cost(r.ranks[0]))
 	}
-	if err := meter.Reserve(r.cost(h)); err != nil {
+	if err := meter.Reserve(r.cost(slot)); err != nil {
 		return err
 	}
-	return meter.Buffer(len(r.hits) + 1)
+	return meter.Buffer(len(r.ranks) + 1)
 }
 
-func (r *ranking) cost(h *hit) int64 {
-	if len(r.tail) == 0 {
-		return 176 + int64(len(h.key.Text))
+func (r *ranking) cost(slot int) int64 {
+	width := len(r.terms)
+	keys := r.keys[slot*width : slot*width+width]
+	size := 176 + int64(len(keys[0].Text))
+	if width == 1 {
+		return size
 	}
-	return 200 + int64(len(h.key.Text)) + record.KeyBytes(r.keys[h.slot:h.slot+len(r.tail)])
+	return size + 24 + record.KeyBytes(keys[1:])
 }

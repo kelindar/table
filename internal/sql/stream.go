@@ -86,8 +86,7 @@ func (s *rowStream) advance(ctx context.Context) error {
 		if !ok {
 			break
 		}
-		s.reader.Reset(row)
-		matched, err := s.accept(s.reader)
+		matched, err := s.accept(s.reader, &row)
 		switch {
 		case err != nil:
 			return err

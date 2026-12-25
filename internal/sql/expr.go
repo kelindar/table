@@ -48,7 +48,8 @@ type binder struct {
 	now           *time.Time
 }
 
-func (b *binder) accept(reader *table.RowReader) (bool, error) {
+func (b *binder) accept(reader *table.RowReader, row *table.Row) (bool, error) {
+	reader.Reset(*row)
 	if err := b.meter.Scan(); err != nil {
 		return false, err
 	}

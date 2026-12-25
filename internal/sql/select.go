@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
@@ -73,59 +74,36 @@ func (b *binder) Project(ctx context.Context, cols []*ast.ResultColumn, out *Res
 
 type hit struct {
 	row        table.Row
-	key        record.Value
 	catalogRow int
-	slot       int
 }
 
-// Keep the leading key in each hit. Further terms only break ties and
-// live in a flat buffer so swapping hits never moves the tuples.
+// Both the heap and the final sort move positions, leaving rows and keys
+// in place. Once full, reuse the last evicted slot for the next candidate.
 type ranking struct {
 	orderBuffer
-	first       record.SortField
 	keep, index int
-	borrow      bool
+	next        int
 }
 
 type orderBuffer struct {
-	hits []hit
-	tail record.Order
-	keys []record.Value
+	hits  []hit
+	ranks []int
+	terms record.Order
+	keys  []record.Value
 }
 
-func (r *ranking) order(a, b hit) int { return r.compare(&a, &b) }
-
-func (r *ranking) compare(a, b *hit) int {
-	return r.compareKey(&a.key, a.slot, a.row.ID(), b)
+func (r *ranking) compare(a, b int) int {
+	return r.compareKey(a, r.hits[a].row.ID(), b)
 }
 
-// A candidate only needs a key and a tie-breaker until it wins a slot.
-func (r *ranking) compareKey(key *record.Value, slot int, id string, b *hit) int {
-	if c := r.first.Compare(key, &b.key); c != 0 {
+func (r *ranking) compareKey(a int, id string, b int) int {
+	if c := r.terms.Compare(r.keys, a*len(r.terms), b*len(r.terms)); c != 0 {
 		return c
 	}
-	if c := r.tail.Compare(r.keys, slot, b.slot); c != 0 {
-		return c
-	}
-	return strings.Compare(id, b.row.ID())
+	return strings.Compare(id, r.hits[b].row.ID())
 }
 
-// Keep one scratch tuple beyond the heap for incoming candidates.
-func (r *ranking) read(reader *table.RowReader) int {
-	slot := len(r.keys)
-	r.keys = r.tail.Append(r.keys, reader)
-	return slot
-}
-
-// Reuse the evicted slot on replacement and release the scratch space.
-func (r *ranking) finish(candidate, root int, keep bool) {
-	if keep {
-		copy(r.keys[root:], r.keys[candidate:])
-	}
-	r.keys = r.keys[:candidate]
-}
-
-func (r *ranking) worse(i, j int) bool { return r.compare(&r.hits[i], &r.hits[j]) > 0 }
+func (r *ranking) worse(i, j int) bool { return r.compare(r.ranks[i], r.ranks[j]) > 0 }
 
 // One execution owns its output, counters and page bounds.
 type selection struct {
@@ -172,26 +150,42 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 			return s.out, err
 		}
 	}
-	start := b.meter.Start()
-	err = b.scan(reader, rows(ctx, t, b.catalog, ids), func(row table.Row) (bool, error) {
-		err := s.add(b, &row, reader)
-		// Unordered DISTINCT needs only enough groups to fill the page.
-		more := s.limit > 0 && b.evalErr == nil && (!s.distinct || s.groups.Rows < s.keep)
-		return more, err
-	})
-	if !start.IsZero() {
-		b.meter.ScanTime += time.Since(start)
-	}
+	err = s.scan(ctx, b, t, reader, ids)
 	if canceled := ctx.Err(); canceled != nil {
 		return s.out, canceled
-	}
-	if failure := b.evalErr; failure != nil {
-		return Result{}, failure
 	}
 	if err != nil {
 		return Result{}, err
 	}
 	return s.finish(ctx, b, reader)
+}
+
+// Use the same decoded row for filtering, ordering and projection.
+func (s *selection) scan(ctx context.Context, b *binder, t *table.Table, reader *table.RowReader, ids []string) error {
+	if start := b.meter.Start(); !start.IsZero() {
+		defer func() { b.meter.ScanTime += time.Since(start) }()
+	}
+	for row, err := range rows(ctx, t, b.catalog, ids) {
+		if err != nil {
+			return err
+		}
+		keep, err := b.accept(reader, &row)
+		if err != nil {
+			return err
+		}
+		if !keep {
+			continue
+		}
+		err = s.add(b, &row, reader)
+		if err != nil || b.evalErr != nil {
+			return cmp.Or(b.evalErr, err)
+		}
+		// Unordered DISTINCT needs only enough groups to fill the page.
+		if s.limit == 0 || s.distinct && s.groups.Rows >= s.keep {
+			break
+		}
+	}
+	return nil
 }
 
 // Keep parameter binding in SQL order: projection, filter, grouping and order.
@@ -304,19 +298,19 @@ func (s *selection) finish(ctx context.Context, b *binder, reader *table.RowRead
 		return s.groups.Finish(ctx, s.out, s.offset, s.limit)
 	case s.counting && s.offset == 0:
 		s.out.Values = []any{s.count}
-	case len(s.ranked.hits) > s.offset:
+	case len(s.ranked.ranks) > s.offset:
 		return s.sorted(ctx, b, reader)
 	}
 	return s.out, ctx.Err()
 }
 
 func (s *selection) sorted(ctx context.Context, b *binder, reader *table.RowReader) (Result, error) {
-	record.Sort(b.meter, s.ranked.hits, s.ranked.order)
-	hits := s.ranked.hits[s.offset:]
+	record.Sort(b.meter, s.ranked.ranks, s.ranked.compare)
+	hits := s.ranked.ranks[s.offset:]
 	hits = hits[:min(s.limit, len(hits))]
 	s.out.Values = make([]any, 0, len(hits)*len(s.fields))
-	for i := range hits {
-		h := &hits[i]
+	for _, slot := range hits {
+		h := &s.ranked.hits[slot]
 		if err := ctx.Err(); err != nil {
 			return s.out, err
 		}
@@ -326,9 +320,9 @@ func (s *selection) sorted(ctx context.Context, b *binder, reader *table.RowRead
 		reader.Reset(h.row)
 		// Reuse a projected sort key, except when the key would lose the time zone.
 		fields := s.fields
-		if j := s.ranked.index; j >= 0 && h.key.Tag != record.DateTag {
+		if j := s.ranked.index; j >= 0 && s.ranked.keys[slot].Tag != record.DateTag {
 			s.out.AppendRow(reader, fields[:j])
-			s.out.Values = append(s.out.Values, h.key.Result(fields[j].Kind))
+			s.out.Values = append(s.out.Values, s.ranked.keys[slot].Result(fields[j].Kind))
 			fields = fields[j+1:]
 		}
 		s.out.AppendRow(reader, fields)
@@ -344,19 +338,14 @@ func (s *selection) sorted(ctx context.Context, b *binder, reader *table.RowRead
 
 func (s *selection) bindOrder(ctx context.Context, b *binder, terms []*ast.OrderingTerm) error {
 	r := &s.ranked
-	r.tail = slices.Grow(r.tail[:0], len(terms)-1)[:len(terms)-1]
+	r.terms = slices.Grow(r.terms[:0], len(terms))[:len(terms)]
 	r.index = -1
 	for i, term := range terms {
 		field, idx, err := b.sortField(ctx, term, s.fields, &s.out)
 		if err != nil {
 			return err
 		}
-		if i > 0 {
-			r.tail[i-1] = field
-			continue
-		}
-		r.first = field
-		r.borrow = field.DirectText()
+		r.terms[i] = field
 		if len(terms) == 1 {
 			r.index = idx
 		}
@@ -405,56 +394,73 @@ func (r *ranking) init(ctx context.Context, b *binder, t *table.Table, lookup bo
 		default:
 			return nil
 		}
-		if size <= 0 || size > 65536 || keep < size/2 {
+		if size <= 0 || size > 65536 {
 			return nil
 		}
-		r.keep = math.MaxInt
+		if keep < size/2 {
+			size = min(keep, 1024)
+		} else {
+			r.keep = math.MaxInt
+		}
 	}
-	r.hits = slices.Grow(r.hits, size)
-	r.keys = slices.Grow(r.keys, (size+1)*len(r.tail))
+	r.hits = slices.Grow(r.hits, size+1)
+	r.ranks = slices.Grow(r.ranks, size)
+	r.keys = slices.Grow(r.keys, (size+1)*len(r.terms))
 	return nil
 }
 
-// Compare borrowed keys before copying the row or text into the heap.
+func (r *ranking) read(reader *table.RowReader) []record.Value {
+	i := r.next
+	if i == len(r.hits) {
+		r.hits = append(r.hits, hit{})
+		r.keys = slices.Grow(r.keys, len(r.terms))[:len(r.keys)+len(r.terms)]
+	}
+	base := i * len(r.terms)
+	for j := range r.terms {
+		f := &r.terms[j]
+		key := &r.keys[base+j]
+		switch {
+		case f.Number != nil:
+			key.Real, key.Valid = f.Number(reader)
+		case f.DirectText():
+			key.Text, key.Valid = reader.BorrowText(f.Name)
+		default:
+			*key = record.ReadValue(f.Expression, reader)
+		}
+	}
+	return r.keys[base : base+len(r.terms)]
+}
+
+// Borrow text for comparisons. Only winners need to own it beyond Reset.
 func (r *ranking) add(b *binder, row *table.Row, reader *table.RowReader) error {
-	var key record.Value
-	var slot int
-	switch {
-	case r.first.Number != nil:
-		key.Real, key.Valid = r.first.Number(reader)
-	case r.borrow:
-		key.Text, key.Valid = reader.BorrowText(r.first.Name)
-	default:
-		key = record.ReadValue(r.first.Expression, reader)
-	}
-	if len(r.tail) > 0 {
-		slot = r.read(reader)
-	}
-	full := len(r.hits) == r.keep
-	if full && r.compareKey(&key, slot, row.ID(), &r.hits[0]) >= 0 {
-		r.finish(slot, r.hits[0].slot, false)
+	i := r.next
+	keys := r.read(reader)
+	full := len(r.ranks) == r.keep
+	if full && r.compareKey(i, row.ID(), r.ranks[0]) >= 0 {
 		return nil
 	}
-	h := hit{key: key, slot: slot}
+	if err := r.reserve(b.meter, i); err != nil {
+		return err
+	}
+	for j := range r.terms {
+		if r.terms[j].DirectText() {
+			keys[j].Text = strings.Clone(keys[j].Text)
+		}
+	}
+	h := &r.hits[i]
+	h.row = row.Clone()
 	if b.catalog != nil {
 		h.catalogRow = b.catalog.current
 	}
-	if err := r.reserve(b.meter, &h); err != nil {
-		return err
-	}
-	if r.borrow {
-		h.key.Text = strings.Clone(h.key.Text)
-	}
-	h.row = row.Clone()
 	if full {
-		r.finish(h.slot, r.hits[0].slot, true)
-		h.slot = r.hits[0].slot
-		r.hits[0] = h
-		heap.Down(r.hits, 0, r.worse)
+		r.next, r.ranks[0] = r.ranks[0], i
+		r.hits[r.next] = hit{}
+		heap.Down(r.ranks, 0, r.worse)
 	} else {
-		r.hits = append(r.hits, h)
-		if len(r.hits) == r.keep {
-			heap.Init(r.hits, r.worse)
+		r.ranks = append(r.ranks, i)
+		r.next++
+		if len(r.ranks) == r.keep {
+			heap.Init(r.ranks, r.worse)
 		}
 	}
 	return nil

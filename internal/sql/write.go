@@ -76,8 +76,7 @@ func (w *batch) flush(pending []table.Receipt, cause error) (Result, error) {
 // DELETE has no assignments and returns that original row.
 func (w *batch) apply(row *table.Row, tuple int) error {
 	defer w.reader.Reset(table.Row{}) // Release the borrowed row before the callback returns.
-	w.reader.Reset(*row)
-	if keep, err := w.b.accept(w.reader); !keep {
+	if keep, err := w.b.accept(w.reader, row); !keep {
 		return cmp.Or(err, errSkip)
 	}
 	start := tuple * len(w.columns)
@@ -277,15 +276,21 @@ func (w *batch) change(ctx context.Context, t *table.Table, ids []string, return
 	b := w.b
 	if ids == nil {
 		// Each holds a read lock. Collect only IDs and release it before writes.
-		err := b.scan(w.reader, t.Each(ctx), func(row table.Row) (bool, error) {
+		for row, err := range t.Each(ctx) {
+			if err != nil {
+				return Result{}, err
+			}
+			keep, err := b.accept(w.reader, &row)
+			if err != nil {
+				return Result{}, err
+			}
+			if !keep {
+				continue
+			}
 			if err := b.checkWrites(len(ids)+1, returning); err != nil {
-				return false, err
+				return Result{}, err
 			}
 			ids = append(ids, row.ID())
-			return true, nil
-		})
-		if err != nil {
-			return Result{}, err
 		}
 	} else if err := b.checkWrites(len(ids), returning); err != nil {
 		return Result{}, err

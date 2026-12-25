@@ -16,13 +16,15 @@ import (
 func TestRanking(t *testing.T) {
 	for _, desc := range []bool{true, false} {
 		r := &ranking{}
-		r.first.Direction = record.Direction{Desc: desc, NullsLast: desc}
+		r.terms = record.Order{{Direction: record.Direction{Desc: desc, NullsLast: desc}}}
 		for _, v := range []any{1.0, 3.0, nil, 2.0} {
-			r.hits = append(r.hits, hit{key: record.ScalarValue(v)})
+			r.ranks = append(r.ranks, len(r.hits))
+			r.hits = append(r.hits, hit{})
+			r.keys = append(r.keys, record.ScalarValue(v))
 		}
 		var got []any
-		for h := range heap.Ordered(r.hits, r.worse) {
-			got = append(got, h.key.Result("scalar"))
+		for h := range heap.Ordered(r.ranks, r.worse) {
+			got = append(got, r.keys[h].Result("scalar"))
 		}
 		if desc {
 			assert.Equal(t, []any{nil, 1.0, 2.0, 3.0}, got)
@@ -37,18 +39,20 @@ func TestNullPlacement(t *testing.T) {
 		for _, last := range []bool{false, true} {
 			d := record.Direction{Desc: desc, NullsLast: last}
 			var r ranking
-			r.first.Direction = d
+			r.terms = record.Order{{Direction: d}}
+			r.hits = make([]hit, 2)
+			r.keys = make([]record.Value, 2)
 			want := -1
 			if last {
 				want = 1
 			}
-			missing := hit{}
+
 			for _, x := range []any{0.0, "", int64(0)} {
-				v := hit{key: record.ScalarValue(x)}
-				assert.Equal(t, want, r.compare(&missing, &v))
-				assert.Equal(t, -want, r.compare(&v, &missing))
+				r.keys[1] = record.ScalarValue(x)
+				assert.Equal(t, want, r.compare(0, 1))
+				assert.Equal(t, -want, r.compare(1, 0))
 			}
-			assert.Zero(t, r.compare(&missing, &missing))
+			assert.Zero(t, r.compare(0, 0))
 			assert.Equal(t, want, d.Compare(&record.Value{}, &record.Value{Valid: true}))
 			assert.Zero(t, d.Compare(&record.Value{}, &record.Value{}))
 		}
@@ -57,26 +61,34 @@ func TestNullPlacement(t *testing.T) {
 
 func TestOrderAllocations(t *testing.T) {
 	var m ranking
-	m.tail = record.Order{
+	m.terms = record.Order{
 		{Expression: record.Expression{Number: func(*table.RowReader) (float64, bool) { return 900.5, true }}},
 		{Expression: record.Expression{Integer: func(*table.RowReader) (int64, bool) { return 1 << 60, true }}},
 	}
-	root := m.read(nil)
+	m.keep = 1
+	var b binder
+	var row table.Row
+	require.NoError(t, m.add(&b, &row, nil))
 	allocs := testing.AllocsPerRun(100, func() {
 		for i := range 1000 {
-			slot := m.read(nil)
-			m.finish(slot, root, i%2 == 0)
+			if i%2 == 0 {
+				m.keys[2*m.ranks[0]].Real++
+			}
+			if err := m.add(&b, &row, nil); err != nil {
+				t.Fatal(err)
+			}
 		}
 	})
 	assert.Zero(t, allocs)
-	assert.Len(t, m.keys, 2)
+	assert.Len(t, m.keys, 4)
+	assert.Len(t, m.ranks, 1)
 
 	// Reuse small buffers after clearing values. Drop either oversized array.
 	var e execution
 	m.release(&e)
 	assert.Zero(t, m.keys[0])
 	assert.Equal(t, cap(m.keys), cap(e.order.keys))
-	for _, large := range []orderBuffer{{hits: make([]hit, 65)}, {keys: make([]record.Value, 1025)}} {
+	for _, large := range []orderBuffer{{hits: make([]hit, 66)}, {keys: make([]record.Value, 1025)}} {
 		e.order = large
 		large.release(&e)
 		assert.Zero(t, e.order)
