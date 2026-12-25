@@ -267,6 +267,7 @@ func TestVersionRebase(t *testing.T) {
 const (
 	crashUpload     = "upload"
 	crashIndex      = "index"
+	crashCoverage   = "coverage"
 	crashUnpin      = "unpin"
 	crashCheckpoint = "checkpoint"
 )
@@ -293,12 +294,18 @@ func (s versionCrash) Write(ctx context.Context, key string, data []byte) error 
 }
 
 func (s versionCrash) Create(ctx context.Context, key string, data []byte) (string, bool, error) {
-	if !strings.HasSuffix(key, ".0.bin") {
-		return s.objectStore.Create(ctx, key, data)
-	}
+	// Coverage precedes the sharded manifest. Stop on its second part
+	// to leave a genuinely incomplete upload on both sides of Create.
 	stage := "manifest"
-	if s.stage == crashIndex {
+	suffix := ".0.bin"
+	switch s.stage {
+	case crashCoverage:
+		stage, suffix = crashCoverage, ".1.bin"
+	case crashIndex:
 		stage = crashIndex
+	}
+	if !strings.HasSuffix(key, suffix) {
+		return s.objectStore.Create(ctx, key, data)
 	}
 	s.stop(stage, false)
 	etag, ok, err := s.objectStore.Create(ctx, key, data)
@@ -371,7 +378,7 @@ func TestVersionRecovery(t *testing.T) {
 		crashVersionWriter(t, url)
 		return
 	}
-	for _, stage := range []string{crashUpload, crashIndex, "pin", crashUnpin, "manifest", crashCheckpoint, "collect", "prune"} {
+	for _, stage := range []string{crashUpload, crashIndex, "pin", crashUnpin, crashCoverage, "manifest", crashCheckpoint, "collect", "prune"} {
 		for _, after := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/after=%t", stage, after), func(t *testing.T) {
 				checkVersionCrash(t, stage, after)
@@ -563,6 +570,12 @@ func checkVersionCrash(t *testing.T, stage string, after bool) {
 	row, r := writeValues(t, items, ctx, "", map[string]any{scoreField: 55})
 	require.NoError(t, items.store.Flush(ctx))
 	require.NoError(t, r.Wait())
+	if stage == crashCoverage {
+		for i := range checkpointSegmentLimit {
+			writeValues(t, items, ctx, row.ID(), map[string]any{scoreField: i})
+			require.NoError(t, items.store.Flush(ctx))
+		}
+	}
 	if stage == "collect" {
 		// Simulate an abandoned index part from a failed publication.
 		_, err := items.writeParts(ctx, objectHistory, versions{})
@@ -570,7 +583,12 @@ func checkVersionCrash(t *testing.T, stage string, after bool) {
 	}
 	runVersionCrash(t, server.URL(), stage, after)
 	peer := openShards(t, server.URL())
-	mustRead(ctx, t, peer, row.ID())
+	live := mustRead(ctx, t, peer, row.ID())
+	if stage == crashCoverage {
+		score, ok := live.Get[int64](scoreField)
+		require.True(t, ok)
+		assert.EqualValues(t, checkpointSegmentLimit-1, score)
+	}
 	want := len(before) + 1
 	if stage == crashUpload && after {
 		want++
@@ -833,6 +851,18 @@ func TestVersionCoverage(t *testing.T) {
 	root, _, err := items.readRoot(ctx)
 	require.NoError(t, err)
 	require.Greater(t, root.Coverage.Parts, uint32(1))
+	key := items.key("checkpoints/" + root.Coverage.Part(1))
+	part, err := items.store.storage.Read(ctx, key)
+	require.NoError(t, err)
+	require.True(t, server.DeleteObject(key))
+	_, err = items.Pin(ctx)
+	assert.ErrorIs(t, err, fs.ErrNotExist)
+	server.PutObject(key, []byte("corrupt"))
+	_, err = items.Pin(ctx)
+	assert.Error(t, err)
+	assert.Error(t, items.compact(ctx))
+	checkScores(t, ctx, historical(t, items, v), map[string]int64{id: checkpointSegmentLimit - 1})
+	server.PutObject(key, part)
 	m, err := items.readManifest(ctx, root.Head, keepFrames)
 	require.NoError(t, err)
 	assert.Empty(t, m.Meta.Coverage)

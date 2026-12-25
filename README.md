@@ -292,10 +292,10 @@ reused. If the response is lost after publication, a retry can create
 another version.
 
 Only `Pin` creates a version. Uploads, receipt waits, flushes and checkpoints
-do not. Upgrade all clients sharing a table before pinning or unpinning
-with this release. It reads older indexes and writes a new compact format
-that older clients cannot read. Tables that never use versioning keep
-their original format.
+do not. This release reads older versions and writes a compact format
+that older clients cannot read. Upgrade clients sharing a versioned table
+together, before any writes or automatic checkpoints. Tables that never
+use versioning keep their original format.
 
 `Version` loads a read-only table into memory. Reads, scans and vector
 searches stay on that version. Writes and `Refresh` return `table.ErrReadOnly`.
@@ -307,6 +307,8 @@ Pins on the same checkpoint share a list of segments. Each pin records
 how far to read in that list. Pinning and unpinning rewrite the compact
 index and retire its previous copy. Storage still grows with the number
 of pins and the distinct segments and checkpoint shards they need.
+If S3 bucket versioning is enabled, configure a lifecycle rule for
+noncurrent objects. S3 can keep those even after the table deletes them.
 
 ### Pending writes and recovery
 
