@@ -65,12 +65,16 @@ func (t *Table) runActive(ctx context.Context, action func(context.Context) erro
 	})
 }
 
-func (t *Table) load(ctx context.Context) (loaded *Table, err error) {
-	candidate := &Table{commandMu: wait.NewGate(),
+func (t *Table) emptyView() *Table {
+	return &Table{commandMu: wait.NewGate(),
 		store: t.store, id: t.id, hash: t.hash, schema: t.schema, fields: t.fields,
 		maxRowBytes: t.maxRowBytes,
 		records:     make(map[string]recordState), known: make(map[string]uint64),
 	}
+}
+
+func (t *Table) load(ctx context.Context) (loaded *Table, err error) {
+	candidate := t.emptyView()
 	candidate.wal, err = wal.Open(t.store.options.WALDir, t.store.prefix, t.id)
 	if err != nil {
 		return nil, err
@@ -135,6 +139,7 @@ func (t *Table) activate(ctx context.Context) error {
 func (t *Table) install(candidate *Table) {
 	t.mu.Lock()
 	t.records, t.known, t.generation = candidate.records, candidate.known, candidate.generation
+	t.versioned = candidate.versioned
 	t.visible, t.cursors = candidate.visible, nil
 	t.clock, t.checkpoint, t.shards = candidate.clock, candidate.checkpoint, candidate.shards
 	t.pollDelay, t.skipPolls = 1, 0
@@ -267,7 +272,7 @@ func (t *Table) compact(ctx context.Context) error {
 	t.mu.RLock()
 	hasSegments := t.records != nil && len(t.known) > 0
 	t.mu.RUnlock()
-	if !hasSegments {
+	if !hasSegments && !t.versioned {
 		return nil
 	}
 	if err := t.checkpointObjects(ctx); err != nil {

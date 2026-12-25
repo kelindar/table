@@ -47,7 +47,9 @@ var (
 	ErrInvalidID = errors.New("table: invalid ID")
 	// ErrInvalidValue reports a value whose type is not accepted by its field.
 	ErrInvalidValue = errors.New("table: invalid value")
-	// ErrNotFound reports a missing table or row.
+	// ErrReadOnly reports an attempt to modify a historical table.
+	ErrReadOnly = errors.New("table: read-only version")
+	// ErrNotFound reports a missing table, version or row.
 	ErrNotFound = errors.New("table: record not found")
 	// ErrExists reports an attempt to restore a visible row.
 	ErrExists = errors.New("table: record already exists")
@@ -157,6 +159,7 @@ type Store struct {
 // ID breaking ties. A Table is safe for concurrent use. A [Row] is not.
 type Table struct {
 	store       *Store
+	historical  bool
 	id          string
 	hash        uint64
 	schema      Schema
@@ -180,6 +183,7 @@ type Table struct {
 	storageGate wait.Gate     // serializes storage operations without a resident worker.
 
 	// Serialized by storageGate.
+	versioned            bool
 	checkpoint           string
 	shards               []checkpoint.Shard
 	polled               int64 // lastUsed observed at the last maintenance poll
