@@ -2,6 +2,7 @@ package table
 
 import (
 	"context"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -17,7 +18,8 @@ type Version uint64
 
 const (
 	objectRoot     = 8
-	objectVersions = 9
+	objectVersions = 9 // Original index with a full segment list per pin.
+	objectHistory  = 10
 )
 
 // checkpoint.bin is the single publication point for both compaction and
@@ -37,7 +39,79 @@ type snapshot struct {
 	Segments []string
 }
 
-type versions map[Version]snapshot
+// While the checkpoint stays unchanged, uncovered segments can only
+// accumulate. A pin therefore needs just an end offset into one shared
+// list. Unpinning the last pin in a group releases its exclusive suffix.
+type generation struct {
+	Head     checkpoint.Pointer
+	Segments []string
+	Pins     []boundary
+}
+
+type boundary struct {
+	Number Version
+	End    int
+}
+
+type versions []generation
+
+func (pins versions) add(v Version, head checkpoint.Pointer, names []string) versions {
+	last := len(pins) - 1
+	if last < 0 || pins[last].Head != head || !pins[last].extend(names) {
+		pins = append(pins, generation{Head: head, Segments: names})
+	}
+	g := &pins[len(pins)-1]
+	g.Pins = append(g.Pins, boundary{v, len(g.Segments)})
+	return pins
+}
+
+// Listings are sorted by random segment ID, not by publication time.
+// A non-superset needs its own group to preserve the exact listing.
+func (g *generation) extend(names []string) bool {
+	if len(names) < len(g.Segments) {
+		return false
+	}
+	seen := make(map[string]bool, len(g.Segments))
+	for _, name := range g.Segments {
+		seen[name] = true
+	}
+	combined := g.Segments
+	for _, name := range names {
+		if !seen[name] {
+			combined = append(combined, name)
+		}
+	}
+	if len(combined) != len(names) {
+		return false
+	}
+	g.Segments = combined
+	return true
+}
+
+func (pins versions) find(v Version) (int, int) {
+	for i, g := range pins {
+		for j, p := range g.Pins {
+			if p.Number == v {
+				return i, j
+			}
+		}
+	}
+	return -1, -1
+}
+
+func (pins versions) remove(v Version) (versions, error) {
+	i, j := pins.find(v)
+	if i < 0 {
+		return nil, ErrNotFound
+	}
+	g := &pins[i]
+	if len(g.Pins) == 1 {
+		return slices.Delete(pins, i, i+1), nil
+	}
+	g.Pins = slices.Delete(g.Pins, j, j+1)
+	g.Segments = g.Segments[:g.Pins[len(g.Pins)-1].End]
+	return pins, nil
+}
 
 func (t *Table) publishRoot(ctx context.Context, etag string, root tableRoot) (bool, error) {
 	var data []byte
@@ -71,20 +145,52 @@ func (t *Table) readVersions(ctx context.Context, root tableRoot) (versions, err
 		return nil, err
 	}
 	var pins versions
-	if err := codec.Unpack(objectVersions, data, &pins); err != nil {
+	if codec.Validate(objectVersions, data) == nil {
+		var old map[Version]snapshot
+		if err := codec.Unpack(objectVersions, data, &old); err != nil {
+			return nil, err
+		}
+		for _, v := range slices.Sorted(maps.Keys(old)) {
+			p := old[v]
+			pins = pins.add(v, p.Head, p.Segments)
+		}
+	} else if err := codec.Unpack(objectHistory, data, &pins); err != nil {
 		return nil, err
 	}
-	for v, p := range pins {
-		if v == 0 || v > root.Last || p.Head != (checkpoint.Pointer{}) && !identity.Valid(p.Head.ID) {
-			return nil, ErrInvalidSegment
-		}
-		for _, name := range p.Segments {
-			if !identity.Valid(name) || !strings.HasSuffix(name, ".bin") {
-				return nil, ErrInvalidSegment
-			}
-		}
+	if !pins.valid(root.Last) {
+		return nil, ErrInvalidSegment
 	}
 	return pins, nil
+}
+
+func (pins versions) valid(last Version) bool {
+	var prev Version
+	for _, g := range pins {
+		if !g.valid(prev) {
+			return false
+		}
+		prev = g.Pins[len(g.Pins)-1].Number
+	}
+	return prev != 0 && prev <= last
+}
+
+func (g generation) valid(prev Version) bool {
+	if g.Head != (checkpoint.Pointer{}) && !identity.Valid(g.Head.ID) {
+		return false
+	}
+	for _, name := range g.Segments {
+		if !identity.Valid(name) || !strings.HasSuffix(name, ".bin") {
+			return false
+		}
+	}
+	end := 0
+	for _, p := range g.Pins {
+		if p.Number <= prev || p.End < end {
+			return false
+		}
+		prev, end = p.Number, p.End
+	}
+	return len(g.Pins) > 0 && end == len(g.Segments)
 }
 
 // Pin flushes this table's pending writes and retains the durable snapshot
@@ -136,6 +242,7 @@ func (t *Table) changeVersion(ctx context.Context, remove Version) (Version, err
 			return 0, err
 		}
 		t.versioned = root.Last != 0 || remove == 0
+		previous := root.Index
 		err = t.updateIndex(ctx, &root, remove)
 		retry, err := t.retryCheckpoint(ctx, etag, err)
 		switch {
@@ -149,12 +256,26 @@ func (t *Table) changeVersion(ctx context.Context, remove Version) (Version, err
 		case err != nil:
 			return 0, err
 		case ok:
+			t.discardIndex(ctx, previous)
 			return root.Last, nil
-		case !upload.Wait(ctx, upload.Delay(attempt)):
+		}
+		t.discardIndex(ctx, root.Index)
+		if !upload.Wait(ctx, upload.Delay(attempt)) {
 			return 0, ctx.Err()
 		}
 	}
 	return 0, errCheckpointConflict
+}
+
+// After a definitive CAS result, one index can never become reachable
+// again. A reader racing deletion retries from the new root. Ambiguous
+// writes and interrupted cleanup are left for checkpoint collection.
+func (t *Table) discardIndex(ctx context.Context, head checkpoint.Pointer) {
+	for i := range head.Parts {
+		if err := t.store.storage.Delete(ctx, t.key("checkpoints/"+head.Part(i))); err != nil {
+			return
+		}
+	}
 }
 
 func (t *Table) updateIndex(ctx context.Context, root *tableRoot, remove Version) error {
@@ -164,10 +285,10 @@ func (t *Table) updateIndex(ctx context.Context, root *tableRoot, remove Version
 	}
 	switch {
 	case remove != 0:
-		if _, ok := pins[remove]; !ok {
-			return ErrNotFound
+		pins, err = pins.remove(remove)
+		if err != nil {
+			return err
 		}
-		delete(pins, remove)
 	case root.Last == math.MaxUint64:
 		return ErrTooLarge
 	default:
@@ -175,15 +296,12 @@ func (t *Table) updateIndex(ctx context.Context, root *tableRoot, remove Version
 		if err != nil {
 			return err
 		}
-		if pins == nil {
-			pins = make(versions)
-		}
 		root.Last++
-		pins[root.Last] = snapshot{root.Head, names}
+		pins = pins.add(root.Last, root.Head, names)
 	}
 	root.Index = checkpoint.Pointer{}
 	if len(pins) > 0 {
-		root.Index, err = t.writeParts(ctx, objectVersions, pins)
+		root.Index, err = t.writeParts(ctx, objectHistory, pins)
 	}
 	return err
 }
@@ -249,16 +367,19 @@ func (t *Table) openVersion(ctx context.Context, root tableRoot, v Version) (*Ta
 	if err != nil {
 		return nil, err
 	}
-	p, ok := pins[v]
-	if !ok {
+	i, j := pins.find(v)
+	if i < 0 {
 		return nil, ErrNotFound
 	}
+	p := pins[i]
+	names := p.Segments[:p.Pins[j].End]
+	slices.Sort(names)
 	view := t.emptyView()
 	view.historical = true
 	if err := view.refreshCheckpoint(ctx, p.Head); err != nil {
 		return nil, err
 	}
-	for _, name := range p.Segments {
+	for _, name := range names {
 		seg, err := view.readSegment(ctx, name)
 		if err != nil {
 			return nil, err
