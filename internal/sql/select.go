@@ -159,7 +159,7 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 		}
 		return s.out, err
 	}
-	reader := b.execution.rowReader()
+	reader := b.rowReader()
 	if t != nil && ids == nil && s.fields != nil && s.ranked == nil && b.mode == directSelect {
 		// The driver owns the bound readers until Close. Release the input
 		// arguments and vector search cache once binding is complete.

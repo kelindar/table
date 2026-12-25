@@ -30,8 +30,9 @@ const (
 
 // Bind arguments in SQL text order, before entering any scan or write callback.
 type binder struct {
-	meter *limit.Meter
-	match record.Predicate
+	meter  *limit.Meter
+	match  record.Predicate
+	reader *table.RowReader
 	// Compiled scalar readers borrow the row only while their runner executes.
 	current       *table.RowReader
 	evalErr       error

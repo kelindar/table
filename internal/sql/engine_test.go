@@ -146,6 +146,8 @@ func TestQueryStages(t *testing.T) {
 		"WITH x(g,n) AS (VALUES (1,1),(1,1),(1,2),(2,2)) SELECT rank() OVER(PARTITION BY g ORDER BY n) FROM x":        {int64(1), int64(1), int64(3), int64(1)},
 		"WITH x AS (VALUES (1),(2)) SELECT *, row_number() OVER (ORDER BY column1) AS rn FROM x QUALIFY rn=2":         {int64(2), int64(2)},
 		"WITH x AS (VALUES (1),(2)) SELECT sum(column1) OVER w AS a FROM x WINDOW w AS (ORDER BY column1) ORDER BY a": {int64(1), int64(3)},
+		"SELECT name FROM information_schema.functions WHERE name='lower' UNION ALL SELECT 'end'":                     {"lower", "end"},
+		"WITH t(n) AS (VALUES (2),(4)) SELECT sum(n), row_number() OVER () FROM t UNION ALL SELECT 7,8":               {int64(6), int64(1), int64(7), int64(8)},
 	} {
 		t.Run(query, func(t *testing.T) {
 			stmt, err := Parse(query)

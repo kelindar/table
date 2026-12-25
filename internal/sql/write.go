@@ -47,7 +47,7 @@ func (w *batch) run(ctx context.Context, t *table.Table, s *Statement, returning
 	if err = w.b.done(); err != nil || w.b.validate {
 		return Result{}, err
 	}
-	w.reader = w.b.execution.rowReader()
+	w.reader = w.b.rowReader()
 	if w.insert {
 		return w.write(ctx, t, nil, len(w.values)/len(w.columns))
 	}

@@ -87,8 +87,8 @@ func (s *Statement) run(ctx context.Context, e *Engine, args []driver.NamedValue
 		if !ok {
 			return out, fmt.Errorf("expected a compound SELECT")
 		}
-		b.staged = &s.Statement
-		q := compound.Query{Meter: m, Select: b.stage}
+		stages := binder{engine: e, meter: m, validate: s.Validate, staged: &s.Statement}
+		q := compound.Query{Meter: m, Select: stages.stage}
 		out, err = q.Run(ctx, n, args)
 	case s.Node == nil:
 		return s.metadata(ctx, &b)

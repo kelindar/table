@@ -200,12 +200,12 @@ type execution struct {
 	text    []*parameter
 }
 
-// Reads and writes lease the same scratch until the execution is released.
-func (e *execution) rowReader() *table.RowReader {
-	if e == nil {
-		return new(table.RowReader)
+// Reuse one reader across buffered stages. Streams retain it until Close.
+func (b *binder) rowReader() *table.RowReader {
+	if b.reader == nil {
+		b.reader = new(table.RowReader)
 	}
-	return &e.reader
+	return b.reader
 }
 
 // An ordered statement leases its buffers with the rest of the execution.
@@ -339,7 +339,7 @@ func (s *Statement) execute(ctx context.Context, b binder, t *table.Table) (Resu
 		return s.dispatch(ctx, &local, t)
 	}
 	state := s.pool.Get().(*execution)
-	b.execution = state
+	b.execution, b.reader = state, &state.reader
 	// Keep the binder passed through aggregate.Binder in reusable storage.
 	state.binding = b
 	out, err := s.dispatch(ctx, &state.binding, t)
