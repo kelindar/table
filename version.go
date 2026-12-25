@@ -144,8 +144,8 @@ func (t *Table) publishRoot(ctx context.Context, etag string, root tableRoot) (b
 	return ok, err
 }
 
-// A page never splits a checkpoint generation. A new pin rewrites just
-// the directory and its tail. Unpin rewrites at most one older page.
+// Only the tail grows. Pin writes the directory and tail together, sealing
+// a full tail into an immutable page. Unpin replaces at most one such page.
 type catalog struct {
 	Pages []page
 	Tail  versions
@@ -413,7 +413,13 @@ func (t *Table) releasePin(ctx context.Context, c *catalog, v Version, change *p
 const pageSize = 256
 
 func (pins versions) full(head checkpoint.Pointer) bool {
-	if len(pins) == 0 || pins[len(pins)-1].Head == head {
+	// Repeated pins may never advance the checkpoint. Allow a small
+	// prefix to repeat across pages, but never copy an unbounded listing.
+	if len(pins) == 0 {
+		return false
+	}
+	last := pins[len(pins)-1]
+	if last.Head == head && len(last.Segments) > checkpointSegmentLimit {
 		return false
 	}
 	n := 0

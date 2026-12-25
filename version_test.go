@@ -893,7 +893,7 @@ func TestVersionPages(t *testing.T) {
 	for i := range pageSize {
 		require.EqualValues(t, i+1, pin(t, a))
 	}
-	require.NoError(t, a.compact(ctx))
+	// A long run of identical snapshots must page even without compaction.
 	writeValues(t, a, ctx, row.ID(), map[string]any{scoreField: 2})
 	v := pin(t, a)
 	key := checkPageDamage(t, a, server)
@@ -983,4 +983,13 @@ func TestVersionDirectory(t *testing.T) {
 			assert.Equal(t, test.valid, catalog{Pages: test.pages}.valid(2))
 		})
 	}
+}
+
+func TestVersionPageSize(t *testing.T) {
+	head := checkpoint.Pointer{ID: "first"}
+	pins := versions{{Head: head, Pins: make([]boundary, pageSize), Segments: make([]string, checkpointSegmentLimit+1)}}
+	assert.False(t, pins.full(head))
+	assert.True(t, pins.full(checkpoint.Pointer{ID: "next"}))
+	pins[0].Segments = nil
+	assert.True(t, pins.full(head))
 }
