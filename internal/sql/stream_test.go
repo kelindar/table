@@ -50,10 +50,8 @@ func TestWideProjection(t *testing.T) {
 // may reuse either cursor's compiled readers.
 func TestStreamErrors(t *testing.T) {
 	e, _ := testEngine(t)
-	_, err := runSQL(t, e, "CREATE TABLE counter (n INTEGER)")
-	require.NoError(t, err)
-	_, err = runSQL(t, e, "INSERT INTO counter(n) VALUES(1)")
-	require.NoError(t, err)
+	mustRun(t, e, "CREATE TABLE counter (n INTEGER)")
+	mustRun(t, e, "INSERT INTO counter(n) VALUES(1)")
 	s, err := Parse("SELECT n+? FROM counter")
 	require.NoError(t, err)
 	s.Prepare()

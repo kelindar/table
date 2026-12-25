@@ -21,8 +21,7 @@ func TestWriteGuard(t *testing.T) {
 
 func TestAssignments(t *testing.T) {
 	e, _ := testEngine(t)
-	_, err := runSQL(t, e, "CREATE TABLE edits (a INTEGER,b INTEGER,doc JSON)")
-	require.NoError(t, err)
+	mustRun(t, e, "CREATE TABLE edits (a INTEGER,b INTEGER,doc JSON)")
 	for _, q := range []string{
 		"INSERT INTO edits(a,b) VALUES(1,2),(3)",
 		"INSERT INTO edits(a,b) VALUES(1,2),(NULL,4)",
@@ -31,24 +30,19 @@ func TestAssignments(t *testing.T) {
 		"INSERT INTO edits(b,b) SELECT 1,2",
 		"UPDATE edits SET a=1,a=2 WHERE TRUE",
 	} {
-		_, err = runSQL(t, e, q)
+		_, err := runSQL(t, e, q)
 		require.Error(t, err, q)
 	}
-	_, err = runSQL(t, e, "EXPLAIN VALIDATE INSERT INTO edits(a,b) VALUES(1,2) RETURNING *")
-	require.NoError(t, err)
-	count, err := runSQL(t, e, "SELECT count(*) FROM edits")
-	require.NoError(t, err)
+	mustRun(t, e, "EXPLAIN VALIDATE INSERT INTO edits(a,b) VALUES(1,2) RETURNING *")
+	count := mustRun(t, e, "SELECT count(*) FROM edits")
 	require.Equal(t, []any{int64(0)}, count.Values)
 	rows, err := runSQL(t, e, `INSERT INTO edits(a,b,doc) VALUES
  (1,2,'{"k":1}'), (2+1,4,json_object('k',3)), (5,3+3,'{"k":5}') RETURNING a,b`)
 	require.NoError(t, err)
 	require.Equal(t, []any{int64(1), int64(2), int64(3), int64(4), int64(5), int64(6)}, rows.Values)
-	_, err = runSQL(t, e, "UPDATE edits SET a=b,b=a WHERE TRUE")
-	require.NoError(t, err)
-	_, err = runSQL(t, e, "INSERT INTO edits(a,b,doc) SELECT a+6,b+6,'{}' FROM edits")
-	require.NoError(t, err)
-	result, err := runSQL(t, e, "SELECT a,b,json_extract(doc,'$.k') FROM edits ORDER BY a")
-	require.NoError(t, err)
+	mustRun(t, e, "UPDATE edits SET a=b,b=a WHERE TRUE")
+	mustRun(t, e, "INSERT INTO edits(a,b,doc) SELECT a+6,b+6,'{}' FROM edits")
+	result := mustRun(t, e, "SELECT a,b,json_extract(doc,'$.k') FROM edits ORDER BY a")
 	require.Equal(t, []any{
 		int64(2), int64(1), int64(1), int64(4), int64(3), int64(3), int64(6), int64(5), int64(5),
 		int64(8), int64(7), nil, int64(10), int64(9), nil, int64(12), int64(11), nil,
@@ -57,12 +51,9 @@ func TestAssignments(t *testing.T) {
 
 func TestOrderedChanges(t *testing.T) {
 	e, _ := testEngine(t)
-	_, err := runSQL(t, e, "CREATE TABLE jobs (priority INTEGER, done BOOLEAN)")
-	require.NoError(t, err)
-	_, err = runSQL(t, e, "INSERT INTO jobs(priority,done) VALUES (3,false),(1,false),(2,false),(4,true)")
-	require.NoError(t, err)
-	result, err := runSQL(t, e, "UPDATE jobs SET done=true WHERE done=false ORDER BY priority DESC LIMIT 2 OFFSET 1 RETURNING priority")
-	require.NoError(t, err)
+	mustRun(t, e, "CREATE TABLE jobs (priority INTEGER, done BOOLEAN)")
+	mustRun(t, e, "INSERT INTO jobs(priority,done) VALUES (3,false),(1,false),(2,false),(4,true)")
+	result := mustRun(t, e, "UPDATE jobs SET done=true WHERE done=false ORDER BY priority DESC LIMIT 2 OFFSET 1 RETURNING priority")
 	require.Equal(t, []any{int64(2), int64(1)}, result.Values)
 	for _, q := range []string{
 		"DELETE FROM jobs WHERE done ORDER BY missing LIMIT 1",
@@ -70,11 +61,10 @@ func TestOrderedChanges(t *testing.T) {
 		"UPDATE jobs SET priority=priority+9223372036854775807 WHERE done=false",
 		"UPDATE jobs SET priority=1 WHERE done=false ORDER BY priority LIMIT -1",
 	} {
-		_, err = runSQL(t, e, q)
+		_, err := runSQL(t, e, q)
 		require.Error(t, err, q)
 	}
-	deleted, err := runSQL(t, e, "DELETE FROM jobs WHERE done=false ORDER BY priority LIMIT 1 RETURNING priority")
-	require.NoError(t, err)
+	deleted := mustRun(t, e, "DELETE FROM jobs WHERE done=false ORDER BY priority LIMIT 1 RETURNING priority")
 	require.Equal(t, []any{int64(3)}, deleted.Values)
 }
 
@@ -82,8 +72,7 @@ func TestBatchFailure(t *testing.T) {
 	for _, size := range []int{127, 128, 129} {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
 			e, _ := testEngine(t)
-			_, err := runSQL(t, e, "CREATE TABLE jobs (n INTEGER CHECK(n>0))")
-			require.NoError(t, err)
+			mustRun(t, e, "CREATE TABLE jobs (n INTEGER CHECK(n>0))")
 			stmt, err := Parse("INSERT INTO jobs(n) VALUES " + strings.Repeat("(1),", size) + "(?),(3) RETURNING n")
 			require.NoError(t, err)
 			stmt.Prepare()
@@ -99,8 +88,7 @@ func TestBatchFailure(t *testing.T) {
 			require.Equal(t, int64(size+2), out.Affected)
 			require.Len(t, out.Values, size+2)
 			require.Equal(t, []any{int64(2), int64(3)}, out.Values[size:])
-			left, err := runSQL(t, e, "DELETE FROM jobs WHERE TRUE RETURNING n")
-			require.NoError(t, err)
+			left := mustRun(t, e, "DELETE FROM jobs WHERE TRUE RETURNING n")
 			require.Equal(t, int64(2*size+2), left.Affected)
 			require.Len(t, left.Values, 2*size+2)
 		})
@@ -143,10 +131,8 @@ func TestVectorRecheck(t *testing.T) {
 
 func TestWriteBudgets(t *testing.T) {
 	engine, _ := testEngine(t)
-	_, err := runSQL(t, engine, "CREATE TABLE jobs(n INTEGER)")
-	require.NoError(t, err)
-	_, err = runSQL(t, engine, "INSERT INTO jobs(n) VALUES (1),(2),(3)")
-	require.NoError(t, err)
+	mustRun(t, engine, "CREATE TABLE jobs(n INTEGER)")
+	mustRun(t, engine, "INSERT INTO jobs(n) VALUES (1),(2),(3)")
 	for _, tc := range []struct {
 		sql     string
 		opts    Options
@@ -158,10 +144,9 @@ func TestWriteBudgets(t *testing.T) {
 		{"DELETE FROM jobs WHERE TRUE RETURNING n", Options{MaxReturningRows: 1}, "RETURNING exceeds"},
 	} {
 		engine.Options = tc.opts
-		_, err = runSQL(t, engine, tc.sql)
+		_, err := runSQL(t, engine, tc.sql)
 		require.ErrorContains(t, err, tc.message)
-		rows, err := runSQL(t, engine, "SELECT n FROM jobs ORDER BY n")
-		require.NoError(t, err)
+		rows := mustRun(t, engine, "SELECT n FROM jobs ORDER BY n")
 		require.Equal(t, []any{int64(1), int64(2), int64(3)}, rows.Values)
 	}
 }

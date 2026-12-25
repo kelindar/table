@@ -157,6 +157,13 @@ func TestQueryStages(t *testing.T) {
 	}
 }
 
+func mustRun(t *testing.T, engine *Engine, query string) Result {
+	t.Helper()
+	result, err := runSQL(t, engine, query)
+	require.NoError(t, err, "executing %s", query)
+	return result
+}
+
 func runSQL(t *testing.T, engine *Engine, query string) (Result, error) {
 	t.Helper()
 	s, err := Parse(query)
@@ -167,8 +174,7 @@ func runSQL(t *testing.T, engine *Engine, query string) (Result, error) {
 
 func TestSourceErrors(t *testing.T) {
 	e, _ := testEngine(t)
-	_, err := runSQL(t, e, "CREATE TABLE dst (n INTEGER, data JSON)")
-	require.NoError(t, err)
+	mustRun(t, e, "CREATE TABLE dst (n INTEGER, data JSON)")
 	for _, query := range []string{
 		"SELECT 1+1 AS x, row_number() OVER () AS rn QUALIFY x.y=2",
 		"INSERT INTO dst(n) SELECT n FROM absent",
@@ -198,21 +204,17 @@ func TestSourceErrors(t *testing.T) {
 			assert.Error(t, err)
 		})
 	}
-	out, err := runSQL(t, e, "SELECT count(*) FROM dst")
-	require.NoError(t, err)
+	out := mustRun(t, e, "SELECT count(*) FROM dst")
 	assert.Equal(t, []any{int64(0)}, out.Values)
-	_, err = runSQL(t, e, `INSERT INTO dst(data) SELECT '{"n":1}'`)
-	require.NoError(t, err)
-	out, err = runSQL(t, e, `SELECT count(*) FROM dst WHERE data='{"n":1}'`)
-	require.NoError(t, err)
+	mustRun(t, e, `INSERT INTO dst(data) SELECT '{"n":1}'`)
+	out = mustRun(t, e, `SELECT count(*) FROM dst WHERE data='{"n":1}'`)
 	assert.Equal(t, []any{int64(1)}, out.Values)
 }
 
 func TestOrderedRows(t *testing.T) {
 	e, _ := testEngine(t)
 	for _, q := range []string{"CREATE TABLE tags (label TEXT, n INTEGER)", "INSERT INTO tags(label,n) VALUES ('Blue',1),('red',2),('amber',3),('pink',4)"} {
-		_, err := runSQL(t, e, q)
-		require.NoError(t, err)
+		mustRun(t, e, q)
 	}
 	for q, want := range map[string][]any{
 		"SELECT label FROM tags ORDER BY label LIMIT 1":                  {"Blue"},
@@ -224,8 +226,7 @@ func TestOrderedRows(t *testing.T) {
 		"SELECT count(*) FROM tags WHERE _id IN ('a','b') AND _id='c'":   {int64(0)},
 	} {
 		t.Run(q, func(t *testing.T) {
-			out, err := runSQL(t, e, q)
-			require.NoError(t, err)
+			out := mustRun(t, e, q)
 			assert.Equal(t, want, out.Values)
 		})
 	}
@@ -253,10 +254,8 @@ func TestReservedID(t *testing.T) {
 
 func TestStreamLease(t *testing.T) {
 	e, _ := testEngine(t)
-	_, err := runSQL(t, e, "CREATE TABLE input (n INTEGER)")
-	require.NoError(t, err)
-	_, err = runSQL(t, e, "INSERT INTO input(n) VALUES(2),(2)")
-	require.NoError(t, err)
+	mustRun(t, e, "CREATE TABLE input (n INTEGER)")
+	mustRun(t, e, "INSERT INTO input(n) VALUES(2),(2)")
 	stmt, err := Parse("SELECT n+? FROM input")
 	require.NoError(t, err)
 	stmt.Prepare()
@@ -286,10 +285,8 @@ func TestStreamLease(t *testing.T) {
 
 func TestNumericGroups(t *testing.T) {
 	e, _ := testEngine(t)
-	_, err := runSQL(t, e, "CREATE TABLE mixed (doc JSON)")
-	require.NoError(t, err)
-	_, err = runSQL(t, e, `INSERT INTO mixed(doc) VALUES ('1'),('1.0'),('9007199254740992.0'),('9007199254740993')`)
-	require.NoError(t, err)
+	mustRun(t, e, "CREATE TABLE mixed (doc JSON)")
+	mustRun(t, e, `INSERT INTO mixed(doc) VALUES ('1'),('1.0'),('9007199254740992.0'),('9007199254740993')`)
 	for q, want := range map[string][]any{
 		"SELECT count(*) FROM mixed GROUP BY json_extract(doc,'$') ORDER BY 1":        {int64(1), int64(1), int64(2)},
 		"SELECT count(*) FROM mixed GROUP BY json_extract(doc,'$'), 'key' ORDER BY 1": {int64(1), int64(1), int64(2)},
@@ -303,10 +300,8 @@ func TestNumericGroups(t *testing.T) {
 
 func TestFilterFailure(t *testing.T) {
 	e, _ := testEngine(t)
-	_, err := runSQL(t, e, "CREATE TABLE input (n INTEGER)")
-	require.NoError(t, err)
-	_, err = runSQL(t, e, "INSERT INTO input(n) VALUES(2),(2)")
-	require.NoError(t, err)
+	mustRun(t, e, "CREATE TABLE input (n INTEGER)")
+	mustRun(t, e, "INSERT INTO input(n) VALUES(2),(2)")
 
 	// A failed filter must stop before OFFSET and must not poison the
 	// next execution of the same prepared statement.

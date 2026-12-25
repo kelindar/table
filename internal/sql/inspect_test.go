@@ -32,20 +32,17 @@ func TestStageTiming(t *testing.T) {
 func TestInspectScan(t *testing.T) {
 	engine, _ := testEngine(t)
 	for _, q := range []string{"CREATE TABLE readings(n INTEGER)", "INSERT INTO readings(n) VALUES(1),(2),(3)"} {
-		_, err := runSQL(t, engine, q)
-		require.NoError(t, err)
+		mustRun(t, engine, q)
 	}
 	engine.Options.ReadOnly = true
 	_, err := runSQL(t, engine, "DELETE FROM readings WHERE TRUE")
 	require.ErrorContains(t, err, "read-only")
-	status, err := runSQL(t, engine, "SHOW TABLE STATUS")
-	require.NoError(t, err)
+	status := mustRun(t, engine, "SHOW TABLE STATUS")
 	require.Len(t, status.Values, 5)
 	assert.Equal(t, "readings", status.Values[0])
 	assert.Equal(t, int64(3), status.Values[1])
 	const analyze = "EXPLAIN ANALYZE VERBOSE SELECT n FROM readings WHERE n>1"
-	report, err := runSQL(t, engine, analyze)
-	require.NoError(t, err)
+	report := mustRun(t, engine, analyze)
 	require.Len(t, report.Values, len(report.Columns))
 	assert.Equal(t, []any{int64(3), int64(2), int64(2)}, report.Values[1:4])
 	engine.Options.MaxScannedRows = 2

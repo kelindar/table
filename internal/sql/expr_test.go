@@ -30,12 +30,9 @@ func TestExpressions(t *testing.T) {
 
 func TestColumnFilters(t *testing.T) {
 	e, _ := testEngine(t)
-	_, err := runSQL(t, e, "CREATE TABLE filters(flag BOOLEAN,n INTEGER,x REAL,tag TEXT CHECK(tag IN ('a','b')),doc JSON)")
-	require.NoError(t, err)
-	_, err = runSQL(t, e, `INSERT INTO filters(flag,n,x,tag,doc) VALUES (true,9007199254740993,1.5,'a','{"a":1,"b":2}'),(false,2,3.5,'b','{}')`)
-	require.NoError(t, err)
-	_, err = runSQL(t, e, "INSERT INTO filters(n) VALUES (4)")
-	require.NoError(t, err)
+	mustRun(t, e, "CREATE TABLE filters(flag BOOLEAN,n INTEGER,x REAL,tag TEXT CHECK(tag IN ('a','b')),doc JSON)")
+	mustRun(t, e, `INSERT INTO filters(flag,n,x,tag,doc) VALUES (true,9007199254740993,1.5,'a','{"a":1,"b":2}'),(false,2,3.5,'b','{}')`)
+	mustRun(t, e, "INSERT INTO filters(n) VALUES (4)")
 	for _, tc := range []struct {
 		predicate string
 		count     int64

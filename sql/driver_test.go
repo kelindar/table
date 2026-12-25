@@ -32,17 +32,22 @@ func database(t *testing.T, options ...table.Option) (*sql.DB, *table.Store) {
 	return db, store
 }
 
+func execSQL(t *testing.T, db *sql.DB, query string, args ...any) sql.Result {
+	t.Helper()
+	result, err := db.Exec(query, args...)
+	require.NoError(t, err, "executing %s", query)
+	return result
+}
+
 func TestCatalog(t *testing.T) {
 	db, store := database(t)
 	ctx := t.Context()
-	_, err := db.Exec("CREATE TABLE products (name TEXT, status TEXT CHECK (status IN ('active','it''s here')), embedding VECTOR8(2))")
-	require.NoError(t, err)
+	execSQL(t, db, "CREATE TABLE products (name TEXT, status TEXT CHECK (status IN ('active','it''s here')), embedding VECTOR8(2))")
 	var name, ddl string
 	require.NoError(t, db.QueryRow("SHOW TABLES;").Scan(&name))
 	assert.Equal(t, "products", name)
 	require.NoError(t, db.QueryRow("SHOW CREATE TABLE products").Scan(&name, &ddl))
-	_, err = db.Exec(ddl)
-	require.NoError(t, err)
+	execSQL(t, db, ddl)
 	rows, err := db.Query("describe products")
 	require.NoError(t, err)
 	defer rows.Close()
@@ -64,8 +69,7 @@ func TestCatalog(t *testing.T) {
 func TestQueries(t *testing.T) {
 	db, _ := database(t)
 	ctx := t.Context()
-	_, err := db.Exec("CREATE TABLE products(name TEXT, status TEXT CHECK (status IN ('active','old')), price REAL CHECK (price >= 0), embedding VECTOR32(2), created DATETIME)")
-	require.NoError(t, err)
+	execSQL(t, db, "CREATE TABLE products(name TEXT, status TEXT CHECK (status IN ('active','old')), price REAL CHECK (price >= 0), embedding VECTOR32(2), created DATETIME)")
 	insert, err := db.PrepareContext(ctx, "INSERT INTO products(name,status,price,embedding,created) VALUES (?, 'active', ?, ?, ?) RETURNING _id")
 	require.NoError(t, err)
 	defer insert.Close()
@@ -87,24 +91,21 @@ func TestQueries(t *testing.T) {
 	assert.InDelta(t, 0.29289, distance, 0.0001)
 	require.NoError(t, db.QueryRow("SELECT name FROM products ORDER BY price DESC LIMIT ? OFFSET ?", 1, 1).Scan(&name))
 	assert.Equal(t, "b", name)
-	result, err := db.Exec("UPDATE products SET status = ? WHERE _id = ?", "old", id)
-	require.NoError(t, err)
+	result := execSQL(t, db, "UPDATE products SET status = ? WHERE _id = ?", "old", id)
 	affected, err := result.RowsAffected()
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, affected)
 	var count int
 	require.NoError(t, db.QueryRow("SELECT count(*) FROM products WHERE status='active'").Scan(&count))
 	assert.Equal(t, 2, count)
-	_, err = db.Exec("DELETE FROM products WHERE _id = ?", id)
-	require.NoError(t, err)
+	execSQL(t, db, "DELETE FROM products WHERE _id = ?", id)
 	assert.ErrorIs(t, db.QueryRow("SELECT name FROM products WHERE _id=?", id).Scan(&name), sql.ErrNoRows)
 }
 
 func TestErrors(t *testing.T) {
 	db, _ := database(t)
-	_, err := db.Exec("CREATE TABLE items(name TEXT)")
-	require.NoError(t, err)
-	_, err = db.Begin()
+	execSQL(t, db, "CREATE TABLE items(name TEXT)")
+	_, err := db.Begin()
 	assert.Error(t, err)
 	for name, q := range map[string]string{
 		"unfiltered delete":   "DELETE FROM items",
@@ -195,14 +196,11 @@ func (e *embedder) EmbedText(context.Context, string) ([]float32, error) {
 func TestSemanticSearch(t *testing.T) {
 	model := &embedder{}
 	db, _ := database(t, table.WithEmbedder(model))
-	_, err := db.Exec("CREATE TABLE docs(title TEXT, vec VECTOR16(2))")
-	require.NoError(t, err)
+	execSQL(t, db, "CREATE TABLE docs(title TEXT, vec VECTOR16(2))")
 	for _, title := range []string{"alpha", "beta"} {
-		_, err = db.Exec("INSERT INTO docs(title,vec) VALUES (?,?)", title, []float32{1, 0})
-		require.NoError(t, err)
+		execSQL(t, db, "INSERT INTO docs(title,vec) VALUES (?,?)", title, []float32{1, 0})
 	}
-	_, err = db.Exec("INSERT INTO docs(title) VALUES ('empty')")
-	require.NoError(t, err)
+	execSQL(t, db, "INSERT INTO docs(title) VALUES ('empty')")
 	var distance float64
 	require.NoError(t, db.QueryRow("SELECT cosine_distance(vec, ?) AS d FROM docs WHERE vec IS NOT NULL ORDER BY d LIMIT 1", "example").Scan(&distance))
 	assert.Zero(t, distance)
@@ -230,8 +228,7 @@ func TestScalarTypes(t *testing.T) {
 		_, err := db.Exec("CREATE TABLE oldtypes (v " + old + ")")
 		assert.ErrorIs(t, err, table.ErrInvalidSchema)
 	}
-	_, err := db.Exec("CREATE TABLE facts (n INTEGER, active BOOLEAN, data BLOB, meta JSON, price REAL, created DATETIME)")
-	require.NoError(t, err)
+	execSQL(t, db, "CREATE TABLE facts (n INTEGER, active BOOLEAN, data BLOB, meta JSON, price REAL, created DATETIME)")
 	now := time.Now().UTC()
 	var id string
 	raw := []byte{0, 255, 1}
@@ -251,8 +248,7 @@ func TestScalarTypes(t *testing.T) {
 	assert.Equal(t, `{"a":true,"z":9223372036854775807}`, string(doc))
 	assert.Equal(t, 2.0, price)
 	assert.Equal(t, now, created)
-	_, err = db.Exec("UPDATE facts SET n=-9223372036854775808, active=false, data=X'', meta='null' WHERE _id=?", id)
-	require.NoError(t, err)
+	execSQL(t, db, "UPDATE facts SET n=-9223372036854775808, active=false, data=X'', meta='null' WHERE _id=?", id)
 	require.NoError(t, db.QueryRow("SELECT n, active, data, meta FROM facts WHERE n=? AND active=? AND meta IS NOT NULL", int64(math.MinInt64), false).Scan(&n, &active, &data, &doc))
 	assert.Equal(t, int64(math.MinInt64), n)
 	assert.False(t, active)
@@ -275,14 +271,11 @@ func TestScalarTypes(t *testing.T) {
 
 func TestBufferedValues(t *testing.T) {
 	db, _ := database(t)
-	_, err := db.Exec("CREATE TABLE facts(n INTEGER, active BOOLEAN, data BLOB, meta JSON, vec VECTOR32(2))")
-	require.NoError(t, err)
+	execSQL(t, db, "CREATE TABLE facts(n INTEGER, active BOOLEAN, data BLOB, meta JSON, vec VECTOR32(2))")
 	for i := range 3 {
-		_, err = db.Exec("INSERT INTO facts(n,active,data,meta,vec) VALUES(?,?,?,?,?)", int64(1<<53)+int64(i), i != 0, []byte{byte(i)}, []byte(`[1,2]`), []float32{float32(i), 1})
-		require.NoError(t, err)
+		execSQL(t, db, "INSERT INTO facts(n,active,data,meta,vec) VALUES(?,?,?,?,?)", int64(1<<53)+int64(i), i != 0, []byte{byte(i)}, []byte(`[1,2]`), []float32{float32(i), 1})
 	}
-	_, err = db.Exec("INSERT INTO facts(n) VALUES (0)")
-	require.NoError(t, err)
+	execSQL(t, db, "INSERT INTO facts(n) VALUES (0)")
 	var total int
 	require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM facts WHERE meta IS NULL").Scan(&total))
 	assert.Equal(t, 1, total)
@@ -304,11 +297,10 @@ func TestBufferedValues(t *testing.T) {
 
 func TestColumnChecks(t *testing.T) {
 	db, store := database(t)
-	_, err := db.Exec(`CREATE TABLE items (name TEXT CHECK (length(name) BETWEEN 1 AND 4), qty INTEGER CHECK (qty >= -2 AND qty < 5), ok BOOLEAN CHECK (ok = TRUE))`)
-	require.NoError(t, err)
+	execSQL(t, db, `CREATE TABLE items (name TEXT CHECK (length(name) BETWEEN 1 AND 4), qty INTEGER CHECK (qty >= -2 AND qty < 5), ok BOOLEAN CHECK (ok = TRUE))`)
 	var id string
 	require.NoError(t, db.QueryRow("INSERT INTO items(name,qty,ok) VALUES ('café',1,true) RETURNING _id").Scan(&id))
-	_, err = db.Exec("UPDATE items SET qty = 5 WHERE _id = ?", id)
+	_, err := db.Exec("UPDATE items SET qty = 5 WHERE _id = ?", id)
 	assert.ErrorIs(t, err, table.ErrInvalidValue)
 	var n int64
 	require.NoError(t, db.QueryRow("SELECT qty FROM items WHERE ok").Scan(&n))
@@ -369,19 +361,16 @@ func TestPackedSearch(t *testing.T) {
 
 func TestSQLExpressions(t *testing.T) {
 	db, store := database(t)
-	_, err := db.Exec(`CREATE TABLE products (
+	execSQL(t, db, `CREATE TABLE products (
  name TEXT CHECK (lower(name) = name), price REAL, qty INTEGER CHECK (qty % 2 = 0), active BOOLEAN, cost REAL, vec VECTOR32(2))`)
-	require.NoError(t, err)
-	_, err = db.Exec("INSERT INTO products (name,qty) VALUES ('Ada',2)")
+	_, err := db.Exec("INSERT INTO products (name,qty) VALUES ('Ada',2)")
 	assert.ErrorIs(t, err, table.ErrInvalidValue)
 	_, err = db.Exec("INSERT INTO products (name,qty) VALUES ('ada',3)")
 	assert.ErrorIs(t, err, table.ErrInvalidValue)
 	for i, name := range []string{"apple", "almond", "pear"} {
-		_, err = db.Exec("INSERT INTO products(name,price,qty,active,cost,vec) VALUES(?,?,?,?,?,?)", name, 2.5+float64(i), 2*(i+1), true, 1, []float32{1, 0})
-		require.NoError(t, err)
+		execSQL(t, db, "INSERT INTO products(name,price,qty,active,cost,vec) VALUES(?,?,?,?,?,?)", name, 2.5+float64(i), 2*(i+1), true, 1, []float32{1, 0})
 	}
-	_, err = db.Exec("INSERT INTO products(name) VALUES('absent')")
-	require.NoError(t, err)
+	execSQL(t, db, "INSERT INTO products(name) VALUES('absent')")
 	stmt, err := db.Prepare(`SELECT upper(name), price * qty + ? AS total, CASE WHEN qty >= ? THEN 'bulk' ELSE 'small' END
  FROM products WHERE active AND price > cost AND qty IN (?,?) AND price BETWEEN ? AND ? AND lower(name) LIKE ?
  ORDER BY total DESC LIMIT ?`)
@@ -414,8 +403,7 @@ func TestSQLExpressions(t *testing.T) {
 	assert.Equal(t, "a' or true --", text)
 	var ddl string
 	require.NoError(t, db.QueryRow("SHOW CREATE TABLE products").Scan(&text, &ddl))
-	_, err = db.Exec(ddl)
-	require.NoError(t, err)
+	execSQL(t, db, ddl)
 	tbl, err := store.Open(t.Context(), "products", nil)
 	require.NoError(t, err)
 	_, receipt := tbl.Insert(t.Context(), func(r *table.Row) error { return r.Set("qty", 5) })
@@ -424,10 +412,8 @@ func TestSQLExpressions(t *testing.T) {
 
 func TestExpressionErrors(t *testing.T) {
 	db, _ := database(t)
-	_, err := db.Exec("CREATE TABLE facts (n INTEGER, name TEXT)")
-	require.NoError(t, err)
-	_, err = db.Exec("INSERT INTO facts (n,name) VALUES (?,'x')", int64(math.MaxInt64))
-	require.NoError(t, err)
+	execSQL(t, db, "CREATE TABLE facts (n INTEGER, name TEXT)")
+	execSQL(t, db, "INSERT INTO facts (n,name) VALUES (?,'x')", int64(math.MaxInt64))
 	for _, query := range []string{
 		"SELECT n + 1 FROM facts", "SELECT n FROM facts WHERE n + 1 > 0", "SELECT n FROM facts ORDER BY n + 1",
 		"SELECT lower(n) FROM facts", "SELECT n + name FROM facts", "SELECT unknown(name) FROM facts",
@@ -439,14 +425,12 @@ func TestExpressionErrors(t *testing.T) {
 
 func TestExpressionUpdate(t *testing.T) {
 	db, _ := database(t)
-	_, err := db.Exec("CREATE TABLE items (qty INTEGER CHECK (qty % 2 = 0), price REAL)")
-	require.NoError(t, err)
+	execSQL(t, db, "CREATE TABLE items (qty INTEGER CHECK (qty % 2 = 0), price REAL)")
 	var id string
 	require.NoError(t, db.QueryRow("INSERT INTO items(qty,price) VALUES (2, 1.5) RETURNING _id").Scan(&id))
-	_, err = db.Exec("UPDATE items SET qty=qty+?, price=price*qty WHERE _id=?", 2, id)
-	require.NoError(t, err)
+	execSQL(t, db, "UPDATE items SET qty=qty+?, price=price*qty WHERE _id=?", 2, id)
 	for _, q := range []string{"price=0,qty=qty+1", "qty=qty+9223372036854775807", "price=price/0"} {
-		_, err = db.Exec("UPDATE items SET "+q+" WHERE _id=?", id)
+		_, err := db.Exec("UPDATE items SET "+q+" WHERE _id=?", id)
 		require.Error(t, err, q)
 	}
 	var qty int
@@ -458,8 +442,7 @@ func TestExpressionUpdate(t *testing.T) {
 
 func TestAggregates(t *testing.T) {
 	db, _ := database(t)
-	_, err := db.Exec("CREATE TABLE sales (dept TEXT, qty INTEGER, price REAL, active BOOLEAN)")
-	require.NoError(t, err)
+	execSQL(t, db, "CREATE TABLE sales (dept TEXT, qty INTEGER, price REAL, active BOOLEAN)")
 	check := func(query string, want [][]any, args ...any) {
 		t.Helper()
 		rows, err := db.Query(query, args...)
@@ -483,12 +466,10 @@ func TestAggregates(t *testing.T) {
 	check("SELECT count(*), count(qty),sum(qty),avg(qty),min(qty),max(qty) FROM sales", [][]any{{int64(0), int64(0), nil, nil, nil, nil}})
 	check("SELECT dept, COUNT(*) FROM sales GROUP BY dept", nil)
 	for _, values := range []string{"'a',2,3.5,true", "'a',2,1.5,false", "'b',5,1.0,true", "'b',1,2.0,true"} {
-		_, err = db.Exec("INSERT INTO sales(dept,qty,price,active) VALUES (" + values + ")")
-		require.NoError(t, err)
+		execSQL(t, db, "INSERT INTO sales(dept,qty,price,active) VALUES ("+values+")")
 	}
 	for range 2 {
-		_, err = db.Exec("INSERT INTO sales(active) VALUES (false)")
-		require.NoError(t, err)
+		execSQL(t, db, "INSERT INTO sales(active) VALUES (false)")
 	}
 	check("SELECT count(*),count(qty),count(distinct qty),sum(qty),sum(distinct qty),avg(qty),min(dept),max(price),min(active) FROM sales", [][]any{{int64(6), int64(4), int64(3), int64(10), int64(8), 2.5, "a", 3.5, false}})
 	check("SELECT dept,COUNT(*),sum(qty),avg(price) FROM sales GROUP BY dept ORDER BY dept", [][]any{{nil, int64(2), nil, nil}, {"a", int64(2), int64(4), 2.5}, {"b", int64(2), int64(6), 1.5}})
@@ -527,8 +508,7 @@ func TestAggregates(t *testing.T) {
 
 func TestOrderBy(t *testing.T) {
 	db, _ := database(t)
-	_, err := db.Exec("CREATE TABLE ranks (name TEXT, tier INTEGER, score REAL, vec VECTOR32(2))")
-	require.NoError(t, err)
+	execSQL(t, db, "CREATE TABLE ranks (name TEXT, tier INTEGER, score REAL, vec VECTOR32(2))")
 	for _, q := range []string{
 		"(name,tier,score) VALUES ('a',1,1)",
 		"(name,tier,score) VALUES ('b',1,3)",
@@ -538,8 +518,7 @@ func TestOrderBy(t *testing.T) {
 		"(name) VALUES ('f')",
 		"(name,tier,score) VALUES ('g',1,3)",
 	} {
-		_, err = db.Exec("INSERT INTO ranks " + q)
-		require.NoError(t, err)
+		execSQL(t, db, "INSERT INTO ranks "+q)
 	}
 	for _, tc := range []struct{ order, want string }{
 		{"tier,score DESC,name", "efbgacd"},
@@ -588,13 +567,11 @@ func TestOrderBy(t *testing.T) {
 
 func TestDateOrder(t *testing.T) {
 	db, _ := database(t)
-	_, err := db.Exec("CREATE TABLE moments (stamp TEXT)")
-	require.NoError(t, err)
+	execSQL(t, db, "CREATE TABLE moments (stamp TEXT)")
 	first := time.Date(1500, 1, 1, 0, 0, 0, 99, time.UTC)
 	last := time.Date(2500, 1, 1, 0, 0, 0, 2, time.UTC)
 	for _, d := range []time.Time{last, first, last.Add(-1), first} {
-		_, err := db.Exec("INSERT INTO moments (stamp) VALUES (?)", d.Format(time.RFC3339Nano))
-		require.NoError(t, err)
+		execSQL(t, db, "INSERT INTO moments (stamp) VALUES (?)", d.Format(time.RFC3339Nano))
 	}
 	for _, q := range []string{
 		"SELECT CAST(stamp AS DATETIME) AS d FROM moments ORDER BY d DESC LIMIT 1",
@@ -616,11 +593,9 @@ func TestDateOrder(t *testing.T) {
 
 func TestOrderHeap(t *testing.T) {
 	db, _ := database(t)
-	_, err := db.Exec("CREATE TABLE scores (n INTEGER)")
-	require.NoError(t, err)
+	execSQL(t, db, "CREATE TABLE scores (n INTEGER)")
 	for i := range 100 {
-		_, err = db.Exec("INSERT INTO scores(n) VALUES (?)", i)
-		require.NoError(t, err)
+		execSQL(t, db, "INSERT INTO scores(n) VALUES (?)", i)
 	}
 	for _, limit := range []int{1, 10, 70, 100} {
 		rows, err := db.Query("SELECT n FROM scores ORDER BY n%3 DESC, n%5, n DESC LIMIT ? OFFSET 3", limit)
@@ -649,8 +624,7 @@ func TestOrderHeap(t *testing.T) {
 
 func TestBulkWrites(t *testing.T) {
 	db, _ := database(t)
-	_, err := db.Exec("CREATE TABLE items (n INTEGER CHECK (n >= 0), label TEXT)")
-	require.NoError(t, err)
+	execSQL(t, db, "CREATE TABLE items (n INTEGER CHECK (n >= 0), label TEXT)")
 	rows, err := db.Query("INSERT INTO items(n,label) VALUES (?,upper(?)),(?,?),(?,?) RETURNING _id,n*2", 1, "a", 2, "b", 3, "c")
 	require.NoError(t, err)
 	var ids []string
@@ -668,23 +642,20 @@ func TestBulkWrites(t *testing.T) {
 	assert.Equal(t, 2, n)
 	require.NoError(t, db.QueryRow("UPDATE items SET n=n+? WHERE _id=? AND n=? RETURNING n+?", 10, ids[0], 1, 1).Scan(&n))
 	assert.Equal(t, 12, n)
-	r, err := db.Exec("UPDATE items SET label=upper(label) WHERE n<10")
-	require.NoError(t, err)
+	r := execSQL(t, db, "UPDATE items SET label=upper(label) WHERE n<10")
 	count, err := r.RowsAffected()
 	require.NoError(t, err)
 	assert.Equal(t, int64(2), count)
 	require.NoError(t, db.QueryRow("DELETE FROM items WHERE label='B' RETURNING n").Scan(&n))
 	assert.Equal(t, 2, n)
-	r, err = db.Exec("INSERT INTO items(n,label) SELECT n+?,label FROM items WHERE n>?", 1, 0)
-	require.NoError(t, err)
+	r = execSQL(t, db, "INSERT INTO items(n,label) SELECT n+?,label FROM items WHERE n>?", 1, 0)
 	count, err = r.RowsAffected()
 	require.NoError(t, err)
 	assert.Equal(t, int64(2), count)
 	_, err = db.Exec("INSERT INTO items(n) VALUES(4),(-1),(5)")
 	require.ErrorIs(t, err, table.ErrInvalidValue)
 	assert.ErrorContains(t, err, "confirmed rows: 1")
-	r, err = db.Exec("DELETE FROM items WHERE TRUE")
-	require.NoError(t, err)
+	r = execSQL(t, db, "DELETE FROM items WHERE TRUE")
 	count, err = r.RowsAffected()
 	require.NoError(t, err)
 	assert.Equal(t, int64(5), count)
@@ -699,10 +670,8 @@ func TestSQLFunctions(t *testing.T) {
 	assert.Equal(t, int64(1), i)
 	assert.Equal(t, "HI", text)
 	assert.WithinDuration(t, time.Now(), now, 5*time.Second)
-	_, err := db.Exec("CREATE TABLE docs (doc JSON, stamp DATETIME)")
-	require.NoError(t, err)
-	_, err = db.Exec(`INSERT INTO docs(doc,stamp) VALUES ('{"a":[{"n":42}]}',datetime(?,'unixepoch'))`, 0)
-	require.NoError(t, err)
+	execSQL(t, db, "CREATE TABLE docs (doc JSON, stamp DATETIME)")
+	execSQL(t, db, `INSERT INTO docs(doc,stamp) VALUES ('{"a":[{"n":42}]}',datetime(?,'unixepoch'))`, 0)
 	require.NoError(t, db.QueryRow(`SELECT json_extract(d.doc,?),strftime('%Y',d.stamp) FROM docs d WHERE d.doc ->> '$.a[0].n' > ?`, "$.a[0].n", 10).Scan(&i, &text))
 	assert.Equal(t, int64(42), i)
 	assert.Equal(t, "1970", text)
@@ -710,10 +679,8 @@ func TestSQLFunctions(t *testing.T) {
 
 func TestStreaming(t *testing.T) {
 	db, _ := database(t)
-	_, err := db.Exec("CREATE TABLE readings (n INTEGER)")
-	require.NoError(t, err)
-	_, err = db.Exec("INSERT INTO readings(n) VALUES(1),(2),(3)")
-	require.NoError(t, err)
+	execSQL(t, db, "CREATE TABLE readings (n INTEGER)")
+	execSQL(t, db, "INSERT INTO readings(n) VALUES(1),(2),(3)")
 	stmt, err := db.Prepare("SELECT n+? FROM readings WHERE n*2>=?")
 	require.NoError(t, err)
 	defer stmt.Close()
@@ -752,10 +719,8 @@ func TestStreaming(t *testing.T) {
 
 func TestJSONKeys(t *testing.T) {
 	db, _ := database(t)
-	_, err := db.Exec("CREATE TABLE docs(doc JSON)")
-	require.NoError(t, err)
-	_, err = db.Exec(`INSERT INTO docs(doc) VALUES ('{"v":0}'),('{"v":false}'),('{"v":""}'),('{}')`)
-	require.NoError(t, err)
+	execSQL(t, db, "CREATE TABLE docs(doc JSON)")
+	execSQL(t, db, `INSERT INTO docs(doc) VALUES ('{"v":0}'),('{"v":false}'),('{"v":""}'),('{}')`)
 	for _, prefix := range []string{"SELECT", "SELECT DISTINCT"} {
 		rows, err := db.Query(prefix + " json_extract(doc,'$.v') AS v FROM docs ORDER BY v NULLS LAST")
 		require.NoError(t, err)
@@ -777,8 +742,7 @@ func TestColumnTypes(t *testing.T) {
 	defer stmt.Close()
 	var name string
 	require.ErrorIs(t, stmt.QueryRow().Scan(&name), sql.ErrNoRows)
-	_, err = db.Exec("CREATE TABLE books (price REAL, title TEXT)")
-	require.NoError(t, err)
+	execSQL(t, db, "CREATE TABLE books (price REAL, title TEXT)")
 	require.NoError(t, stmt.QueryRow().Scan(&name))
 	require.Equal(t, "books", name)
 	t.Run("catalog star", func(t *testing.T) {
@@ -834,10 +798,8 @@ func TestStatementTime(t *testing.T) {
 
 func TestStreamBindings(t *testing.T) {
 	db, _ := database(t)
-	_, err := db.Exec("CREATE TABLE items (name TEXT)")
-	require.NoError(t, err)
-	_, err = db.Exec("INSERT INTO items(name) VALUES ('one'),('two')")
-	require.NoError(t, err)
+	execSQL(t, db, "CREATE TABLE items (name TEXT)")
+	execSQL(t, db, "INSERT INTO items(name) VALUES ('one'),('two')")
 	value := []byte("before")
 	rows, err := db.Query("SELECT ? FROM items LIMIT 1", value)
 	require.NoError(t, err)
@@ -851,15 +813,13 @@ func TestStreamBindings(t *testing.T) {
 
 func TestBatchBoundary(t *testing.T) {
 	db, _ := database(t)
-	_, err := db.Exec("CREATE TABLE batch_items(n INTEGER)")
-	require.NoError(t, err)
+	execSQL(t, db, "CREATE TABLE batch_items(n INTEGER)")
 	for _, query := range []string{
 		"INSERT INTO batch_items(n) VALUES " + strings.Repeat("(1),", 128) + "(1)",
 		"UPDATE batch_items SET n=n+1 WHERE TRUE",
 		"DELETE FROM batch_items WHERE n=2",
 	} {
-		result, err := db.Exec(query)
-		require.NoError(t, err)
+		result := execSQL(t, db, query)
 		count, err := result.RowsAffected()
 		require.NoError(t, err)
 		require.Equal(t, int64(129), count)
@@ -868,10 +828,8 @@ func TestBatchBoundary(t *testing.T) {
 
 func TestExtensions(t *testing.T) {
 	db, _ := database(t)
-	_, err := db.Exec("CREATE TABLE items (n INTEGER,name TEXT,doc JSON)")
-	require.NoError(t, err)
-	_, err = db.Exec("INSERT INTO items(n,name) VALUES(1,'Alpha'),(2,'Beta'),(3,'Gamma')")
-	require.NoError(t, err)
+	execSQL(t, db, "CREATE TABLE items (n INTEGER,name TEXT,doc JSON)")
+	execSQL(t, db, "INSERT INTO items(n,name) VALUES(1,'Alpha'),(2,'Beta'),(3,'Gamma')")
 	var n int
 	require.NoError(t, db.QueryRow("SELECT count(*) FROM items WHERE name ILIKE :pattern OR name ILIKE :pattern", sql.Named("pattern", "a%")).Scan(&n))
 	assert.Equal(t, 1, n)
@@ -879,8 +837,7 @@ func TestExtensions(t *testing.T) {
 	assert.Equal(t, 2, n)
 	require.NoError(t, db.QueryRow("UPDATE items SET n=n+:v WHERE TRUE ORDER BY n DESC LIMIT :max RETURNING n", sql.Named("max", 1), sql.Named("v", 10)).Scan(&n))
 	assert.Equal(t, 13, n)
-	res, err := db.Exec("DELETE FROM items WHERE TRUE ORDER BY n LIMIT ?", 1)
-	require.NoError(t, err)
+	res := execSQL(t, db, "DELETE FROM items WHERE TRUE ORDER BY n LIMIT ?", 1)
 	affected, err := res.RowsAffected()
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), affected)
@@ -901,10 +858,8 @@ func TestExtensions(t *testing.T) {
 
 func TestInspection(t *testing.T) {
 	db, store := database(t)
-	_, err := db.Exec("CREATE TABLE items(n INTEGER)")
-	require.NoError(t, err)
-	_, err = db.Exec("INSERT INTO items(n) VALUES(1),(2),(3)")
-	require.NoError(t, err)
+	execSQL(t, db, "CREATE TABLE items(n INTEGER)")
+	execSQL(t, db, "INSERT INTO items(n) VALUES(1),(2),(3)")
 	var plan string
 	var scanned, matched, returned, elapsed int
 	started := time.Now()
@@ -955,8 +910,7 @@ func TestInspection(t *testing.T) {
 
 func TestPreparedChanges(t *testing.T) {
 	db, _ := database(t)
-	_, err := db.Exec("CREATE TABLE items(n INTEGER,name TEXT)")
-	require.NoError(t, err)
+	execSQL(t, db, "CREATE TABLE items(n INTEGER,name TEXT)")
 	var id string
 	require.NoError(t, db.QueryRow("INSERT INTO items(n,name) VALUES(1,'a') RETURNING _id").Scan(&id))
 	stmt, err := db.Prepare("UPDATE items SET n=n+? WHERE _id=? OR _id=? RETURNING n")
@@ -978,8 +932,7 @@ func TestPreparedChanges(t *testing.T) {
 
 func TestSubsetPlans(t *testing.T) {
 	db, _ := database(t)
-	_, err := db.Exec("CREATE TABLE items(n INTEGER,name TEXT)")
-	require.NoError(t, err)
+	execSQL(t, db, "CREATE TABLE items(n INTEGER,name TEXT)")
 	rows, err := db.Query("INSERT INTO items(n,name) VALUES(1,'a'),(2,'A'),(3,'B') RETURNING _id")
 	require.NoError(t, err)
 	ids := collectRows(t, rows)
@@ -1007,8 +960,7 @@ func TestSubsetPlans(t *testing.T) {
 
 func TestIDSelection(t *testing.T) {
 	db, _ := database(t)
-	_, err := db.Exec("CREATE TABLE docs(n INTEGER)")
-	require.NoError(t, err)
+	execSQL(t, db, "CREATE TABLE docs(n INTEGER)")
 	rows, err := db.Query("INSERT INTO docs(n) VALUES(1),(2),(3) RETURNING _id")
 	require.NoError(t, err)
 	ids := collectRows(t, rows)
@@ -1024,8 +976,7 @@ func TestIDSelection(t *testing.T) {
 		if strings.Contains(query, "?") {
 			args = []any{a, b}
 		}
-		res, err := db.Exec(query, args...)
-		require.NoError(t, err)
+		res := execSQL(t, db, query, args...)
 		n, err := res.RowsAffected()
 		require.NoError(t, err)
 		assert.Zero(t, n, query)
@@ -1047,8 +998,7 @@ func TestSQLAnalytics(t *testing.T) {
 		"INSERT INTO metrics(n,word,active) VALUES(1,'A',true),(2,'a',false),(3,'B',true),(4,'c',true)",
 		"INSERT INTO metrics(n) VALUES(5)",
 	} {
-		_, err := db.Exec(q)
-		require.NoError(t, err)
+		execSQL(t, db, q)
 	}
 	var avg, dev, med, p90, sample float64
 	var count int
@@ -1101,10 +1051,8 @@ func TestSQLAnalytics(t *testing.T) {
 
 func TestVectorMetrics(t *testing.T) {
 	db, _ := database(t)
-	_, err := db.Exec("CREATE TABLE docs(name TEXT,vec VECTOR32(2))")
-	require.NoError(t, err)
-	_, err = db.Exec("INSERT INTO docs(name,vec) VALUES('first',?),('second',?)", []float32{3, 4}, []float32{1, 0})
-	require.NoError(t, err)
+	execSQL(t, db, "CREATE TABLE docs(name TEXT,vec VECTOR32(2))")
+	execSQL(t, db, "INSERT INTO docs(name,vec) VALUES('first',?),('second',?)", []float32{3, 4}, []float32{1, 0})
 	query := []float32{0, 4}
 	var dot, norm, l2, sim float64
 	var dims int
@@ -1123,15 +1071,13 @@ func TestVectorMetrics(t *testing.T) {
 
 func TestAgentControls(t *testing.T) {
 	db, store := database(t)
-	_, err := db.Exec("CREATE TABLE facts(n INTEGER,word TEXT)")
-	require.NoError(t, err)
-	_, err = db.Exec("INSERT INTO facts(n,word) VALUES(1,'A'),(2,'b'),(3,'c'),(4,'b')")
-	require.NoError(t, err)
+	execSQL(t, db, "CREATE TABLE facts(n INTEGER,word TEXT)")
+	execSQL(t, db, "INSERT INTO facts(n,word) VALUES(1,'A'),(2,'b'),(3,'c'),(4,'b')")
 	var plan string
 	require.NoError(t, db.QueryRow("EXPLAIN VALIDATE SELECT word FROM facts WHERE n>?", 1).Scan(&plan))
 	assert.Contains(t, plan, "SCAN")
 	var e *tablesql.Error
-	err = db.QueryRow("EXPLAIN VALIDATE SELECT missing FROM facts").Scan(&plan)
+	err := db.QueryRow("EXPLAIN VALIDATE SELECT missing FROM facts").Scan(&plan)
 	require.ErrorAs(t, err, &e)
 	assert.Positive(t, e.Column)
 	err = db.QueryRow("SELECT 1 +").Scan(&plan)
@@ -1195,10 +1141,8 @@ func TestAgentControls(t *testing.T) {
 
 func TestMoreAggregates(t *testing.T) {
 	db, _ := database(t)
-	_, err := db.Exec("CREATE TABLE facts(n INTEGER,word TEXT)")
-	require.NoError(t, err)
-	_, err = db.Exec("INSERT INTO facts(n,word) VALUES(1,'A'),(2,'b'),(3,'c'),(4,'b')")
-	require.NoError(t, err)
+	execSQL(t, db, "CREATE TABLE facts(n INTEGER,word TEXT)")
+	execSQL(t, db, "INSERT INTO facts(n,word) VALUES(1,'A'),(2,'b'),(3,'c'),(4,'b')")
 	stmt, err := db.Prepare("SELECT total(n),arg_min(word,n),arg_max(word,n),mode(word),percentile_disc(n,0.5),median(n),percentile(n,100),corr(n,n),covar_pop(n,n),covar_samp(n,n),weighted_avg(n,n),string_agg(word,',' ORDER BY n) FROM facts")
 	require.NoError(t, err)
 	defer stmt.Close()
@@ -1213,14 +1157,12 @@ func TestMoreAggregates(t *testing.T) {
 
 func TestGroupReuse(t *testing.T) {
 	db, _ := database(t)
-	_, err := db.Exec("CREATE TABLE scores(n INTEGER, label TEXT)")
-	require.NoError(t, err)
+	execSQL(t, db, "CREATE TABLE scores(n INTEGER, label TEXT)")
 	stmt, err := db.Prepare("SELECT median(n),percentile(n,100),group_concat(label ORDER BY n),mode(n) FROM scores")
 	require.NoError(t, err)
 	defer stmt.Close()
 	for i := 1; i <= 5; i++ {
-		_, err = db.Exec("INSERT INTO scores(n,label) VALUES (?,?)", i, fmt.Sprint(i))
-		require.NoError(t, err)
+		execSQL(t, db, "INSERT INTO scores(n,label) VALUES (?,?)", i, fmt.Sprint(i))
 		var median, high float64
 		var joined string
 		var mode int
@@ -1249,11 +1191,9 @@ func TestGroupReuse(t *testing.T) {
 
 func TestNumericFilters(t *testing.T) {
 	db, _ := database(t)
-	_, err := db.Exec("CREATE TABLE measures (i INTEGER, f REAL)")
-	require.NoError(t, err)
+	execSQL(t, db, "CREATE TABLE measures (i INTEGER, f REAL)")
 	const exact = int64(1 << 53)
-	_, err = db.Exec("INSERT INTO measures(i,f) VALUES(?,?)", exact+1, float64(exact))
-	require.NoError(t, err)
+	execSQL(t, db, "INSERT INTO measures(i,f) VALUES(?,?)", exact+1, float64(exact))
 	for _, tc := range []struct {
 		test string
 		arg  any

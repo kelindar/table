@@ -74,8 +74,7 @@ func TestOrderAllocations(t *testing.T) {
 // Long labels force buffer reuse when rows contain compressed payloads.
 func TestRankReuse(t *testing.T) {
 	e, _ := testEngine(t)
-	_, err := runSQL(t, e, "CREATE TABLE ranks (tag TEXT, n INTEGER)")
-	require.NoError(t, err)
+	mustRun(t, e, "CREATE TABLE ranks (tag TEXT, n INTEGER)")
 	var labels []any
 	for _, name := range []string{"a", "b", "c", "d"} {
 		labels = append(labels, strings.Repeat(name, 150))
