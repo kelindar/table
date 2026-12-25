@@ -517,16 +517,17 @@ func (t *Table) Each(ctx context.Context) iter.Seq2[Row, error] {
 			return
 		}
 		defer t.mu.RUnlock()
-		for id, record := range t.records {
-			if err := ctx.Err(); err != nil {
-				yield(Row{}, err)
-				return
-			}
-			if !record.Exists {
-				continue
-			}
-			if !yield(t.row(id, record.Payload), nil) {
-				return
+		if len(t.records) > 0 {
+			row := t.row("", nil)
+			for id, record := range t.records {
+				if err := ctx.Err(); err != nil {
+					yield(Row{}, err)
+					return
+				}
+				row.id, row.payload = id, record.Payload
+				if record.Exists && !yield(row, nil) {
+					return
+				}
 			}
 		}
 		if err := ctx.Err(); err != nil {
