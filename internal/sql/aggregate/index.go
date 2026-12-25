@@ -19,6 +19,20 @@ type groupIndex struct {
 	buf     []byte
 }
 
+// Only one key type is active for a given grouping. NULL belongs to the
+// same sequence of groups but is stored outside the map.
+func (m *groupIndex) add[K string | uint64](index *map[K]int, key K) (int, bool) {
+	if *index == nil {
+		*index = make(map[K]int)
+	}
+	i := len(*index)
+	if m.missing != 0 {
+		i++
+	}
+	(*index)[key] = i
+	return i, true
+}
+
 func (m *groupIndex) null() (int, bool) {
 	if m.missing != 0 {
 		return m.missing - 1, false
@@ -40,15 +54,7 @@ func (m *groupIndex) number(v record.Value) (int, bool) {
 	if i, ok := m.numeric[k]; ok {
 		return i, false
 	}
-	if m.numeric == nil {
-		m.numeric = make(map[uint64]int)
-	}
-	i := len(m.numeric)
-	if m.missing != 0 {
-		i++
-	}
-	m.numeric[k] = i
-	return i, true
+	return m.add(&m.numeric, k)
 }
 
 // A borrowed text key needs a stable copy only the first time it occurs.
@@ -73,21 +79,13 @@ func (m *groupIndex) text(row *table.RowReader, f record.Expression, v *record.V
 	if i, ok := m.multi[key]; ok {
 		return i, false
 	}
-	if m.multi == nil {
-		m.multi = make(map[string]int)
-	}
-	i := len(m.multi)
-	if m.missing != 0 {
-		i++
-	}
 	if borrowed {
 		v.Text = m.save([]byte(v.Text))
 		if !fold || key == v.Text {
 			key = v.Text
 		}
 	}
-	m.multi[key] = i
-	return i, true
+	return m.add(&m.multi, key)
 }
 
 func (m *groupIndex) find(key []record.Value, fold record.Collations) (int, bool) {
@@ -99,16 +97,11 @@ func (m *groupIndex) find(key []record.Value, fold record.Collations) (int, bool
 }
 
 func (m *groupIndex) insert(buf []byte) (int, bool) {
-	if m.multi == nil {
-		m.multi = make(map[string]int)
-	}
 	m.buf = buf
 	if i, ok := m.multi[string(buf)]; ok {
 		return i, false
 	}
-	i := len(m.multi)
-	m.multi[m.save(buf)] = i
-	return i, true
+	return m.add(&m.multi, m.save(buf))
 }
 
 // Store borrowed strings and encoded keys in blocks. Start a new block

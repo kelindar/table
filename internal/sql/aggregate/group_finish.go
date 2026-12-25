@@ -31,6 +31,7 @@ func (p *Plan) Finish(ctx context.Context, out record.Result, offset, limit int)
 		// Scanning is complete. Group keys now live in keyData, so reuse
 		// the input index to deduplicate the projected tuples.
 		clear(p.index.multi)
+		p.index.missing = 0
 	}
 	out.Values = make([]any, 0, size*len(p.fields))
 	for i := range p.Rows {

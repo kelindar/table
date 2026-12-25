@@ -130,6 +130,7 @@ func TestReductions(t *testing.T) {
 		"sum(n)+1,abs(min(n)-3)":                                             {int64(7), int64(2)},
 		"percentile_cont(n,1)":                                               {3.0},
 		"n AS k,count(*) GROUP BY 1,1 ORDER BY k":                            {int64(1), int64(1), int64(2), int64(1), int64(3), int64(1)},
+		"DISTINCT tag GROUP BY tag":                                          {nil, "3", "1"},
 		"DISTINCT count(*) GROUP BY n":                                       {int64(1)},
 		"count(*) FILTER (WHERE n>1),arg_max(n,n) FILTER (WHERE n>1),sum(n)": {int64(2), int64(3), int64(6)},
 		"count(*),sum(n),avg(n),total(n),any_value(n),mode(n)":               {int64(3), int64(6), 2.0, 6.0, int64(2), int64(2)},
@@ -156,7 +157,7 @@ func TestReductions(t *testing.T) {
 			p, err := b.plan(t, query)
 			require.NoError(t, err)
 			for range 2 {
-				require.NoError(t, p.Init(&limit.Meter{Verbose: true}))
+				require.NoError(t, p.Init(&limit.Meter{Verbose: true, Options: limit.Options{MaxGroups: 3}}))
 				for _, b.n = range []int64{2, 3, 1} {
 					require.NoError(t, p.Add(nil))
 				}
