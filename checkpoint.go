@@ -165,7 +165,10 @@ func (t *Table) buildCheckpoint(ctx context.Context, root tableRoot, objects int
 		return nil, err
 	}
 	objects -= int(root.Coverage.Parts) + plan.extra(head, previous.Shards)
-	if head.Unchanged(previous, plan.names, objects) {
+	// Once pruning drains a long pinned backlog, the next sweep can
+	// retire its coverage even if nobody writes another row.
+	drained := root.Last != 0 && len(plan.names) == 0 && len(previous.Meta.Coverage) >= checkpointSegmentLimit
+	if !drained && head.Unchanged(previous, plan.names, objects) {
 		return nil, nil
 	}
 	next := checkpoint.Manifest{ParentID: head.ID, Meta: diskCheckpoint{SchemaHash: t.hash, MaxClock: previous.Meta.MaxClock}}
@@ -177,7 +180,6 @@ func (t *Table) buildCheckpoint(ctx context.Context, root tableRoot, objects int
 }
 
 func (t *Table) applySegments(ctx context.Context, previous checkpoint.Manifest, next checkpoint.Manifest, names []string) (*checkpoint.Manifest, error) {
-
 	// Load only ranges touched by new durable mutations. An empty table
 	// and a legacy checkpoint both start with one full-range partition.
 	inline := len(previous.Shards) == 0

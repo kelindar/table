@@ -72,6 +72,9 @@ scan:
 			return err
 		}
 		t.versioned = root.Last != 0
+		if root.Coverage != t.covered.Head {
+			t.covered = snapshot{}
+		}
 		head := root.Head
 		changed := head.ID != "" && head.ID != t.checkpoint
 		if changed {

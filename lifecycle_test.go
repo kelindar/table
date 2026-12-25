@@ -291,4 +291,12 @@ func TestPinnedBacklog(t *testing.T) {
 	n, err := items.Count(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, checkpointSegmentLimit, n)
+	require.NoError(t, items.compact(ctx))
+	drained, _, err := items.readRoot(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, drained.Coverage)
+	m, err := items.readCurrent(ctx, drained, keepFrames)
+	require.NoError(t, err)
+	assert.Empty(t, m.Meta.Coverage)
+	assert.Len(t, server.ListObjects(items.key("checkpoints/")), 1)
 }
