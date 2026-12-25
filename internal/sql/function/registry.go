@@ -4,6 +4,7 @@ package function
 
 import (
 	"iter"
+	"slices"
 	"strings"
 )
 
@@ -31,12 +32,5 @@ func (r *Registry[T]) Add(name, args, returns string, handler T) {
 
 func (r *Registry[T]) Lookup(name string) *T { return r.byName[strings.ToLower(name)] }
 
-func (r *Registry[T]) All() iter.Seq[Signature] {
-	return func(yield func(Signature) bool) {
-		for _, s := range r.signatures {
-			if !yield(s) {
-				return
-			}
-		}
-	}
-}
+// All yields the signatures in registration order.
+func (r *Registry[T]) All() iter.Seq[Signature] { return slices.Values(r.signatures) }

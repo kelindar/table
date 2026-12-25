@@ -8,7 +8,9 @@ import (
 	"strings"
 
 	"github.com/kelindar/table"
-	"github.com/kelindar/table/internal/sql/plan"
+	"github.com/kelindar/table/internal/expr"
+	"github.com/kelindar/table/internal/sql/aggregate"
+	"github.com/kelindar/table/internal/sql/function"
 	"github.com/kelindar/table/internal/sql/record"
 )
 
@@ -33,10 +35,7 @@ func (c *catalog) visit(ctx context.Context, yield func(table.Row, error) bool) 
 
 func (b *binder) loadCatalog(ctx context.Context, name string) error {
 	if name == functionsTable {
-		out, err := (Statement{Statement: plan.Statement{Show: signatures}}).inspect(ctx, nil)
-		if err != nil {
-			return err
-		}
+		out := functionCatalog(true)
 		b.useResult(&out)
 		return nil
 	}
@@ -68,6 +67,38 @@ func (b *binder) loadCatalog(ctx context.Context, name string) error {
 	b.useResult(&out)
 	b.catalog.metadata = true
 	return nil
+}
+
+// SHOW FUNCTIONS and information_schema.functions share the same column order.
+func functionCatalog(full bool) Result {
+	out := Result{Columns: []string{"name", "kind"}}
+	if full {
+		out.Columns = append(out.Columns, "signature", "returns")
+		out.Kinds = []string{kindText, kindText, kindText, kindText}
+	}
+	add := func(f function.Signature, kind string) {
+		out.Values = append(out.Values, f.Name, kind)
+		if full {
+			out.Values = append(out.Values, f.Name+"("+f.Args+")", f.Returns)
+		}
+	}
+	for f := range expr.ScalarFunctions() {
+		add(f, "scalar")
+	}
+	for f := range aggregate.Functions() {
+		add(f, "aggregate")
+	}
+	for _, name := range []string{"row_number", "rank", "dense_rank", "lag", "lead", "first_value", "last_value"} {
+		args, ret := "", kindInteger
+		switch name {
+		case "lag", "lead":
+			args, ret = "value [, offset [, default]]", kindValue
+		case "first_value", "last_value":
+			args, ret = kindValue, kindValue
+		}
+		add(function.Signature{Name: name, Args: args, Returns: ret}, "window")
+	}
+	return out
 }
 
 func (c *catalog) field(name string) (record.Expression, error) {

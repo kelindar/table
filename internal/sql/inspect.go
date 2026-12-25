@@ -7,9 +7,6 @@ import (
 	"io"
 	"time"
 
-	"github.com/kelindar/table/internal/expr"
-	"github.com/kelindar/table/internal/sql/aggregate"
-	"github.com/kelindar/table/internal/sql/function"
 	"github.com/kelindar/table/internal/sql/limit"
 	"github.com/kelindar/table/internal/sql/record"
 	ast "github.com/rqlite/sql"
@@ -84,34 +81,7 @@ func (s Statement) inspect(ctx context.Context, e *Engine) (Result, error) {
 	case "capabilities":
 		return Result{Columns: []string{"feature", "supported"}, Kinds: []string{kindText, kindBool}, Values: []any{"single_table", true, "group_by", true, "ordered_aggregates", true, "vector_search", true, kindJSON, true, "returning", true, "writes", !e.Options.ReadOnly, "joins", false, "transactions", false, "windows", true, "subqueries", true, "cte", true, "compound", true, "qualify", true, "null_writes", false}}, nil
 	case functionsTable, signatures:
-		out := Result{Columns: []string{"name", "kind"}}
-		if s.Show == signatures {
-			out.Columns = append(out.Columns, "signature", "returns")
-			out.Kinds = []string{kindText, kindText, kindText, kindText}
-		}
-		add := func(f function.Signature, kind string) {
-			out.Values = append(out.Values, f.Name, kind)
-			if s.Show == signatures {
-				out.Values = append(out.Values, f.Name+"("+f.Args+")", f.Returns)
-			}
-		}
-		for f := range expr.ScalarFunctions() {
-			add(f, "scalar")
-		}
-		for f := range aggregate.Functions() {
-			add(f, "aggregate")
-		}
-		for _, name := range []string{"row_number", "rank", "dense_rank", "lag", "lead", "first_value", "last_value"} {
-			args, ret := "", kindInteger
-			switch name {
-			case "lag", "lead":
-				args, ret = "value [, offset [, default]]", kindValue
-			case "first_value", "last_value":
-				args, ret = kindValue, kindValue
-			}
-			add(function.Signature{Name: name, Args: args, Returns: ret}, "window")
-		}
-		return out, nil
+		return functionCatalog(s.Show == signatures), nil
 	}
 	ids, err := e.Store.Tables(ctx)
 	if err != nil {
