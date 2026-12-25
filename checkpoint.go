@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/kelindar/table/internal/codec"
+	"github.com/kelindar/table/internal/rowcodec"
 	"github.com/kelindar/table/internal/upload"
 	"github.com/tidwall/gjson"
 )
@@ -344,14 +345,14 @@ func (t *Table) validFields(raw rowPayload, fields map[string]stamp, maxClock st
 		return false
 	}
 	valid, count := true, 0
-	var spans []binarySpan
-	gjson.Parse(borrowJSON(raw.json)).ForEach(func(key, input gjson.Result) bool {
+	var spans []rowcodec.Span
+	gjson.Parse(rowcodec.Borrow(raw.json)).ForEach(func(key, input gjson.Result) bool {
 		field := key.String()
 		marker := fields[field]
 		definition := t.fields[field]
 		value, ok := storedCell(input, definition, raw.data)
 		if ok && definition.kind.binary() && input.Type == gjson.Number {
-			span, ok := binaryRange(input, definition.size, raw.data)
+			span, ok := rowcodec.BinaryRange(input, definition.size, raw.data)
 			if !ok {
 				valid = false
 				return false
@@ -365,7 +366,7 @@ func (t *Table) validFields(raw rowPayload, fields map[string]stamp, maxClock st
 		count++
 		return true
 	})
-	return valid && count == len(fields) && coversBinary(spans, len(raw.data))
+	return valid && count == len(fields) && rowcodec.Covers(spans, len(raw.data))
 }
 
 // mergeRecord patches the destination only for winning fields. Incoming payloads are
@@ -384,7 +385,7 @@ func mergeRecord(current, incoming recordState, defs fields) (recordState, error
 		if err := raw.load(current.Payload, 0); err != nil {
 			return recordState{}, err
 		}
-		input := lookupJSON(doc, field)
+		input := rowcodec.Lookup(doc, field)
 		if !input.Exists() {
 			return recordState{}, ErrInvalidSegment
 		}

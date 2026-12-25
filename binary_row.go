@@ -1,13 +1,15 @@
 package table
 
 import (
-	"cmp"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"slices"
 	"strconv"
 
 	"github.com/kelindar/table/internal/codec"
+	"github.com/kelindar/table/internal/rowcodec"
+	"github.com/kelindar/table/internal/simd"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -74,48 +76,23 @@ func (p *rowPayload) load(payload []byte, maxBytes int64) error {
 	return err
 }
 
-func binaryOffset(ref gjson.Result, size, limit int) (int, bool) {
-	if ref.Type != gjson.Number {
-		return 0, false
-	}
-	offset, err := strconv.Atoi(ref.Raw)
-	return offset, err == nil && offset >= 0 && offset <= limit-size
-}
-
-// Fixed-width fields have a schema-defined size. Variable-width fields
-// include a length prefix so even empty values occupy a distinct span.
-func binaryRange(ref gjson.Result, width int, data []byte) (binarySpan, bool) {
-	off, ok := binaryOffset(ref, width, len(data))
-	if !ok {
-		return binarySpan{}, false
-	}
-	if width > 0 {
-		return binarySpan{off: off, size: width}, true
-	}
-	n, k := binary.Uvarint(data[off:])
-	if k <= 0 || n > uint64(len(data)-off-k) {
-		return binarySpan{}, false
-	}
-	return binarySpan{off: off, size: k + int(n), header: k}, true
-}
-
 func (p *rowPayload) patch(field string, c cell, defs fields) error {
 	var err error
 	if !c.Type.binary() {
 		p.json, err = patchRowJSON(p.json, field, c)
 		return err
 	}
-	path := jsonPath(field)
+	path := rowcodec.Path(field)
 	ref := gjson.GetBytes(p.json, path)
 	if c.Type == TypeBlob {
 		return p.patchBlob(path, ref, c.Text, defs)
 	}
 	if ref.Type == gjson.Number {
-		offset, ok := binaryOffset(ref, len(c.Text), len(p.data))
+		span, ok := rowcodec.BinaryRange(ref, len(c.Text), p.data)
 		if !ok {
 			return ErrInvalidValue
 		}
-		copy(p.data[offset:], c.Text)
+		copy(p.data[span.Offset:], c.Text)
 		return nil
 	}
 	p.json, err = sjson.SetBytesOptions(p.json, path, len(p.data), &sjson.Options{Optimistic: true, ReplaceInPlace: true})
@@ -140,22 +117,6 @@ func binaryJSON(s string, d definition) (cell, bool) {
 	return c, true
 }
 
-// Reject gaps, duplicate offsets and overlapping fields before replay.
-// Otherwise an in-place overwrite could silently modify another field.
-type binarySpan struct{ off, size, header int }
-
-func coversBinary(spans []binarySpan, size int) bool {
-	slices.SortFunc(spans, func(a, b binarySpan) int { return cmp.Compare(a.off, b.off) })
-	end := 0
-	for _, s := range spans {
-		if s.off != end {
-			return false
-		}
-		end += s.size
-	}
-	return end == size
-}
-
 // Resize only when a BLOB changes length. Offsets before it remain valid.
 // All patches operate on a private copy of the decompressed row.
 func (p *rowPayload) patchBlob(path string, ref gjson.Result, value string, defs fields) error {
@@ -171,18 +132,18 @@ func (p *rowPayload) patchBlob(path string, ref gjson.Result, value string, defs
 		p.data = append(p.data, value...)
 		return nil
 	}
-	old, ok := binaryRange(ref, 0, p.data)
+	old, ok := rowcodec.BinaryRange(ref, 0, p.data)
 	if !ok {
 		return ErrInvalidValue
 	}
-	delta := n + len(value) - old.size
+	delta := n + len(value) - old.Size
 	if delta != 0 {
-		end := old.off + old.size
+		end := old.Offset + old.Size
 		for id, d := range defs {
 			if !d.kind.binary() {
 				continue
 			}
-			key := jsonPath(id)
+			key := rowcodec.Path(id)
 			other := gjson.GetBytes(p.json, key)
 			if other.Type != gjson.Number || other.Int() < int64(end) {
 				continue
@@ -193,9 +154,48 @@ func (p *rowPayload) patchBlob(path string, ref gjson.Result, value string, defs
 			}
 			p.json = doc
 		}
-		p.data = resizeField(p.data, end, delta)
+		p.data = rowcodec.Resize(p.data, end, delta)
 	}
-	copy(p.data[old.off:], header[:n])
-	copy(p.data[old.off+n:], value)
+	copy(p.data[old.Offset:], header[:n])
+	copy(p.data[old.Offset+n:], value)
 	return nil
+}
+
+func patchRowJSON(raw []byte, field string, value cell) ([]byte, error) {
+	if value.Type == TypeText {
+		return rowcodec.SetText(raw, field, value.Text)
+	}
+	opts := &sjson.Options{Optimistic: true, ReplaceInPlace: true}
+	var encoded []byte
+	switch {
+	case value.Type == TypeJSON:
+		encoded = []byte(value.Text)
+	case value.Type == TypeReal || value.Type == dictionaryText:
+		encoded = strconv.AppendFloat(nil, value.Number, 'f', -1, 64)
+	case value.Type.binary():
+		encoded = simd.Base64JSON(value.Text)
+	default:
+		return sjson.SetBytesOptions(raw, rowcodec.Path(field), dynamicValue(value), opts)
+	}
+	return sjson.SetRawBytesOptions(raw, rowcodec.Path(field), encoded, opts)
+}
+
+func decompressRowPayload(payload []byte, maxBytes int64) (rowPayload, error) {
+	var buf rowBuffer
+	return buf.unpack(payload, maxBytes)
+}
+
+// rowBuffer owns scratch space. The next unpack invalidates both row sections.
+type rowBuffer []byte
+
+func (buf *rowBuffer) unpack(payload []byte, maxBytes int64) (rowPayload, error) {
+	raw, err := codec.DecompressInto(*buf, payload, maxBytes)
+	switch {
+	case errors.Is(err, codec.ErrTooLarge):
+		return rowPayload{}, ErrTooLarge
+	case err != nil:
+		return rowPayload{}, err
+	}
+	*buf = raw
+	return splitRow(raw)
 }

@@ -36,7 +36,7 @@ func New(location string, opts ...Option) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	bucket, prefix, err := connect(location, config.Bucket)
+	objects, prefix, err := store.Open(location, config.Bucket, config.MaxObjectBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -47,7 +47,7 @@ func New(location string, opts ...Option) (*Store, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	refreshCtx, cancelRefresh := context.WithCancel(context.Background())
 	return &Store{
-		storage:       store.New(bucket, config.MaxObjectBytes),
+		storage:       objects,
 		prefix:        prefix,
 		actor:         actor,
 		started:       time.Now(),

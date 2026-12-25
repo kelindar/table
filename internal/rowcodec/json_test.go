@@ -1,0 +1,132 @@
+package rowcodec
+
+import (
+	"encoding/json/jsontext"
+	"math"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
+)
+
+func TestLookupJSON(t *testing.T) {
+	long := strings.Repeat("ab,界", 100)
+	for _, doc := range []string{
+		`{"a":"` + long + `","x":42,"b":false}`,
+		`{"a":999999999999999,"x":9007199254740993,"b":0}`,
+		`{"a":1.25,"x":5e-12,"b":-0}`,
+		`{"a":"` + long + `\"tail","x":-0,"b":true}`,
+		`{"a":[{"x":1}],"x":{"x":3},"b":null}`,
+		`{"a": {"x":9},"x": [true,false],"b":2}`,
+		`{"\u0078":1,"x":2,"a":"\u0061"}`,
+		`{"a":"\"x\":2","x":-1.23e+12}`,
+		`{"x":9223372036854775807,"a":-9223372036854775808}`,
+		`{"x.y":3,"*":4,":key":5,"x":6}`,
+		`{ "x" : "a", "a" : 1 }`,
+	} {
+		for _, key := range []string{"a", "x", "b", "x.y", "*", ":key", "missing"} {
+			want := gjson.Get(doc, Path(key))
+			got := Lookup([]byte(doc), key)
+			assert.Equal(t, want, got, key)
+			assert.Equal(t, math.Signbit(want.Num), math.Signbit(got.Num))
+		}
+	}
+}
+
+func BenchmarkLookupJSON(b *testing.B) {
+	for _, n := range []int{16, 256, 4096} {
+		doc := []byte(`{"name":"` + strings.Repeat("a", n) + `","score":12.5}`)
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			b.SetBytes(int64(len(doc)))
+			for b.Loop() {
+				Lookup(doc, "score")
+			}
+		})
+	}
+}
+
+func TestEscapedString(t *testing.T) {
+	for _, escape := range []string{`\n\t\r\f\b\/`, `\\`, `\"`, `\\\"`, `\uD83D\uDE00`, `\n\u0061`, strings.Repeat(`\n`, 64)} {
+		for n := 0; n < 68; n++ {
+			doc := `{"s":"` + strings.Repeat("x", n) + escape + strings.Repeat("火", 32) + `","next":"value"}`
+			assert.Equal(t, gjson.Get(doc, "s"), Lookup([]byte(doc), "s"))
+		}
+	}
+}
+
+func FuzzCompact(f *testing.F) {
+	f.Add([]byte(`{"a":999999999999999,"b":9007199254740993,"c":-0}`))
+	f.Add([]byte(`{"s":"abc","n":123,"b":true}`))
+	f.Add([]byte(`{"n":2.5,"s":"end"}`))
+	f.Add([]byte(`{"s":"a\n\"火\\","n":-2.55e3}`))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var fields [8]compactField
+		if scanCompact(data, fields[:]) == 0 {
+			return
+		}
+		require.True(t, jsontext.Value(data).IsValid())
+		doc := string(data)
+		VisitCompact(data, func(name string, v gjson.Result) bool {
+			want := gjson.Get(doc, Path(name))
+			assert.Equal(t, want.Raw, v.Raw)
+			assert.Equal(t, want.Str, v.Str)
+			assert.Equal(t, math.Float64bits(want.Num), math.Float64bits(v.Num))
+			return true
+		})
+	})
+}
+
+func TestPatchText(t *testing.T) {
+	for _, doc := range []string{"{}", "{ }", `{"x":1}`, `{"x":1,"name":null}`, `{"name":"old","x":1}`, `{"n\u0061me":"old","x":1}`, `{"name":{"x":1},"z":"tail"}`, `{"name":"` + strings.Repeat("x", 1024) + `","x":1}`} {
+		for _, field := range []string{"name", "x.y", "*", "0", ":key", "@id", `x"y`, "界"} {
+			for _, text := range []string{"", "a<&>\x7f", strings.Repeat("a", 255), strings.Repeat("b", 256), strings.Repeat("c", 512), "\n\t\"\\界", "\xff"} {
+				want, err := sjson.SetBytesOptions([]byte(doc), Path(field), text, &sjson.Options{Optimistic: true, ReplaceInPlace: true})
+				require.NoError(t, err)
+				got, err := SetText([]byte(doc), field, text)
+				require.NoError(t, err)
+				assert.Equal(t, string(want), string(got), field)
+			}
+		}
+	}
+}
+
+func BenchmarkPatchText(b *testing.B) {
+	for _, n := range []int{16, 256, 4096} {
+		v := strings.Repeat("a", n)
+		for _, doc := range []string{"{}", `{"x":1}`} {
+			b.Run(doc+"/"+strconv.Itoa(n), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := SetText([]byte(doc), "name", v); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestVisitCompact(t *testing.T) {
+	for _, raw := range []string{
+		`{}`, `{"abcde}`, `{"a":1,}`, `{"a":1,"a":2}`, `{"a" :1}`, `{"a":01}`,
+		`{"a":"x}`, `{"a":"x"!}`, `{"a":[]}`, `{"a":1, "b":2}`,
+		`{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"i":9}`,
+	} {
+		assert.False(t, VisitCompact([]byte(raw), func(string, gjson.Result) bool {
+			t.Errorf("visited a field before validating %s", raw)
+			return false
+		}), raw)
+	}
+	data := []byte(`{"a":"first","b":1}`)
+	var seen []string
+	require.True(t, VisitCompact(data, func(key string, v gjson.Result) bool {
+		seen = append(seen, key, v.Str)
+		return false
+	}))
+	clear(data)
+	assert.Equal(t, []string{"a", "first"}, seen)
+}

@@ -3,6 +3,7 @@ package table
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/kelindar/table/internal/codec"
+	"github.com/kelindar/table/internal/rowcodec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -557,7 +559,7 @@ func TestRowSetNumbers(t *testing.T) {
 	assert.ErrorIs(t, invalidType.Set("invalid", rawJSON(`1`)), ErrInvalidValue)
 	_, ok = as[jsontext.Value](cell{Type: TypeReal, Number: math.NaN()})
 	assert.False(t, ok)
-	_, ok = as[bool](cell{Type: TypeText, Text: "true"})
+	_, ok = as[bool](cell{Type: TypeText, Text: jsonTrue})
 	assert.False(t, ok)
 	_, ok = numberAs[complex64](1)
 	assert.False(t, ok)
@@ -809,42 +811,6 @@ func TestRowReader(t *testing.T) {
 	assert.Equal(t, 3.5, value)
 }
 
-func TestLookupJSON(t *testing.T) {
-	long := strings.Repeat("ab,界", 100)
-	for _, doc := range []string{
-		`{"a":"` + long + `","x":42,"b":false}`,
-		`{"a":999999999999999,"x":9007199254740993,"b":0}`,
-		`{"a":1.25,"x":5e-12,"b":-0}`,
-		`{"a":"` + long + `\"tail","x":-0,"b":true}`,
-		`{"a":[{"x":1}],"x":{"x":3},"b":null}`,
-		`{"a": {"x":9},"x": [true,false],"b":2}`,
-		`{"\u0078":1,"x":2,"a":"\u0061"}`,
-		`{"a":"\"x\":2","x":-1.23e+12}`,
-		`{"x":9223372036854775807,"a":-9223372036854775808}`,
-		`{"x.y":3,"*":4,":key":5,"x":6}`,
-		`{ "x" : "a", "a" : 1 }`,
-	} {
-		for _, key := range []string{"a", "x", "b", "x.y", "*", ":key", "missing"} {
-			want := gjson.Get(doc, jsonPath(key))
-			got := lookupJSON([]byte(doc), key)
-			assert.Equal(t, want, got, key)
-			assert.Equal(t, math.Signbit(want.Num), math.Signbit(got.Num))
-		}
-	}
-}
-
-func BenchmarkLookupJSON(b *testing.B) {
-	for _, n := range []int{16, 256, 4096} {
-		doc := []byte(`{"name":"` + strings.Repeat("a", n) + `","score":12.5}`)
-		b.Run(strconv.Itoa(n), func(b *testing.B) {
-			b.SetBytes(int64(len(doc)))
-			for b.Loop() {
-				lookupJSON(doc, "score")
-			}
-		})
-	}
-}
-
 func TestProject(t *testing.T) {
 	defs := mustFields(Schema{"name": "TEXT", "x.y": "REAL", "n": "INTEGER", "flag": "BOOLEAN", "doc": "JSON"})
 	first := Row{schema: defs, payload: codec.Compress([]byte(`{"name":"before","x.y":2.5,"n":9223372036854775807,"doc":[1],"flag":true}`))}
@@ -943,7 +909,7 @@ func TestReaderFallback(t *testing.T) {
 	})
 	t.Run("staged JSON", func(t *testing.T) {
 		row := Row{schema: defs}
-		for _, doc := range []string{"", "true"} {
+		for _, doc := range []string{"", jsonTrue} {
 			if doc != "" {
 				require.NoError(t, row.Set("doc", rawJSON(doc)))
 			}
@@ -1047,4 +1013,82 @@ func TestDocumentOwnership(t *testing.T) {
 	assert.Equal(t, "first", parsed.Get("key").String())
 	assert.Equal(t, "first", values["key"])
 	assert.JSONEq(t, `{"key":"first"}`, string(raw))
+}
+
+func TestCompactImport(t *testing.T) {
+	defs := mustFields(Schema{"s": "TEXT", "n": "INTEGER", "b": "BOOLEAN", "v": "REAL", "j": "JSON"})
+	for _, doc := range []string{
+		`{"s":"hi","n":9223372036854775807,"b":false,"v":-1.5e2,"j":null}`,
+		`{"s":"","b":true,"n":-1}`, `{"v":3.14,"s":"tail"}`,
+		`{"s":"\"雪\\","n":-42,"b":true}`, `{"s":"abc\n\t\uD83D\uDE00","j":null}`,
+	} {
+		buf := []byte(doc)
+		require.True(t, rowcodec.VisitCompact(buf, func(string, gjson.Result) bool { return true }))
+		row := Row{schema: defs}
+		require.NoError(t, row.UnmarshalJSON(buf))
+		clear(buf)
+		data, err := row.MarshalJSON()
+		require.NoError(t, err)
+		assert.JSONEq(t, doc, string(data))
+	}
+	for _, doc := range []string{
+		`{"s":"a","s":"b"}`, `{"s":"a","\u0073":"b"}`, `{"s":"a",}`,
+		`{"s":"\uD800"}`, `{"s":"\q"}`, `{"s":"x\","n":0}`, "{\"s\":\"\xff\"}",
+		`{"s":"a","v":01}`, `{"v":1e}`, `{"s":"x","b":trueX}`,
+		`{"s":"x","n":3.14}`, `{"s":"x","n":9223372036854775808}`,
+	} {
+		row := Row{schema: defs}
+		require.NoError(t, row.Set("s", "original"))
+		require.ErrorIs(t, row.UnmarshalJSON([]byte(doc)), ErrInvalidValue, doc)
+		got, ok := row.Get[string]("s")
+		require.True(t, ok)
+		assert.Equal(t, "original", got)
+	}
+}
+
+func TestBlobJSON(t *testing.T) {
+	defs := mustFields(Schema{"b": blobType})
+	data := []byte(strings.Repeat("\x00\xfe\xff", 123) + "a")
+	row := Row{schema: defs}
+	require.NoError(t, row.Set("b", data))
+	want := `"` + base64.StdEncoding.EncodeToString(data) + `"`
+	v, ok := row.Get[jsontext.Value]("b")
+	require.True(t, ok)
+	assert.Equal(t, want, string(v))
+	raw, err := row.MarshalJSON()
+	require.NoError(t, err)
+	assert.Equal(t, `{"b":`+want+`}`, string(raw))
+}
+
+func BenchmarkImport(b *testing.B) {
+	defs := mustFields(Schema{"name": "TEXT", "score": "REAL", "tag": "TEXT"})
+	s := strings.Repeat("a", 4096)
+	for _, tc := range []struct{ name, doc string }{
+		{"single", `{"name":"` + s + `"}`},
+		{"mixed", `{"name":"` + s + `","score":3.14,"tag":"red"}`},
+		{"trailing", `{"name":"` + s + `","score":3.14}`},
+		{"escaped", `{"name":"` + s + `\n"}`},
+	} {
+		data := []byte(tc.doc)
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				r := Row{schema: defs}
+				if err := r.UnmarshalJSON(data); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkReadEscaped(b *testing.B) {
+	row := Row{schema: mustFields(testSchema()), payload: codec.Compress([]byte(`{"name":"a\n` + strings.Repeat("a", 4096) + `"}`))}
+	var reader RowReader
+	for b.Loop() {
+		reader.Reset(row)
+		if _, ok := reader.Get[string]("name"); !ok {
+			b.Fatal("missing name")
+		}
+	}
 }

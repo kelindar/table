@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kelindar/table/internal/rowcodec"
 	"github.com/kelindar/table/internal/simd"
 	"github.com/tidwall/gjson"
 )
@@ -71,7 +72,7 @@ func (r Row) MarshalJSON() ([]byte, error) {
 		if _, staged := r.edits[id]; staged || id == r.editField {
 			continue
 		}
-		input := lookupJSON(raw, id)
+		input := rowcodec.Lookup(raw, id)
 		if !input.Exists() {
 			continue
 		}
@@ -123,7 +124,7 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 					return false
 				}
 			}
-			current, exists := storedCell(lookupJSON(previous, field), definition, next.data)
+			current, exists := storedCell(rowcodec.Lookup(previous, field), definition, next.data)
 			if exists && current == value {
 				return true
 			}
@@ -131,7 +132,7 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 		next.stage(field, &value)
 		return true
 	}
-	if !visitCompact(data, visit) {
+	if !rowcodec.VisitCompact(data, visit) {
 		if raw := jsontext.Value(data); !raw.IsValid() || raw.Kind() != '{' {
 			return ErrInvalidValue
 		}
@@ -230,20 +231,20 @@ func (r *Row) read[T any](field string, buf *rowBuffer) (zero T, ok bool) {
 	switch any(zero).(type) {
 	case string:
 		if r.schema[field].kind == TypeText {
-			input := lookupJSON(r.payload, field)
+			input := rowcodec.Lookup(r.payload, field)
 			return native[T](strings.Clone(input.Str), input.Type == gjson.String)
 		}
 	case float64:
 		if r.schema[field].kind == TypeReal {
-			return native[T](readReal(lookupJSON(r.payload, field)))
+			return native[T](readReal(rowcodec.Lookup(r.payload, field)))
 		}
 	case int64:
 		if r.schema[field].kind == TypeInteger {
-			return native[T](readInteger(lookupJSON(r.payload, field)))
+			return native[T](readInteger(rowcodec.Lookup(r.payload, field)))
 		}
 	case bool:
 		if r.schema[field].kind == TypeBoolean {
-			return native[T](readBool(lookupJSON(r.payload, field)))
+			return native[T](readBool(rowcodec.Lookup(r.payload, field)))
 		}
 	}
 	return r.convert[T](field, buf)
@@ -286,7 +287,7 @@ func (r *Row) field(field string, buf *rowBuffer) (cell, bool) {
 		if err != nil {
 			return cell{}, false
 		}
-		return definition.read(lookupJSON(raw, field), r.data)
+		return definition.read(rowcodec.Lookup(raw, field), r.data)
 	}
 	return cell{}, false
 }
@@ -308,65 +309,16 @@ func (r *Row) unpack(buf *rowBuffer) ([]byte, error) {
 	return r.payload, nil
 }
 
-// lookupJSON borrows the row buffer. Clone any strings retained by callers.
-func lookupJSON(data []byte, field string) gjson.Result {
-	raw := borrowJSON(data)
-	off := simd.FieldOffset(raw, field)
-	if off == 0 {
-		return gjson.Get(raw, jsonPath(field))
-	}
-	tail := raw[off:]
-	// Parse consumes the entire suffix for containers, so use a bounded lookup.
-	if tail[0] <= ' ' || tail[0] == '{' || tail[0] == '[' {
-		return gjson.Get(raw, jsonPath(field))
-	}
-	return parseScalar(tail, off)
-}
-
-// parseScalar reads the first validated scalar in tail.
-func parseScalar(tail string, off int) gjson.Result {
-	switch {
-	// Up to 15 decimal digits always fit exactly in float64. Leave signed
-	// numbers (including -0), fractions and exponents to the JSON parser.
-	case tail[0] >= '0' && tail[0] <= '9':
-		var n int64
-		i := 0
-		for i < len(tail) && i < 15 && tail[i] >= '0' && tail[i] <= '9' {
-			n = n*10 + int64(tail[i]-'0')
-			i++
-		}
-		if i == len(tail) || tail[i] == ',' || tail[i] == '}' {
-			return gjson.Result{Type: gjson.Number, Raw: tail[:i], Num: float64(n), Index: off}
-		}
-	case tail[0] == '"':
-		if v, ok := readString(tail, off); ok {
-			return v
-		}
-	}
-	value := gjson.Parse(tail)
-	value.Index = off
-	return value
-}
-
-func jsonPath(field string) string {
-	path := gjson.Escape(field)
-	// SJSON treats a leading colon as a force-string-key marker.
-	if len(path) > 0 && path[0] == ':' {
-		return "\\" + path
-	}
-	return path
-}
-
 func binaryField(value gjson.Result, d definition, data []byte) ([]byte, bool) {
 	if d.kind == TypeVector32 && d.stored != "" && value.Type == gjson.String {
 		c, ok := binaryJSON(value.String(), d)
 		return []byte(c.Text), ok
 	}
-	span, ok := binaryRange(value, d.size, data)
+	span, ok := rowcodec.BinaryRange(value, d.size, data)
 	if !ok {
 		return nil, false
 	}
-	return data[span.off+span.header : span.off+span.size], true
+	return data[span.Offset+span.Header : span.Offset+span.Size], true
 }
 
 // A row buffer can be reused on the next read. Return owned text
@@ -422,7 +374,8 @@ func readBool(input gjson.Result) (bool, bool) {
 func cellFromGJSON(value gjson.Result, d definition) (cell, bool) {
 	switch {
 	case d.kind == TypeJSON:
-		return jsonCell(value.Raw)
+		text, ok := rowcodec.NormalizeJSON(value.Raw)
+		return cell{Type: TypeJSON, Text: text}, ok
 	case d.kind == TypeInteger:
 		n, ok := readInteger(value)
 		return cell{Type: TypeInteger, Integer: n}, ok
@@ -449,7 +402,8 @@ func cellFromGJSON(value gjson.Result, d definition) (cell, bool) {
 func cellFrom(input any, d definition) (cell, bool) {
 	kind := d.kind
 	if kind == TypeJSON {
-		return jsonInput(input)
+		text, ok := rowcodec.EncodeJSON(input)
+		return cell{Type: TypeJSON, Text: text}, ok
 	}
 	if raw, ok := input.(jsontext.Value); ok {
 		return cellFromJSON(raw, d)
@@ -457,7 +411,7 @@ func cellFrom(input any, d definition) (cell, bool) {
 
 	switch kind {
 	case TypeInteger:
-		n, ok := integerValue(input)
+		n, ok := rowcodec.Integer(input)
 		return cell{Type: kind, Integer: n}, ok
 	case TypeBoolean:
 		b, ok := input.(bool)
@@ -569,7 +523,7 @@ func exactUint(value uint64) (float64, bool) {
 func as[T any](value cell) (out T, ok bool) {
 	switch _, raw := any(out).(jsontext.Value); {
 	case value.Type == TypeJSON:
-		return jsonAs[T](value.Text)
+		return rowcodec.DecodeJSON[T](value.Text)
 	case value.Type.binary():
 		return binaryAs[T](value)
 	case raw:
@@ -577,7 +531,7 @@ func as[T any](value cell) (out T, ok bool) {
 		out, ok = any(jsontext.Value(data)).(T)
 		return out, ok && err == nil
 	case value.Type == TypeInteger:
-		return integerAs[T](value.Integer)
+		return rowcodec.IntegerAs[T](value.Integer)
 	case value.Type == TypeReal:
 		if n, ok := any(value.Number).(T); ok {
 			return n, true
@@ -636,7 +590,7 @@ func numberAs[T any](value float64) (out T, ok bool) {
 	case int, int8, int16, int32, int64, uint8, uint16, uint32:
 		// All smaller integer destinations fit through a signed 64-bit value.
 		if value >= -0x1p63 && value < 0x1p63 && math.Trunc(value) == value {
-			return integerAs[T](int64(value))
+			return rowcodec.IntegerAs[T](int64(value))
 		}
 	}
 	return out, ok
@@ -736,7 +690,7 @@ func (r *RowReader) BorrowTextKey(field string) (string, int64, bool) {
 	if _, err := row.unpack(&r.buf); err != nil {
 		return "", 0, false
 	}
-	input := lookupJSON(row.payload, field)
+	input := rowcodec.Lookup(row.payload, field)
 	if d.kind == dictionaryText {
 		if input.Type != gjson.Number || !d.validIndex(input.Num) {
 			return "", 0, false
@@ -762,7 +716,7 @@ func (r *RowReader) readVector[T any](field string, d definition) (zero T, ok bo
 	if _, err := r.row.unpack(&r.buf); err != nil {
 		return zero, false
 	}
-	input := lookupJSON(r.row.payload, field)
+	input := rowcodec.Lookup(r.row.payload, field)
 	packed, ok := binaryField(input, d, r.row.data)
 	if !ok {
 		return zero, false
@@ -828,7 +782,7 @@ func (r *RowReader) Project(columns map[string]int, dst []any) {
 	if _, err := row.unpack(&r.buf); err != nil {
 		return
 	}
-	gjson.Parse(borrowJSON(row.payload)).ForEach(func(key, val gjson.Result) bool {
+	gjson.Parse(rowcodec.Borrow(row.payload)).ForEach(func(key, val gjson.Result) bool {
 		i, ok := columns[key.Str]
 		if !ok || i < 0 || i >= len(dst) {
 			return true

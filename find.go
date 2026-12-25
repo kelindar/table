@@ -4,6 +4,7 @@ import (
 	"context"
 	"iter"
 
+	"github.com/kelindar/table/internal/rowcodec"
 	"github.com/kelindar/table/internal/search"
 	"github.com/kelindar/table/internal/simd"
 )
@@ -65,7 +66,7 @@ func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Mat
 				yield(Match{}, err)
 				return
 			}
-			input := lookupJSON(raw, field)
+			input := rowcodec.Lookup(raw, field)
 			if !input.Exists() {
 				continue
 			}

@@ -123,3 +123,33 @@ func parseType(decl string) (string, definition) {
 func (d definition) validIndex(n float64) bool {
 	return n >= 0 && n < float64(len(d.labels)) && n == math.Trunc(n)
 }
+
+// rowSizeLimit bounds a merged row using its immutable schema and per-value cap.
+// JSON escaping can expand each key or text byte sixfold; fixed-point float64
+// formatting needs up to 327 bytes, and dates need up to 32 including quotes.
+func rowSizeLimit(schema Schema, maxValueBytes int) int64 {
+	switch {
+	case maxValueBytes <= 0:
+		return 0
+	case int64(maxValueBytes) > (math.MaxInt64-2)/6:
+		return math.MaxInt64
+	}
+	size := int64(2 + 11) // Braces plus optional binary tag and length.
+	for id, kind := range schema {
+		base, _, _ := strings.Cut(kind, " CHECK (")
+		// A vector stores its packed bytes plus a decimal offset.
+		valueSize := 20 + int64(maxValueBytes)
+		if scalar, ok := scalarTypes[base]; ok {
+			valueSize = scalar.fixed + scalar.scale*int64(maxValueBytes)
+		}
+		if int64(len(id)) > (math.MaxInt64-4-valueSize)/6 {
+			return math.MaxInt64
+		}
+		fieldSize := 6*int64(len(id)) + 4 + valueSize
+		if fieldSize > math.MaxInt64-size {
+			return math.MaxInt64
+		}
+		size += fieldSize
+	}
+	return size
+}

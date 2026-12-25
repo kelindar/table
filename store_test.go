@@ -614,3 +614,35 @@ func TestSharedOpen(t *testing.T) {
 		})
 	}
 }
+
+func TestAmbientConnection(t *testing.T) {
+	server, _ := testBucket(t)
+	t.Setenv("AWS_ACCESS_KEY_ID", "access")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "secret")
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("AWS_SESSION_TOKEN", "")
+	t.Setenv("AWS_ROLE_ARN", "")
+	t.Setenv("AWS_WEB_IDENTITY_TOKEN_FILE", "")
+	t.Setenv("S3_ENDPOINT", server.URL())
+	ctx := context.Background()
+	store, err := New("s3://table-test/ambient")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, store.Close(ctx)) })
+	table, err := store.Open(ctx, "items", Schema{"name": "TEXT"})
+	require.NoError(t, err)
+	row, receipt := table.Write(ctx, "", func(row *Row) error {
+		return row.Set("name", "notebook")
+	})
+	require.NoError(t, receipt.Wait())
+
+	other, err := New("s3://table-test/ambient")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, other.Close(ctx)) })
+	opened, err := other.Open(ctx, "items", nil)
+	require.NoError(t, err)
+	loaded, err := opened.Read(ctx, row.ID())
+	require.NoError(t, err)
+	name, ok := loaded.Get[string]("name")
+	assert.True(t, ok)
+	assert.Equal(t, "notebook", name)
+}

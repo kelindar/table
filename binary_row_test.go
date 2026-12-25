@@ -1,16 +1,38 @@
 package table
 
 import (
+	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json/jsontext"
 	"math"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/wal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+)
+
+const (
+	integerType  = "INTEGER"
+	booleanType  = "BOOLEAN"
+	jsonType     = "JSON"
+	realType     = "REAL"
+	dateTimeType = "DATETIME"
+	blobType     = "BLOB"
+	vec16Pair    = "VECTOR16(2)"
+
+	balanceField = "balance"
+	photoField   = "photo"
+	metaField    = "meta"
+	priceField   = "price"
+	whenField    = "when"
+
+	legacyDate = "date"
+	jsonTrue   = "true"
 )
 
 func TestRowFreeze(t *testing.T) {
@@ -282,4 +304,316 @@ func TestVectorUpgrade(t *testing.T) {
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"name":"abc","e":"AAAAQA=="}`, string(raw))
 	require.NoError(t, s.Close(ctx))
+}
+
+func TestRowLimits(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx := context.Background()
+	opts := []Option{WithBucket(bucket), WithMaxObjectBytes(512), WithMaxValueBytes(100), WithFlushInterval(time.Hour)}
+	schema := Schema{}
+	for _, field := range []string{"a", "b", "c", "d", "e", "f"} {
+		schema[field] = "TEXT"
+	}
+	open := func(defs Schema) (*Store, *Table) {
+		t.Helper()
+		st, err := New("s3://table-test/row-limits", opts...)
+		require.NoError(t, err)
+		tbl, err := st.Open(ctx, "items", defs)
+		require.NoError(t, err)
+		return st, tbl
+	}
+	writer, table := open(schema)
+	created, receipt := table.Write(ctx, "", func(*Row) error { return nil })
+	require.NoError(t, receipt.err)
+	require.NoError(t, writer.Flush(ctx))
+	other, concurrent := open(nil)
+
+	// Each writer starts from the same row and adds disjoint, individually valid fields.
+	value := strings.Repeat("x", writer.options.MaxValueBytes)
+	for i, field := range []string{"a", "b", "c", "d", "e", "f"} {
+		target := table
+		if i >= 3 {
+			target = concurrent
+		}
+		_, receipt := target.Write(ctx, created.ID(), func(row *Row) error { return row.Set(field, value) })
+		require.NoError(t, receipt.err)
+	}
+	require.NoError(t, writer.Flush(ctx))
+	require.NoError(t, other.Flush(ctx))
+	for _, target := range []*Table{table, concurrent} {
+		require.NoError(t, target.Refresh(ctx))
+		row, err := target.Read(ctx, created.ID())
+		require.NoError(t, err)
+		checkMergedRow(t, row, schema, value, writer.options.MaxObjectBytes)
+	}
+	require.NoError(t, table.prune(ctx))
+	require.NoError(t, writer.Close(ctx))
+	require.NoError(t, other.Close(ctx))
+	reopened, loaded := open(nil)
+	row, err := loaded.Read(ctx, created.ID())
+	require.NoError(t, err)
+	checkMergedRow(t, row, schema, value, reopened.options.MaxObjectBytes)
+	require.NoError(t, reopened.Close(ctx))
+}
+
+func TestRowExpansion(t *testing.T) {
+	const valueField = "value"
+	for _, tc := range []struct {
+		kind  string
+		value any
+	}{
+		{"TEXT", strings.Repeat("\x00", 100)},
+		{realType, -math.SmallestNonzeroFloat64},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			_, bucket := testBucket(t)
+			ctx := context.Background()
+			store, err := New("s3://table-test/expansion", WithBucket(bucket), WithMaxObjectBytes(256), WithMaxValueBytes(100))
+			require.NoError(t, err)
+			table, err := store.Open(ctx, "items", Schema{valueField: tc.kind})
+			require.NoError(t, err)
+			created, _ := writeValues(t, table, ctx, "", map[string]any{valueField: tc.value})
+			row, err := table.Read(ctx, created.ID())
+			require.NoError(t, err)
+			actual, ok := row.Get[any](valueField)
+			assert.True(t, ok)
+			assert.Equal(t, tc.value, actual)
+			raw, err := row.MarshalJSON()
+			require.NoError(t, err)
+			assert.Greater(t, len(raw), 256)
+			require.NoError(t, store.Close(ctx))
+		})
+	}
+}
+
+func TestDecompressionLimit(t *testing.T) {
+	payload := codec.Compress([]byte(`{"value":"` + strings.Repeat("x", 512) + `"}`))
+	// An oversized advertised size is rejected before decoding even a truncated body.
+	_, err := decompressRowPayload(payload[:len(payload)-1], 16)
+	assert.ErrorIs(t, err, ErrTooLarge)
+}
+
+func TestScalarRows(t *testing.T) {
+	ctx := t.Context()
+	_, bucket := testBucket(t)
+	schema := Schema{balanceField: "integer", "ok": "boolean", photoField: "blob", metaField: "json", priceField: "real", whenField: "datetime", "v": vec16Pair}
+	open := func() (*Store, *Table) {
+		s, err := New("s3://table-test/scalars", WithBucket(bucket), WithWAL(t.TempDir()))
+		require.NoError(t, err)
+		tbl, err := s.Open(ctx, "items", schema)
+		require.NoError(t, err)
+		return s, tbl
+	}
+	s, tbl := open()
+	meta := jsontext.Value(`{ "z": [true, null], "a": 9223372036854775807 }`)
+	blob := []byte{255, 0, 1}
+	date := time.Unix(42, 123).UTC()
+	input := map[string]any{balanceField: int64(math.MaxInt64), "ok": false, photoField: blob, metaField: meta, priceField: 1.25, whenField: date, "v": []float32{1, -1}}
+	row, receipt := writeValues(t, tbl, ctx, "", input)
+	require.NoError(t, receipt.Wait())
+	id := row.ID()
+	blob[0] = 0
+	meta[0] = '!'
+	checkScalarRow(t, row)
+	stored, err := tbl.Read(ctx, id)
+	require.NoError(t, err)
+	checkScalarRow(t, stored)
+	checkScalarRoundTrip(t, &stored)
+	require.NoError(t, tbl.writeCheckpoint(ctx))
+	require.NoError(t, tbl.prune(ctx))
+	require.NoError(t, s.Close(ctx))
+	s, tbl = open()
+	defer func() { assert.NoError(t, s.Close(ctx)) }()
+	stored, err = tbl.Read(ctx, id)
+	require.NoError(t, err)
+	checkScalarRow(t, stored)
+	for field, q := range map[string]any{balanceField: uint64(math.MaxInt64), "ok": false, metaField: map[string]any{"a": int64(math.MaxInt64), "z": []any{true, nil}}, photoField: []byte{255, 0, 1}, priceField: 1.25, whenField: date} {
+		var ids []string
+		for m, err := range tbl.Find(ctx, field, q) {
+			require.NoError(t, err)
+			ids = append(ids, m.ID())
+		}
+		assert.Equal(t, []string{id}, ids, field)
+	}
+}
+
+func checkScalarRoundTrip(t *testing.T, stored *Row) {
+	t.Helper()
+	data, err := stored.MarshalJSON()
+	require.NoError(t, err)
+	require.NoError(t, stored.UnmarshalJSON(data))
+	assert.Empty(t, stored.editField)
+	assert.Empty(t, stored.edits)
+}
+
+func TestScalarValues(t *testing.T) {
+	defs := mustFields(Schema{"n": integerType, "b": booleanType, "j": jsonType, "p": blobType})
+	r := Row{schema: defs}
+	t.Run("integer", func(t *testing.T) {
+		for _, n := range []int64{math.MinInt64, -1, 0, 1, 1<<53 + 1, math.MaxInt64} {
+			require.NoError(t, r.Set("n", n))
+			raw, ok := r.Get[jsontext.Value]("n")
+			require.True(t, ok)
+			require.NoError(t, r.Set("n", raw))
+			got, ok := r.Get[int64]("n")
+			assert.True(t, ok)
+			assert.Equal(t, n, got)
+			_, ok = r.Get[int8]("n")
+			assert.Equal(t, n >= -128 && n <= 127, ok)
+			_, ok = r.Get[uint8]("n")
+			assert.Equal(t, n >= 0 && n <= 255, ok)
+		}
+		for _, v := range []any{1.5, "1", uint64(math.MaxInt64) + 1, jsontext.Value("1.5"), jsontext.Value("9223372036854775808"), jsontext.Value(`"2"`)} {
+			assert.ErrorIs(t, r.Set("n", v), ErrInvalidValue)
+		}
+	})
+	t.Run("json", func(t *testing.T) {
+		for _, v := range []string{`null`, jsonTrue, `"text"`, `[1,{"a":2}]`, `1.2345678901234567890123456`} {
+			require.NoError(t, r.UnmarshalJSON([]byte(`{"j":`+v+`}`)))
+			got, ok := r.Get[[]byte]("j")
+			assert.True(t, ok)
+			assert.Equal(t, v, string(got))
+		}
+		require.NoError(t, r.Set("j", []byte(`{"a":1}`)))
+		_, ok := r.Get[bool]("j")
+		assert.False(t, ok)
+		for _, bad := range []any{jsontext.Value(`{"x":1,"x":2}`), []byte(`{}` + `[]`), math.NaN(), make(chan int)} {
+			assert.ErrorIs(t, r.Set("j", bad), ErrInvalidValue)
+		}
+		require.NoError(t, r.Set[any]("j", nil))
+		raw, ok := r.Get[jsontext.Value]("j")
+		assert.True(t, ok)
+		assert.Equal(t, "null", string(raw))
+	})
+	t.Run("booleans and bytes", func(t *testing.T) {
+		require.NoError(t, r.Set("b", true))
+		assert.ErrorIs(t, r.Set("b", 1), ErrInvalidValue)
+		assert.ErrorIs(t, r.Set("b", jsontext.Value("0")), ErrInvalidValue)
+		assert.ErrorIs(t, r.Set("p", "a string"), ErrInvalidValue)
+		assert.ErrorIs(t, r.Set("p", jsontext.Value(`"!!"`)), ErrInvalidValue)
+		r.maxValueBytes = 2
+		assert.ErrorIs(t, r.Set("p", []byte("abc")), ErrTooLarge)
+		assert.ErrorIs(t, r.Set("j", true), ErrTooLarge)
+		assert.ErrorIs(t, r.UnmarshalJSON([]byte(`{"b":false,"j":[1]}`)), ErrTooLarge)
+		b, ok := r.Get[bool]("b")
+		assert.True(t, ok)
+		assert.True(t, b)
+	})
+	tbl := Table{fields: defs}
+	assert.ErrorIs(t, tbl.validateValue("b", cell{Type: TypeBoolean, Integer: 2}), ErrInvalidSegment)
+	assert.ErrorIs(t, tbl.validateValue("j", cell{Type: TypeJSON, Text: `{`}), ErrInvalidSegment)
+}
+
+func TestBlobResize(t *testing.T) {
+	defs := mustFields(Schema{"a.x": blobType, "b": blobType, "v": "VECTOR32(1)", "n": integerType, "unused": blobType})
+	p := rowPayload{json: []byte("{}")}
+	set := func(id string, value any) {
+		c, ok := cellFrom(value, defs[id])
+		require.True(t, ok)
+		require.NoError(t, p.patch(id, c, defs))
+	}
+	set("a.x", []byte{})
+	set("v", []float32{1.5})
+	set("b", []byte{7, 8})
+	set("n", 42)
+	for _, size := range []int{127, 128, 128, 1, 0, 1024, 0} {
+		buf := bytes.Repeat([]byte{255}, size)
+		set("a.x", buf)
+		row := Row{schema: defs, payload: p.compress()}
+		a, ok := row.Get[[]byte]("a.x")
+		require.True(t, ok)
+		assert.Equal(t, buf, a)
+		b, ok := row.Get[[]byte]("b")
+		require.True(t, ok)
+		assert.Equal(t, []byte{7, 8}, b)
+		v, ok := row.Get[[]float32]("v")
+		require.True(t, ok)
+		assert.Equal(t, []float32{1.5}, v)
+		assert.Len(t, row.data, 4+3+size+1+min(1, size/128))
+	}
+	old := stamp{Physical: 1, Actor: "test"}
+	newer := stamp{Physical: 2, Actor: "test"}
+	dst := recordState{Payload: p.compress(), Fields: map[string]stamp{"a.x": old, "v": old, "b": old, "n": old}}
+	src := rowPayload{json: []byte("{}")}
+	require.NoError(t, src.patch("a.x", cell{Type: TypeBlob, Text: "replacement"}, defs))
+	merged, err := mergeRecord(dst, recordState{Payload: src.compress(), Fields: map[string]stamp{"a.x": newer}}, defs)
+	require.NoError(t, err)
+	row := Row{schema: defs, payload: merged.Payload}
+	got, ok := row.Get[[]byte]("a.x")
+	require.True(t, ok)
+	assert.Equal(t, "replacement", string(got))
+	got, ok = row.Get[[]byte]("b")
+	assert.True(t, ok)
+	assert.Equal(t, []byte{7, 8}, got)
+}
+func TestInvalidBlob(t *testing.T) {
+	defs := mustFields(Schema{"b": blobType})
+	for _, data := range [][]byte{{128}, {9, 1}} {
+		invalid := rowPayload{json: []byte(`{"b":0}`), data: data}
+		assert.ErrorIs(t, invalid.patch("b", cell{Type: TypeBlob}, defs), ErrInvalidValue)
+	}
+}
+
+func TestRenamedFields(t *testing.T) {
+	for _, decl := range []string{"NUMBER", legacyDate} {
+		_, _, err := Schema{"x": decl}.compile()
+		assert.ErrorIs(t, err, ErrInvalidSchema)
+	}
+	data, err := codec.Pack(objectSchema, Schema{"z": "NUMBER", "a": "DATE"})
+	require.NoError(t, err)
+	schema, defs, err := decodeSchemaObject(data)
+	require.NoError(t, err)
+	assert.Equal(t, Schema{"z": realType, "a": dateTimeType}, schema)
+	assert.Equal(t, uint64(0x82bf67602b1d2cd), defs.hash(schema))
+}
+
+func checkMergedRow(t *testing.T, row Row, schema Schema, value string, maxBytes int64) {
+	t.Helper()
+	for field := range schema {
+		actual, ok := row.Get[string](field)
+		assert.True(t, ok, field)
+		assert.Equal(t, value, actual, field)
+	}
+	raw, err := row.MarshalJSON()
+	require.NoError(t, err)
+	assert.Greater(t, int64(len(raw)), maxBytes)
+	assert.NoError(t, row.UnmarshalJSON(raw))
+}
+
+func checkScalarRow(t *testing.T, row Row) {
+	t.Helper()
+	n, ok := row.Get[int64](balanceField)
+	assert.True(t, ok)
+	assert.Equal(t, int64(math.MaxInt64), n)
+	b, ok := row.Get[bool]("ok")
+	assert.True(t, ok)
+	assert.False(t, b)
+	buf, ok := row.Get[[]byte](photoField)
+	require.True(t, ok)
+	require.Equal(t, []byte{255, 0, 1}, buf)
+	buf[0] = 0
+	raw, ok := row.Get[jsontext.Value](metaField)
+	require.True(t, ok)
+	assert.Equal(t, `{"a":9223372036854775807,"z":[true,null]}`, string(raw))
+	raw[0] = '!'
+	doc, ok := row.Get[struct {
+		A int64 `json:"a"`
+	}](metaField)
+	assert.True(t, ok)
+	assert.Equal(t, int64(math.MaxInt64), doc.A)
+	data, err := row.MarshalJSON()
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `"balance":9223372036854775807`)
+	assert.Contains(t, string(data), `"photo":"/wAB"`)
+	assert.Contains(t, string(data), `"ok":false`)
+	assert.Contains(t, string(data), `"meta":{"a":9223372036854775807,"z":[true,null]}`)
+	decoded := Row{schema: row.schema}
+	require.NoError(t, decoded.UnmarshalJSON(data))
+	for field := range row.schema {
+		before, exists := row.Get[any](field)
+		assert.True(t, exists)
+		after, exists := decoded.Get[any](field)
+		assert.True(t, exists)
+		assert.Equal(t, before, after)
+	}
 }
