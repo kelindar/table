@@ -275,8 +275,9 @@ func (t *Table) compact(ctx context.Context) error {
 	if !hasSegments && !t.versioned {
 		return nil
 	}
-	if err := t.checkpointObjects(ctx); err != nil {
+	names, err := t.checkpointObjects(ctx)
+	if err != nil || len(names) == 0 {
 		return err
 	}
-	return t.pruneObjects(ctx)
+	return t.pruneObjects(ctx, names)
 }

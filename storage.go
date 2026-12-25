@@ -28,6 +28,14 @@ type objectStore interface {
 	Delete(context.Context, string) error
 }
 
+func (t *Table) list(ctx context.Context, dir string) ([]fs.DirEntry, error) {
+	entries, err := t.store.storage.List(ctx, t.key(dir))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("table: list %s: %w", dir, err)
+	}
+	return entries, nil
+}
+
 // Refresh pulls changes from S3 into this table without waiting for uploads.
 // Active tables normally poll every five seconds. Call Refresh to read
 // another writer's changes sooner after its upload succeeds.
@@ -55,9 +63,9 @@ scan:
 
 		// List before reading the pointer: a segment already pruned from this
 		// listing must be represented by the snapshot we are about to read.
-		entries, err := t.store.storage.List(ctx, t.key("segments"))
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("table: list segments: %w", err)
+		entries, err := t.list(ctx, "segments")
+		if err != nil {
+			return err
 		}
 		root, etag, err := t.readRoot(ctx)
 		if err != nil {

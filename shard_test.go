@@ -428,7 +428,7 @@ func TestManifestCorruption(t *testing.T) {
 		})
 	}
 	head := checkpoint.Pointer{ID: "partial", Parts: 1}
-	_, err := items.buildCheckpoint(ctx, head, 1, nil)
+	_, err := items.buildCheckpoint(ctx, tableRoot{Head: head}, 1, &compaction{})
 	assert.ErrorIs(t, err, fs.ErrNotExist)
 	require.NoError(t, items.createPart(ctx, head.Part(0), []byte("truncated")))
 	assert.ErrorIs(t, items.createPart(ctx, head.Part(0), []byte("again")), errCheckpointConflict)

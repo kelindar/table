@@ -22,11 +22,42 @@ import (
 // Tests can pause between publishing a checkpoint and deleting the segments
 // it covers. Production performs both steps automatically.
 func (t *Table) writeCheckpoint(ctx context.Context) error {
-	return t.runActive(ctx, t.checkpointObjects)
+	return t.runActive(ctx, func(ctx context.Context) error {
+		_, err := t.checkpointObjects(ctx)
+		return err
+	})
 }
 
 func (t *Table) prune(ctx context.Context) error {
-	return t.runActive(ctx, t.pruneObjects)
+	return t.runActive(ctx, func(ctx context.Context) error {
+		m, found, err := t.readCheckpointVersion(ctx)
+		if err != nil || !found {
+			return err
+		}
+		names, err := t.segmentNames(ctx)
+		if err != nil {
+			return err
+		}
+		covered := slices.DeleteFunc(names, func(name string) bool {
+			_, ok := slices.BinarySearch(m.Meta.Coverage, name)
+			return !ok
+		})
+		return t.pruneObjects(ctx, covered)
+	})
+}
+
+func (t *Table) readCheckpointVersion(ctx context.Context) (checkpoint.Manifest, bool, error) {
+	root, _, err := t.readRoot(ctx)
+	if err != nil || root.Head.ID == "" {
+		return checkpoint.Manifest{}, false, err
+	}
+	m, err := t.readManifest(ctx, root.Head, keepFrames)
+	if err != nil {
+		return checkpoint.Manifest{}, false, err
+	}
+	pins, err := t.readVersions(ctx, root)
+	m.Meta.Coverage = compaction{names: m.Meta.Coverage, pins: pins}.prunable()
+	return m, true, err
 }
 
 // Simulate a peer replacing the pointer and collecting its previous
@@ -977,7 +1008,7 @@ func TestCheckpointLists(t *testing.T) {
 	defer func() { items.store.storage = original }()
 	items.store.storage = checkpointListing{objectStore: original, err: fs.ErrPermission}
 	assert.ErrorIs(t, items.writeCheckpoint(ctx), fs.ErrPermission)
-	_, err := items.buildCheckpoint(ctx, checkpoint.Pointer{}, 0, nil)
+	_, err := items.buildCheckpoint(ctx, tableRoot{}, 0, &compaction{})
 	assert.ErrorIs(t, err, fs.ErrPermission)
 	assert.ErrorIs(t, items.prune(ctx), fs.ErrPermission)
 	items.store.storage = checkpointListing{objectStore: original, err: fs.ErrNotExist}
@@ -991,7 +1022,8 @@ func TestCheckpointLists(t *testing.T) {
 	cancel()
 	_, err = items.segmentNames(canceled)
 	assert.ErrorIs(t, err, context.Canceled)
-	assert.ErrorIs(t, items.checkpointObjects(canceled), context.Canceled)
+	_, err = items.checkpointObjects(canceled)
+	assert.ErrorIs(t, err, context.Canceled)
 }
 
 func TestMergePayload(t *testing.T) {
@@ -1009,4 +1041,53 @@ func TestMergePayload(t *testing.T) {
 	restored.Payload = codec.Compress([]byte(`{"name":"valid"}`))
 	_, err = mergeRecord(recordState{Payload: []byte{0xff}}, restored, nil)
 	assert.Error(t, err)
+}
+
+// BenchmarkCompact measures an incremental checkpoint including cleanup.
+// Retaining a version keeps the original segment and checkpoint alive.
+func BenchmarkCompact(b *testing.B) {
+	for _, pinned := range []bool{false, true} {
+		b.Run(fmt.Sprintf("pinned=%t", pinned), func(b *testing.B) {
+			ctx := b.Context()
+			server, bucket := testBucket(b)
+			server.SetRequestLogging(false)
+			store := mustStore(b, "s3://table-test/compaction", WithBucket(bucket), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
+			b.Cleanup(func() { require.NoError(b, store.Close(context.Background())) })
+			items := mustOpen(ctx, b, store, "items", testSchema())
+			var id string
+			for i := range 1000 {
+				row, r := items.Insert(ctx, func(r *Row) error { return r.Set(scoreField, i) })
+				require.NoError(b, r.err)
+				id = row.ID()
+			}
+			require.NoError(b, store.Flush(ctx))
+			require.NoError(b, items.compact(ctx))
+			if pinned {
+				_, r := items.Write(ctx, id, func(r *Row) error { return r.Set(scoreField, -1) })
+				require.NoError(b, r.err)
+				_, err := items.Pin(ctx)
+				require.NoError(b, err)
+			}
+			calls := new(objectCalls)
+			store.storage = countedStore{store.storage, calls}
+			var requests, read int64
+			b.ReportAllocs()
+			for i := 0; b.Loop(); i++ {
+				b.StopTimer()
+				_, r := items.Write(ctx, id, func(r *Row) error { return r.Set(scoreField, i) })
+				require.NoError(b, r.err)
+				require.NoError(b, store.Flush(ctx))
+				calls.requests.Store(0)
+				calls.read.Store(0)
+				b.StartTimer()
+				if err := items.compact(ctx); err != nil {
+					b.Fatal(err)
+				}
+				requests += calls.requests.Load()
+				read += calls.read.Load()
+			}
+			b.ReportMetric(float64(requests)/float64(b.N), "calls/op")
+			b.ReportMetric(float64(read)/float64(b.N), "read-B/op")
+		})
+	}
 }
