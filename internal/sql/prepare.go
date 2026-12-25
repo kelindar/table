@@ -168,6 +168,27 @@ func rows(ctx context.Context, t *table.Table, c *catalog, ids []string) iter.Se
 	}
 }
 
+// A buffered SELECT and an unordered write scan the same way. Keep the
+// reader positioned on the match so projection can reuse the decoded row.
+func (b *binder) scan(reader *table.RowReader, source iter.Seq2[table.Row, error], visit func(table.Row) (bool, error)) error {
+	for row, err := range source {
+		if err != nil {
+			return err
+		}
+		reader.Reset(row)
+		keep, err := b.accept(reader)
+		if err != nil {
+			return err
+		}
+		if keep {
+			if more, err := visit(row); !more || err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // A pool entry is exclusive to one execution, through Rows.Close for a
 // stream. Bound readers and runner scratch are not safe to share.
 type execution struct {

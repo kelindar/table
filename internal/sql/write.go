@@ -277,25 +277,17 @@ func (w *batch) change(ctx context.Context, t *table.Table, ids []string, return
 	b := w.b
 	if ids == nil {
 		// Each holds a read lock. Collect only IDs and release it before writes.
-		for row, err := range t.Each(ctx) {
-			if err != nil {
-				return Result{}, err
-			}
-			w.reader.Reset(row)
-			keep, err := b.accept(w.reader)
-			switch {
-			case err != nil:
-				return Result{}, err
-			case !keep:
-				continue
-			}
+		err := b.scan(w.reader, t.Each(ctx), func(row table.Row) (bool, error) {
 			if err := b.checkWrites(len(ids)+1, returning); err != nil {
-				return Result{}, err
+				return false, err
 			}
 			ids = append(ids, row.ID())
+			return true, nil
+		})
+		if err != nil {
+			return Result{}, err
 		}
-	}
-	if err := b.checkWrites(len(ids), returning); err != nil {
+	} else if err := b.checkWrites(len(ids), returning); err != nil {
 		return Result{}, err
 	}
 	return w.write(ctx, t, ids, len(ids))

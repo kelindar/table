@@ -173,7 +173,12 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 		}
 	}
 	start := b.meter.Start()
-	err = s.scan(ctx, b, t, ids, reader)
+	err = b.scan(reader, rows(ctx, t, b.catalog, ids), func(row table.Row) (bool, error) {
+		err := s.add(b, &row, reader)
+		// Unordered DISTINCT needs only enough groups to fill the page.
+		more := s.limit > 0 && b.evalErr == nil && (!s.distinct || s.groups.Rows < s.keep)
+		return more, err
+	})
 	if !start.IsZero() {
 		b.meter.ScanTime += time.Since(start)
 	}
@@ -258,30 +263,6 @@ func (s *selection) page(b *binder, n *ast.SelectStatement) error {
 	s.keep = s.offset + min(s.limit, math.MaxInt-s.offset)
 	if b.mode == directSelect {
 		return b.done()
-	}
-	return nil
-}
-
-func (s *selection) scan(ctx context.Context, b *binder, t *table.Table, ids []string, reader *table.RowReader) error {
-	for row, err := range rows(ctx, t, b.catalog, ids) {
-		if err != nil {
-			return err
-		}
-		reader.Reset(row)
-		matched, err := b.accept(reader)
-		if err != nil {
-			return err
-		}
-		if !matched {
-			continue
-		}
-		if err := s.add(b, &row, reader); err != nil {
-			return err
-		}
-		// Unordered DISTINCT needs only enough groups to fill the page.
-		if s.limit == 0 || b.evalErr != nil || s.distinct && s.groups.Rows >= s.keep {
-			break
-		}
 	}
 	return nil
 }

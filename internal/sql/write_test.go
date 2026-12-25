@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"context"
 	"database/sql/driver"
 	"fmt"
 	"strings"
@@ -127,6 +128,17 @@ func TestVectorRecheck(t *testing.T) {
 	out, err = stmt.Run(ctx, e, []driver.NamedValue{{Value: query}, other, other, other}, true)
 	require.NoError(t, err)
 	require.Equal(t, []any{float64(1)}, out.Values)
+}
+
+func TestCanceledWriteScan(t *testing.T) {
+	e, _ := testEngine(t)
+	jobs, err := e.Store.Open(t.Context(), "jobs", table.Schema{"n": integerType})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	w := batch{b: &binder{engine: e}, reader: new(table.RowReader)}
+	_, err = w.change(ctx, jobs, nil, nil)
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestWriteBudgets(t *testing.T) {
