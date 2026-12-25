@@ -63,8 +63,9 @@ func WithBucket(bucket *s3.Bucket) Option {
 	return func(o *options) { o.Bucket = bucket }
 }
 
-// WithFlushInterval sets the delay before queued writes are eligible for upload.
-// Full batches flush earlier; backlog and retries can delay durability. Default 10ms.
+// WithFlushInterval sets how long the store batches writes before uploading
+// automatically. The default is 10 ms. Full batches and [Store.Flush] can
+// trigger earlier uploads. Backlogs and retries can delay completion.
 func WithFlushInterval(interval time.Duration) Option {
 	return func(o *options) { o.FlushInterval = interval }
 }
@@ -115,9 +116,9 @@ func WithMaxObjectBytes(bytes int64) Option {
 	return func(o *options) { o.MaxObjectBytes = bytes }
 }
 
-// WithRefreshInterval sets the active polling interval (default 5s).
-// Unused, unchanged tables back off to four intervals and hibernate after
-// twelve idle intervals. Table.Refresh bypasses the delay.
+// WithRefreshInterval sets how often active tables poll S3 (default 5 seconds).
+// Busy tables may skip a poll. Idle tables gradually poll up to four intervals
+// apart and hibernate after twelve intervals. [Table.Refresh] bypasses the delay.
 func WithRefreshInterval(interval time.Duration) Option {
 	return func(o *options) { o.RefreshInterval = interval }
 }

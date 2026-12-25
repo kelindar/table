@@ -6,11 +6,11 @@ func newReceipt() Receipt {
 	return Receipt{done: make(chan struct{}), ctx: context.Background()}
 }
 
-// Wait returns an admission error immediately, or waits until the mutation is
-// durable using the context passed to Insert, Write, Delete, or Restore. A write
-// that staged no change succeeds immediately. A canceled wait does not undo an
-// admitted mutation or stop its upload. Its durable outcome may be unresolved;
-// use Store.Flush with a fresh context to drain pending writes.
+// Wait reports an admission error or waits for S3 to save this write.
+// Uploads start automatically. A write with no changes succeeds immediately.
+// Wait uses the context passed to the mutation. Canceling it leaves an accepted
+// write queued or in flight. Use [Store.Flush] with a fresh context to wait
+// for all pending writes.
 // Wait may be called concurrently or repeatedly. Completion takes precedence
 // over cancellation when the mutation is already known to be durable.
 func (r Receipt) Wait() error {

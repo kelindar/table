@@ -119,10 +119,10 @@ type Receipt struct {
 	err  error
 }
 
-// Store owns local table caches and S3 persistence. Writes are visible locally
-// immediately; Receipt.Wait makes them durable in S3. WithWAL makes Write
-// sync the local log before returning. A Store is safe for concurrent use.
-// Create a ready Store with New; its zero value is not usable.
+// Store manages local tables and uploads accepted writes automatically.
+// Writes are visible locally as soon as they are accepted. With [WithWAL],
+// the store also saves them to the local log before returning.
+// A Store is safe for concurrent use. Create it with [New].
 type Store struct {
 	storage       objectStore
 	prefix        string
@@ -147,10 +147,10 @@ type Store struct {
 	maintenance   chan struct{}
 }
 
-// Table is a local view of one S3-backed table. Refresh merges segments written
-// by other stores; background maintenance does this for active tables. A Table
-// is safe for concurrent use; a Row is not.
-// Obtain a ready Table from Store.Open; its zero value is not usable.
+// Table is a local view of an S3-backed table, obtained from [Store.Open].
+// Active tables pull changes automatically. Concurrent edits to different
+// fields merge. For the same field, the latest timestamp wins, with writer
+// ID breaking ties. A Table is safe for concurrent use. A [Row] is not.
 type Table struct {
 	store       *Store
 	id          string

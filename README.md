@@ -13,8 +13,8 @@ the same S3 bucket and prefix and they'll pick up each other's changes.
 
 ## Stores and tables
 
-You'll need Go 1.27 or later. To try the [example](doc_test.go) without an
-AWS account, clone this repository and run `go test -run Example .`.
+You'll need Go 1.27 or later. To run the [table tests](table_test.go) with
+a local mock S3 server, clone the repository and run `go test -run '^TestTableCrud$' .`.
 
 ```sh
 go get github.com/kelindar/table

@@ -1,3 +1,5 @@
+// Package table provides local tables backed by S3 with automatic uploads
+// and refreshes across writers.
 package table
 
 import (
@@ -16,12 +18,9 @@ import (
 	"github.com/kelindar/table/internal/upload"
 )
 
-// New creates a store at s3://bucket or s3://bucket/prefix. It resolves AWS
-// credentials and S3_ENDPOINT unless WithBucket supplies an existing bucket.
-// The bucket must already exist. Memory is a rebuildable cache; Receipt.Wait
-// waits for S3 durability. WithWAL also enables local recovery.
-// Credential discovery is synchronous and may contact AWS services. WithBucket
-// supplies an already configured connection instead.
+// New opens a store at s3://bucket or s3://bucket/prefix. The bucket must
+// already exist. Unless [WithBucket] supplies a client, New resolves AWS
+// credentials and S3_ENDPOINT and may contact AWS during setup.
 //
 // Options are applied in order and validated before connecting. Nil options
 // and negative numeric settings return an error.
@@ -207,10 +206,11 @@ func (s *Store) openSchema(ctx context.Context, id string, schema Schema, defs f
 	}
 }
 
-// Flush uploads pending writes across all open tables and waits for durability.
+// Flush submits pending writes across all open tables and waits for S3.
+// Uploads normally start automatically after a 10 ms batching delay.
 // Each table takes its own queue snapshot. Later writes may need another Flush.
-// Use Table.Refresh to pull changes from other writers.
-// Cancellation stops waiting, not admitted uploads; retry with a fresh context.
+// Canceling the wait leaves uploads running. Retry with a fresh context.
+// Use [Receipt.Wait] for a single write or [Table.Refresh] to read remote changes.
 func (s *Store) Flush(ctx context.Context) error {
 	tables, err := s.snapshot(ctx)
 	if err != nil {
@@ -281,9 +281,10 @@ func (t *Table) flush(ctx context.Context, receipts []<-chan struct{}) ([]<-chan
 	return receipts, err
 }
 
-// Close drains accepted mutations and releases local resources. It is safe to
-// retry after a timeout. Once closing starts, writes, maintenance, Open,
-// and Flush return ErrClosed. Read and Each can still use loaded tables, but
+// Close drains accepted writes, attempts a final checkpoint and cleanup,
+// and releases local resources. Durable segments survive a failed checkpoint.
+// You can retry Close after a timeout. Once closing starts, writes, Open,
+// Refresh and Flush return ErrClosed. Read and Each can still use loaded tables, but
 // sleeping tables cannot reload. ID, Schema, Stats, and owned Row values
 // remain usable.
 // Closing starts even if ctx is already canceled; its deadline bounds waiting.

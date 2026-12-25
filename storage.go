@@ -26,10 +26,11 @@ type objectStore interface {
 	Delete(context.Context, string) error
 }
 
-// Refresh pulls changes from S3 into this table's local view. It does not wait
-// for pending uploads. Stats reports the last successful refresh and any error.
-// Earlier merges remain visible if a later read or validation fails. Cancellation
-// does not roll them back; retrying resumes from the objects already merged.
+// Refresh pulls changes from S3 into this table without waiting for uploads.
+// Active tables normally poll every five seconds. Call Refresh to read
+// another writer's changes sooner after its upload succeeds.
+// If a read fails or the context expires, already merged changes remain
+// visible. Retrying resumes the merge. [Table.Stats] reports the outcome.
 func (t *Table) Refresh(ctx context.Context) error {
 	return t.runActive(ctx, func(ctx context.Context) error {
 		err := t.refresh(ctx)
