@@ -48,3 +48,16 @@ func TestDerivedFilter(t *testing.T) {
 	_, err = Select(&ast.SelectStatement{}, false)
 	assert.ErrorContains(t, err, "unsupported SELECT")
 }
+
+func TestParameterSlots(t *testing.T) {
+	n, ok := mustParse(t, "SELECT ?, ?").Node.(*ast.SelectStatement)
+	require.True(t, ok)
+	require.ErrorContains(t, indexParams(n, 3), "expected 3 parameters")
+	require.NoError(t, indexParams(n, 2))
+	for i, col := range n.Columns {
+		bind, ok := col.Expr.(*ast.BindExpr)
+		require.True(t, ok)
+		assert.Equal(t, -i-1, bind.NamePos.Offset)
+		assert.Positive(t, bind.NamePos.Column)
+	}
+}
