@@ -29,15 +29,22 @@ func TestParse(t *testing.T) {
 
 func TestRejectedSQL(t *testing.T) {
 	for q, message := range map[string]string{
-		"SHOW STATS items":                 "expected SHOW STATS",
-		"SHOW CREATE t":                    "expected SHOW CREATE",
-		"SHOW invalid":                     "expected SHOW TABLES",
-		"CREATE INDEX t":                   "expected CREATE TABLE",
-		"CREATE TABLE IF EXISTS t(a TEXT)": "expected IF NOT EXISTS",
-		"CREATE TABLE t":                   "expected column list",
-		"EXPLAIN FORMAT XML SELECT 1":      "expected FORMAT JSON",
-		"SELECT *":                         "requires a table",
-		"SELECT wrong.n FROM items":        "unknown table reference",
+		"SHOW TABLE": "expected SHOW TABLE STATUS",
+		"EXPLAIN ANALYZE UPDATE t SET n=1 WHERE TRUE": "requires SELECT",
+		"UPDATE t SET n=1":                                    "requires WHERE",
+		"UPDATE t SET (n,m)=(1,2) WHERE TRUE":                 "single column",
+		"SELECT * FROM information_schema.missing":            "unknown catalog",
+		"SELECT * FROM db.items":                              "expected one table",
+		"SELECT * FROM items NOT INDEXED":                     "expected one table",
+		"SHOW STATS items":                                    "expected SHOW STATS",
+		"SHOW CREATE t":                                       "expected SHOW CREATE",
+		"SHOW invalid":                                        "expected SHOW TABLES",
+		"CREATE INDEX t":                                      "expected CREATE TABLE",
+		"CREATE TABLE IF EXISTS t(a TEXT)":                    "expected IF NOT EXISTS",
+		"CREATE TABLE t":                                      "expected column list",
+		"EXPLAIN FORMAT XML SELECT 1":                         "expected FORMAT JSON",
+		"SELECT *":                                            "requires a table",
+		"SELECT wrong.n FROM items":                           "unknown table reference",
 		"SELECT * FROM information_schema.tables WHERE _id=?": "unknown catalog column",
 		"INSERT INTO t(n) SELECT *":                           "requires a table",
 		"UPDATE t SET n=1 WHERE TRUE ORDER BY n":              "requires LIMIT",
@@ -71,5 +78,39 @@ func TestGroupCache(t *testing.T) {
 		stmt, err := Parse(tc.query)
 		require.NoError(t, err, tc.query)
 		assert.Equal(t, tc.reusable, stmt.CacheGroup, tc.query)
+	}
+}
+
+func TestMetadataSyntax(t *testing.T) {
+	for q, show := range map[string]string{
+		"SHOW FUNCTIONS": "functions", "SHOW FUNCTIONS FULL": "signatures",
+		"SHOW CAPABILITIES": "capabilities", "SHOW STATS FROM t": "stats", "SHOW TABLE STATUS": "status",
+	} {
+		s, err := Parse(q)
+		require.NoError(t, err)
+		assert.Equal(t, show, s.Show)
+		assert.True(t, s.Query)
+	}
+	s, err := Parse("SHOW CREATE TABLE t")
+	require.NoError(t, err)
+	assert.True(t, s.ShowCreate)
+	assert.Equal(t, "t", s.Name)
+}
+
+func TestExplainModes(t *testing.T) {
+	for _, tc := range []struct {
+		q                       string
+		json, verbose, validate bool
+	}{
+		{"EXPLAIN FORMAT JSON SELECT 1", true, false, false},
+		{"EXPLAIN ANALYZE VERBOSE SELECT 1", false, true, false},
+		{"EXPLAIN VALIDATE INSERT INTO t(n) VALUES(1)", false, false, true},
+	} {
+		s, err := Parse(tc.q)
+		require.NoError(t, err)
+		assert.Equal(t, tc.json, s.JSON)
+		assert.Equal(t, tc.verbose, s.Verbose)
+		assert.Equal(t, tc.validate, s.Validate)
+		assert.Equal(t, tc.verbose, s.Analyze)
 	}
 }

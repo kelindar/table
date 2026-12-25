@@ -15,7 +15,6 @@ func TestCatalogAccess(t *testing.T) {
 
 func TestCatalogRefresh(t *testing.T) {
 	const books = "books"
-	const textType = "TEXT"
 	engine, _ := testEngine(t)
 	stmt, err := Parse("SELECT table_name FROM information_schema.tables ORDER BY table_name DESC LIMIT 100")
 	require.NoError(t, err)

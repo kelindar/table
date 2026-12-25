@@ -127,6 +127,10 @@ func (b *numbers) plan(t *testing.T, query string) (*Plan, error) {
 
 func TestReductions(t *testing.T) {
 	for query, want := range map[string][]any{
+		"sum(n)+1,abs(min(n)-3)":                                             {int64(7), int64(2)},
+		"percentile_cont(n,1)":                                               {3.0},
+		"n AS k,count(*) GROUP BY 1,1 ORDER BY k":                            {int64(1), int64(1), int64(2), int64(1), int64(3), int64(1)},
+		"DISTINCT count(*) GROUP BY n":                                       {int64(1)},
 		"count(*) FILTER (WHERE n>1),arg_max(n,n) FILTER (WHERE n>1),sum(n)": {int64(2), int64(3), int64(6)},
 		"count(*),sum(n),avg(n),total(n),any_value(n),mode(n)":               {int64(3), int64(6), 2.0, 6.0, int64(2), int64(2)},
 		"arg_min(n,label),arg_max(n,label),min(label),max(label)":            {int64(2), int64(2), "x", "x"},
@@ -169,6 +173,9 @@ func TestGroupErrors(t *testing.T) {
 	const badCollation = "unsupported collation"
 	const vectorOrder = "order vectors"
 	for query, want := range map[string]string{
+		"sum(*)":              "only COUNT",
+		"count(*) GROUP BY 2": "outside",
+		"DISTINCT count(*) GROUP BY n ORDER BY n": "selected expression",
 		"* GROUP BY 1":                        "explicit columns",
 		"count(*) GROUP BY n COLLATE unknown": badCollation,
 		"missing GROUP BY missing":            unknownColumn,

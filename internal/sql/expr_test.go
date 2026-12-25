@@ -2,6 +2,7 @@ package sql
 
 import (
 	"testing"
+	"time"
 
 	"github.com/kelindar/table"
 	ast "github.com/rqlite/sql"
@@ -10,7 +11,7 @@ import (
 )
 
 func TestExpressions(t *testing.T) {
-	b := binder{schema: table.Schema{"name": "TEXT", "price": "REAL", "vec": "VECTOR8(2)"}}
+	b := binder{schema: table.Schema{"name": "TEXT", "price": "REAL", "vec": vectorPair}}
 	for _, q := range []string{"name IS NULL", "price IS NULL OR name='x'", "price IS NULL AND (name IS NULL OR price=1)"} {
 		match, err := b.Where(t.Context(), ast.MustParseExprString(q))
 		require.NoError(t, err)
@@ -39,6 +40,7 @@ func TestColumnFilters(t *testing.T) {
 		predicate string
 		count     int64
 	}{
+		{"x = NULL", 0}, {"x IS NULL", 1}, {"x IS NOT NULL", 2}, {"length(tag)=1", 2}, {"abs(x)>1", 2},
 		{"flag", 1}, {"flag AND TRUE", 1}, {"FALSE OR flag", 1}, {"TRUE OR flag", 3},
 		{"tag IS NULL", 1}, {"tag IS NOT NULL", 2}, {"_id IS NULL", 0}, {"_id IS NOT NULL", 3},
 		{"_id > ''", 3}, {"_id != ''", 3}, {"tag='a'", 1}, {"tag!='a'", 1}, {"x>=1.5", 2}, {"n>9007199254740992.0", 1},
@@ -53,5 +55,37 @@ func TestColumnFilters(t *testing.T) {
 	for _, predicate := range []string{"missing AND TRUE", "TRUE OR missing", "missing ISNULL", "doc=1", "doc='{'"} {
 		_, err := runSQL(t, e, "SELECT count(*) FROM filters WHERE "+predicate)
 		assert.Error(t, err, predicate)
+	}
+}
+
+func TestLimits(t *testing.T) {
+	var b binder
+	for _, raw := range []string{"2.0", "2e0"} {
+		n, err := b.bound(ast.MustParseExprString(raw), 10)
+		require.NoError(t, err)
+		assert.Equal(t, 2, n)
+	}
+	for _, raw := range []string{"?", "1.5", "-1", "1e30"} {
+		_, err := b.bound(ast.MustParseExprString(raw), 10)
+		assert.Error(t, err, raw)
+	}
+}
+
+func TestMissingFields(t *testing.T) {
+	b := binder{schema: table.Schema{"image": "BLOB", "stamp": "DATETIME", "v": floatPair}}
+	for name := range b.schema {
+		f, err := b.field(name)
+		require.NoError(t, err)
+		assert.Nil(t, f.Value(&table.RowReader{}))
+	}
+}
+
+func TestTimeLiterals(t *testing.T) {
+	instant := time.Date(2024, time.February, 29, 23, 59, 58, 0, time.UTC)
+	b := binder{now: instant}
+	for q, want := range map[string]string{"CURRENT_DATE": "2024-02-29", "CURRENT_TIME": "23:59:58"} {
+		f, err := b.Expr(t.Context(), ast.MustParseExprString(q))
+		require.NoError(t, err)
+		assert.Equal(t, want, f.Value(nil))
 	}
 }

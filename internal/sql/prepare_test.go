@@ -2,6 +2,7 @@ package sql
 
 import (
 	"database/sql/driver"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -199,5 +200,32 @@ func TestGroupReuse(t *testing.T) {
 		out, err := stmt.Run(ctx, e, nil, true)
 		require.NoError(t, err)
 		assert.Len(t, out.Values, 1)
+	}
+}
+
+func TestLongList(t *testing.T) {
+	x, state := expressionState(t, "SELECT 'a' IN (?, 'b', 'c', 'd', 'e', 'f', 'g', 'h')")
+	for _, v := range []string{"a", "a", "z", strings.Repeat("x", 4097), "a"} {
+		b := binder{execution: state, scan: scan{evalErr: &state.err}, args: []driver.NamedValue{{Value: v}}}
+		field, err := b.compiled(t.Context(), x)
+		require.NoError(t, err)
+		assert.Equal(t, v == "a", field.Value(nil))
+		assert.Empty(t, b.args)
+		state.reset()
+	}
+}
+
+func TestFiniteBindings(t *testing.T) {
+	x, state := expressionState(t, "SELECT ?+1")
+	for _, n := range []float64{2, math.Inf(-1), math.NaN(), 3} {
+		b := binder{execution: state, scan: scan{evalErr: &state.err}, args: []driver.NamedValue{{Value: n}}}
+		field, err := b.compiled(t.Context(), x)
+		if math.IsInf(n, 0) || math.IsNaN(n) {
+			assert.Error(t, err)
+		} else {
+			require.NoError(t, err)
+			assert.Equal(t, n+1, field.Value(nil))
+		}
+		state.reset()
 	}
 }

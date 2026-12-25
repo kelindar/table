@@ -179,3 +179,44 @@ func TestResultOrder(t *testing.T) {
 		})
 	}
 }
+
+func TestNestedScopes(t *testing.T) {
+	for q, want := range map[string][]any{
+		"WITH a(n) AS (SELECT 1), c AS (WITH b AS (SELECT n FROM a) SELECT n FROM b) SELECT (SELECT n FROM c),n FROM a": {int64(1), int64(1)},
+		"WITH a(n) AS (SELECT 1), c AS (WITH a(n) AS (SELECT 2) SELECT n FROM a) SELECT (SELECT n FROM c),n FROM a":     {int64(2), int64(1)},
+		"SELECT (SELECT 1 WHERE FALSE), EXISTS(SELECT 1 WHERE FALSE), NOT EXISTS(SELECT 1)":                             {nil, false, false},
+		"SELECT 1 IN (1,2), EXISTS(SELECT 2)": {true, true},
+	} {
+		stmt, err := sql.Parse(q)
+		require.NoError(t, err, q)
+		stmt.Prepare()
+		for range 2 {
+			out, err := stmt.Run(t.Context(), &sql.Engine{}, nil, true)
+			require.NoError(t, err, q)
+			assert.Equal(t, want, out.Values, q)
+		}
+	}
+}
+
+func TestNestedFailures(t *testing.T) {
+	const missing = "requires a table"
+	for q, msg := range map[string]string{
+		"WITH RECURSIVE a AS (SELECT 1) SELECT * FROM a":               "recursive",
+		"WITH a AS (SELECT 1), A AS (SELECT 2) SELECT * FROM a":        "duplicate CTE",
+		"WITH a AS (SELECT * FROM b), b AS (SELECT 1) SELECT * FROM a": "forward",
+		"WITH a(n,m) AS (SELECT 1) SELECT * FROM a":                    "column count",
+		"SELECT (SELECT 1,2)":                                          "single column",
+		"SELECT 1 IN (SELECT 1,2)":                                     "single column",
+		"SELECT EXISTS(SELECT *)":                                      missing,
+		"SELECT 1 IN (SELECT *)":                                       missing,
+		"SELECT (SELECT *)":                                            missing,
+		"SELECT * FROM (SELECT *)":                                     missing,
+		"SELECT 1 UNION ALL SELECT *":                                  missing,
+	} {
+		stmt, err := sql.Parse(q)
+		require.NoError(t, err, q)
+		stmt.Prepare()
+		_, err = stmt.Run(t.Context(), &sql.Engine{}, nil, true)
+		assert.ErrorContains(t, err, msg, q)
+	}
+}

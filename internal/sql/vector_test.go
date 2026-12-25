@@ -1,9 +1,19 @@
 package sql
 
 import (
+	"database/sql/driver"
+	"math"
 	"testing"
 
+	"github.com/kelindar/table"
+	ast "github.com/rqlite/sql"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const (
+	vectorPair = "VECTOR8(2)"
+	floatPair  = "VECTOR32(2)"
 )
 
 func TestDistanceInput(t *testing.T) {
@@ -14,4 +24,100 @@ func TestDistanceInput(t *testing.T) {
 	d.arg = "text"
 	assert.True(t, d.equal("text"))
 	assert.False(t, d.equal([]float32{1, 2}))
+}
+
+func TestVectorProjection(t *testing.T) {
+	ctx := t.Context()
+	engine, _ := testEngine(t)
+	docs, err := engine.Store.Open(ctx, "docs", table.Schema{"id": integerType, "v": floatPair, "w": vectorPair})
+	require.NoError(t, err)
+	for id, vec := range [][]float32{{3, 4}, {0, 0}, nil} {
+		_, receipt := docs.Insert(ctx, func(row *table.Row) error {
+			if err := row.Set("id", id); err != nil || vec == nil {
+				return err
+			}
+			if err := row.Set("v", vec); err != nil {
+				return err
+			}
+			return row.Set("w", vec)
+		})
+		require.NoError(t, receipt.Wait())
+	}
+	stmt, err := Parse(`SELECT vector_dimensions(v),vector_dimensions(w),vector_norm(v),vector_normalize(v),
+		dot_product(v,?),l2_distance(v,?),cosine_similarity(v,?)
+		FROM docs ORDER BY id`)
+	require.NoError(t, err)
+	arg := driver.NamedValue{Value: []float32{3, 4}}
+	out, err := stmt.Run(ctx, engine, []driver.NamedValue{arg, arg, arg}, true)
+	require.NoError(t, err)
+	if out.Release != nil {
+		defer out.Release()
+	}
+	require.Len(t, out.Values, 21)
+	assert.Equal(t, []any{int64(2), int64(2), 5.0, []float32{0.6, 0.8}, 25.0, 0.0}, out.Values[:6])
+	assert.InDelta(t, 1.0, out.Values[6], 1e-6)
+	assert.Equal(t, []any{int64(2), int64(2), 0.0, nil, 0.0, 5.0, nil}, out.Values[7:14])
+	assert.Equal(t, make([]any, 7), out.Values[14:])
+}
+
+func TestVectorArguments(t *testing.T) {
+	engine, _ := testEngine(t)
+	_, err := engine.Store.Open(t.Context(), "docs", table.Schema{"v": floatPair})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		expr string
+		arg  any
+	}{
+		{"dot_product(v,?)", []float32{1}},
+		{"l2_distance(v,?)", []float32{1, float32(math.Inf(1))}},
+		{"cosine_distance(v,?)", []float32{0, 0}},
+		{"cosine_similarity(v,?)", "no embedder"},
+		{"vector_norm(?)", 1},
+	} {
+		stmt, err := Parse("SELECT " + tc.expr + " FROM docs")
+		require.NoError(t, err)
+		_, err = stmt.Run(t.Context(), engine, []driver.NamedValue{{Value: tc.arg}}, true)
+		assert.Error(t, err, tc.expr)
+	}
+}
+
+func TestVectorNulls(t *testing.T) {
+	engine, _ := testEngine(t)
+	docs, err := engine.Store.Open(t.Context(), "docs", table.Schema{"v": floatPair})
+	require.NoError(t, err)
+	for _, v := range [][]float32{nil, {1, 0}} {
+		_, receipt := docs.Insert(t.Context(), func(row *table.Row) error {
+			if v == nil {
+				return nil
+			}
+			return row.Set("v", v)
+		})
+		require.NoError(t, receipt.Wait())
+	}
+	for _, fn := range []string{"cosine_similarity", "cosine_distance", "dot_product"} {
+		stmt, err := Parse("SELECT count(*) FROM docs WHERE " + fn + "(v,?)>=0")
+		require.NoError(t, err)
+		out, err := stmt.Run(t.Context(), engine, []driver.NamedValue{{Value: []float32{1, 0}}}, true)
+		require.NoError(t, err)
+		assert.Equal(t, []any{int64(1)}, out.Values)
+	}
+	for _, q := range []string{"SELECT dot_product(v) FROM docs", "SELECT vector_norm(DISTINCT v) FROM docs"} {
+		_, err := runSQL(t, engine, q)
+		assert.Error(t, err)
+	}
+	validate, err := Parse("EXPLAIN VALIDATE SELECT cosine_similarity(v,?) FROM docs")
+	require.NoError(t, err)
+	_, err = validate.Run(t.Context(), engine, []driver.NamedValue{{Value: "probe"}}, true)
+	assert.NoError(t, err)
+}
+
+func TestVectorPredicate(t *testing.T) {
+	b := binder{schema: table.Schema{"v": floatPair}}
+	for _, call := range []string{"cosine_similarity(v,?)", "cosine_distance(v,?)", "l2_distance(v,?)"} {
+		x := ast.MustParseExprString(call)
+		b.args = []driver.NamedValue{{Value: []float32{1, 2}}}
+		field, err := b.Expr(t.Context(), x)
+		require.NoError(t, err)
+		assert.Nil(t, field.Value(&table.RowReader{}))
+	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"math"
+	"strconv"
 	"testing"
 
 	"github.com/kelindar/table/internal/codec"
@@ -149,5 +150,16 @@ func TestStoredSchema(t *testing.T) {
 	for _, bad := range []string{"ENUM('a','a')", "VECTOR(0)"} {
 		_, _, err := decodeSchemaObject(mustPackSchema(t, Schema{"x": bad}))
 		assert.ErrorIs(t, err, ErrInvalidSchema, bad)
+	}
+}
+
+func TestRowSizeLimit(t *testing.T) {
+	schema := Schema{"a": "TEXT", "b": "TEXT"}
+	assert.Zero(t, rowSizeLimit(schema, 0))
+	assert.Zero(t, rowSizeLimit(schema, -1))
+	if strconv.IntSize == 64 {
+		for _, size := range []int{math.MaxInt, math.MaxInt / 6, math.MaxInt / 10} {
+			assert.Equal(t, int64(math.MaxInt64), rowSizeLimit(schema, size))
+		}
 	}
 }

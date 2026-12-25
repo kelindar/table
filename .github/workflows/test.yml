@@ -49,6 +49,17 @@ jobs:
           mkdir -p coverage
           go test -race -count=1 -covermode=atomic -coverprofile=coverage/go ./...
 
+      - name: Require 95% overall statement coverage
+        run: |
+          awk '
+            NR > 1 { total += $2; if ($3 > 0) covered += $2 }
+            END {
+              if (!total) exit 1
+              printf "Covered %d of %d statements (%.3f%%)\n", covered, total, 100 * covered / total
+              exit (100 * covered < 95 * total)
+            }
+          ' coverage/go
+
       - name: Upload coverage to Coveralls
         if: github.event.repository.private == false
         uses: shogo82148/actions-goveralls@v1
