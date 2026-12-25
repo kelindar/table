@@ -15,6 +15,7 @@ import (
 	"github.com/kelindar/table/internal/codec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	tidwallwal "github.com/tidwall/wal"
 )
 
 // BenchmarkTrim appends 8 MiB per iteration with real syncs. Complete the
@@ -714,4 +715,29 @@ func TestOpenFailures(t *testing.T) {
 			assert.ErrorContains(t, err, tc.want)
 		})
 	}
+}
+
+func TestLogLifecycle(t *testing.T) {
+	disabled, err := Open("", "prefix", "disabled")
+	require.NoError(t, err)
+	assert.Nil(t, disabled)
+	pos, err := disabled.Append([]byte("x"))
+	require.NoError(t, err)
+	assert.Zero(t, pos)
+	assert.NoError(t, disabled.Replay(t.Context(), nil))
+	assert.NoError(t, disabled.Trim(Position{}, 0))
+	assert.NoError(t, disabled.Close())
+
+	log, err := Open(t.TempDir(), "prefix", "enabled")
+	require.NoError(t, err)
+	require.NoError(t, log.Replay(t.Context(), func(Position, []byte) error {
+		t.Error("empty log replayed a record")
+		return nil
+	}))
+	require.NoError(t, log.Close())
+	assert.NoError(t, log.Close())
+	_, err = log.Append([]byte("x"))
+	assert.ErrorIs(t, err, tidwallwal.ErrClosed)
+	assert.ErrorIs(t, log.Trim(Position{}, 0), tidwallwal.ErrClosed)
+	assert.ErrorIs(t, log.Replay(t.Context(), nil), tidwallwal.ErrClosed)
 }

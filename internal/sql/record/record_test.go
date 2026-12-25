@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/kelindar/table"
+	"github.com/kelindar/table/internal/expr"
 	"github.com/kelindar/table/internal/sql/limit"
 	ast "github.com/rqlite/sql"
 	"github.com/stretchr/testify/assert"
@@ -55,8 +56,9 @@ func TestValues(t *testing.T) {
 
 func TestCells(t *testing.T) {
 	var row table.RowReader
+	assert.True(t, Expression{Kind: "text", Name: "tag"}.Missing(&row))
 	assert.True(t, Expression{Kind: "vector", Name: "v"}.Missing(&row))
-	assert.False(t, ReadValue(Expression{Kind: "text", Name: "label"}, &row).Valid)
+	assert.False(t, ReadValue(Expression{Kind: "text", Name: "tag"}, &row).Valid)
 
 	for _, ok := range []bool{false, true} {
 		integer := Expression{Integer: func(*table.RowReader) (int64, bool) { return 1, ok }}
@@ -165,4 +167,29 @@ func TestKeyBudget(t *testing.T) {
 	assert.Len(t, seen, 1)
 	assert.Equal(t, int64(51), m.Memory)
 	assert.Zero(t, m.Groups)
+}
+
+func TestSortCollation(t *testing.T) {
+	var c Collations
+	c.Set(0, 2, 0)
+	assert.Nil(t, c)
+	assert.Zero(t, c.At(1))
+	c.Set(1, 2, expr.NoCase)
+	for query, fold := range map[string]bool{"1": false, "2": true, "tag": true, "(tag COLLATE BINARY)": false} {
+		term := &ast.OrderingTerm{X: ast.MustParseExprString(query)}
+		var d Direction
+		_, pos, err := d.Resolve(term, []string{"id", "tag"}, c)
+		require.NoError(t, err)
+		assert.GreaterOrEqual(t, pos, 0)
+		assert.Equal(t, fold, d.NoCase, query)
+	}
+}
+
+func TestMixedKeys(t *testing.T) {
+	for _, pair := range [][2]any{{1.25, 1.5}, {int64(5), "0"}} {
+		a, b := ScalarValue(pair[0]), ScalarValue(pair[1])
+		assert.Negative(t, Direction{}.Compare(&a, &b))
+		assert.Positive(t, Direction{Desc: true}.Compare(&a, &b))
+	}
+	assert.Equal(t, []byte{0}, Value{}.AppendKey(nil, false))
 }

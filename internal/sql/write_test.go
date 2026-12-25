@@ -108,7 +108,7 @@ func TestBatchFailure(t *testing.T) {
 func TestVectorRecheck(t *testing.T) {
 	ctx := t.Context()
 	e, _ := testEngine(t)
-	items, err := e.Store.Open(ctx, "items", table.Schema{"vec": "VECTOR8(2)"})
+	items, err := e.Store.Open(ctx, "items", table.Schema{"vec": vectorPair})
 	require.NoError(t, err)
 	query := []float32{1, 0}
 	first, r := items.Insert(ctx, func(row *table.Row) error { return row.Set("vec", query) })
@@ -137,4 +137,28 @@ func TestVectorRecheck(t *testing.T) {
 	out, err = stmt.Run(ctx, e, []driver.NamedValue{{Value: query}, other, other, other}, true)
 	require.NoError(t, err)
 	require.Equal(t, []any{float64(1)}, out.Values)
+}
+
+func TestWriteBudgets(t *testing.T) {
+	engine, _ := testEngine(t)
+	_, err := runSQL(t, engine, "CREATE TABLE jobs(n INTEGER)")
+	require.NoError(t, err)
+	_, err = runSQL(t, engine, "INSERT INTO jobs(n) VALUES (1),(2),(3)")
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		sql     string
+		opts    Options
+		message string
+	}{
+		{"UPDATE jobs SET n=0 WHERE TRUE", Options{MaxAffectedRows: 2}, "candidate rows"},
+		{"DELETE FROM jobs WHERE TRUE ORDER BY n LIMIT 3 RETURNING n", Options{MaxReturningRows: 2}, "RETURNING exceeds"},
+		{"DELETE FROM jobs WHERE TRUE RETURNING n", Options{MaxReturningRows: 1}, "RETURNING exceeds"},
+	} {
+		engine.Options = tc.opts
+		_, err = runSQL(t, engine, tc.sql)
+		require.ErrorContains(t, err, tc.message)
+		rows, err := runSQL(t, engine, "SELECT n FROM jobs ORDER BY n")
+		require.NoError(t, err)
+		require.Equal(t, []any{int64(1), int64(2), int64(3)}, rows.Values)
+	}
 }

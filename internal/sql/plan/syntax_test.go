@@ -9,7 +9,15 @@ import (
 )
 
 func TestSyntax(t *testing.T) {
-	for _, q := range []string{"SELECT 'ilike :x'", "SELECT ':p' NOT ILIKE :pattern", "UPDATE items SET n=:v WHERE TRUE ORDER BY n LIMIT :max", "DELETE FROM items WHERE TRUE LIMIT 2"} {
+	for _, q := range []string{
+		"SELECT try_cast(abs(n) AS INTEGER) FROM t",
+		"SELECT group_concat(n ORDER BY n) FROM t",
+		"SELECT name FROM t WHERE name ILIKE 'a%'",
+		"SELECT 'ilike :x'",
+		"SELECT ':p' NOT ILIKE :pattern",
+		"UPDATE items SET n=:v WHERE TRUE ORDER BY n LIMIT :max",
+		"DELETE FROM items WHERE TRUE LIMIT 2",
+	} {
 		_, err := Parse(q)
 		require.NoError(t, err, q)
 	}

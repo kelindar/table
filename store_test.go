@@ -646,3 +646,57 @@ func TestAmbientConnection(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, "notebook", name)
 }
+
+func TestDiscovery(t *testing.T) {
+	ctx := t.Context()
+	_, bucket := testBucket(t)
+	const location = "s3://table-test/discovery"
+	writer, err := New(location, WithBucket(bucket))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, writer.Close(context.Background())) })
+	reader, err := New(location, WithBucket(bucket))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, reader.Close(context.Background())) })
+	for _, id := range []string{"z", "a"} {
+		_, err = writer.Open(ctx, id, testSchema())
+		require.NoError(t, err)
+	}
+	for _, key := range []string{"file", "partial/orphan"} {
+		require.NoError(t, writer.storage.Write(ctx, writer.key("", key), []byte("ignored")))
+	}
+	names, err := reader.Tables(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a", "z"}, names)
+	defs, err := reader.Schemas(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]Schema{"a": testSchema(), "z": testSchema()}, defs)
+	clear(defs["z"])
+	again, err := reader.Schemas(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, testSchema(), again["z"])
+
+	require.NoError(t, writer.storage.Write(ctx, writer.key("broken", "schema.bin"), []byte("bad")))
+	partial, err := reader.Schemas(ctx)
+	require.Error(t, err)
+	assert.Nil(t, partial)
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = reader.Tables(canceled)
+	assert.ErrorIs(t, err, context.Canceled)
+	require.NoError(t, reader.Close(ctx))
+	_, err = reader.Tables(ctx)
+	assert.ErrorIs(t, err, ErrClosed)
+}
+
+func TestEmbeddingOwnership(t *testing.T) {
+	raw := []float32{1, 2}
+	var s Store
+	_, err := s.EmbedText(t.Context(), "input")
+	require.ErrorIs(t, err, ErrInvalidValue)
+	s.options.Embedder = testEmbedder(func(context.Context, string) ([]float32, error) { return raw, nil })
+	got, err := s.EmbedText(t.Context(), "input")
+	require.NoError(t, err)
+	require.Equal(t, raw, got)
+	got[0] = 0
+	assert.Equal(t, float32(1), raw[0])
+}

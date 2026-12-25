@@ -26,6 +26,9 @@ func TestGroupPlan(t *testing.T) {
 
 func TestDescription(t *testing.T) {
 	for query, want := range map[string]string{
+		"SELECT 1":                                       "CONSTANT ROW",
+		"SELECT n FROM t GROUP BY n ORDER BY n":          "SCAN t -> HASH GROUP BY -> SORT",
+		"DELETE FROM t WHERE TRUE":                       "SCAN t -> FILTER -> DELETE",
 		"SELECT count(*) FROM t":                         "VISIBLE COUNT t -> AGGREGATE",
 		"SELECT * FROM information_schema.tables":        "CATALOG tables",
 		"SELECT DISTINCT n FROM t ORDER BY n LIMIT 1":    "SCAN t -> DISTINCT -> TOP N -> LIMIT",
@@ -116,4 +119,20 @@ func TestStagedOffsets(t *testing.T) {
 	}
 	_, err := Parse("SELECT ?1 UNION SELECT 2")
 	require.Error(t, err)
+}
+
+func TestNullability(t *testing.T) {
+	for _, q := range []string{"EXPLAIN SELECT 1", "UPDATE t SET n=1 WHERE TRUE", "SELECT _id,n FROM t UNION SELECT _id,n FROM t"} {
+		s, err := Parse(q)
+		require.NoError(t, err)
+		_, known := s.Nullable(0, 2)
+		assert.False(t, known)
+	}
+	s, err := Parse("SELECT t._id,t.n,t.* FROM t")
+	require.NoError(t, err)
+	for i, want := range []bool{false, true, false, true} {
+		nullable, known := s.Nullable(i, 4)
+		assert.True(t, known)
+		assert.Equal(t, want, nullable)
+	}
 }
