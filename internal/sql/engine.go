@@ -107,15 +107,23 @@ func (s *Statement) run(ctx context.Context, e *Engine, args []driver.NamedValue
 }
 
 func (s *Statement) dispatch(ctx context.Context, b *binder, t *table.Table) (Result, error) {
+	w := batch{b: b}
 	switch n := s.Node.(type) {
 	case *ast.SelectStatement:
 		return b.selectRows(ctx, t, n, s)
 	case *ast.InsertStatement:
-		return b.insert(ctx, t, n, s.Source)
+		w.insert = true
+		if err := w.bindInsert(ctx, n, s.Source); err != nil {
+			return Result{}, err
+		}
+		return w.run(ctx, t, s, n.ReturningClause)
 	case *ast.UpdateStatement:
-		return b.change(ctx, t, s.Access, s.Edits, n.ReturningClause, s.Window)
+		if err := w.bind(ctx, s.Edits.Cols, []*ast.ExprList{{Exprs: s.Edits.Values}}); err != nil {
+			return Result{}, err
+		}
+		return w.run(ctx, t, s, n.ReturningClause)
 	case *ast.DeleteStatement:
-		return b.change(ctx, t, s.Access, nil, n.ReturningClause, s.Window)
+		return w.run(ctx, t, s, n.ReturningClause)
 	}
 	return Result{}, fmt.Errorf("unsupported SQL statement %T", s.Node)
 }

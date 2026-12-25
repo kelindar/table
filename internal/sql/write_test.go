@@ -29,10 +29,13 @@ func TestAssignments(t *testing.T) {
 		"INSERT INTO edits(a,b) VALUES(1,2),(3,b)",
 		"INSERT INTO edits(a,a) VALUES(1,2)",
 		"INSERT INTO edits(b,b) SELECT 1,2",
+		"UPDATE edits SET a=1,a=2 WHERE TRUE",
 	} {
 		_, err = runSQL(t, e, q)
 		require.Error(t, err, q)
 	}
+	_, err = runSQL(t, e, "EXPLAIN VALIDATE INSERT INTO edits(a,b) VALUES(1,2) RETURNING *")
+	require.NoError(t, err)
 	count, err := runSQL(t, e, "SELECT count(*) FROM edits")
 	require.NoError(t, err)
 	require.Equal(t, []any{int64(0)}, count.Values)
@@ -122,8 +125,7 @@ func TestVectorRecheck(t *testing.T) {
 	require.False(t, b.now.IsZero())
 	_, r = items.Write(ctx, first.ID(), func(row *table.Row) error { return row.Set("vec", []float32{0, 1}) })
 	require.NoError(t, r.Wait())
-	w, err := b.batch(ctx, nil, edits{})
-	require.NoError(t, err)
+	w := batch{b: &b, reader: new(table.RowReader)}
 	out, err := w.write(ctx, items, ids, len(ids))
 	require.NoError(t, err)
 	require.Zero(t, out.Affected)
@@ -150,6 +152,7 @@ func TestWriteBudgets(t *testing.T) {
 		opts    Options
 		message string
 	}{
+		{"INSERT INTO jobs(n) VALUES (4),(5)", Options{MaxAffectedRows: 1}, "candidate rows"},
 		{"UPDATE jobs SET n=0 WHERE TRUE", Options{MaxAffectedRows: 2}, "candidate rows"},
 		{"DELETE FROM jobs WHERE TRUE ORDER BY n LIMIT 3 RETURNING n", Options{MaxReturningRows: 2}, "RETURNING exceeds"},
 		{"DELETE FROM jobs WHERE TRUE RETURNING n", Options{MaxReturningRows: 1}, "RETURNING exceeds"},
