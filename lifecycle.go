@@ -180,7 +180,7 @@ func (t *Table) maintain(ctx context.Context) {
 	idle := time.Since(t.store.started) - time.Duration(used)
 	interval := t.store.options.RefreshInterval
 	active := used != t.polled || idle < interval
-	if !active && t.skipPolls > 0 && segments < checkpointSegmentLimit && idle < interval*idleIntervals {
+	if !active && t.skipPolls > 0 && segments < t.compactAt && idle < interval*idleIntervals {
 		t.skipPolls--
 		return
 	}
@@ -200,7 +200,7 @@ func (t *Table) maintain(ctx context.Context) {
 		return
 	}
 	t.mu.RLock()
-	checkpoint := len(t.known) >= checkpointSegmentLimit
+	checkpoint := len(t.known) >= t.compactAt
 	t.mu.RUnlock()
 	if !active && !checkpoint && t.pollDelay > 0 {
 		t.pollDelay = min(2*t.pollDelay, 4)
@@ -266,6 +266,7 @@ func (t *Table) hibernate(ctx context.Context) {
 	t.records, t.known = nil, nil
 	t.visible, t.cursors = 0, nil
 	t.checkpoint, t.clock, t.shards = "", stamp{}, nil
+	t.compactAt = checkpointSegmentLimit
 }
 
 func (t *Table) compact(ctx context.Context) error {
@@ -275,9 +276,18 @@ func (t *Table) compact(ctx context.Context) error {
 	if !hasSegments && !t.versioned {
 		return nil
 	}
-	names, err := t.checkpointObjects(ctx)
-	if err != nil || len(names) == 0 {
+	plan, err := t.checkpointObjects(ctx)
+	if err != nil {
 		return err
 	}
-	return t.pruneObjects(ctx, names)
+	names := plan.prunable()
+	if len(names) > 0 {
+		if err := t.pruneObjects(ctx, names); err != nil {
+			return err
+		}
+	}
+	// Pinned segments stay visible in listings. Wait for a fresh backlog
+	// instead of rebuilding the same checkpoint on every poll.
+	t.compactAt = checkpointSegmentLimit + len(plan.names) - len(names)
+	return nil
 }

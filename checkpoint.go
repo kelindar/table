@@ -17,10 +17,10 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// Build from durable objects and return only segments safe to delete.
+// Build from durable objects and return the matching cleanup plan.
 // A pin racing publication either wins the CAS (and we retry), or sees
 // the new checkpoint and excludes its covered segments.
-func (t *Table) checkpointObjects(ctx context.Context) ([]string, error) {
+func (t *Table) checkpointObjects(ctx context.Context) (*compaction, error) {
 	if err := t.loadSchema(ctx); err != nil {
 		return nil, err
 	}
@@ -44,7 +44,7 @@ func (t *Table) checkpointObjects(ctx context.Context) ([]string, error) {
 		case err != nil:
 			return nil, err
 		case next == nil:
-			return plan.prunable(), nil
+			return &plan, nil
 		}
 		if err := t.writeCurrent(ctx, &root, *next, plan.names); err != nil {
 			return nil, err
@@ -54,7 +54,7 @@ func (t *Table) checkpointObjects(ctx context.Context) ([]string, error) {
 		case err != nil:
 			return nil, fmt.Errorf("table: advance checkpoint pointer: %w", err)
 		case advanced:
-			return plan.prunable(), t.collect(ctx, candidates, plan.live, root.Head, next.Shards)
+			return &plan, t.collect(ctx, candidates, plan.live, root.Head, next.Shards)
 		case !upload.Wait(ctx, upload.Delay(attempt)):
 			return nil, ctx.Err()
 		}

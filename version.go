@@ -233,6 +233,9 @@ func (t *Table) Unpin(ctx context.Context, v Version) error {
 	}
 	return t.run(ctx, func(ctx context.Context) error {
 		_, err := t.changeVersion(ctx, v)
+		if err == nil {
+			t.compactAt = 0
+		}
 		return err
 	})
 }

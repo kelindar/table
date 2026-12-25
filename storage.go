@@ -111,7 +111,11 @@ scan:
 			}
 		}
 		t.mu.Lock()
+		before := len(t.known)
 		maps.DeleteFunc(t.known, func(_ string, g uint64) bool { return g != t.generation })
+		if t.compactAt > checkpointSegmentLimit {
+			t.compactAt = max(checkpointSegmentLimit, t.compactAt-(before-len(t.known)))
+		}
 		t.mu.Unlock()
 		return ctx.Err()
 	}

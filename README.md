@@ -292,15 +292,21 @@ reused. If the response is lost after publication, a retry can create
 another version.
 
 Only `Pin` creates a version. Uploads, receipt waits, flushes and checkpoints
-do not. Upgrade all clients sharing a table before its first pin, which
-extends the stored checkpoint pointer. Tables without pins keep their
-original format until first use.
+do not. Upgrade all clients sharing a table before pinning or unpinning
+with this release. It reads older indexes and writes a new compact format
+that older clients cannot read. Tables that never use versioning keep
+their original format.
 
 `Version` loads a read-only table into memory. Reads, scans and vector
 searches stay on that version. Writes and `Refresh` return `table.ErrReadOnly`.
 A version shares immutable objects with the live table and other versions
 until you call `Unpin`. Cleanup can then reclaim unshared objects. New opens
 of a released version return `table.ErrNotFound`. Existing views keep working.
+
+Pins on the same checkpoint share a list of segments. Each pin records
+how far to read in that list. Pinning and unpinning rewrite the compact
+index and retire its previous copy. Storage still grows with the number
+of pins and the distinct segments and checkpoint shards they need.
 
 ### Pending writes and recovery
 

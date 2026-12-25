@@ -261,3 +261,34 @@ func TestLoadPanic(t *testing.T) {
 	// The unpublished table must not keep the WAL locked.
 	mustOpen(t.Context(), t, store, "items", testSchema())
 }
+
+func TestPinnedBacklog(t *testing.T) {
+	ctx := t.Context()
+	server, bucket := testBucket(t)
+	server.SetRequestLogging(false)
+	store := mustStore(t, "s3://table-test/pinned-backlog", WithBucket(bucket), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
+	t.Cleanup(func() { assert.NoError(t, store.Close(context.Background())) })
+	items := mustOpen(ctx, t, store, "items", testSchema())
+	for i := range checkpointSegmentLimit {
+		writeValues(t, items, ctx, "", map[string]any{scoreField: i})
+		require.NoError(t, store.Flush(ctx))
+	}
+	v := pin(t, items)
+	items.maintain(ctx)
+	root, _, err := items.readRoot(ctx)
+	require.NoError(t, err)
+	require.NotEmpty(t, root.Head.ID)
+	require.NotEmpty(t, root.Coverage.ID)
+	items.maintain(ctx)
+	calls := new(objectCalls)
+	store.storage = countedStore{store.storage, calls}
+	items.maintain(ctx)
+	assert.EqualValues(t, 2, calls.requests.Load(), "only list and pointer, even with a full backlog held by a pin")
+	require.NoError(t, items.Unpin(ctx, v))
+	items.maintain(ctx)
+	assert.Empty(t, server.ListObjects(items.key("segments/")))
+	require.NoError(t, items.Refresh(ctx))
+	n, err := items.Count(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, checkpointSegmentLimit, n)
+}
