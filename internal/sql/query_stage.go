@@ -11,7 +11,7 @@ import (
 
 // Each stage materializes its result before the next one binds.
 func (b *binder) stage(ctx context.Context, n *ast.SelectStatement, input *Result, params []driver.NamedValue) (Result, error) {
-	*b = binder{engine: b.engine, meter: b.meter, validate: b.validate, staged: b.staged, reader: b.reader, args: params, mode: nestedSelect}
+	*b = binder{engine: b.engine, meter: b.meter, validate: b.validate, reader: b.reader, args: params, mode: nestedSelect}
 	p, err := plan.Select(n, input != nil)
 	if err != nil {
 		return Result{}, err

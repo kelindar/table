@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -12,22 +13,27 @@ import (
 
 // Stages can execute in a different order from the SQL text. Index the
 // original placeholders before publishing the tree, once per statement.
-func bindOffsets(n *ast.SelectStatement, inputs int) ([]int, error) {
+func indexParams(n *ast.SelectStatement, inputs int) (int, error) {
 	if inputs == 0 {
-		return nil, nil
+		return 0, nil
 	}
-	offsets := make([]int, 0, inputs)
+	binds := make([]*ast.BindExpr, 0, inputs)
 	_, err := ast.Walk(ast.VisitFunc(func(node ast.Node) (ast.Node, error) {
 		if b, ok := node.(*ast.BindExpr); ok {
 			if b.Name != "?" {
 				return nil, fmt.Errorf("expected positional ?")
 			}
-			offsets = append(offsets, b.NamePos.Offset)
+			binds = append(binds, b)
 		}
 		return node, nil
 	}), n)
-	slices.Sort(offsets)
-	return offsets, err
+	slices.SortFunc(binds, func(a, b *ast.BindExpr) int { return cmp.Compare(a.NamePos.Offset, b.NamePos.Offset) })
+	// Use the same negative slots as generated subquery values. Keep the
+	// original line and column for error reporting.
+	for i, b := range binds {
+		b.NamePos.Offset = -i - 1
+	}
+	return len(binds), err
 }
 
 type depth int

@@ -146,8 +146,8 @@ func (s *Statement) Arguments(args []driver.NamedValue) ([]driver.NamedValue, er
 			return nil, err
 		}
 	}
-	if s.Complex && len(s.Offsets) != len(args) {
-		return nil, fmt.Errorf("expected %d parameters", len(s.Offsets))
+	if s.Complex && s.slots != len(args) {
+		return nil, fmt.Errorf("expected %d parameters", s.slots)
 	}
 	return args, nil
 }
