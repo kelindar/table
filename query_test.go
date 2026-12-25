@@ -485,7 +485,7 @@ func TestJSONWrite(t *testing.T) {
 	})
 	require.NotNil(t, receipt.done)
 	require.NoError(t, row.Set("score", 99))
-	require.NoError(t, store.Sync(ctx))
+	require.NoError(t, store.Flush(ctx))
 	require.NoError(t, receipt.Wait())
 	stored, err := tbl.Read(ctx, row.ID())
 	require.NoError(t, err)

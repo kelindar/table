@@ -75,7 +75,7 @@ func TestUploadFairness(t *testing.T) {
 			t.Error("healthy upload stalled behind retries")
 		}
 		storage.recovered.Store(true)
-		require.NoError(t, store.Sync(ctx))
+		require.NoError(t, store.Flush(ctx))
 	})
 }
 
@@ -147,7 +147,7 @@ func TestCoordinatorWork(t *testing.T) {
 
 	row, receipt := table.Write(ctx, "", func(row *Row) error { return row.Set("name", "admitted") })
 	require.NoError(t, receipt.Wait())
-	require.NoError(t, store.Sync(ctx))
+	require.NoError(t, store.Flush(ctx))
 	_, err = table.Read(ctx, row.ID())
 	require.NoError(t, err)
 	cancelRefresh()
@@ -283,7 +283,18 @@ func (s *blockedBatches) Write(ctx context.Context, key string, data []byte) err
 	}
 }
 
-func TestSyncBatch(t *testing.T) {
+func (s *blockedBatches) waitStart(ctx context.Context, t *testing.T) string {
+	t.Helper()
+	select {
+	case key := <-s.started:
+		return key
+	case <-ctx.Done():
+		t.Fatalf("waiting for batch upload: %v", ctx.Err())
+		return ""
+	}
+}
+
+func TestFlushBatch(t *testing.T) {
 	for _, name := range []string{"queued", "replayed"} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -291,7 +302,7 @@ func TestSyncBatch(t *testing.T) {
 				close(first.done)
 				pending := &batch{running: true, items: []queued{{done: first.done}, {}}}
 				last := &pending.items[1]
-				// Replayed rows have no original receipt. Sync must still wait.
+				// Replayed rows have no original receipt. Flush must still wait.
 				if name == "queued" {
 					last.done = newReceipt().done
 				}
@@ -299,17 +310,17 @@ func TestSyncBatch(t *testing.T) {
 				store.opened = []*Table{{store: store, commandMu: make(gate, 1), pending: 2, batches: []*batch{pending}}}
 				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 				defer cancel()
-				assert.ErrorIs(t, store.Sync(ctx), context.DeadlineExceeded)
+				assert.ErrorIs(t, store.Flush(ctx), context.DeadlineExceeded)
 				require.NotNil(t, last.done)
 				close(last.done)
-				assert.NoError(t, store.Sync(t.Context()))
+				assert.NoError(t, store.Flush(t.Context()))
 			})
 		})
 	}
 }
 
 // Completed receipts isolate snapshot and wait overhead from storage latency.
-func BenchmarkSyncSnapshot(b *testing.B) {
+func BenchmarkFlushSnapshot(b *testing.B) {
 	for _, count := range []int{1, 100, 1000} {
 		b.Run(fmt.Sprintf("writes-%d", count), func(b *testing.B) {
 			items := make([]queued, count)
@@ -324,7 +335,7 @@ func BenchmarkSyncSnapshot(b *testing.B) {
 			ctx := b.Context()
 			b.ReportAllocs()
 			for b.Loop() {
-				if err := syncTables(ctx, table.store.opened); err != nil {
+				if err := flushTables(ctx, table.store.opened); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -332,13 +343,13 @@ func BenchmarkSyncSnapshot(b *testing.B) {
 	}
 }
 
-func TestSyncSnapshot(t *testing.T) {
+func TestFlushSnapshot(t *testing.T) {
 	for _, order := range []string{"snapshot", "out-of-order"} {
 		t.Run(order, func(t *testing.T) {
 			_, bucket := testBucket(t)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			store, err := New("s3://table-test/sync-snapshot", WithBucket(bucket), WithWAL(t.TempDir()),
+			store, err := New("s3://table-test/flush-snapshot", WithBucket(bucket), WithWAL(t.TempDir()),
 				WithPending(0, 512), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
 			require.NoError(t, err)
 			table, err := store.Open(ctx, "items", testSchema())
@@ -355,29 +366,19 @@ func TestSyncSnapshot(t *testing.T) {
 			// The WAL has room for two of these writes.
 			edit := func(row *Row) error { return row.Set("name", strings.Repeat("x", 120)) }
 			_, first := table.Write(ctx, "", edit)
-			synced := make(chan error, 1)
-			go func() { synced <- store.Sync(ctx) }()
-			select {
-			case key := <-blocked.started:
-				require.Equal(t, firstKey, key)
-			case <-ctx.Done():
-				t.Fatal("first batch did not start")
-			}
+			flushed := make(chan error, 1)
+			go func() { flushed <- store.Flush(ctx) }()
+			require.Equal(t, firstKey, blocked.waitStart(ctx, t))
 			firstBytes := table.wal.Bytes()
 			_, second := table.Write(ctx, "", edit)
 			totalBytes := table.wal.Bytes()
 			require.Greater(t, totalBytes, firstBytes)
 			require.NoError(t, table.call(ctx, table.flushQueued))
-			select {
-			case key := <-blocked.started:
-				require.Equal(t, secondKey, key)
-			case <-ctx.Done():
-				t.Fatal("second batch did not start")
-			}
+			require.Equal(t, secondKey, blocked.waitStart(ctx, t))
 			switch order {
 			case "snapshot":
 				close(blocked.release[firstKey])
-				require.NoError(t, <-synced)
+				require.NoError(t, <-flushed)
 				require.NoError(t, first.Wait())
 				assert.Equal(t, totalBytes, table.wal.Bytes(), "small durable prefixes wait for a batched trim")
 				_, third := table.Write(ctx, "", edit)
@@ -395,15 +396,11 @@ func TestSyncSnapshot(t *testing.T) {
 				assert.Equal(t, totalBytes, table.wal.Bytes(), "a later upload cannot free an earlier gap")
 				_, third := table.Write(ctx, "", edit)
 				require.ErrorIs(t, third.err, ErrBackpressure)
-				select {
-				case err := <-synced:
-					t.Fatalf("Sync missed the earlier batch: %v", err)
-				default:
-				}
+				require.Empty(t, flushed, "Flush missed the earlier batch")
 				close(blocked.release[firstKey])
-				require.NoError(t, <-synced)
+				require.NoError(t, <-flushed)
 			}
-			require.NoError(t, store.Sync(ctx))
+			require.NoError(t, store.Flush(ctx))
 			assert.Zero(t, table.wal.Bytes())
 			require.NoError(t, store.Close(ctx))
 		})
@@ -452,10 +449,10 @@ func TestUploadPanic(t *testing.T) {
 	require.NoError(t, receipt.Wait())
 	require.NoError(t, items.Delete(ctx, row.ID()).err)
 	require.NoError(t, store.Close(ctx))
-	assert.Equal(t, Stats{Rows: 1, LastError: stats.LastError}, items.Stats())
+	assert.Equal(t, Stats{Rows: 1, LastError: stats.LastError, LastRefresh: stats.LastRefresh}, items.Stats())
 }
 
-func BenchmarkStoreSync(b *testing.B) {
+func BenchmarkStoreFlush(b *testing.B) {
 	for _, count := range []int{1, 16, 256} {
 		b.Run(fmt.Sprint(count), func(b *testing.B) {
 			s := &Store{ctx: context.Background()}
@@ -470,7 +467,7 @@ func BenchmarkStoreSync(b *testing.B) {
 			}
 			b.ReportAllocs()
 			for b.Loop() {
-				if err := s.Sync(b.Context()); err != nil {
+				if err := s.Flush(b.Context()); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -478,12 +475,12 @@ func BenchmarkStoreSync(b *testing.B) {
 	}
 }
 
-func TestSyncTables(t *testing.T) {
+func TestFlushTables(t *testing.T) {
 	const segmentID = "shared-segment"
 	_, bucket := testBucket(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	store, err := New("s3://table-test/sync-tables", WithBucket(bucket), WithRefreshInterval(time.Hour), WithFlushInterval(time.Hour))
+	store, err := New("s3://table-test/flush-tables", WithBucket(bucket), WithRefreshInterval(time.Hour), WithFlushInterval(time.Hour))
 	require.NoError(t, err)
 	release := make(chan struct{})
 	defer func() { close(release); assert.NoError(t, store.Close(context.Background())) }()
@@ -500,26 +497,17 @@ func TestSyncTables(t *testing.T) {
 	wait, stop := context.WithCancel(ctx)
 	defer stop()
 	result := make(chan error, 1)
-	go func() { result <- store.Sync(wait) }()
+	go func() { result <- store.Flush(wait) }()
 	// Both uploads must start before either can finish.
 	for range 2 {
-		select {
-		case key := <-blocked.started:
-			require.Contains(t, blocked.release, key)
-		case <-ctx.Done():
-			t.Fatal("Sync did not schedule both tables")
-		}
+		require.Contains(t, blocked.release, blocked.waitStart(ctx, t))
 	}
-	// An admitted Sync must not hold the store lock while uploads block.
+	// An admitted Flush must not hold the store lock while uploads block.
 	open, cancelOpen := context.WithTimeout(ctx, time.Second)
 	defer cancelOpen()
 	_, err = store.Open(open, "invoices", testSchema())
 	require.NoError(t, err)
-	select {
-	case err := <-result:
-		t.Fatalf("Sync returned before the uploads completed: %v", err)
-	default:
-	}
+	require.Empty(t, result, "Flush returned before the uploads completed")
 	stop()
 	require.ErrorIs(t, <-result, context.Canceled)
 }

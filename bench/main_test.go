@@ -130,8 +130,8 @@ func BenchmarkRefresh(b *testing.B) {
 	})
 	b.Run("steady-pruned", func(b *testing.B) {
 		b.StopTimer()
-		require.NoError(b, writer.Checkpoint(ctx))
-		require.NoError(b, writer.Prune(ctx))
+		require.NoError(b, writerStore.Close(ctx))
+		require.Empty(b, server.ListObjects("refresh-bench/tables/items/segments/"))
 		require.NoError(b, reader.Refresh(ctx))
 		b.ReportAllocs()
 		b.ResetTimer()
@@ -169,9 +169,8 @@ func BenchmarkCheckpointRefresh(b *testing.B) {
 			b.Fatal(receipt.Wait())
 		}
 	}
-	require.NoError(b, writerStore.Sync(ctx))
-	require.NoError(b, writer.Checkpoint(ctx))
-	require.NoError(b, writer.Prune(ctx))
+	require.NoError(b, writerStore.Close(ctx))
+	require.Empty(b, server.ListObjects("checkpoint-bench/tables/items/segments/"))
 	readerStore, err := table.New("s3://table-checkpoint-bench/checkpoint-bench", options...)
 	require.NoError(b, err)
 	defer func() { require.NoError(b, readerStore.Close(ctx)) }()

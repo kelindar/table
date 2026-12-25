@@ -58,7 +58,7 @@ func BenchmarkWALCommit(b *testing.B) {
 				}
 				wg.Wait()
 				b.StopTimer()
-				require.NoError(b, store.Sync(ctx))
+				require.NoError(b, store.Flush(ctx))
 				b.StartTimer()
 			}
 			b.ReportMetric(float64(b.N*count)/b.Elapsed().Seconds(), "writes/s")
@@ -150,7 +150,7 @@ func TestGroupCommit(t *testing.T) {
 					assert.Equal(t, 3, value)
 				default:
 					assert.Len(t, items.records, 3)
-					require.NoError(t, store.Sync(ctx))
+					require.NoError(t, store.Flush(ctx))
 					assert.Zero(t, items.wal.Bytes())
 				}
 			})
@@ -197,7 +197,7 @@ func TestGroupAbort(t *testing.T) {
 				select {
 				case r := <-first:
 					require.NoError(t, r.err)
-					require.NoError(t, items.store.Sync(ctx))
+					require.NoError(t, items.store.Flush(ctx))
 					assert.NoError(t, r.Wait())
 				case <-ctx.Done():
 					t.Fatal("earlier writer was stranded")
@@ -294,7 +294,7 @@ func TestWALBackpressure(t *testing.T) {
 	}
 	items, err = reader.Open(ctx, "items", nil)
 	require.NoError(t, err)
-	require.NoError(t, reader.Sync(ctx))
+	require.NoError(t, reader.Flush(ctx))
 	require.Len(t, uploaded, 1)
 	assert.Equal(t, "pending", uploaded[0].ID)
 	for _, entry := range entries {
@@ -491,7 +491,7 @@ func BenchmarkSustained(b *testing.B) {
 					})
 				}
 				wg.Wait()
-				require.NoError(b, store.Sync(ctx))
+				require.NoError(b, store.Flush(ctx))
 			}
 			slices.Sort(samples)
 			for _, p := range []int{50, 95, 99} {
@@ -560,7 +560,7 @@ func TestTrimStatus(t *testing.T) {
 	require.Len(t, dirs, 1)
 	marker := filepath.Join(root, dirs[0].Name(), "00000000000000000002.START")
 	require.NoError(t, os.Mkdir(marker, 0700))
-	require.NoError(t, store.Sync(ctx))
+	require.NoError(t, store.Flush(ctx))
 	require.NoError(t, r.Wait())
 	stats := items.Stats()
 	assert.Zero(t, stats.PendingWrites)
@@ -568,7 +568,7 @@ func TestTrimStatus(t *testing.T) {
 	assert.ErrorContains(t, stats.LastError, "truncate WAL")
 	require.NoError(t, os.Remove(marker))
 	writeValues(t, items, ctx, "", nil)
-	require.NoError(t, store.Sync(ctx))
+	require.NoError(t, store.Flush(ctx))
 	assert.Zero(t, items.Stats().WALBytes)
 }
 
@@ -718,7 +718,7 @@ func runSimulationRound(t *testing.T, dir string) {
 	items, err := store.Open(ctx, "items", nil)
 	require.NoError(t, err)
 	checkScores(t, ctx, items, plan.Before)
-	require.NoError(t, store.Sync(ctx))
+	require.NoError(t, store.Flush(ctx))
 
 	faults := &simulationStorage{objectStore: store.storage, started: make(chan struct{})}
 	store.storage = faults
@@ -733,8 +733,8 @@ func runSimulationRound(t *testing.T, dir string) {
 	}
 	require.GreaterOrEqual(t, faults.attempts.Load(), int32(3))
 	if plan.Compact {
-		require.NoError(t, items.Checkpoint(ctx))
-		require.NoError(t, items.Prune(ctx))
+		require.NoError(t, items.writeCheckpoint(ctx))
+		require.NoError(t, items.prune(ctx))
 		require.NoError(t, items.Refresh(ctx))
 	}
 	require.Equal(t, len(pending), items.Stats().PendingWrites)

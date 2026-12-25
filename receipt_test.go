@@ -134,7 +134,7 @@ func TestReceiptCancellation(t *testing.T) {
 
 	drain, stop := context.WithTimeout(ctx, 3*time.Second)
 	defer stop()
-	require.NoError(t, store.Sync(drain))
+	require.NoError(t, store.Flush(drain))
 	assert.NoError(t, receipt.Wait())
 	_, unchanged := table.Write(ctx, created.ID(), func(*Row) error { return nil })
 	assert.NoError(t, unchanged.Wait())

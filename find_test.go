@@ -130,8 +130,8 @@ func TestFind(t *testing.T) {
 			}
 		}
 	})
-	require.NoError(t, items.Checkpoint(ctx))
-	require.NoError(t, items.Prune(ctx))
+	require.NoError(t, items.writeCheckpoint(ctx))
+	require.NoError(t, items.prune(ctx))
 	require.NoError(t, s.Close(ctx))
 	s, items = open()
 	t.Run("reopened", check)

@@ -105,7 +105,7 @@ func (t *Table) schedule(delay time.Duration) {
 	t.timer = time.AfterFunc(delay, func() {
 		t.post(func() error {
 			// An earlier callback may have been waiting for the command
-			// lock while Sync consumed its deadline and a writer reset it.
+			// lock while Flush consumed its deadline and a writer reset it.
 			if !t.flushAt.IsZero() && time.Until(t.flushAt) <= 0 {
 				return t.flushQueued()
 			}

@@ -160,7 +160,7 @@ func BenchmarkSQL(b *testing.B) {
 				b.Fatal(receipt.Wait())
 			}
 		}
-		require.NoError(b, store.Sync(ctx))
+		require.NoError(b, store.Flush(ctx))
 		stmt, err := db.Prepare("SELECT * FROM wide")
 		require.NoError(b, err)
 		defer stmt.Close()
@@ -451,7 +451,7 @@ func BenchmarkSQL(b *testing.B) {
 				b.Fatal(receipt.Wait())
 			}
 		}
-		require.NoError(b, store.Sync(ctx))
+		require.NoError(b, store.Flush(ctx))
 		for _, tc := range []struct {
 			name, order string
 			first, step int

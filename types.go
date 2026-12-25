@@ -23,7 +23,7 @@ const (
 	batchWindow             = 10 * time.Millisecond
 	maxPending              = 4096
 	maxUploads              = 4
-	uploadBacklog           = 256 // Absorb multi-table Sync bursts without scheduling a retry per table.
+	uploadBacklog           = 256 // Absorb multi-table Flush bursts without scheduling a retry per table.
 	batchOverhead           = 128
 	defaultMaxObjectBytes   = 64 << 20
 	storageAttemptTimeout   = 5 * time.Second
@@ -58,8 +58,8 @@ var (
 	// ErrInvalidSegment reports a stored segment or checkpoint that violates
 	// the table schema or timestamp format.
 	ErrInvalidSegment = errors.New("table: invalid segment")
-	// ErrCheckpointConflict reports repeated concurrent checkpoint pointer updates.
-	ErrCheckpointConflict = errors.New("table: checkpoint pointer changed repeatedly")
+	// errCheckpointConflict reports repeated concurrent checkpoint pointer updates.
+	errCheckpointConflict = errors.New("table: checkpoint pointer changed repeatedly")
 )
 
 // IsNotFound reports whether err is ErrNotFound or wraps it. It returns false

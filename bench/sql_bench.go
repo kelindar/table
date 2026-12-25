@@ -27,7 +27,7 @@ func seedItems(ctx context.Context, store *table.Store) (*table.Table, string, e
 		}
 		id = row.ID()
 	}
-	return items, id, store.Sync(ctx)
+	return items, id, store.Flush(ctx)
 }
 
 func seedVectors(ctx context.Context, store *table.Store) (*table.Table, error) {
@@ -45,5 +45,5 @@ func seedVectors(ctx context.Context, store *table.Store) (*table.Table, error) 
 			return nil, receipt.Wait()
 		}
 	}
-	return vectors, store.Sync(ctx)
+	return vectors, store.Flush(ctx)
 }

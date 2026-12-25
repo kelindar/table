@@ -34,9 +34,9 @@ func seedShards(t *testing.T, items *Table) map[string]int64 {
 		require.NoError(t, r.err)
 		scores[row.ID()] = int64(i)
 	}
-	require.NoError(t, items.store.Sync(ctx))
-	require.NoError(t, items.Checkpoint(ctx))
-	require.NoError(t, items.Prune(ctx))
+	require.NoError(t, items.store.Flush(ctx))
+	require.NoError(t, items.writeCheckpoint(ctx))
+	require.NoError(t, items.prune(ctx))
 	return scores
 }
 
@@ -52,7 +52,7 @@ func TestShardRefresh(t *testing.T) {
 	head, _, _, err := writer.readCheckpointPointer(ctx)
 	require.NoError(t, err)
 	require.Greater(t, head.Parts, uint32(1))
-	require.NoError(t, writer.Checkpoint(ctx))
+	require.NoError(t, writer.writeCheckpoint(ctx))
 	same, _, _, err := writer.readCheckpointPointer(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, head, same, "no new segments or orphan objects")
@@ -70,9 +70,9 @@ func TestShardRefresh(t *testing.T) {
 	_, r := writeValues(t, writer, ctx, id, map[string]any{"score": 100})
 	require.NoError(t, r.err)
 	scores[id] = 100
-	require.NoError(t, writer.store.Sync(ctx))
-	require.NoError(t, writer.Checkpoint(ctx))
-	require.NoError(t, writer.Prune(ctx))
+	require.NoError(t, writer.store.Flush(ctx))
+	require.NoError(t, writer.writeCheckpoint(ctx))
+	require.NoError(t, writer.prune(ctx))
 	after, _, _, err := writer.readCheckpointVersion(ctx)
 	require.NoError(t, err)
 	touched := shardIndex(before.Shards, id)
@@ -157,11 +157,11 @@ func TestShardWriters(t *testing.T) {
 	results := make(chan error, 2)
 	for _, items := range []*Table{first, second} {
 		go func() {
-			if err := items.store.Sync(ctx); err != nil {
+			if err := items.store.Flush(ctx); err != nil {
 				results <- err
 				return
 			}
-			results <- items.Checkpoint(ctx)
+			results <- items.writeCheckpoint(ctx)
 		}()
 	}
 	for range 2 {
@@ -177,7 +177,7 @@ func TestShardWriters(t *testing.T) {
 	for range 2 {
 		require.NoError(t, <-results)
 	}
-	require.NoError(t, first.Prune(ctx))
+	require.NoError(t, first.prune(ctx))
 	close(pause.release)
 	require.NoError(t, <-refreshed)
 	for _, items := range []*Table{reader, openShards(t, server.URL())} {
@@ -213,7 +213,7 @@ func TestShardRecovery(t *testing.T) {
 	if url := os.Getenv("TABLE_SHARD_TEST_URL"); url != "" {
 		items := openShards(t, url)
 		items.store.storage = crashPointer{items.store.storage, os.Getenv("TABLE_SHARD_STAGE") == "after"}
-		require.NoError(t, items.Checkpoint(t.Context()))
+		require.NoError(t, items.writeCheckpoint(t.Context()))
 		t.Fatal("checkpoint did not reach publication")
 	}
 	for _, stage := range []string{"before", "after"} {
@@ -231,7 +231,7 @@ func TestShardRecovery(t *testing.T) {
 				delete(scores, id)
 				break
 			}
-			require.NoError(t, items.store.Sync(ctx))
+			require.NoError(t, items.store.Flush(ctx))
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestShardRecovery$")
 			cmd.Env = append(os.Environ(), "TABLE_SHARD_TEST_URL="+server.URL(), "TABLE_SHARD_STAGE="+stage)
 			out, err := cmd.CombinedOutput()
@@ -244,8 +244,8 @@ func TestShardRecovery(t *testing.T) {
 			assert.Equal(t, stage == "before", head == old)
 			recovered := openShards(t, server.URL())
 			checkScores(t, ctx, recovered, scores)
-			require.NoError(t, recovered.Checkpoint(ctx))
-			require.NoError(t, recovered.Prune(ctx))
+			require.NoError(t, recovered.writeCheckpoint(ctx))
+			require.NoError(t, recovered.prune(ctx))
 			checkScores(t, ctx, openShards(t, server.URL()), scores)
 			head, _, _, err = recovered.readCheckpointPointer(ctx)
 			require.NoError(t, err)
@@ -262,9 +262,9 @@ func TestShardUpgrade(t *testing.T) {
 	server.SetRequestLogging(false)
 	writer := openShards(t, server.URL())
 	row, _ := writeValues(t, writer, ctx, "", map[string]any{"score": 7})
-	require.NoError(t, writer.store.Sync(ctx))
-	require.NoError(t, writer.Checkpoint(ctx))
-	require.NoError(t, writer.Prune(ctx))
+	require.NoError(t, writer.store.Flush(ctx))
+	require.NoError(t, writer.writeCheckpoint(ctx))
+	require.NoError(t, writer.prune(ctx))
 	head, _, _, err := writer.readCheckpointPointer(ctx)
 	require.NoError(t, err)
 	require.Zero(t, head.Parts)
@@ -277,15 +277,15 @@ func TestShardUpgrade(t *testing.T) {
 	checkScores(t, ctx, reader, scores)
 	_, r := writeValues(t, writer, ctx, row.ID(), map[string]any{"score": 9})
 	require.NoError(t, r.err)
-	require.NoError(t, writer.store.Sync(ctx))
+	require.NoError(t, writer.store.Flush(ctx))
 	scores[row.ID()] = 9
 	original := writer.store.storage
 	writer.store.storage = &failCheckpointDelete{objectStore: original, fail: true}
-	assert.ErrorIs(t, writer.Checkpoint(ctx), errInjectedCheckpointCrash)
+	assert.ErrorIs(t, writer.writeCheckpoint(ctx), errInjectedCheckpointCrash)
 	writer.store.storage = original
-	require.NoError(t, writer.Prune(ctx))
+	require.NoError(t, writer.prune(ctx))
 	checkScores(t, ctx, openShards(t, server.URL()), scores)
-	require.NoError(t, writer.Checkpoint(ctx))
+	require.NoError(t, writer.writeCheckpoint(ctx))
 	m, _, _, err := writer.readCheckpointVersion(ctx)
 	require.NoError(t, err)
 	head, _, _, err = writer.readCheckpointPointer(ctx)
@@ -308,10 +308,10 @@ func TestShardCoverage(t *testing.T) {
 		row, r := writeValues(t, writer, ctx, "", map[string]any{"score": i})
 		require.NoError(t, r.err)
 		scores[row.ID()] = int64(i)
-		require.NoError(t, writer.store.Sync(ctx))
+		require.NoError(t, writer.store.Flush(ctx))
 		require.NoError(t, reader.Refresh(ctx))
-		require.NoError(t, writer.Checkpoint(ctx))
-		require.NoError(t, writer.Prune(ctx))
+		require.NoError(t, writer.writeCheckpoint(ctx))
+		require.NoError(t, writer.prune(ctx))
 		head, _, _, err := writer.readCheckpointPointer(ctx)
 		require.NoError(t, err)
 		calls := new(objectCalls)
@@ -432,7 +432,7 @@ func TestManifestCorruption(t *testing.T) {
 	_, err := items.buildCheckpoint(ctx, head, 1)
 	assert.ErrorIs(t, err, fs.ErrNotExist)
 	require.NoError(t, items.createPart(ctx, head.part(0), []byte("truncated")))
-	assert.ErrorIs(t, items.createPart(ctx, head.part(0), []byte("again")), ErrCheckpointConflict)
+	assert.ErrorIs(t, items.createPart(ctx, head.part(0), []byte("again")), errCheckpointConflict)
 	_, err = items.readManifest(ctx, head, keepFrames)
 	assert.ErrorContains(t, err, "decode checkpoint manifest")
 }

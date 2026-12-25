@@ -91,7 +91,7 @@ func TestIdleReload(t *testing.T) {
 	require.NoError(t, err)
 	row, receipt := writeValues(t, table, ctx, "", map[string]any{"name": "saved"})
 	require.NoError(t, receipt.Wait())
-	require.NoError(t, store.Sync(ctx))
+	require.NoError(t, store.Flush(ctx))
 
 	table.commandMu.Lock()
 	table.lastUsed.Store(-int64(24 * time.Hour))
@@ -127,8 +127,8 @@ func TestIdleClosed(t *testing.T) {
 	receipt = table.Delete(ctx, "row")
 	assert.ErrorIs(t, receipt.err, ErrClosed)
 	assert.ErrorIs(t, table.Refresh(ctx), ErrClosed)
-	assert.ErrorIs(t, table.Checkpoint(ctx), ErrClosed)
-	assert.ErrorIs(t, table.Prune(ctx), ErrClosed)
+	assert.ErrorIs(t, table.writeCheckpoint(ctx), ErrClosed)
+	assert.ErrorIs(t, table.prune(ctx), ErrClosed)
 }
 
 func TestWakeClosing(t *testing.T) {
@@ -246,9 +246,9 @@ func TestCompactBacklog(t *testing.T) {
 	writer := openShards(t, server.URL())
 	_, r := writeValues(t, writer, ctx, "", map[string]any{"score": 42})
 	require.NoError(t, r.err)
-	require.NoError(t, writer.store.Sync(ctx))
+	require.NoError(t, writer.store.Flush(ctx))
 	require.NoError(t, peer.Refresh(ctx))
-	require.NoError(t, writer.Checkpoint(ctx))
+	require.NoError(t, writer.writeCheckpoint(ctx))
 
 	calls := new(objectCalls)
 	peer.store.storage = countedStore{peer.store.storage, calls}

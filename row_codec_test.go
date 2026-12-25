@@ -28,7 +28,7 @@ func TestRowLimits(t *testing.T) {
 	require.NoError(t, err)
 	created, receipt := table.Write(ctx, "", func(row *Row) error { return nil })
 	require.NoError(t, receipt.err)
-	require.NoError(t, writer.Sync(ctx))
+	require.NoError(t, writer.Flush(ctx))
 	other, err := New("s3://table-test/row-limits", opts...)
 	require.NoError(t, err)
 	concurrent, err := other.Open(ctx, "items", nil)
@@ -44,8 +44,8 @@ func TestRowLimits(t *testing.T) {
 		_, receipt := target.Write(ctx, created.ID(), func(row *Row) error { return row.Set(field, value) })
 		require.NoError(t, receipt.err)
 	}
-	require.NoError(t, writer.Sync(ctx))
-	require.NoError(t, other.Sync(ctx))
+	require.NoError(t, writer.Flush(ctx))
+	require.NoError(t, other.Flush(ctx))
 	for _, target := range []*Table{table, concurrent} {
 		require.NoError(t, target.Refresh(ctx))
 		row, err := target.Read(ctx, created.ID())
@@ -60,7 +60,7 @@ func TestRowLimits(t *testing.T) {
 		assert.Greater(t, int64(len(raw)), writer.options.MaxObjectBytes)
 		assert.NoError(t, row.UnmarshalJSON(raw))
 	}
-	require.NoError(t, table.Prune(ctx))
+	require.NoError(t, table.prune(ctx))
 	require.NoError(t, writer.Close(ctx))
 	require.NoError(t, other.Close(ctx))
 	reopened, err := New("s3://table-test/row-limits", opts...)

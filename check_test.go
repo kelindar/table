@@ -104,7 +104,7 @@ func TestEnumUpgrade(t *testing.T) {
 	assert.Equal(t, "done", label)
 	_, receipt := writeValues(t, tbl, ctx, "row", map[string]any{"status": "new"})
 	require.NoError(t, receipt.Wait())
-	require.NoError(t, tbl.Checkpoint(ctx))
+	require.NoError(t, tbl.writeCheckpoint(ctx))
 }
 
 func TestExpressionCheck(t *testing.T) {

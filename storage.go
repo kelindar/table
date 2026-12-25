@@ -26,8 +26,8 @@ type objectStore interface {
 	Delete(context.Context, string) error
 }
 
-// Refresh merges every new immutable segment currently visible in S3 and
-// records the outcome for RefreshStatus.
+// Refresh pulls changes from S3 into this table's local view. It does not wait
+// for pending uploads. Stats reports the last successful refresh and any error.
 // Earlier merges remain visible if a later read or validation fails. Cancellation
 // does not roll them back; retrying resumes from the objects already merged.
 func (t *Table) Refresh(ctx context.Context) error {
@@ -203,14 +203,6 @@ func recoverStorage(err *error) {
 	if v := recover(); v != nil {
 		*err = fmt.Errorf("storage panic: %v", v)
 	}
-}
-
-// RefreshStatus reports the last successful load or refresh time and the latest
-// attempted merge's error. Calls rejected before loading or merging leave it unchanged.
-func (t *Table) RefreshStatus() (time.Time, error) {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	return t.lastRefresh, t.refreshErr
 }
 
 func (t *Table) recordRefresh(err error) {

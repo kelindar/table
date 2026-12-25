@@ -160,7 +160,7 @@ func TestStoreValidation(t *testing.T) {
 	assert.ErrorIs(t, err, context.Canceled)
 	_, err = store.Open(canceled, "items", nil)
 	assert.ErrorIs(t, err, context.Canceled)
-	assert.ErrorIs(t, store.Sync(canceled), context.Canceled)
+	assert.ErrorIs(t, store.Flush(canceled), context.Canceled)
 
 	for _, id := range []string{"", ".", "..", "a/b"} {
 		_, err = store.Open(ctx, id, testSchema())
@@ -188,7 +188,7 @@ func TestStoreValidation(t *testing.T) {
 	require.NoError(t, store.Close(ctx))
 	_, err = store.Open(ctx, "items", nil)
 	assert.ErrorIs(t, err, ErrClosed)
-	assert.ErrorIs(t, store.Sync(ctx), ErrClosed)
+	assert.ErrorIs(t, store.Flush(ctx), ErrClosed)
 	assert.NoError(t, store.Close(ctx))
 }
 
@@ -227,7 +227,7 @@ func TestStoreManyTables(t *testing.T) {
 		_, receipt := writeValues(t, table, ctx, "", map[string]any{"score": float64(i)})
 		require.NoError(t, receipt.Wait())
 	}
-	require.NoError(t, store.Sync(ctx))
+	require.NoError(t, store.Flush(ctx))
 	other, err := New("s3://table-test/many", WithBucket(bucket))
 	require.NoError(t, err)
 	for i := 0; i < count; i++ {
@@ -274,7 +274,7 @@ func testConcurrentClose(t *testing.T) {
 	}
 	wg.Wait()
 	assert.NoError(t, receipt.Wait())
-	assert.ErrorIs(t, store.Sync(ctx), ErrClosed)
+	assert.ErrorIs(t, store.Flush(ctx), ErrClosed)
 }
 
 func TestCloseDuringOpen(t *testing.T) {
@@ -437,30 +437,27 @@ func TestMaintenancePanic(t *testing.T) {
 	require.NoError(t, err)
 	storage.fail.Store(true)
 	require.Eventually(t, func() bool {
-		_, err := table.RefreshStatus()
-		return err != nil
+		return table.Stats().RefreshError != nil
 	}, time.Second, time.Millisecond)
-	_, err = table.RefreshStatus()
-	assert.ErrorContains(t, err, "listing unavailable")
+	assert.ErrorContains(t, table.Stats().RefreshError, "listing unavailable")
 	storage.fail.Store(false)
 	require.Eventually(t, func() bool {
-		_, err := table.RefreshStatus()
-		return err == nil
+		return table.Stats().RefreshError == nil
 	}, time.Second, time.Millisecond)
 	require.NoError(t, store.Close(ctx))
 }
 
-func TestSyncClose(t *testing.T) {
+func TestFlushClose(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := t.Context()
-	store, err := New("s3://table-test/sync-close", WithBucket(bucket), WithFlushInterval(time.Hour))
+	store, err := New("s3://table-test/flush-close", WithBucket(bucket), WithFlushInterval(time.Hour))
 	require.NoError(t, err)
 	items, err := store.Open(ctx, "items", testSchema())
 	require.NoError(t, err)
 	_, receipt := items.Insert(ctx, func(*Row) error { return nil })
 	require.NoError(t, receipt.err)
 
-	// Pause an admitted sync between taking the snapshot and locking a table.
+	// Pause an admitted flush between taking the snapshot and locking a table.
 	tables, err := store.snapshot(ctx)
 	require.NoError(t, err)
 	_, err = store.Open(ctx, "later", testSchema())
@@ -469,17 +466,17 @@ func TestSyncClose(t *testing.T) {
 	assert.Same(t, items, tables[0])
 	require.NoError(t, store.Close(ctx))
 	assert.NoError(t, receipt.Wait())
-	assert.NoError(t, syncTables(ctx, tables))
-	assert.ErrorIs(t, store.Sync(ctx), ErrClosed)
+	assert.NoError(t, flushTables(ctx, tables))
+	assert.ErrorIs(t, store.Flush(ctx), ErrClosed)
 }
 
 // Opening an unrelated table can take several requests. Existing handles must
 // still be able to flush while that handle is being initialized.
-func TestSyncDuringOpen(t *testing.T) {
+func TestFlushDuringOpen(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	store, err := New("s3://table-test/sync-open", WithBucket(bucket), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
+	store, err := New("s3://table-test/flush-open", WithBucket(bucket), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
 	require.NoError(t, err)
 	defer func() { assert.NoError(t, store.Close(ctx)) }()
 	items, err := store.Open(ctx, "items", testSchema())
@@ -507,7 +504,7 @@ func TestSyncDuringOpen(t *testing.T) {
 	require.NoError(t, receipt.err)
 	flush, stop := context.WithTimeout(ctx, time.Second)
 	defer stop()
-	require.NoError(t, store.Sync(flush))
+	require.NoError(t, store.Flush(flush))
 	require.NoError(t, receipt.Wait())
 }
 

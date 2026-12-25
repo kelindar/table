@@ -171,7 +171,7 @@ func (t *Table) createPart(ctx context.Context, name string, data []byte) error 
 		return fmt.Errorf("table: publish checkpoint object: %w", err)
 	}
 	if !created {
-		return ErrCheckpointConflict
+		return errCheckpointConflict
 	}
 	return nil
 }

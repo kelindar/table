@@ -207,19 +207,20 @@ func (s *Store) openSchema(ctx context.Context, id string, schema Schema, defs f
 	}
 }
 
-// Sync flushes and waits for writes admitted before each table takes its queue
-// snapshot. A write admitted after that snapshot may require the next Sync.
+// Flush uploads pending writes across all open tables and waits for durability.
+// Each table takes its own queue snapshot. Later writes may need another Flush.
+// Use Table.Refresh to pull changes from other writers.
 // Cancellation stops waiting, not admitted uploads; retry with a fresh context.
-func (s *Store) Sync(ctx context.Context) error {
+func (s *Store) Flush(ctx context.Context) error {
 	tables, err := s.snapshot(ctx)
 	if err != nil {
 		return err
 	}
-	return syncTables(ctx, tables)
+	return flushTables(ctx, tables)
 }
 
 // Handles retain their identity through hibernation. Open can append to
-// this list without changing the prefix captured by Sync or maintenance.
+// this list without changing the prefix captured by Flush or maintenance.
 func (s *Store) snapshot(ctx context.Context) ([]*Table, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -232,14 +233,14 @@ func (s *Store) snapshot(ctx context.Context) ([]*Table, error) {
 	return s.opened, nil
 }
 
-func syncTables(ctx context.Context, tables []*Table) error {
+func flushTables(ctx context.Context, tables []*Table) error {
 	// Submit every table before waiting. Upload workers run concurrently and
 	// no table lock is held while another table is being flushed.
 	receipts := make([]<-chan struct{}, 0, len(tables))
 	var errs []error
 	for _, table := range tables {
 		var err error
-		receipts, err = table.sync(ctx, receipts)
+		receipts, err = table.flush(ctx, receipts)
 		if err != nil {
 			// Close can overtake a captured snapshot. It cancels the store
 			// only after draining every table and shutting down the workers.
@@ -258,9 +259,9 @@ func syncTables(ctx context.Context, tables []*Table) error {
 	return errors.Join(errs...)
 }
 
-// sync submits pending writes and captures their completion signals under
+// flush submits pending writes and captures their completion signals under
 // one command lock. It never waits for storage.
-func (t *Table) sync(ctx context.Context, receipts []<-chan struct{}) ([]<-chan struct{}, error) {
+func (t *Table) flush(ctx context.Context, receipts []<-chan struct{}) ([]<-chan struct{}, error) {
 	err := t.call(ctx, func() error {
 		if err := t.flushQueued(); err != nil {
 			return err
@@ -282,8 +283,8 @@ func (t *Table) sync(ctx context.Context, receipts []<-chan struct{}) ([]<-chan 
 
 // Close drains accepted mutations and releases local resources. It is safe to
 // retry after a timeout. Once closing starts, writes, maintenance, Open,
-// and Sync return ErrClosed. Read and Each can still use loaded tables, but
-// sleeping tables cannot reload. ID, Schema, RefreshStatus, and owned Row values
+// and Flush return ErrClosed. Read and Each can still use loaded tables, but
+// sleeping tables cannot reload. ID, Schema, Stats, and owned Row values
 // remain usable.
 // Closing starts even if ctx is already canceled; its deadline bounds waiting.
 // Repeated Close calls return nil after shutdown completes.
@@ -315,7 +316,7 @@ func (s *Store) Close(ctx context.Context) error {
 	if err := waitFor(ctx, s.maintenance); err != nil {
 		return err
 	}
-	if err := syncTables(ctx, s.opened); err != nil {
+	if err := flushTables(ctx, s.opened); err != nil {
 		return err
 	}
 	// Immutable segments remain durable when a final checkpoint cannot be

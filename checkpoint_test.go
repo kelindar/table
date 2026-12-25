@@ -17,6 +17,51 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Tests can pause between publishing a checkpoint and deleting the segments
+// it covers. Production performs both steps automatically.
+func (t *Table) writeCheckpoint(ctx context.Context) error {
+	return t.runActive(ctx, t.checkpointObjects)
+}
+
+func (t *Table) prune(ctx context.Context) error {
+	return t.runActive(ctx, t.pruneObjects)
+}
+
+// Simulate a peer replacing the pointer and collecting its previous
+// checkpoint before each read of the referenced object.
+type movingCheckpoint struct {
+	objectStore
+	version int
+}
+
+func (s *movingCheckpoint) ReadVersion(context.Context, string) ([]byte, string, error) {
+	s.version++
+	id := fmt.Sprint(s.version)
+	data, err := codec.Pack(objectCheckpointPointer, id)
+	return data, id, err
+}
+
+func TestCheckpointContention(t *testing.T) {
+	server, bucket := testBucket(t)
+	ctx := t.Context()
+	store, err := New("s3://table-test/contention", WithBucket(bucket), WithRefreshInterval(time.Hour))
+	require.NoError(t, err)
+	items, err := store.Open(ctx, "items", testSchema())
+	require.NoError(t, err)
+	_, receipt := writeValues(t, items, ctx, "", nil)
+	require.NoError(t, receipt.Wait())
+
+	original := store.storage
+	store.storage = &movingCheckpoint{objectStore: original}
+	err = items.runActive(ctx, items.compact)
+	store.storage = original
+	require.ErrorIs(t, err, errCheckpointConflict)
+	const path = "contention/tables/items/segments/"
+	require.NotEmpty(t, server.ListObjects(path))
+	require.NoError(t, store.Close(ctx))
+	assert.Empty(t, server.ListObjects(path))
+}
+
 type checkpointReads struct {
 	objectStore
 	reads int
@@ -73,6 +118,35 @@ func BenchmarkSegmentNames(b *testing.B) {
 	}
 }
 
+// BenchmarkCheckpoint includes object storage I/O for 1,000 durable rows.
+func BenchmarkCheckpoint(b *testing.B) {
+	_, bucket := testBucket(b)
+	ctx := b.Context()
+	store, err := New("s3://table-test/checkpoint-bench", WithBucket(bucket), WithRefreshInterval(time.Hour))
+	require.NoError(b, err)
+	defer func() { require.NoError(b, store.Close(ctx)) }()
+	items, err := store.Open(ctx, "items", testSchema())
+	require.NoError(b, err)
+	for i := range 1000 {
+		row, receipt := items.Insert(ctx, func(r *Row) error {
+			if err := r.Set("name", fmt.Sprintf("row-%d", i)); err != nil {
+				return err
+			}
+			return r.Set("score", i)
+		})
+		if row.ID() == "" {
+			b.Fatal(receipt.Wait())
+		}
+	}
+	require.NoError(b, store.Flush(ctx))
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := items.writeCheckpoint(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func BenchmarkMergeCheckpoint(b *testing.B) {
 	const count = 1000
 	marker := stamp{Physical: 1, Actor: "actor"}
@@ -117,9 +191,9 @@ func TestRefreshCheckpoint(t *testing.T) {
 	writer, err := writerStore.Open(ctx, "items", testSchema())
 	require.NoError(t, err)
 	row, _ := writeValues(t, writer, ctx, "", map[string]any{"name": "before"})
-	require.NoError(t, writerStore.Sync(ctx))
-	require.NoError(t, writer.Checkpoint(ctx))
-	require.NoError(t, writer.Prune(ctx))
+	require.NoError(t, writerStore.Flush(ctx))
+	require.NoError(t, writer.writeCheckpoint(ctx))
+	require.NoError(t, writer.prune(ctx))
 	readerStore, err := New("s3://table-test/refresh-checkpoint", options...)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, readerStore.Close(ctx)) })
@@ -135,9 +209,9 @@ func TestRefreshCheckpoint(t *testing.T) {
 	assert.Equal(t, 1, reads.reads, "an unchanged checkpoint should not be loaded again")
 
 	_, _ = writeValues(t, writer, ctx, row.ID(), map[string]any{"name": "after"})
-	require.NoError(t, writerStore.Sync(ctx))
-	require.NoError(t, writer.Checkpoint(ctx))
-	require.NoError(t, writer.Prune(ctx))
+	require.NoError(t, writerStore.Flush(ctx))
+	require.NoError(t, writer.writeCheckpoint(ctx))
+	require.NoError(t, writer.prune(ctx))
 	head, found, _, err := writer.readCheckpointPointer(ctx)
 	require.NoError(t, err)
 	require.True(t, found)
@@ -184,11 +258,11 @@ func TestConcurrentMaintenance(t *testing.T) {
 	require.NoError(t, err)
 	row, receipt := writeValues(t, table, ctx, "", map[string]any{"name": "saved"})
 	require.NoError(t, receipt.Wait())
-	require.NoError(t, table.Checkpoint(ctx))
+	require.NoError(t, table.writeCheckpoint(ctx))
 
 	start := make(chan struct{})
 	results := make(chan error, 3)
-	for _, operation := range []func(context.Context) error{table.Refresh, table.Checkpoint, table.Prune} {
+	for _, operation := range []func(context.Context) error{table.Refresh, table.writeCheckpoint, table.prune} {
 		go func() {
 			<-start
 			results <- operation(ctx)
@@ -497,7 +571,7 @@ func TestCheckpointReplay(t *testing.T) {
 	_, err = control.Read(ctx, hidden.ID())
 	require.ErrorIs(t, err, ErrNotFound)
 
-	require.NoError(t, table.Checkpoint(ctx))
+	require.NoError(t, table.writeCheckpoint(ctx))
 	_, receipt = table.Write(ctx, visible.ID(), func(row *Row) error { return row.Set("score", 2) })
 	require.NoError(t, receipt.Wait())
 	require.NoError(t, table.Restore(ctx, hidden.ID()).Wait())
@@ -528,10 +602,10 @@ func TestCheckpointNoPending(t *testing.T) {
 	table, err := store.Open(ctx, "items", testSchema())
 	require.NoError(t, err)
 	row, receipt := writeValues(t, table, ctx, "", map[string]any{"score": 1})
-	require.NoError(t, store.Sync(ctx))
+	require.NoError(t, store.Flush(ctx))
 	require.NoError(t, receipt.Wait())
 	_, optimistic := table.Write(ctx, row.ID(), func(row *Row) error { return row.Set("score", 2) })
-	require.NoError(t, table.Checkpoint(ctx))
+	require.NoError(t, table.writeCheckpoint(ctx))
 
 	readerStore, err := New("s3://table-test/checkpoint-optimistic", WithBucket(bucket))
 	require.NoError(t, err)
@@ -543,7 +617,7 @@ func TestCheckpointNoPending(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, 1, value)
 
-	require.NoError(t, store.Sync(ctx))
+	require.NoError(t, store.Flush(ctx))
 	require.NoError(t, optimistic.Wait())
 	require.NoError(t, reader.Refresh(ctx))
 	read, err = reader.Read(ctx, row.ID())
@@ -567,7 +641,7 @@ func TestCheckpointPruneCoverage(t *testing.T) {
 	hidden, receipt := writeValues(t, table, ctx, "", map[string]any{"name": "hidden"})
 	require.NoError(t, receipt.Wait())
 	require.NoError(t, table.Delete(ctx, hidden.ID()).Wait())
-	require.NoError(t, table.Checkpoint(ctx))
+	require.NoError(t, table.writeCheckpoint(ctx))
 	checkpoint, found, _, err := table.readCheckpointVersion(ctx)
 	require.NoError(t, err)
 	require.True(t, found)
@@ -579,7 +653,7 @@ func TestCheckpointPruneCoverage(t *testing.T) {
 
 	_, receipt = table.Write(ctx, visible.ID(), func(row *Row) error { return row.Set("score", 9) })
 	require.NoError(t, receipt.Wait())
-	require.NoError(t, store.Sync(ctx))
+	require.NoError(t, store.Flush(ctx))
 	segments := server.ListObjects("checkpoint-prune/tables/items/segments/")
 	require.Len(t, segments, len(covered)+1)
 	tail := strings.TrimPrefix(segments[0], "checkpoint-prune/tables/items/segments/")
@@ -591,7 +665,7 @@ func TestCheckpointPruneCoverage(t *testing.T) {
 	}
 	base := store.storage
 	store.storage = &failCheckpointDelete{objectStore: base, deleteBeforeFailure: 1, fail: true}
-	assert.ErrorIs(t, table.Prune(ctx), errInjectedCheckpointCrash)
+	assert.ErrorIs(t, table.prune(ctx), errInjectedCheckpointCrash)
 	store.storage = base
 	partial := server.ListObjects("checkpoint-prune/tables/items/segments/")
 	assert.Greater(t, len(partial), 1)
@@ -601,7 +675,7 @@ func TestCheckpointPruneCoverage(t *testing.T) {
 	reader, err := readerStore.Open(ctx, "items", nil)
 	require.NoError(t, err)
 	assert.Len(t, reader.known, len(partial))
-	require.NoError(t, table.Prune(ctx))
+	require.NoError(t, table.prune(ctx))
 	remaining := server.ListObjects("checkpoint-prune/tables/items/segments/")
 	require.Equal(t, []string{"checkpoint-prune/tables/items/segments/" + tail}, remaining)
 
@@ -629,9 +703,9 @@ func TestCheckpointCoverage(t *testing.T) {
 		row, receipt := writeValues(t, table, ctx, "", map[string]any{"score": score})
 		ids = append(ids, row.ID())
 		require.NoError(t, receipt.Wait())
-		require.NoError(t, store.Sync(ctx))
+		require.NoError(t, store.Flush(ctx))
 	}
-	require.NoError(t, table.Checkpoint(ctx))
+	require.NoError(t, table.writeCheckpoint(ctx))
 	checkpoint, found, _, err := table.readCheckpointVersion(ctx)
 	require.NoError(t, err)
 	require.True(t, found)
@@ -639,30 +713,30 @@ func TestCheckpointCoverage(t *testing.T) {
 
 	base := store.storage
 	store.storage = &failCheckpointDelete{objectStore: base, deleteBeforeFailure: 1, fail: true}
-	assert.ErrorIs(t, table.Prune(ctx), errInjectedCheckpointCrash)
+	assert.ErrorIs(t, table.prune(ctx), errInjectedCheckpointCrash)
 	store.storage = base
 	partial := server.ListObjects("checkpoint-coverage/tables/items/segments/")
 	require.Len(t, partial, 1)
 	remaining := strings.TrimPrefix(partial[0], "checkpoint-coverage/tables/items/segments/")
-	require.NoError(t, table.Checkpoint(ctx))
+	require.NoError(t, table.writeCheckpoint(ctx))
 	checkpoint, found, _, err = table.readCheckpointVersion(ctx)
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.Equal(t, []string{remaining}, checkpoint.Meta.Coverage)
-	require.NoError(t, table.Prune(ctx))
+	require.NoError(t, table.prune(ctx))
 	assert.Empty(t, server.ListObjects("checkpoint-coverage/tables/items/segments/"))
 
 	for score := 2; score < 10; score++ {
 		row, receipt := writeValues(t, table, ctx, "", map[string]any{"score": score})
 		ids = append(ids, row.ID())
 		require.NoError(t, receipt.Wait())
-		require.NoError(t, store.Sync(ctx))
-		require.NoError(t, table.Checkpoint(ctx))
+		require.NoError(t, store.Flush(ctx))
+		require.NoError(t, table.writeCheckpoint(ctx))
 		checkpoint, found, _, err = table.readCheckpointVersion(ctx)
 		require.NoError(t, err)
 		require.True(t, found)
 		assert.Len(t, checkpoint.Meta.Coverage, 1)
-		require.NoError(t, table.Prune(ctx))
+		require.NoError(t, table.prune(ctx))
 		assert.Empty(t, server.ListObjects("checkpoint-coverage/tables/items/segments/"))
 	}
 
@@ -762,17 +836,17 @@ func TestCheckpointPublishCrash(t *testing.T) {
 	require.NoError(t, err)
 	row, receipt := writeValues(t, table, ctx, "", map[string]any{"score": 1})
 	require.NoError(t, receipt.Wait())
-	require.NoError(t, table.Checkpoint(ctx))
+	require.NoError(t, table.writeCheckpoint(ctx))
 	pointerBefore, ok := server.GetObject("checkpoint-publish-crash/tables/items/checkpoint.bin")
 	require.True(t, ok)
 	oldPointer := append([]byte(nil), pointerBefore.Content...)
 	_, receipt = table.Write(ctx, row.ID(), func(row *Row) error { return row.Set("score", 2) })
 	require.NoError(t, receipt.Wait())
-	require.NoError(t, store.Sync(ctx))
+	require.NoError(t, store.Flush(ctx))
 
 	base := store.storage
 	store.storage = &failCheckpointReplace{objectStore: base, fail: true}
-	err = table.Checkpoint(ctx)
+	err = table.writeCheckpoint(ctx)
 	assert.ErrorIs(t, err, errInjectedCheckpointCrash)
 	store.storage = base
 	pointerAfter, ok := server.GetObject("checkpoint-publish-crash/tables/items/checkpoint.bin")
@@ -801,8 +875,8 @@ func TestCheckpointConcurrentRebase(t *testing.T) {
 	require.NoError(t, err)
 	_, receipt := writeValues(t, first, ctx, "", map[string]any{"score": 1})
 	require.NoError(t, receipt.Wait())
-	require.NoError(t, firstStore.Sync(ctx))
-	require.NoError(t, first.Checkpoint(ctx))
+	require.NoError(t, firstStore.Flush(ctx))
+	require.NoError(t, first.writeCheckpoint(ctx))
 
 	secondStore, err := New("s3://table-test/checkpoint-race", WithBucket(bucket))
 	require.NoError(t, err)
@@ -810,13 +884,13 @@ func TestCheckpointConcurrentRebase(t *testing.T) {
 	require.NoError(t, err)
 	_, receipt = writeValues(t, first, ctx, "", map[string]any{"score": 2})
 	require.NoError(t, receipt.Wait())
-	require.NoError(t, firstStore.Sync(ctx))
+	require.NoError(t, firstStore.Flush(ctx))
 	barrier := &checkpointReplaceBarrier{objectStore: firstStore.storage, entered: make(chan struct{}, 2), release: make(chan struct{})}
 	firstStore.storage = barrier
 	secondStore.storage = barrier
 	errs := make(chan error, 2)
-	go func() { errs <- first.Checkpoint(ctx) }()
-	go func() { errs <- second.Checkpoint(ctx) }()
+	go func() { errs <- first.writeCheckpoint(ctx) }()
+	go func() { errs <- second.writeCheckpoint(ctx) }()
 	for range 2 {
 		select {
 		case <-barrier.entered:
@@ -847,7 +921,7 @@ func TestRefreshPruneRace(t *testing.T) {
 	require.NoError(t, err)
 	row, receipt := writeValues(t, writer, ctx, "", map[string]any{"name": "durable"})
 	require.NoError(t, receipt.Wait())
-	require.NoError(t, writerStore.Sync(ctx))
+	require.NoError(t, writerStore.Flush(ctx))
 
 	barrier := &checkpointListBarrier{objectStore: readerStore.storage, entered: make(chan struct{}), release: make(chan struct{})}
 	readerStore.storage = barrier
@@ -859,8 +933,8 @@ func TestRefreshPruneRace(t *testing.T) {
 		close(barrier.release)
 		t.Fatal("reader did not enter segment listing")
 	}
-	require.NoError(t, writer.Checkpoint(ctx))
-	require.NoError(t, writer.Prune(ctx))
+	require.NoError(t, writer.writeCheckpoint(ctx))
+	require.NoError(t, writer.prune(ctx))
 	close(barrier.release)
 	require.NoError(t, <-refreshResult)
 	loaded, err := reader.Read(ctx, row.ID())
@@ -887,7 +961,7 @@ func TestRefreshMissingSegment(t *testing.T) {
 	require.NoError(t, err)
 	_, receipt := writeValues(t, writer, ctx, "", map[string]any{"name": "uncovered"})
 	require.NoError(t, receipt.Wait())
-	require.NoError(t, writerStore.Sync(ctx))
+	require.NoError(t, writerStore.Flush(ctx))
 
 	barrier := &checkpointListBarrier{objectStore: readerStore.storage, entered: make(chan struct{}), release: make(chan struct{})}
 	readerStore.storage = barrier
@@ -939,7 +1013,7 @@ func TestCheckpointInvalid(t *testing.T) {
 		data, err := codec.Pack(objectShardedPointer, head)
 		require.NoError(t, err)
 		require.NoError(t, items.store.storage.Write(ctx, items.key("checkpoint.bin"), data))
-		assert.ErrorIs(t, items.Checkpoint(ctx), ErrInvalidSegment)
+		assert.ErrorIs(t, items.writeCheckpoint(ctx), ErrInvalidSegment)
 		retry, err := items.retryCheckpoint(ctx, "old", fs.ErrNotExist)
 		assert.False(t, retry)
 		assert.ErrorIs(t, err, ErrInvalidSegment)
@@ -950,21 +1024,21 @@ func TestCheckpointLists(t *testing.T) {
 	ctx := t.Context()
 	server, _ := testBucket(t)
 	items := openShards(t, server.URL())
-	require.NoError(t, items.Checkpoint(ctx))
+	require.NoError(t, items.writeCheckpoint(ctx))
 	original := items.store.storage
 	defer func() { items.store.storage = original }()
 	items.store.storage = checkpointListing{objectStore: original, err: fs.ErrPermission}
-	assert.ErrorIs(t, items.Checkpoint(ctx), fs.ErrPermission)
+	assert.ErrorIs(t, items.writeCheckpoint(ctx), fs.ErrPermission)
 	_, err := items.buildCheckpoint(ctx, checkpointPointer{}, 0)
 	assert.ErrorIs(t, err, fs.ErrPermission)
-	assert.ErrorIs(t, items.Prune(ctx), fs.ErrPermission)
+	assert.ErrorIs(t, items.prune(ctx), fs.ErrPermission)
 	items.store.storage = checkpointListing{objectStore: original, err: fs.ErrNotExist}
-	assert.NoError(t, items.Prune(ctx))
+	assert.NoError(t, items.prune(ctx))
 	files := fstest.MapFS{"note.txt": {}, "archive/file": {}}
 	entries, err := files.ReadDir(".")
 	require.NoError(t, err)
 	items.store.storage = checkpointListing{objectStore: original, entries: entries}
-	assert.NoError(t, items.Prune(ctx))
+	assert.NoError(t, items.prune(ctx))
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
 	_, err = items.segmentNames(canceled)

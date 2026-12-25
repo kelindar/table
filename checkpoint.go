@@ -15,15 +15,8 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// Checkpoint writes a replay snapshot built from durable objects only. Original
-// segments remain available until Prune. Superseded checkpoint objects are
-// collected after publication. A cleanup error can follow a successful publish.
-// It returns ErrCheckpointConflict when concurrent checkpoints keep replacing
-// the published pointer; the call is safe to retry.
-func (t *Table) Checkpoint(ctx context.Context) error {
-	return t.runActive(ctx, t.checkpointObjects)
-}
-
+// Build the checkpoint from durable objects only. Pruning runs separately
+// after publication so a failed checkpoint leaves the original segments intact.
 func (t *Table) checkpointObjects(ctx context.Context) error {
 	if err := t.loadSchema(ctx); err != nil {
 		return err
@@ -66,7 +59,7 @@ func (t *Table) checkpointObjects(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
-	return ErrCheckpointConflict
+	return errCheckpointConflict
 }
 
 func (t *Table) buildCheckpoint(ctx context.Context, head checkpointPointer, objects int) (*manifest, error) {
@@ -254,12 +247,8 @@ func (t *Table) mergeCheckpoint(checkpoint diskCheckpoint) error {
 	return nil
 }
 
-// Prune removes only segments named in the currently published checkpoint.
-// It is safe to retry after partial deletion; checkpoint objects remain intact.
-func (t *Table) Prune(ctx context.Context) error {
-	return t.runActive(ctx, t.pruneObjects)
-}
-
+// Delete only segments covered by the published checkpoint. Partial
+// deletion is safe to retry.
 func (t *Table) pruneObjects(ctx context.Context) error {
 	checkpoint, found, _, err := t.readCheckpointVersion(ctx)
 	if err != nil || !found {

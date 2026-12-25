@@ -80,12 +80,12 @@ func main() {
 	}()
 
 	drain := func() {
-		if err := store.Sync(ctx); err != nil {
+		if err := store.Flush(ctx); err != nil {
 			panic(err)
 		}
 	}
 	drainMulti := func() {
-		if err := multiStore.Sync(ctx); err != nil {
+		if err := multiStore.Flush(ctx); err != nil {
 			panic(err)
 		}
 	}
@@ -265,13 +265,6 @@ func main() {
 		})
 		drainMulti()
 		drain()
-
-		// This measures the full checkpoint operation, including S3 I/O.
-		b.Run("checkpoint/1000", func(int) {
-			if err := t.Checkpoint(ctx); err != nil {
-				panic(err)
-			}
-		})
 	}, bench.WithConfidence(95))
 }
 

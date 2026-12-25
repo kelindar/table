@@ -27,7 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestSyncError(t *testing.T) {
+func TestFlushError(t *testing.T) {
 	server, bucket := testBucket(t)
 	ctx := context.Background()
 	store, err := New("s3://table-test/tests", WithBucket(bucket))
@@ -38,12 +38,12 @@ func TestSyncError(t *testing.T) {
 	row, receipt := writeValues(t, table, ctx, "", nil)
 	waitCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
 	assert.ErrorIs(t, waitFor(waitCtx, receipt.done), context.DeadlineExceeded)
-	assert.ErrorIs(t, store.Sync(waitCtx), context.DeadlineExceeded)
+	assert.ErrorIs(t, store.Flush(waitCtx), context.DeadlineExceeded)
 	cancel()
 	id := row.ID()
 	server.DisableErrorSimulation()
 	require.NoError(t, receipt.Wait())
-	require.NoError(t, store.Sync(ctx))
+	require.NoError(t, store.Flush(ctx))
 
 	other, err := New("s3://table-test/tests", WithBucket(bucket))
 	require.NoError(t, err)
@@ -211,7 +211,7 @@ func TestConcurrentLifecycle(t *testing.T) {
 		}
 	}
 
-	// Keep refresh and sync running while the writers race Close.
+	// Keep refresh and flush running while the writers race Close.
 	stop := make(chan struct{})
 	var background sync.WaitGroup
 	background.Go(func() {
@@ -228,14 +228,14 @@ func TestConcurrentLifecycle(t *testing.T) {
 		assert.NoError(t, err)
 	})
 	background.Go(func() {
-		err := writerStore.Sync(ctx)
+		err := writerStore.Flush(ctx)
 		ready <- err
 		for err == nil {
 			select {
 			case <-stop:
 				return
 			default:
-				err = writerStore.Sync(ctx)
+				err = writerStore.Flush(ctx)
 			}
 		}
 		assert.ErrorIs(t, err, ErrClosed)
@@ -286,7 +286,7 @@ func TestPendingLimit(t *testing.T) {
 	_, rejected := table.Write(ctx, "", func(*Row) error { return nil })
 	assert.ErrorIs(t, rejected.Wait(), ErrBackpressure)
 	server.DisableErrorSimulation()
-	require.NoError(t, store.Sync(ctx))
+	require.NoError(t, store.Flush(ctx))
 }
 
 func TestStorageSchemaObjects(t *testing.T) {
@@ -425,7 +425,7 @@ func TestAcceptedRetry(t *testing.T) {
 		return fmt.Sprintf("retry-%d", id), nil
 	}
 	second, _ := writeValues(t, table, ctx, "", nil)
-	require.NoError(t, store.Sync(ctx))
+	require.NoError(t, store.Flush(ctx))
 	require.NoError(t, receipt.Wait())
 
 	store.encodeSegment = func(segmentOf[queued]) ([]byte, error) {
@@ -436,7 +436,7 @@ func TestAcceptedRetry(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, 1, pending)
 	store.encodeSegment = nil
-	require.NoError(t, store.Sync(ctx))
+	require.NoError(t, store.Flush(ctx))
 	require.NoError(t, receipt.Wait())
 
 	readerStore, err := New("s3://table-test/accepted-retry", WithBucket(bucket))
@@ -494,7 +494,7 @@ func TestReceiptDurable(t *testing.T) {
 		}
 	}
 	assert.Equal(t, 2, segmentWrites)
-	require.NoError(t, store.Sync(waitCtx))
+	require.NoError(t, store.Flush(waitCtx))
 	cancel()
 	readerStore, err := New("s3://table-test/response-loss", WithBucket(bucket))
 	require.NoError(t, err)
@@ -558,7 +558,7 @@ func TestQueueDeadline(t *testing.T) {
 	}
 
 	deadline, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
-	assert.ErrorIs(t, store.Sync(deadline), context.DeadlineExceeded)
+	assert.ErrorIs(t, store.Flush(deadline), context.DeadlineExceeded)
 	assert.ErrorIs(t, store.Close(deadline), context.DeadlineExceeded)
 	cancel()
 	close(objects.release)
@@ -629,7 +629,7 @@ func TestStorageContext(t *testing.T) {
 	cancel()
 	assert.ErrorIs(t, receipt.Wait(), context.Canceled)
 	waitCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	require.NoError(t, store.Sync(waitCtx))
+	require.NoError(t, store.Flush(waitCtx))
 	assert.NoError(t, receipt.Wait())
 	cancel()
 	require.NoError(t, store.Close(ctx))
@@ -733,7 +733,7 @@ func TestResourceLimits(t *testing.T) {
 		require.NoError(t, receipt.err)
 		receipts = append(receipts, receipt)
 	}
-	require.NoError(t, store.Sync(ctx))
+	require.NoError(t, store.Flush(ctx))
 	for _, receipt := range receipts {
 		require.NoError(t, receipt.Wait())
 	}
@@ -799,13 +799,13 @@ func BenchmarkBatchIntervals(b *testing.B) {
 					b.Fatal(receipt.err)
 				}
 				if (i+1)%128 == 0 {
-					if err := store.Sync(ctx); err != nil {
+					if err := store.Flush(ctx); err != nil {
 						b.Fatal(err)
 					}
 				}
 			}
 			b.StopTimer()
-			if err := store.Sync(ctx); err != nil {
+			if err := store.Flush(ctx); err != nil {
 				b.Fatal(err)
 			}
 			b.ReportMetric(float64(len(server.ListObjects("batch-interval/tables/items/segments/")))/float64(b.N), "segments/write")
@@ -836,7 +836,7 @@ func TestPendingLimits(t *testing.T) {
 	require.NoError(t, receipt.err)
 	_, rejected = second.Write(ctx, "", func(*Row) error { return nil })
 	assert.ErrorIs(t, rejected.Wait(), ErrBackpressure)
-	require.NoError(t, store.Sync(ctx))
+	require.NoError(t, store.Flush(ctx))
 	require.NoError(t, store.Close(ctx))
 }
 
@@ -863,7 +863,7 @@ func TestWriteNoop(t *testing.T) {
 	table, err := store.Open(ctx, "items", testSchema())
 	require.NoError(t, err)
 	row, receipt := writeValues(t, table, ctx, "", map[string]any{"name": "same"})
-	require.NoError(t, store.Sync(ctx))
+	require.NoError(t, store.Flush(ctx))
 	require.NoError(t, receipt.Wait())
 	baseline := len(server.ListObjects("noop/tables/items/segments/"))
 
@@ -874,7 +874,7 @@ func TestWriteNoop(t *testing.T) {
 	value, ok := unchanged.Get[string]("name")
 	assert.True(t, ok)
 	assert.Equal(t, "same", value)
-	require.NoError(t, store.Sync(ctx))
+	require.NoError(t, store.Flush(ctx))
 	assert.Equal(t, baseline, len(server.ListObjects("noop/tables/items/segments/")))
 
 	var retained *Row
@@ -892,7 +892,7 @@ func TestWriteNoop(t *testing.T) {
 	_, receipt = table.Write(ctx, row.ID(), func(row *Row) error { return row.Set("name", "same") })
 	require.NoError(t, receipt.err)
 	require.NotNil(t, receipt.done)
-	require.NoError(t, store.Sync(ctx))
+	require.NoError(t, store.Flush(ctx))
 	assert.Equal(t, baseline+1, len(server.ListObjects("noop/tables/items/segments/")))
 
 	_, receipt = table.Write(ctx, row.ID(), func(row *Row) error {
@@ -903,13 +903,13 @@ func TestWriteNoop(t *testing.T) {
 	})
 	require.NoError(t, receipt.err)
 	require.NotNil(t, receipt.done)
-	require.NoError(t, store.Sync(ctx))
+	require.NoError(t, store.Flush(ctx))
 	assert.Equal(t, baseline+2, len(server.ListObjects("noop/tables/items/segments/")))
 
 	_, receipt = table.Write(ctx, "", func(*Row) error { return nil })
 	require.NoError(t, receipt.err)
 	require.NotNil(t, receipt.done)
-	require.NoError(t, store.Sync(ctx))
+	require.NoError(t, store.Flush(ctx))
 	assert.Equal(t, baseline+3, len(server.ListObjects("noop/tables/items/segments/")))
 	require.NoError(t, store.Close(ctx))
 }
@@ -942,7 +942,37 @@ func (s *countRefreshList) count() int {
 	return s.segmentLists
 }
 
-func TestPeriodicRefreshStatus(t *testing.T) {
+func TestFlushRefresh(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	open := func() (*Store, *Table) {
+		store, err := New("s3://table-test/directions", WithBucket(bucket),
+			WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, store.Close(context.Background())) })
+		items, err := store.Open(ctx, "items", testSchema())
+		require.NoError(t, err)
+		return store, items
+	}
+	writerStore, writer := open()
+	readerStore, reader := open()
+	row, receipt := writeValues(t, writer, ctx, "", nil)
+
+	require.NoError(t, writer.Refresh(ctx))
+	require.Equal(t, 1, writer.Stats().PendingWrites)
+	require.NoError(t, writerStore.Flush(ctx))
+	require.NoError(t, receipt.Wait())
+
+	require.NoError(t, readerStore.Flush(ctx))
+	_, err := reader.Read(ctx, row.ID())
+	require.ErrorIs(t, err, ErrNotFound)
+	require.NoError(t, reader.Refresh(ctx))
+	_, err = reader.Read(ctx, row.ID())
+	require.NoError(t, err)
+}
+
+func TestPeriodicRefreshStats(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
 	writerStore, err := New("s3://table-test/periodic-refresh", WithBucket(bucket))
@@ -957,39 +987,29 @@ func TestPeriodicRefreshStatus(t *testing.T) {
 	require.NoError(t, err)
 	row, receipt := writeValues(t, writer, ctx, "", map[string]any{"name": "remote"})
 	require.NoError(t, receipt.Wait())
-	require.NoError(t, writerStore.Sync(ctx))
 
-	deadline := time.After(3 * time.Second)
-	for {
+	require.EventuallyWithT(t, func(check *assert.CollectT) {
 		_, err := reader.Read(ctx, row.ID())
-		if err == nil {
-			break
-		}
-		require.True(t, IsNotFound(err), "unexpected read error: %v", err)
-		select {
-		case <-deadline:
-			t.Fatal("periodic refresh did not load the remote row")
-		case <-time.After(5 * time.Millisecond):
-		}
-	}
-	lastSuccess, refreshErr := reader.RefreshStatus()
-	assert.False(t, lastSuccess.IsZero())
-	assert.NoError(t, refreshErr)
+		assert.NoError(check, err)
+	}, 3*time.Second, 5*time.Millisecond)
+	stats := reader.Stats()
+	assert.False(t, stats.LastRefresh.IsZero())
+	assert.NoError(t, stats.RefreshError)
 	assert.Positive(t, counting.count())
 
 	counting.mu.Lock()
 	counting.fail = true
 	counting.mu.Unlock()
 	assert.ErrorIs(t, reader.Refresh(ctx), errInjectedRefresh)
-	lastSuccess, refreshErr = reader.RefreshStatus()
-	assert.False(t, lastSuccess.IsZero())
-	assert.ErrorIs(t, refreshErr, errInjectedRefresh)
+	failed := reader.Stats()
+	assert.False(t, failed.LastRefresh.Before(stats.LastRefresh))
+	assert.ErrorIs(t, failed.RefreshError, errInjectedRefresh)
 	counting.mu.Lock()
 	counting.fail = false
 	counting.mu.Unlock()
 	require.NoError(t, reader.Refresh(ctx))
-	_, refreshErr = reader.RefreshStatus()
-	assert.NoError(t, refreshErr)
+	stats = reader.Stats()
+	assert.NoError(t, stats.RefreshError)
 
 	require.NoError(t, readerStore.Close(ctx))
 	listCount := counting.count()
@@ -1159,7 +1179,7 @@ func TestStorageQueue(t *testing.T) {
 
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	assert.ErrorIs(t, store.Sync(canceled), context.Canceled)
+	assert.ErrorIs(t, store.Flush(canceled), context.Canceled)
 
 	require.NoError(t, store.reservePending(1, 0))
 	receipt := newReceipt()
@@ -1176,7 +1196,7 @@ func TestStorageQueue(t *testing.T) {
 	assert.NoError(t, receipt.Wait())
 
 	assert.NoError(t, table.loadSchema(ctx))
-	assert.NoError(t, store.Sync(ctx))
+	assert.NoError(t, store.Flush(ctx))
 	assert.NoError(t, store.Close(ctx))
 }
 
@@ -1207,10 +1227,10 @@ func TestStorageFailureBranches(t *testing.T) {
 		t.Fatal("upload did not stall")
 	}
 	deadline, cancel := context.WithTimeout(ctx, time.Millisecond)
-	assert.ErrorIs(t, store.Sync(deadline), context.DeadlineExceeded)
+	assert.ErrorIs(t, store.Flush(deadline), context.DeadlineExceeded)
 	cancel()
 	close(objects.release)
-	require.NoError(t, store.Sync(ctx))
+	require.NoError(t, store.Flush(ctx))
 	require.NoError(t, receipt.Wait())
 
 	emptyStore, err := New("s3://table-test/missing-list", WithBucket(bucket))
@@ -1248,7 +1268,7 @@ func TestStorageDirectBranches(t *testing.T) {
 	_, err = emptyStore.Open(ctx, "items", nil)
 	assert.ErrorIs(t, err, ErrNotFound)
 
-	assert.ErrorIs(t, store.Sync(&countContext{cancelAt: 3}), context.Canceled)
+	assert.ErrorIs(t, store.Flush(&countContext{cancelAt: 3}), context.Canceled)
 
 	server.EnableErrorSimulation(mock.ErrorSimulation{InternalErrors: true})
 	_, err = store.Open(ctx, "other", testSchema())
@@ -1420,7 +1440,7 @@ func TestStorageTimeout(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
 	defer cancel()
 	<-ctx.Done()
-	assert.ErrorIs(t, store.Sync(ctx), context.DeadlineExceeded)
+	assert.ErrorIs(t, store.Flush(ctx), context.DeadlineExceeded)
 	assert.NoError(t, store.Close(context.Background()))
 }
 
@@ -1506,12 +1526,12 @@ func BenchmarkReplication(b *testing.B) {
 							return
 						}
 						if (n/writers+1)%2048 == 0 {
-							if errs[i] = stores[i].Sync(ctx); errs[i] != nil {
+							if errs[i] = stores[i].Flush(ctx); errs[i] != nil {
 								return
 							}
 						}
 					}
-					errs[i] = stores[i].Sync(ctx)
+					errs[i] = stores[i].Flush(ctx)
 				})
 			}
 			group.Wait()
@@ -1527,8 +1547,8 @@ func BenchmarkReplication(b *testing.B) {
 		})
 		measure("idle", func() { require.NoError(b, tables[0].Refresh(ctx)) })
 		measure("checkpoint", func() {
-			require.NoError(b, tables[0].Checkpoint(ctx))
-			require.NoError(b, tables[0].Prune(ctx))
+			require.NoError(b, tables[0].writeCheckpoint(ctx))
+			require.NoError(b, tables[0].prune(ctx))
 		})
 		var reader *Table
 		measure("cold", func() {
@@ -1545,8 +1565,8 @@ func BenchmarkReplication(b *testing.B) {
 		_, receipt := tables[0].Write(ctx, id, func(row *Row) error { return row.Set("i", -1) })
 		require.NoError(b, receipt.Wait())
 		measure("incremental", func() {
-			require.NoError(b, tables[0].Checkpoint(ctx))
-			require.NoError(b, tables[0].Prune(ctx))
+			require.NoError(b, tables[0].writeCheckpoint(ctx))
+			require.NoError(b, tables[0].prune(ctx))
 		})
 		measure("refresh", func() { require.NoError(b, reader.Refresh(ctx)) })
 		row, err := reader.Read(ctx, id)
@@ -1761,7 +1781,7 @@ func TestRefreshUpload(t *testing.T) {
 				t.Fatal(ctx.Err())
 			}
 			_, receipt := writeValues(t, items, ctx, "", map[string]any{"name": "new"})
-			require.NoError(t, store.Sync(ctx))
+			require.NoError(t, store.Flush(ctx))
 			require.NoError(t, receipt.Wait())
 			if publish {
 				// A peer can publish the new segment in a checkpoint before
@@ -1771,7 +1791,7 @@ func TestRefreshUpload(t *testing.T) {
 				defer func() { assert.NoError(t, peer.Close(context.Background())) }()
 				other, err := peer.Open(ctx, "items", nil)
 				require.NoError(t, err)
-				require.NoError(t, other.Checkpoint(ctx))
+				require.NoError(t, other.writeCheckpoint(ctx))
 			}
 			close(barrier.release)
 			require.NoError(t, <-refreshed)

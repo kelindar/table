@@ -10,7 +10,7 @@ func newReceipt() Receipt {
 // durable using the context passed to Insert, Write, Delete, or Restore. A write
 // that staged no change succeeds immediately. A canceled wait does not undo an
 // admitted mutation or stop its upload. Its durable outcome may be unresolved;
-// use Store.Sync with a fresh context to drain pending writes.
+// use Store.Flush with a fresh context to drain pending writes.
 // Wait may be called concurrently or repeatedly. Completion takes precedence
 // over cancellation when the mutation is already known to be durable.
 func (r Receipt) Wait() error {

@@ -94,8 +94,9 @@ if err := receipt.Wait(); err != nil {
 }
 ```
 
-An accepted write shows up locally right away. `receipt.Wait()` reports
-any error and waits for S3 to save the change.
+An accepted write shows up locally right away and uploads automatically.
+`receipt.Wait()` reports errors and waits for S3 to save that write.
+You don't need to call `Flush` first.
 
 To put the book on sale, we only need its ID and the new price.
 
@@ -234,24 +235,36 @@ Use the same model that produced the stored vectors.
 
 ## How do writers stay in sync?
 
-By default, the store checks active tables for changes in S3 every five
-seconds. It skips busy tables until a later poll. To see the sale price
-sooner in another process, call `books.Refresh(ctx)` there after the first
-writer's receipt succeeds. If two writers change the same price, the latest
-timestamp wins. The writer ID breaks ties.
+Both uploads and refreshes happen automatically. Most applications can
+leave both to the store.
 
-`store.Sync(ctx)` waits for your own writes to reach S3. It snapshots each
-open table's queue separately. A write accepted after its table's snapshot
-may need another `Sync`.
+| Operation | Default behavior | When to call it yourself |
+| --- | --- | --- |
+| `store.Flush(ctx)` | Uploads start after a 10 ms batching delay, sooner for full batches. | Send pending writes across all open tables and wait for S3. |
+| `books.Refresh(ctx)` | Active tables check S3 every 5 seconds. | Pull other writers' changes into this table before reading. |
 
-`books.Refresh(ctx)` reads changes from S3. If a price is out of date,
-`books.RefreshStatus()` gives you the last successful load or refresh time
-and the latest merge error.
+Use `table.WithFlushInterval` and `table.WithRefreshInterval` to tune the
+intervals. Upload retries can delay writes. Busy tables may skip a refresh,
+and idle tables poll less often.
+
+To see the sale price immediately in another process, wait for
+`sale.Wait()` to succeed in the writer, then call `books.Refresh(ctx)` in
+the reader. If two writers change the same price, the latest timestamp
+wins. The writer ID breaks ties.
+
+`Flush` takes a separate snapshot of each table's queue. Writes accepted
+after that snapshot may need another flush. A refresh only reads from S3.
+If a price looks stale, check `books.Stats().LastRefresh` and
+`books.Stats().RefreshError`.
+
+The store automatically checkpoints durable writes and prunes the segments
+covered by each published checkpoint. Closing the store drains pending
+writes and attempts a final cleanup.
 
 ### Pending writes and recovery
 
 If your context expires while you wait, an accepted upload continues.
-Use a fresh context for `store.Sync(ctx)` before deciding whether to retry.
+Use a fresh context for `store.Flush(ctx)` before deciding whether to retry.
 You can check the current backlog without waiting for it to drain.
 
 ```go
@@ -260,7 +273,7 @@ fmt.Printf("%d writes waiting for S3 (%d bytes)\n", stats.PendingWrites, stats.P
 ```
 
 If the queue fills up, `receipt.Wait()` returns `table.ErrBackpressure`.
-Wait for `store.Sync(ctx)` to succeed before retrying the rejected write.
+Wait for `store.Flush(ctx)` to succeed before retrying the rejected write.
 
 By default, a crash can lose writes that haven't reached S3. Pass
 `table.WithWAL(dir)` to `table.New` to save accepted writes in a local

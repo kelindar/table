@@ -163,8 +163,8 @@ func TestMutationModel(t *testing.T) {
 	for round := range 8 {
 		for step := range 250 {
 			if step == 125 {
-				require.NoError(t, store.Sync(ctx))
-				require.NoError(t, items.Checkpoint(ctx))
+				require.NoError(t, store.Flush(ctx))
+				require.NoError(t, items.writeCheckpoint(ctx))
 			}
 			if len(model) == 0 || rng.Intn(12) == 0 {
 				row, _ := writeValues(t, items, ctx, "", map[string]any{"score": step})
@@ -319,7 +319,7 @@ func TestWriteAtomic(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	require.NoError(t, store.Sync(ctx))
+	require.NoError(t, store.Flush(ctx))
 	final, err := table.Read(ctx, created.ID())
 	require.NoError(t, err)
 	count, ok := final.Get[float64]("count")
