@@ -907,12 +907,15 @@ func TestInspection(t *testing.T) {
 	require.NoError(t, err)
 	var plan string
 	var scanned, matched, returned, elapsed int
+	started := time.Now()
 	require.NoError(t, db.QueryRow("EXPLAIN ANALYZE SELECT n FROM items WHERE n>=? ORDER BY n LIMIT 1", 2).Scan(&plan, &scanned, &matched, &returned, &elapsed))
 	assert.Contains(t, plan, "TOP N")
 	assert.Equal(t, 3, scanned)
 	assert.Equal(t, 2, matched)
 	assert.Equal(t, 1, returned)
-	assert.Positive(t, elapsed)
+	// A fast query can start and finish within the same clock tick.
+	assert.GreaterOrEqual(t, elapsed, 0)
+	assert.LessOrEqual(t, int64(elapsed), time.Since(started).Nanoseconds())
 	require.NoError(t, db.QueryRow("EXPLAIN ANALYZE SELECT n FROM items").Scan(&plan, &scanned, &matched, &returned, &elapsed))
 	assert.Equal(t, 3, returned)
 	var name string
