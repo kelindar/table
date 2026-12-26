@@ -12,6 +12,7 @@ import (
 	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/identity"
+	"github.com/kelindar/table/internal/row"
 	"github.com/zeebo/xxh3"
 )
 
@@ -79,7 +80,7 @@ func (root *tableRoot) decode(data []byte) bool {
 	return true
 }
 
-func (t *Table) readCurrent(ctx context.Context, root tableRoot, mode checkpointMode) (checkpoint.Manifest, error) {
+func (t *Table) readCurrent(ctx context.Context, root tableRoot, mode row.Mode) (checkpoint.Manifest, error) {
 	m, err := t.readManifest(ctx, root.Head, mode)
 	if err == nil && root.Coverage.ID != "" {
 		m.Meta.Coverage, err = t.coverage(ctx, root)
@@ -87,7 +88,7 @@ func (t *Table) readCurrent(ctx context.Context, root tableRoot, mode checkpoint
 	return m, err
 }
 
-func (t *Table) readManifest(ctx context.Context, head checkpoint.Pointer, mode checkpointMode) (checkpoint.Manifest, error) {
+func (t *Table) readManifest(ctx context.Context, head checkpoint.Pointer, mode row.Mode) (checkpoint.Manifest, error) {
 	switch {
 	case head.ID == "":
 		return checkpoint.Manifest{Meta: diskCheckpoint{SchemaHash: t.hash, Records: make(map[string]recordState)}}, nil
@@ -106,7 +107,7 @@ func (t *Table) readManifest(ctx context.Context, head checkpoint.Pointer, mode 
 	if !m.Valid() {
 		return checkpoint.Manifest{}, ErrInvalidSegment
 	}
-	if err := t.validateHeader(m.Meta); err != nil {
+	if err := checkpoint.ValidateHeader(m.Meta, t.hash); err != nil {
 		return checkpoint.Manifest{}, err
 	}
 	m.Meta.Records = nil
@@ -129,12 +130,12 @@ func (t *Table) readParts(ctx context.Context, head checkpoint.Pointer) ([]byte,
 	return data, nil
 }
 
-func (t *Table) readShard(ctx context.Context, m checkpoint.Manifest, i int, mode checkpointMode) (map[string]recordState, error) {
+func (t *Table) readShard(ctx context.Context, m checkpoint.Manifest, i int, mode row.Mode) (map[string]recordState, error) {
 	c, err := t.readCheckpointObject(ctx, m.Shards[i].ID, mode)
 	if err != nil {
 		return nil, err
 	}
-	if len(c.Coverage) != 0 || newer(c.MaxClock, m.Meta.MaxClock) {
+	if len(c.Coverage) != 0 || c.MaxClock.Newer(m.Meta.MaxClock) {
 		return nil, ErrInvalidSegment
 	}
 	start, end := checkpoint.Start(m.Shards, i), m.Shards[i].End

@@ -102,7 +102,7 @@ func (t *Table) replay(pos wal.Position, payload []byte) error {
 	if err := t.validateMutation(&m); err != nil {
 		return fmt.Errorf("table: validate WAL record: %w", err)
 	}
-	row, changed, err := t.fields.prepareMutation(t.records[m.ID], m, cacheRows)
+	row, changed, err := m.Prepare(t.records[m.ID], t.fields, cacheRows)
 	if err != nil || !changed {
 		return err
 	}

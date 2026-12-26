@@ -194,7 +194,7 @@ func (t *Table) coverage(ctx context.Context, root tableRoot) ([]string, error) 
 		if err := codec.Unpack(objectCoverage, data, &names); err != nil {
 			return nil, err
 		}
-		return names, validateCoverage(names)
+		return names, checkpoint.ValidateCoverage(names)
 	}
 	head := root.Head
 	if head.Parts != 0 {
@@ -212,7 +212,7 @@ func (t *Table) coverage(ctx context.Context, root tableRoot) ([]string, error) 
 	if err := codec.Unpack(objectCheckpoint, data, &header); err != nil {
 		return nil, err
 	}
-	return header.Coverage, validateCoverage(header.Coverage)
+	return header.Coverage, checkpoint.ValidateCoverage(header.Coverage)
 }
 
 // Version loads v as a read-only table. A missing or released version

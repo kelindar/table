@@ -27,14 +27,3 @@ func rowChanges(row Row) (string, cell, map[string]cell) {
 	// The queued mutation must not share the returned row's mutable edits.
 	return "", cell{}, maps.Clone(row.edits)
 }
-
-func newer(a, b stamp) bool {
-	switch {
-	case a.Physical != b.Physical:
-		return a.Physical > b.Physical
-	case a.Logical != b.Logical:
-		return a.Logical > b.Logical
-	default:
-		return a.Actor > b.Actor
-	}
-}

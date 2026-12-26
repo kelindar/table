@@ -2,68 +2,28 @@ package table
 
 import (
 	"errors"
-	"slices"
 
 	"github.com/kelindar/bitmap"
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/column"
+	"github.com/kelindar/table/internal/row"
 	"github.com/kelindar/table/internal/schema"
 	"github.com/tidwall/gjson"
 )
-
-// Cells retain the stored dictionary index and original packed vector bytes.
-func columnCell(ref *column.Ref, name string, d definition) (cell, []byte) {
-	if !d.Kind.Binary() {
-		doc, _ := ref.Block.Row.At(ref.Slot)
-		if v, ok := storedCell(codec.Lookup(doc, name), d, nil); ok {
-			return v, nil
-		}
-		return cell{}, nil
-	}
-	data, ok := ref.Block.Fields[name].At(ref.Slot)
-	if !ok {
-		return cell{}, nil
-	}
-	return cell{Type: d.Kind, Text: codec.Borrow(data)}, data
-}
-
-// Materialize one private row for mutation, JSON export or row checkpoints.
-func (raw *rowPayload) loadRecord(r recordState, defs fields) error {
-	ref := r.Base
-	switch {
-	case raw.json != nil:
-		return nil
-	case ref == nil:
-		return raw.load(r.Payload)
-	}
-	doc, _ := ref.Block.Row.At(ref.Slot)
-	raw.json = slices.Clone(doc)
-	if len(doc) == 0 {
-		raw.json = []byte("{}")
-	}
-	for name := range ref.Block.Fields {
-		if v, _ := columnCell(ref, name, defs[name]); v.Type != 0 {
-			if err := raw.patch(name, v, defs); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
 
 // Write the scalar object directly into _row. Binary offsets are local
 // to the input frame, so only their referenced bytes survive the split.
 // Input is validated on admission or load. Check the field count against
 // the stamps without parsing the finished document a second time.
-func (defs fields) appendColumns(b *column.Block, slot uint32, raw rowPayload, remaining int) error {
+func (defs fields) appendColumns(b *column.Block, slot uint32, raw row.Payload, remaining int) error {
 	sep := byte('{')
 	var err error
-	gjson.Parse(codec.Borrow(raw.json)).ForEach(func(k, v gjson.Result) bool {
+	gjson.Parse(codec.Borrow(raw.JSON)).ForEach(func(k, v gjson.Result) bool {
 		remaining--
 		name := k.String()
 		d := defs[name]
 		if d.Kind.Binary() {
-			data, ok := binaryField(v, d, raw.data)
+			data, ok := schema.BinaryField(v, d, raw.Data)
 			if !ok {
 				err = ErrInvalidSegment
 				return false
@@ -71,7 +31,7 @@ func (defs fields) appendColumns(b *column.Block, slot uint32, raw rowPayload, r
 			b.AppendBinary(name, slot, d.Size, data)
 			return true
 		}
-		value, ok := storedCell(v, d, nil)
+		value, ok := schema.StoredCell(v, d, nil)
 		if !ok {
 			err = ErrInvalidSegment
 			return false
@@ -80,7 +40,7 @@ func (defs fields) appendColumns(b *column.Block, slot uint32, raw rowPayload, r
 			b.IndexBool(name, slot, value.Integer)
 		}
 		if b.Row.Data == nil {
-			b.Row.Data = make([]byte, 0, min(len(raw.json), inlineLimit)*blockRows)
+			b.Row.Data = make([]byte, 0, min(len(raw.JSON), row.InlineLimit)*blockRows)
 		}
 		b.Row.Data = append(b.Row.Data, sep)
 		sep = ','
@@ -135,11 +95,11 @@ func (defs fields) newBlock(ids []string, records map[string]recordState) *colum
 
 func (defs fields) buildBlock(ids []string, records map[string]recordState) (*column.Block, error) {
 	b := defs.newBlock(ids, records)
-	var buf rowBuffer
+	var buf row.Buffer
 	size := 0
 	for i, id := range ids {
 		r := records[id]
-		var raw rowPayload
+		var raw row.Payload
 		var err error
 		switch {
 		case r.Base != nil:
@@ -147,14 +107,14 @@ func (defs fields) buildBlock(ids []string, records map[string]recordState) (*co
 		case len(r.Payload) == 0:
 			continue
 		case r.Payload[0] == '{':
-			raw.json = r.Payload
+			raw.JSON = r.Payload
 		default:
-			raw, err = buf.cached(r.Payload)
+			raw, err = buf.Cached(r.Payload)
 		}
 		if err != nil {
 			return nil, err
 		}
-		size += len(raw.json) + len(raw.data)
+		size += len(raw.JSON) + len(raw.Data)
 		if size > maxBlockBytes {
 			return nil, ErrTooLarge
 		}

@@ -6,11 +6,9 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
-	"math"
 	"path"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/codec"
@@ -291,7 +289,7 @@ func (t *Table) validateSegment(seg segment) error {
 // Normalize old Base64 cells in the owned segment or WAL entry before replay.
 func (t *Table) validateMutation(m *mutation) error {
 	switch {
-	case validateID(m.ID) != nil || !validStamp(m.Stamp) || m.Existence > existenceDeleted,
+	case validateID(m.ID) != nil || !m.Stamp.Valid() || m.Existence > existenceDeleted,
 		m.Field != "" && len(m.Values) != 0 || m.Existence == existenceUnchanged && m.Field == "" && len(m.Values) == 0,
 		m.Field == "" && m.Value != (cell{}):
 		return ErrInvalidSegment
@@ -312,69 +310,25 @@ func (t *Table) validateMutation(m *mutation) error {
 	return nil
 }
 
-func (t *Table) validateEdit(id string, value *cell) error {
-	if value.Type == column.LegacyVector {
-		field := t.fields[id]
-		if field.Kind != column.Vector32 || field.Stored == "" || value.Number != 0 || value.Integer != 0 {
-			return ErrInvalidSegment
-		}
-		decoded, ok := binaryJSON(value.Text, field)
-		if !ok {
-			return ErrInvalidSegment
-		}
-		*value = decoded
+func (t *Table) maxValueBytes() int {
+	if t.store == nil {
+		return 0
 	}
-	return t.validateValue(id, *value)
+	return t.store.options.MaxValueBytes
 }
 
-func (t *Table) validateValue(id string, value cell) error {
-	field, ok := t.fields[id]
-	if !ok || value.Type != field.Kind || !field.Accepts(value) {
-		return ErrInvalidSegment
-	}
-	switch value.Type {
-	case column.Dictionary:
-		if !field.ValidIndex(value.Number) || value.Text != "" || value.Integer != 0 {
-			return ErrInvalidSegment
-		}
-	case column.Text, column.Blob, column.JSON, column.Vector8, column.Vector16, column.Vector32:
-		if value.Type == column.Text && !utf8.ValidString(value.Text) {
-			return ErrInvalidSegment
-		}
-		if value.Type == column.JSON {
-			normalized, ok := codec.NormalizeJSON(value.Text)
-			if !ok || normalized != value.Text {
-				return ErrInvalidSegment
-			}
-		}
-		if field.Size > 0 && !field.Kind.VectorWidth().Valid(value.Text, field.Dims) {
-			return ErrInvalidSegment
-		}
-		switch {
-		case value.Number != 0 || value.Integer != 0:
-			return ErrInvalidSegment
-		case t.store != nil && t.store.options.MaxValueBytes > 0 && len(value.Text) > t.store.options.MaxValueBytes:
-			return ErrInvalidSegment
-		}
-	case column.Real:
-		if math.IsNaN(value.Number) || math.IsInf(value.Number, 0) || value.Text != "" || value.Integer != 0 {
-			return ErrInvalidSegment
-		}
-	case column.DateTime, column.Integer, column.Boolean:
-		if value.Type == column.Boolean && (value.Integer < 0 || value.Integer > 1) {
-			return ErrInvalidSegment
-		}
-		if value.Text != "" || value.Number != 0 {
-			return ErrInvalidSegment
-		}
-	default:
+func (t *Table) validateEdit(id string, value *cell) error {
+	if !column.ValidEdit(t.fields[id], value, t.maxValueBytes()) {
 		return ErrInvalidSegment
 	}
 	return nil
 }
 
-func validStamp(s stamp) bool {
-	return s.Physical > 0 && identity.Valid(s.Actor)
+func (t *Table) validateValue(id string, value cell) error {
+	if !column.ValidValue(t.fields[id], value, t.maxValueBytes()) {
+		return ErrInvalidSegment
+	}
+	return nil
 }
 
 func (t *Table) prepare(items []queued, size int64) (*batch, error) {

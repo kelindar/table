@@ -563,7 +563,7 @@ func TestMutationClock(t *testing.T) {
 	require.NoError(t, err)
 	second, err := table.nextStamp()
 	require.NoError(t, err)
-	assert.True(t, newer(second, first))
+	assert.True(t, second.Newer(first))
 	future := stamp{Physical: second.Physical + 1, Logical: 7}
 	table.observe(future)
 	assert.Equal(t, future.Physical, table.clock.Physical)

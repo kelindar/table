@@ -82,7 +82,11 @@ func (d Definition) Resolve(value Cell) Cell {
 }
 
 // TextCell encodes text or looks up a dictionary label.
-func (d Definition) TextCell(value string) (Cell, bool) {
+func (d Definition) TextCell(input any) (Cell, bool) {
+	value, ok := input.(string)
+	if !ok {
+		return Cell{}, false
+	}
 	if d.Kind == Text {
 		return Cell{Type: Text, Text: value}, true
 	}

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kelindar/table/internal/codec"
+	"github.com/kelindar/table/internal/row"
 	column "github.com/kelindar/table/internal/schema"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -116,18 +117,18 @@ func TestTypedRows(t *testing.T) {
 	require.NoError(t, receipt.Wait())
 	input[0] = 3
 	assertTypedRow(t, created)
-	row := mustRead(ctx, t, tbl, created.ID())
-	raw, err := row.unpack(new(rowBuffer))
+	snapshot := mustRead(ctx, t, tbl, created.ID())
+	raw, err := snapshot.unpack(new(row.Buffer))
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"s":1,"v":0}`, string(raw))
-	assertTypedRow(t, row)
+	assertTypedRow(t, snapshot)
 	require.NoError(t, tbl.writeCheckpoint(ctx))
 	require.NoError(t, tbl.prune(ctx))
 	require.NoError(t, store.Close(ctx))
 	store = open()
 	tbl = mustOpen(ctx, t, store, "items", nil)
-	row = mustRead(ctx, t, tbl, created.ID())
-	assertTypedRow(t, row)
+	snapshot = mustRead(ctx, t, tbl, created.ID())
+	assertTypedRow(t, snapshot)
 	require.NoError(t, store.Close(ctx))
 }
 
@@ -226,7 +227,7 @@ func TestColumnChecks(t *testing.T) {
 			require.NoError(t, r.Set("x", tc.yes))
 			assert.ErrorIs(t, r.Set("x", tc.no), ErrInvalidValue)
 			tbl := Table{fields: defs}
-			v, ok := cellFrom(tc.no, defs["x"])
+			v, ok := column.CellFrom(tc.no, defs["x"])
 			require.True(t, ok)
 			assert.ErrorIs(t, tbl.validateValue("x", v), ErrInvalidSegment)
 			raw, err := r.MarshalJSON()

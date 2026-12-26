@@ -9,6 +9,7 @@ import (
 
 	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/codec"
+	"github.com/kelindar/table/internal/row"
 	column "github.com/kelindar/table/internal/schema"
 	"github.com/kelindar/table/internal/store"
 	"github.com/kelindar/table/internal/upload"
@@ -46,7 +47,7 @@ var (
 	// ErrInvalidID reports an empty or path-like table or row ID.
 	ErrInvalidID = errors.New("table: invalid ID")
 	// ErrInvalidValue reports a value whose type is not accepted by its field.
-	ErrInvalidValue = errors.New("table: invalid value")
+	ErrInvalidValue = row.ErrInvalidValue
 	// ErrReadOnly reports an attempt to modify a historical table.
 	ErrReadOnly = errors.New("table: read-only version")
 	// ErrNotFound reports a missing table, version or row.
@@ -61,7 +62,7 @@ var (
 	ErrTooLarge = store.ErrTooLarge
 	// ErrInvalidSegment reports a stored segment or checkpoint that violates
 	// the table schema or timestamp format.
-	ErrInvalidSegment = errors.New("table: invalid segment")
+	ErrInvalidSegment = checkpoint.ErrInvalidSegment
 	// errCheckpointConflict reports repeated concurrent checkpoint pointer updates.
 	errCheckpointConflict = errors.New("table: checkpoint pointer changed repeatedly")
 )
@@ -230,22 +231,16 @@ type batch struct {
 
 type recordState = codec.Record
 
-type existence uint8
+type mutation = row.Mutation
+type existence = row.Existence
 
 const (
-	existenceUnchanged existence = iota
-	existenceVisible
-	existenceDeleted
+	existenceUnchanged = row.Unchanged
+	existenceVisible   = row.Visible
+	existenceDeleted   = row.Deleted
+	keepFrames         = row.KeepFrames
+	cacheRows          = row.CacheRows
 )
-
-type mutation struct {
-	ID        string
-	Stamp     stamp
-	Existence existence
-	Field     string
-	Value     cell
-	Values    map[string]cell
-}
 
 type segment = segmentOf[mutation]
 

@@ -9,6 +9,7 @@ import (
 
 	kbinary "github.com/kelindar/binary"
 	"github.com/kelindar/table/internal/column"
+	"github.com/kelindar/table/internal/identity"
 )
 
 // Checkpoint retains durable rows and the segments safe to prune after publication.
@@ -34,6 +35,23 @@ type Stamp struct {
 	Physical int64
 	Logical  uint32
 	Actor    string
+}
+
+// Valid reports whether a stamp identifies a persisted write.
+func (a Stamp) Valid() bool {
+	return a.Physical > 0 && identity.Valid(a.Actor)
+}
+
+// Newer compares hybrid timestamps, using the writer ID to break ties.
+func (a Stamp) Newer(b Stamp) bool {
+	switch {
+	case a.Physical != b.Physical:
+		return a.Physical > b.Physical
+	case a.Logical != b.Logical:
+		return a.Logical > b.Logical
+	default:
+		return a.Actor > b.Actor
+	}
 }
 
 // Encode record and field maps directly without reflection over their entries.

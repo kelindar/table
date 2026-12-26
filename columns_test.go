@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/kelindar/table/internal/codec"
+	"github.com/kelindar/table/internal/schema"
 	"github.com/kelindar/table/internal/simd"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -276,7 +277,7 @@ func TestColumnDelta(t *testing.T) {
 	const id = "row-0001"
 	put := func(n int64, vec []float32) {
 		t.Helper()
-		v, ok := cellFrom(vec, tbl.fields["v"])
+		v, ok := schema.CellFrom(vec, tbl.fields["v"])
 		require.True(t, ok)
 		require.NoError(t, tbl.apply(mutation{ID: id, Field: "v", Value: v, Stamp: stamp{Actor: "delta-edit", Physical: n}}))
 	}
@@ -306,7 +307,7 @@ func BenchmarkColumnAdmission(b *testing.B) {
 		for j := range v {
 			v[j] = rnd.Float32()
 		}
-		value, ok := cellFrom(v, defs["v"])
+		value, ok := schema.CellFrom(v, defs["v"])
 		require.True(b, ok)
 		ms = append(ms, mutation{Field: "v", ID: strconv.Itoa(i), Existence: existenceVisible, Value: value, Stamp: stamp{Physical: 1, Actor: "a"}})
 	}
@@ -383,7 +384,7 @@ func BenchmarkBooleanFind(b *testing.B) {
 	tbl.fields = mustFields(Schema{nameField: textType, scoreField: realType, flagField: booleanType})
 	for i := range blockRows {
 		id := fmt.Sprintf("row-%04d", i)
-		v, _ := boolCell(i%8 == 0, true)
+		v, _ := schema.CellFrom(i%8 == 0, schema.Definition{Kind: schema.Boolean})
 		require.NoError(b, tbl.apply(mutation{ID: id, Field: flagField, Value: v, Stamp: stamp{Physical: 2, Actor: "boolean-bench"}}))
 	}
 	tbl.initColumns()

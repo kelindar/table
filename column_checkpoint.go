@@ -9,8 +9,10 @@ import (
 
 	kbinary "github.com/kelindar/binary"
 	"github.com/kelindar/bitmap"
+	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/column"
+	"github.com/kelindar/table/internal/row"
 	"github.com/kelindar/table/internal/schema"
 	"github.com/tidwall/gjson"
 )
@@ -41,11 +43,11 @@ func (t *Table) packCheckpoint(c diskCheckpoint) ([]byte, error) {
 		if r.Base == nil {
 			continue
 		}
-		var row rowPayload
-		if err := row.loadRecord(r, t.fields); err != nil {
+		var raw row.Payload
+		if err := raw.LoadRecord(r, t.fields); err != nil {
 			return nil, err
 		}
-		r.Payload, r.Base = row.compress(), nil
+		r.Payload, r.Base = raw.Compress(), nil
 		c.Records[id] = r
 	}
 	return codec.Pack(objectCheckpoint, c)
@@ -104,7 +106,7 @@ func (t *Table) bindColumns(page *columnCheckpoint) error {
 	if !t.fields.seal(b, n) {
 		return ErrInvalidSegment
 	}
-	if err := t.validateHeader(c); err != nil {
+	if err := checkpoint.ValidateHeader(c, t.hash); err != nil {
 		return err
 	}
 	refs := make([]column.Ref, n)
@@ -114,7 +116,7 @@ func (t *Table) bindColumns(page *columnCheckpoint) error {
 		values += col.Valid.Count()
 	}
 	for id, r := range c.Records {
-		if !validRecord(id, r, c.MaxClock) || len(r.Payload) != 8 {
+		if !checkpoint.ValidRecord(id, r, c.MaxClock) || len(r.Payload) != 8 {
 			return ErrInvalidSegment
 		}
 		slot := binary.LittleEndian.Uint32(r.Payload)
@@ -153,8 +155,8 @@ func (t *Table) checkSlot(ref *column.Ref, stamps map[string]stamp, clock stamp)
 	count := 0
 	for name, s := range stamps {
 		d := t.fields[name]
-		v, _ := columnCell(ref, name, d)
-		if v.Type == 0 || !validStamp(s) || newer(s, clock) || t.validateValue(name, v) != nil {
+		v, _ := row.ColumnCell(ref, name, d)
+		if v.Type == 0 || !s.Valid() || s.Newer(clock) || t.validateValue(name, v) != nil {
 			return 0, ErrInvalidSegment
 		}
 		if d.Kind == schema.Boolean {

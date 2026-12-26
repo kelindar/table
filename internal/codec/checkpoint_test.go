@@ -146,3 +146,15 @@ func TestInvalidCheckpoint(t *testing.T) {
 		})
 	}
 }
+
+func TestStamp(t *testing.T) {
+	base := Stamp{Physical: 1, Logical: 2, Actor: "a"}
+	assert.True(t, base.Valid())
+	assert.False(t, Stamp{Physical: 1, Actor: "../x"}.Valid())
+	assert.False(t, Stamp{Actor: "a"}.Valid())
+	assert.False(t, base.Newer(base))
+	for _, next := range []Stamp{{Physical: 2}, {Physical: 1, Logical: 3}, {Physical: 1, Logical: 2, Actor: "b"}} {
+		assert.True(t, next.Newer(base))
+		assert.False(t, base.Newer(next))
+	}
+}

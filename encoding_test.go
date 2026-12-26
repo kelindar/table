@@ -123,10 +123,10 @@ func TestEncodingHelpers(t *testing.T) {
 	}})
 	assert.Len(t, many, 2)
 
-	assert.True(t, newer(stamp{Physical: 2}, marker))
-	assert.True(t, newer(stamp{Physical: 1, Logical: 2}, stamp{Physical: 1, Logical: 1}))
-	assert.True(t, newer(stamp{Physical: 1, Logical: 2, Actor: "b"}, stamp{Physical: 1, Logical: 2, Actor: "a"}))
-	assert.False(t, newer(marker, marker))
+	assert.True(t, stamp{Physical: 2}.Newer(marker))
+	assert.True(t, stamp{Physical: 1, Logical: 2}.Newer(stamp{Physical: 1, Logical: 1}))
+	assert.True(t, stamp{Physical: 1, Logical: 2, Actor: "b"}.Newer(stamp{Physical: 1, Logical: 2, Actor: "a"}))
+	assert.False(t, marker.Newer(marker))
 }
 
 func TestObjectDecodeErrors(t *testing.T) {

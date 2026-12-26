@@ -3,8 +3,11 @@ package table
 import (
 	"testing"
 
+	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/column"
+	"github.com/kelindar/table/internal/row"
+	"github.com/kelindar/table/internal/schema"
 	"github.com/stretchr/testify/require"
 )
 
@@ -21,9 +24,9 @@ func TestColumnCorruption(t *testing.T) {
 	p := fresh()
 	require.NoError(t, tbl.bindColumns(&p))
 	// A binary-only slot has no _row document. Reconstruct it for editing.
-	var raw rowPayload
-	require.NoError(t, raw.loadRecord(p.Meta.Records["id"], tbl.fields))
-	blob, ok := binaryField(codec.Lookup(raw.json, "b"), tbl.fields["b"], raw.data)
+	var raw row.Payload
+	require.NoError(t, raw.LoadRecord(p.Meta.Records["id"], tbl.fields))
+	blob, ok := schema.BinaryField(codec.Lookup(raw.JSON, "b"), tbl.fields["b"], raw.Data)
 	require.True(t, ok)
 	require.Equal(t, make([]byte, 8), blob)
 	for name, damage := range map[string]func(*columnCheckpoint){
@@ -124,22 +127,22 @@ func TestColumnMerge(t *testing.T) {
 	before := tbl.records[id]
 	r.Fields[scoreField] = stamp{Physical: 3, Actor: "other-column-writer"}
 	r.Fields[nameField] = r.Fields[scoreField]
-	merged, err := mergeRecord(recordState{Base: before.Base}, r, tbl.fields)
+	merged, err := checkpoint.MergeRecord(recordState{Base: before.Base}, r, tbl.fields)
 	require.NoError(t, err)
 	require.Nil(t, merged.Base)
 	row := tbl.row(id, merged.Payload)
 	value, ok := row.Get[float64](scoreField)
 	require.True(t, ok)
 	require.Equal(t, 21.0, value)
-	_, err = mergeRecord(recordState{Payload: []byte{1}}, r, tbl.fields)
+	_, err = checkpoint.MergeRecord(recordState{Payload: []byte{1}}, r, tbl.fields)
 	require.Error(t, err)
 	r.Fields = map[string]stamp{"absent": {Physical: 4, Actor: "other-column-writer"}}
-	_, err = mergeRecord(recordState{}, r, tbl.fields)
+	_, err = checkpoint.MergeRecord(recordState{}, r, tbl.fields)
 	require.ErrorIs(t, err, ErrInvalidSegment)
 }
 
 func TestBinaryOffset(t *testing.T) {
 	defs := mustFields(Schema{"payload": blobType})
-	raw := rowPayload{json: []byte(`{"payload":56}`), data: []byte{0, 0, 0, 0}}
+	raw := row.Payload{JSON: []byte(`{"payload":56}`), Data: []byte{0, 0, 0, 0}}
 	require.ErrorIs(t, defs.appendColumns(new(column.Block), 0, raw, 1), ErrInvalidSegment)
 }

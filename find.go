@@ -4,6 +4,7 @@ import (
 	"context"
 	"iter"
 
+	"github.com/kelindar/table/internal/row"
 	column "github.com/kelindar/table/internal/schema"
 	"github.com/kelindar/table/internal/search"
 	"github.com/kelindar/table/internal/simd"
@@ -50,7 +51,7 @@ func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Mat
 			return
 		}
 		var hits []search.Hit
-		var buf rowBuffer
+		var buf row.Buffer
 
 		var filter string
 		bit := 0
@@ -122,7 +123,7 @@ func prepareFind(d definition, query any) (func(cell) bool, simd.Cosine, bool) {
 		}
 		return func(c cell) bool { return match(c.Text) }, zero, true
 	default:
-		value, ok := cellFrom(query, d)
+		value, ok := column.CellFrom(query, d)
 		return func(c cell) bool { return c == value }, zero, ok
 	}
 }

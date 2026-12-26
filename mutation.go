@@ -3,14 +3,11 @@ package table
 import (
 	"context"
 	"errors"
-	"fmt"
-	"iter"
 	"math"
 	"time"
 
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/identity"
-	"github.com/kelindar/table/internal/schema"
 	"github.com/kelindar/table/internal/wal"
 )
 
@@ -284,7 +281,7 @@ func (t *Table) commit(ctx context.Context, m mutation) Receipt {
 			return Receipt{err: ErrBackpressure}
 		}
 	}
-	rowPayload, _, err := t.fields.prepareMutation(t.records[m.ID], m, cacheRows)
+	rowPayload, _, err := m.Prepare(t.records[m.ID], t.fields, cacheRows)
 	if err != nil {
 		return Receipt{err: err}
 	}
@@ -342,7 +339,7 @@ func (t *Table) enqueue(item queued) {
 }
 
 func (t *Table) apply(m mutation) error {
-	payload, changed, err := t.fields.prepareMutation(t.records[m.ID], m, cacheRows)
+	payload, changed, err := m.Prepare(t.records[m.ID], t.fields, cacheRows)
 	if err == nil && changed {
 		t.installRow(m, payload)
 	}
@@ -351,93 +348,12 @@ func (t *Table) apply(m mutation) error {
 
 func (t *Table) installRow(m mutation, payload []byte) {
 	if t.columns.pages == nil && m.Existence == existenceUnchanged && len(t.cursors) == 0 {
-		installMutation(t.records, m, payload)
+		m.Install(t.records, payload)
 		return
 	}
 	before := t.records[m.ID]
-	installMutation(t.records, m, payload)
+	m.Install(t.records, payload)
 	r := t.records[m.ID]
 	t.track(m.ID, before, r.Exists)
 	t.indexRow(m.ID, before.Base, r)
-}
-
-func (defs fields) applyMutation(records map[string]recordState, m mutation) error {
-	payload, changed, err := defs.prepareMutation(records[m.ID], m, keepFrames)
-	if err != nil || !changed {
-		return err
-	}
-	installMutation(records, m, payload)
-	return nil
-}
-
-// Rows and mutations keep the first edit inline until a second field is set.
-func edits(field string, value cell, values map[string]cell) iter.Seq2[string, cell] {
-	return func(yield func(string, cell) bool) {
-		if field != "" {
-			yield(field, value)
-			return
-		}
-		for name, v := range values {
-			if !yield(name, v) {
-				return
-			}
-		}
-	}
-}
-
-// prepareMutation reports whether any field or the existence stamp advances.
-func (defs fields) prepareMutation(current recordState, m mutation, mode checkpointMode) ([]byte, bool, error) {
-	var raw rowPayload
-	var vector string
-	for field, value := range edits(m.Field, m.Value, m.Values) {
-		if old, ok := current.Fields[field]; ok && !newer(m.Stamp, old) {
-			continue
-		}
-		if err := raw.loadRecord(current, defs); err != nil {
-			return nil, false, fmt.Errorf("table: decode row payload: %w", err)
-		}
-		// A lone vector starts at offset zero. Borrow it until framing,
-		// allocating a mutable section only if another binary field follows.
-		if value.Type.Binary() && len(raw.data) == 0 {
-			switch {
-			case vector != "":
-				raw.data = []byte(vector)
-				vector = ""
-			case value.Type != schema.Blob:
-				vector = value.Text
-				value = cell{Type: schema.Integer}
-			}
-		}
-		if err := raw.patch(field, value, defs); err != nil {
-			return nil, false, fmt.Errorf("table: patch row field %q: %w", field, err)
-		}
-	}
-	if raw.json == nil {
-		return current.Payload, m.Existence != existenceUnchanged && newer(m.Stamp, current.Existence), nil
-	}
-	if vector != "" {
-		return freezeBinary(raw.json, []byte(vector), mode), true, nil
-	}
-	return raw.freeze(mode), true, nil
-}
-
-func installMutation(records map[string]recordState, m mutation, payload []byte) {
-	r := records[m.ID]
-	if m.Existence != existenceUnchanged && newer(m.Stamp, r.Existence) {
-		r.Exists = m.Existence == existenceVisible
-		r.Existence = m.Stamp
-	}
-	if r.Fields == nil && (m.Field != "" || len(m.Values) > 0) {
-		r.Fields = make(map[string]stamp)
-	}
-	for field := range edits(m.Field, m.Value, m.Values) {
-		if old, ok := r.Fields[field]; !ok || newer(m.Stamp, old) {
-			r.Fields[field] = m.Stamp
-		}
-	}
-	if payload != nil {
-		r.Base = nil
-	}
-	r.Payload = payload
-	records[m.ID] = r
 }

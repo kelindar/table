@@ -2,7 +2,6 @@ package table
 
 import (
 	"context"
-	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -12,9 +11,8 @@ import (
 
 	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/codec"
-	column "github.com/kelindar/table/internal/schema"
+	"github.com/kelindar/table/internal/row"
 	"github.com/kelindar/table/internal/upload"
-	"github.com/tidwall/gjson"
 )
 
 // A stale read and a rejected conditional write both mean another writer
@@ -203,10 +201,12 @@ func (t *Table) replaySegment(ctx context.Context, previous checkpoint.Manifest,
 				return err
 			}
 		}
-		if err := t.fields.applyMutation(dirty[i], m); err != nil {
+		if err := m.Apply(dirty[i], t.fields); err != nil {
 			return fmt.Errorf("table: apply segment %q for checkpoint: %w", seg.ID+".bin", err)
 		}
-		next.Meta.MaxClock = maxStamp(next.Meta.MaxClock, m.Stamp)
+		if m.Stamp.Newer(next.Meta.MaxClock) {
+			next.Meta.MaxClock = m.Stamp
+		}
 	}
 	return nil
 }
@@ -246,15 +246,7 @@ func (t *Table) retryCheckpoint(ctx context.Context, etag string, err error) (bo
 	}
 }
 
-// Compaction retains durable frames. Readers can cache small unpacked rows.
-type checkpointMode uint8
-
-const (
-	keepFrames checkpointMode = iota
-	cacheRows
-)
-
-func (t *Table) readCheckpointObject(ctx context.Context, id string, mode checkpointMode) (diskCheckpoint, error) {
+func (t *Table) readCheckpointObject(ctx context.Context, id string, mode row.Mode) (diskCheckpoint, error) {
 	data, err := t.store.storage.Read(ctx, t.key(path.Join("checkpoints", id+".bin")))
 	if err != nil {
 		return diskCheckpoint{}, fmt.Errorf("table: read checkpoint object: %w", err)
@@ -272,56 +264,57 @@ func (t *Table) readCheckpointObject(ctx context.Context, id string, mode checkp
 	return checkpoint, nil
 }
 
-func (t *Table) mergeCheckpoint(checkpoint diskCheckpoint) error {
+func (t *Table) mergeCheckpoint(snapshot diskCheckpoint) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	// Checkpoints are freshly decoded, so cold tables and unseen rows can take their storage.
 	switch len(t.records) {
 	case 0:
-		t.records = checkpoint.Records
-		t.cursors = nil // Existing cursors still own their empty map.
-		t.visible = 0
-		indexed := len(t.records) >= blockRows
-		for _, r := range t.records {
-			indexed = indexed || r.Base != nil
-			if r.Exists {
-				t.visible++
-			}
-		}
-		if indexed {
-			t.initColumns()
-		}
-		if t.records == nil {
-			t.records = make(map[string]recordState)
-		}
+		t.adoptRecords(snapshot.Records)
 	default:
-		for id, record := range checkpoint.Records {
+		for id, record := range snapshot.Records {
 			current, found := t.records[id]
-			if !found {
-				t.track(id, current, record.Exists)
-				t.records[id] = record
-				t.indexRow(id, nil, record)
-				continue
+			if found {
+				var err error
+				record, err = checkpoint.MergeRecord(current, record, t.fields)
+				if err != nil {
+					return err
+				}
 			}
-			merged, err := mergeRecord(current, record, t.fields)
-			if err != nil {
-				return err
-			}
-			t.track(id, current, merged.Exists)
-			t.records[id] = merged
-			t.indexRow(id, current.Base, merged)
+			t.track(id, current, record.Exists)
+			t.records[id] = record
+			t.indexRow(id, current.Base, record)
 		}
 	}
-	for _, name := range checkpoint.Coverage {
+	for _, name := range snapshot.Coverage {
 		// Covered names can already be pruned. Preserve the generation
 		// of uploads that completed after the listing was captured.
 		state := t.known[name]
 		state.covered = true
 		t.known[name] = state
 	}
-	t.observe(checkpoint.MaxClock)
+	t.observe(snapshot.MaxClock)
 	return nil
+}
+
+// An empty table can take ownership of the freshly decoded checkpoint map.
+func (t *Table) adoptRecords(records map[string]recordState) {
+	t.records = records
+	t.cursors = nil // Existing cursors still own their empty map.
+	t.visible = 0
+	indexed := len(t.records) >= blockRows
+	for _, r := range t.records {
+		indexed = indexed || r.Base != nil
+		if r.Exists {
+			t.visible++
+		}
+	}
+	if indexed {
+		t.initColumns()
+	}
+	if t.records == nil {
+		t.records = make(map[string]recordState)
+	}
 }
 
 // Delete only segments covered by the published checkpoint. Partial
@@ -345,147 +338,9 @@ func (t *Table) pruneObjects(ctx context.Context, names []string) error {
 	})
 }
 
-// A fresh checkpoint can retain the decoded bytes of a small scalar row.
-// Outgoing checkpoints must keep the compressed payload until publication.
-func (t *Table) validateCheckpoint(checkpoint diskCheckpoint, mode checkpointMode) error {
-	if err := t.validateHeader(checkpoint); err != nil {
+func (t *Table) validateCheckpoint(c diskCheckpoint, mode row.Mode) error {
+	if err := checkpoint.ValidateHeader(c, t.hash); err != nil {
 		return err
 	}
-	var buf rowBuffer
-	for id, record := range checkpoint.Records {
-		switch {
-		case !validRecord(id, record, checkpoint.MaxClock):
-			return ErrInvalidSegment
-		case record.Base != nil:
-			// Already validated on load. Field edits detach the immutable slot.
-			continue
-		case len(record.Payload) == 0 && len(record.Fields) == 0:
-			continue
-		}
-		raw, err := buf.unpack(record.Payload, t.maxRowBytes)
-		if err != nil || !t.validFields(raw, record.Fields, checkpoint.MaxClock) {
-			return ErrInvalidSegment
-		}
-		if mode == cacheRows && len(raw.data) == 0 && len(raw.json) <= max(inlineLimit, len(record.Payload)) {
-			// One scratch buffer serves the entire shard. Retain only the
-			// scalar rows that fit in the inline or existing frame budget.
-			record.Payload = slices.Clone(raw.json)
-			checkpoint.Records[id] = record
-		}
-	}
-	return nil
-}
-
-func validRecord(id string, r recordState, clock stamp) bool {
-	return validateID(id) == nil && validStamp(r.Existence) && !newer(r.Existence, clock)
-}
-
-func (t *Table) validateHeader(checkpoint diskCheckpoint) error {
-	if checkpoint.SchemaHash != t.hash {
-		return ErrInvalidSegment
-	}
-
-	if err := validateCoverage(checkpoint.Coverage); err != nil {
-		return err
-	}
-	switch {
-	case checkpoint.MaxClock.Physical == 0:
-		if checkpoint.MaxClock != (stamp{}) || len(checkpoint.Records) != 0 {
-			return ErrInvalidSegment
-		}
-	case !validStamp(checkpoint.MaxClock):
-		return ErrInvalidSegment
-	}
-	return nil
-}
-
-func validateCoverage(names []string) error {
-	// Coverage is owned by this decoded or newly built checkpoint.
-	slices.Sort(names)
-	for i, name := range names {
-		id := strings.TrimSuffix(name, ".bin")
-		if !strings.HasSuffix(name, ".bin") || validateID(id) != nil || i > 0 && names[i-1] == name {
-			return ErrInvalidSegment
-		}
-	}
-	return nil
-}
-
-func (t *Table) validFields(raw rowPayload, fields map[string]stamp, maxClock stamp) bool {
-	if !jsontext.Value(raw.json).IsValid() {
-		return false
-	}
-	valid, count := true, 0
-	var spans []codec.Span
-	gjson.Parse(codec.Borrow(raw.json)).ForEach(func(key, input gjson.Result) bool {
-		field := key.String()
-		marker := fields[field]
-		definition := t.fields[field]
-		value, ok := storedCell(input, definition, raw.data)
-		if ok && definition.Kind.Binary() && input.Type == gjson.Number {
-			span, ok := codec.BinaryRange(input, definition.Size, raw.data)
-			if !ok {
-				valid = false
-				return false
-			}
-			spans = append(spans, span)
-		}
-		if !ok || !validStamp(marker) || newer(marker, maxClock) || t.validateValue(field, value) != nil {
-			valid = false
-			return false
-		}
-		count++
-		return true
-	})
-	return valid && count == len(fields) && codec.Covers(spans, len(raw.data))
-}
-
-// mergeRecord patches the destination only for winning fields. Incoming payloads are
-// immutable; current field stamps change only after the replacement is prepared.
-func mergeRecord(current, incoming recordState, defs fields) (recordState, error) {
-	var raw rowPayload
-	source := Row{payload: incoming.Payload, base: incoming.Base}
-	var buf rowBuffer
-	for field, marker := range incoming.Fields {
-		if old, ok := current.Fields[field]; ok && !newer(marker, old) {
-			continue
-		}
-		d := defs[field]
-		if source.base == nil && !d.Kind.Binary() {
-			d.Kind = column.JSON // Preserve legacy literals.
-		}
-		value, _, err := source.lookup(field, d, &buf)
-		if err != nil || value.Type == 0 {
-			return recordState{}, ErrInvalidSegment
-		}
-		if err := raw.loadRecord(current, defs); err != nil {
-			return recordState{}, err
-		}
-		if err := raw.patch(field, value, defs); err != nil {
-			return recordState{}, err
-		}
-	}
-	if raw.json != nil {
-		current.Payload = raw.freeze(keepFrames)
-		current.Base = nil
-		if current.Fields == nil {
-			current.Fields = make(map[string]stamp, len(incoming.Fields))
-		}
-		for field, marker := range incoming.Fields {
-			if newer(marker, current.Fields[field]) {
-				current.Fields[field] = marker
-			}
-		}
-	}
-	if newer(incoming.Existence, current.Existence) {
-		current.Exists, current.Existence = incoming.Exists, incoming.Existence
-	}
-	return current, nil
-}
-
-func maxStamp(a, b stamp) stamp {
-	if newer(b, a) {
-		return b
-	}
-	return a
+	return checkpoint.ValidateRows(c, t.fields, t.maxRowBytes, t.maxValueBytes(), mode)
 }

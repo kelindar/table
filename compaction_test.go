@@ -304,7 +304,7 @@ func TestCheckpointLists(t *testing.T) {
 func TestMergePayload(t *testing.T) {
 	clock := stamp{Physical: 1, Actor: "w"}
 	restored := recordState{Existence: clock, Exists: true}
-	got, err := mergeRecord(recordState{}, restored, nil)
+	got, err := checkpoint.MergeRecord(recordState{}, restored, nil)
 	require.NoError(t, err)
 	assert.Equal(t, restored, got)
 	restored.Fields = map[string]stamp{nameField: clock}
@@ -314,7 +314,7 @@ func TestMergePayload(t *testing.T) {
 	assert.ErrorIs(t, err, ErrInvalidSegment)
 	assert.Empty(t, items.records["x"])
 	restored.Payload = codec.Compress([]byte(`{nameField:"valid"}`))
-	_, err = mergeRecord(recordState{Payload: []byte{0xff}}, restored, nil)
+	_, err = checkpoint.MergeRecord(recordState{Payload: []byte{0xff}}, restored, nil)
 	assert.Error(t, err)
 }
 
