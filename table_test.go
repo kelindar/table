@@ -568,7 +568,7 @@ func TestCursorBoundary(t *testing.T) {
 					want = append(want, id)
 				}
 			}
-			items.visible = len(want)
+			items.columns.Visible = len(want)
 			ctx, cancel := context.WithCancel(t.Context())
 			next, stop, err := items.Cursor(ctx)
 			cancel()
@@ -578,9 +578,9 @@ func TestCursorBoundary(t *testing.T) {
 			// Flip every tombstone and visible row before the first read.
 			items.mu.Lock()
 			for id, r := range items.records {
-				items.track(r, !r.Exists)
+				before := r
 				r.Exists = !r.Exists
-				items.records[id] = r
+				items.putRow(id, before, r)
 			}
 			items.mu.Unlock()
 			var got []string

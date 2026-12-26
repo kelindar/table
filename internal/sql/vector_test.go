@@ -12,8 +12,11 @@ import (
 )
 
 const (
-	vectorPair = "VECTOR8(2)"
-	floatPair  = "VECTOR16(2)"
+	activeField = "active"
+	hiddenField = "hidden"
+	booleanType = "BOOLEAN"
+	vectorPair  = "VECTOR8(2)"
+	floatPair   = "VECTOR16(2)"
 )
 
 func TestDistanceInput(t *testing.T) {
@@ -122,7 +125,7 @@ func TestFilteredTopK(t *testing.T) {
 	ctx := t.Context()
 	e, srv := testEngine(t)
 	srv.SetRequestLogging(false)
-	docs, err := e.Store.Open(ctx, "docs", table.Schema{"n": integerType, "active": "BOOLEAN", "hidden": "BOOLEAN", "v": floatPair})
+	docs, err := e.Store.Open(ctx, "docs", table.Schema{"n": integerType, activeField: booleanType, hiddenField: booleanType, "v": floatPair})
 	require.NoError(t, err)
 	seedRanking(t, docs)
 	stmt := mustPrepare(t, `SELECT n FROM docs WHERE (active AND hidden=false) ORDER BY cosine_distance(v,?) LIMIT 3 OFFSET 1`)
@@ -153,9 +156,9 @@ func seedRanking(t *testing.T, docs *table.Table) {
 	for i := range 2050 {
 		_, receipt := docs.Insert(ctx, func(r *table.Row) error {
 			require.NoError(t, r.Set("n", i))
-			require.NoError(t, r.Set("active", i%2 == 0))
+			require.NoError(t, r.Set(activeField, i%2 == 0))
 			if i%5 != 0 {
-				require.NoError(t, r.Set("hidden", i%3 == 0))
+				require.NoError(t, r.Set(hiddenField, i%3 == 0))
 			}
 			return r.Set("v", []float32{1, float32(i)})
 		})
@@ -163,4 +166,30 @@ func seedRanking(t *testing.T, docs *table.Table) {
 			require.NoError(t, receipt.Wait())
 		}
 	}
+}
+
+func TestBitmapBinding(t *testing.T) {
+	e, srv := testEngine(t)
+	srv.SetRequestLogging(false)
+	docs, err := e.Store.Open(t.Context(), "docs", table.Schema{"n": integerType, activeField: booleanType, hiddenField: booleanType, "v": floatPair})
+	require.NoError(t, err)
+	seedRanking(t, docs)
+	stmt := mustPrepare(t, "SELECT count(*),count(*) FILTER (WHERE hidden) FROM docs WHERE active=?")
+	for _, flag := range []bool{true, false, true} {
+		out, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: flag}}, true)
+		require.NoError(t, err)
+		var hidden int64
+		for i := range 2050 {
+			if (i%2 == 0) == flag && i%5 != 0 && i%3 == 0 {
+				hidden++
+			}
+		}
+		require.Equal(t, []any{int64(1025), hidden}, out.Values)
+	}
+	// Only row zero overflows. Its missing hidden field must not suppress an earlier error.
+	const overflow = "abs(-9223372036854775808+n)>0"
+	_, err = runSQL(t, e, "SELECT count(*) FROM docs WHERE "+overflow+" AND hidden")
+	require.ErrorContains(t, err, "overflow")
+	_, err = runSQL(t, e, "SELECT count(*) FROM docs WHERE hidden AND "+overflow)
+	require.NoError(t, err)
 }

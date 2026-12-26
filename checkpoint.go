@@ -275,7 +275,11 @@ func (t *Table) mergeCheckpoint(snapshot diskCheckpoint) error {
 
 	switch len(t.records) {
 	case 0:
-		t.adoptRecords(snapshot.Records)
+		t.records = snapshot.Records
+		if t.records == nil {
+			t.records = make(map[string]recordState)
+		}
+		t.initColumns()
 	default:
 		for id, record := range snapshot.Records {
 			current, found := t.records[id]
@@ -286,8 +290,7 @@ func (t *Table) mergeCheckpoint(snapshot diskCheckpoint) error {
 					return err
 				}
 			}
-			t.records[id] = record
-			t.indexRow(id, current, record)
+			t.putRow(id, current, record)
 		}
 	}
 	for _, name := range snapshot.Coverage {
@@ -299,26 +302,6 @@ func (t *Table) mergeCheckpoint(snapshot diskCheckpoint) error {
 	}
 	t.observe(snapshot.MaxClock)
 	return nil
-}
-
-// An empty table can take ownership of the freshly decoded checkpoint map.
-func (t *Table) adoptRecords(records map[string]recordState) {
-	t.records = records
-	t.view.Store(nil)
-	t.visible = 0
-	indexed := len(t.records) >= blockRows
-	for _, r := range t.records {
-		indexed = indexed || r.Base != nil
-		if r.Exists {
-			t.visible++
-		}
-	}
-	if indexed {
-		t.initColumns()
-	}
-	if t.records == nil {
-		t.records = make(map[string]recordState)
-	}
 }
 
 // Delete only segments covered by the published checkpoint. Partial

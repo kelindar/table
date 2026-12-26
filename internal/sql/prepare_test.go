@@ -171,7 +171,7 @@ func TestGroupReuse(t *testing.T) {
 	} {
 		t.Run(tc.query, func(t *testing.T) {
 			stmt := mustPrepare(t, tc.query)
-			assert.Equal(t, tc.cache, stmt.CacheGroup)
+			assert.Equal(t, tc.cache, stmt.CacheProjection)
 			require.NotNil(t, stmt.pool)
 			for i := range 6 {
 				args := []driver.NamedValue{{Value: int64(2 + 2*(i%2))}}

@@ -31,9 +31,11 @@ const (
 
 // Bind arguments in SQL text order, before entering any scan or write callback.
 type binder struct {
-	meter  *limit.Meter
-	match  record.Predicate
-	reader *table.RowReader
+	meter   *limit.Meter
+	match   record.Predicate
+	filters []column.Filter
+	push    bool
+	reader  *table.RowReader
 	// Compiled scalar readers borrow the row only while their runner executes.
 	current       *table.RowReader
 	evalErr       error
@@ -142,43 +144,29 @@ func (b *binder) Expr(ctx context.Context, x ast.Expr) (record.Expression, error
 	return b.compiled(ctx, x)
 }
 
-// Only push a leading conjunction. Skipping a row before an earlier
-// expression runs could suppress an evaluation error or change short circuiting.
-func (b *binder) bitmapFilters(x ast.Expr, out *[]column.Filter) bool {
-	bit := 1
-	switch n := x.(type) {
-	case *ast.ParenExpr:
-		return b.bitmapFilters(n.X, out)
-	case *ast.BinaryExpr:
-		if n.Op == ast.AND {
-			return b.bitmapFilters(n.X, out) && b.bitmapFilters(n.Y, out)
+// Only a leading conjunction of exact boolean tests can skip whole rows.
+// Stop at the first other expression to preserve errors and short circuiting.
+func (b *binder) booleanFilter(name string, value bool) record.Predicate {
+	if b.push {
+		f := column.Filter{Name: name}
+		if value {
+			f.Bit = 1
 		}
-		v, ok := n.Y.(*ast.BoolLit)
-		if n.Op != ast.EQ || !ok {
-			return false
-		}
-		if !v.Value {
-			bit = 0
-		}
-		x = n.X
+		b.filters = append(b.filters, f)
 	}
-	col, ok := x.(*ast.Ident)
-	if !ok || !strings.HasPrefix(b.schema[col.Name], "BOOLEAN") {
-		return false
-	}
-	*out = append(*out, column.Filter{Name: col.Name, Bit: bit})
-	return true
+	return func(r *table.RowReader) bool { v, ok := r.Get[bool](name); return ok && v == value }
 }
 
 func (b *binder) Where(ctx context.Context, x ast.Expr) (record.Predicate, error) {
 	switch n := x.(type) {
 	case *ast.Ident:
 		if b.catalog == nil && strings.HasPrefix(b.schema[n.Name], "BOOLEAN") {
-			return func(r *table.RowReader) bool { v, _ := r.Get[bool](n.Name); return v }, nil
+			return b.booleanFilter(n.Name, true), nil
 		}
 	case *ast.ParenExpr:
 		return b.Where(ctx, n.X)
 	case *ast.Null:
+		b.push = false
 		col, err := b.Expr(ctx, n.X)
 		if err != nil {
 			return nil, err
@@ -187,11 +175,13 @@ func (b *binder) Where(ctx context.Context, x ast.Expr) (record.Predicate, error
 	case *ast.BinaryExpr:
 		switch {
 		case n.Op == ast.AND || n.Op == ast.OR:
+			b.push = b.push && n.Op == ast.AND
 			return b.logical(ctx, n)
 		case nativeComparison(n) && b.Source().ColumnCollation(n.X) == 0:
 			return b.compareColumn(ctx, n)
 		}
 	}
+	b.push = false
 	return b.compiledPredicate(ctx, x)
 }
 
@@ -231,6 +221,10 @@ func (b *binder) compareColumn(ctx context.Context, n *ast.BinaryExpr) (record.P
 		return nil, err
 	}
 	kind := col.Kind
+	if bit, ok := value.(bool); ok && n.Op == ast.EQ && kind == kindBool && b.catalog == nil {
+		return b.booleanFilter(col.Name, bit), nil
+	}
+	b.push = false
 	switch {
 	case n.Op == ast.IS || n.Op == ast.ISNOT:
 		// nativeComparison only accepts a literal NULL for these operators.
@@ -355,38 +349,70 @@ func nativeComparison(n *ast.BinaryExpr) bool {
 
 func (b *binder) compiled(ctx context.Context, x ast.Expr) (record.Expression, error) {
 	if b.execution == nil {
-		return b.compile(ctx, x, nil, false)
+		return b.compile(ctx, x, &cachedExpr{disabled: true})
 	}
 	if c, ok := b.execution.entries[x]; ok && c.matches(b) {
 		b.args = b.args[len(c.args):]
 		return c.field, nil
 	}
-	// Bind long IN lists once so parameter values also get a hash lookup.
-	// Other expressions prefer reusable slots, with literal specialization
-	// for patterns and coercions that require constants.
-	dynamic := true
-	if n, ok := x.(*ast.BinaryExpr); ok && (n.Op == ast.IN || n.Op == ast.NOTIN) {
-		if list, ok := n.Y.(*ast.ExprList); ok && len(list.Exprs) >= 8 {
-			dynamic = false
-		}
-	}
 	args := b.args
-	c := cachedExpr{retry: dynamic}
-	field, err := b.compile(ctx, x, &c, dynamic)
-	if err != nil && len(c.args) > 0 && c.retry {
-		b.args = args // Retry the same placeholders as literals.
+	c := cachedExpr{dynamic: !longList(x)}
+	f, err := b.compile(ctx, x, &c)
+	if err != nil && len(c.args) > 0 && c.dynamic {
+		b.args = args // Retry patterns and coercions that require literals.
 		c = cachedExpr{}
-		field, err = b.compile(ctx, x, &c, false)
+		f, err = b.compile(ctx, x, &c)
 	}
-	if err == nil && c.field.Kind != "" {
+	if err == nil && !c.disabled {
+		c.field = f
 		b.execution.entries[x] = c
 	}
-	return field, err
+	return f, err
 }
 
-// A scalar leaf needs no runner or row reference. Cached parameters
-// share the same type checks and lifetime as slots in larger expressions.
-func (b *binder) scalar(x ast.Expr, cache *cachedExpr) (record.Expression, error) {
+// Long IN lists are specialized to enable hash lookups.
+func longList(x ast.Expr) bool {
+	n, ok := x.(*ast.BinaryExpr)
+	if !ok || n.Op != ast.IN && n.Op != ast.NOTIN {
+		return false
+	}
+	list, ok := n.Y.(*ast.ExprList)
+	return ok && len(list.Exprs) >= 8
+}
+
+func (b *binder) compile(ctx context.Context, x ast.Expr, c *cachedExpr) (record.Expression, error) {
+	if plan.IsValue(x) {
+		return b.scalar(x, c)
+	}
+	program, err := expr.Compile(x, func(leaf ast.Expr) (expr.Input, error) {
+		switch node := leaf.(type) {
+		case *ast.TimestampLit:
+			c.disabled = true
+			return b.Timestamp(node)
+		case *ast.BindExpr:
+			v, err := b.Value(leaf)
+			if err != nil {
+				return expr.Input{}, err
+			}
+			if slot := c.bind(b.execution, v); slot != nil {
+				return slot.input()
+			}
+			return expr.Constant(v)
+		case *ast.Call:
+			// A vector argument can invoke an embedder. Never run it twice.
+			c.disabled, c.dynamic = true, false
+		}
+		return b.input(ctx, leaf)
+	})
+	if err != nil {
+		return record.Expression{}, err
+	}
+
+	return b.compiledReader(program), nil
+}
+
+// A standalone scalar needs no program or row reference.
+func (b *binder) scalar(x ast.Expr, c *cachedExpr) (record.Expression, error) {
 	v, err := b.Value(x)
 	if err != nil {
 		return record.Expression{}, err
@@ -395,94 +421,35 @@ func (b *binder) scalar(x ast.Expr, cache *cachedExpr) (record.Expression, error
 	if err != nil {
 		return record.Expression{}, err
 	}
-	if _, bound := x.(*ast.BindExpr); bound && cache != nil {
-		if slot := cache.bind(b.execution, v, true); slot != nil {
-			cache.field = record.Expression{Kind: in.Kind, Read: func(*table.RowReader) any { return slot.value }}
-			return cache.field, nil
+	if _, bound := x.(*ast.BindExpr); bound {
+		if slot := c.bind(b.execution, v); slot != nil {
+			return record.Expression{Kind: in.Kind, Read: func(*table.RowReader) any { return slot.value }}, nil
 		}
-		cache = nil
 	}
-	f := record.Expression{Kind: in.Kind, Read: func(*table.RowReader) any { return v }}
-	if cache != nil {
-		cache.field = f
-	}
-	return f, nil
+	return record.Expression{Kind: in.Kind, Read: func(*table.RowReader) any { return v }}, nil
 }
 
-func (b *binder) compile(ctx context.Context, x ast.Expr, cache *cachedExpr, dynamic bool) (record.Expression, error) {
-	if plan.IsValue(x) {
-		return b.scalar(x, cache)
-	}
-	program, err := expr.Compile(x, func(leaf ast.Expr) (expr.Input, error) {
-		if stamp, ok := leaf.(*ast.TimestampLit); ok {
-			cache = nil
-			return b.Timestamp(stamp)
-		}
-		if _, ok := leaf.(*ast.BindExpr); ok {
-			v, err := b.Value(leaf)
-			if err != nil {
-				return expr.Input{}, err
-			}
-			slot := cache.bind(b.execution, v, dynamic)
-			if slot == nil {
-				cache = nil
-				return expr.Constant(v)
-			}
-			if !dynamic {
-				return expr.Constant(slot.value)
-			}
-			switch value := v.(type) {
-			case string:
-				return expr.Input{Kind: "text", Text: parameterReader[string](slot), Read: func() any { return slot.value }}, nil
-			case float64:
-				return expr.Input{Kind: "number", Real: parameterReader[float64](slot)}, nil
-			case bool:
-				return expr.Input{Kind: "boolean", Read: func() any { return slot.value }}, nil
-			case int64:
-				// Keep integers literal if converting to REAL would lose precision.
-				if int64(float64(value)) == value {
-					return expr.Input{Kind: "integer", Integer: parameterReader[int64](slot)}, nil
-				}
-			}
-			slot.dynamic = false
-			return expr.Constant(v)
-		}
-		if _, ok := leaf.(*ast.Call); ok {
-			if cache != nil {
-				cache.retry = false
-			}
-			cache = nil
-		}
-		f, err := b.Expr(ctx, leaf)
-		if err != nil {
-			return expr.Input{}, err
-		}
-		if f.Number != nil {
-			return expr.Input{Kind: f.Kind, Real: func() (float64, bool) { return f.Number(b.current) }}, nil
-		}
-		if f.Integer != nil {
-			return expr.Input{Kind: f.Kind, Integer: func() (int64, bool) { return f.Integer(b.current) }}, nil
-		}
-		in := expr.Input{Kind: f.Kind, Collation: b.Source().ColumnCollation(leaf), Read: func() any { return f.Read(b.current) }}
-		if b.catalog == nil && f.Kind == "json" && f.Name != "" {
-			name := f.Name
-			in.Document = func() (gjson.Result, bool) { return b.current.Get[gjson.Result](name) }
-		}
-		if b.catalog == nil && f.Kind == "text" {
-			name := f.Name
-			in.Text = func() (string, bool) { return record.Text(b.current, name) }
-		}
-		return in, nil
-	})
+func (b *binder) input(ctx context.Context, leaf ast.Expr) (expr.Input, error) {
+	f, err := b.Expr(ctx, leaf)
 	if err != nil {
-		return record.Expression{}, err
+		return expr.Input{}, err
 	}
-
-	field := b.compiledReader(program)
-	if cache != nil {
-		cache.field = field
+	if f.Number != nil {
+		return expr.Input{Kind: f.Kind, Real: func() (float64, bool) { return f.Number(b.current) }}, nil
 	}
-	return field, nil
+	if f.Integer != nil {
+		return expr.Input{Kind: f.Kind, Integer: func() (int64, bool) { return f.Integer(b.current) }}, nil
+	}
+	in := expr.Input{Kind: f.Kind, Collation: b.Source().ColumnCollation(leaf), Read: func() any { return f.Read(b.current) }}
+	if b.catalog == nil && f.Kind == "json" && f.Name != "" {
+		name := f.Name
+		in.Document = func() (gjson.Result, bool) { return b.current.Get[gjson.Result](name) }
+	}
+	if b.catalog == nil && f.Kind == "text" {
+		name := f.Name
+		in.Text = func() (string, bool) { return record.Text(b.current, name) }
+	}
+	return in, nil
 }
 
 func (b *binder) compiledReader(program *expr.Program) record.Expression {

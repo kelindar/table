@@ -297,24 +297,35 @@ func CompareNoCase(a, b string) int {
 }
 
 func compareValues(op sql.Token, x, y any, nocase bool) (any, error) {
-	if c, ok := valueOrder(x, y, nocase); ok {
-		return Compare(op, c, 0), nil
+	c, err := ordered(x, y, nocase, op == sql.EQ || op == sql.NE)
+	if err != nil {
+		return nil, err
 	}
-	return compareUnlike(op, x, y)
+	return Compare(op, c, 0), nil
 }
 
-func compareUnlike(op sql.Token, x, y any) (any, error) {
-	if op == sql.EQ || op == sql.NE {
-		if reflect.TypeOf(x) != reflect.TypeOf(y) || reflect.ValueOf(x).Comparable() {
-			return (x == y) == (op == sql.EQ), nil
+// Different storage classes compare unequal. For ordering only text has a
+// defined position relative to other classes.
+func ordered(x, y any, fold, equality bool) (int, error) {
+	if c, ok := valueOrder(x, y, fold); ok {
+		return c, nil
+	}
+	if equality && (reflect.TypeOf(x) != reflect.TypeOf(y) || reflect.ValueOf(x).Comparable()) {
+		if x == y {
+			return 0, nil
 		}
+		return 1, nil
 	}
 	_, xs := x.(string)
 	_, ys := y.(string)
-	if xs != ys {
-		return xs == (op == sql.GT || op == sql.GE), nil
+	switch {
+	case xs == ys:
+		return 0, fmt.Errorf("incompatible comparison %T and %T", x, y)
+	case xs:
+		return 1, nil
+	default:
+		return -1, nil
 	}
-	return nil, fmt.Errorf("incompatible comparison %T and %T", x, y)
 }
 
 // Rows compare lexicographically. A NULL before the first difference
@@ -381,74 +392,16 @@ func (t *translator) rowComparison(op sql.Token, parts []term, n int) (term, err
 	if op != sql.LT && op != sql.GT && op != sql.LE && op != sql.GE {
 		return term{}, fmt.Errorf("invalid row comparison")
 	}
-	if eval := rowOrder(op, parts[:n], parts[n:]); eval != nil {
-		return term{kind: kindBoolean, eval: eval}, nil
-	}
-	// A mixed row can contain dates, dynamic JSON values and collations.
-	// Coerce each pair once, then walk the row until a pair decides it.
-	last, err := t.comparison(op, parts[n-1], parts[2*n-1])
-	if err != nil {
-		return term{}, err
-	}
-	left, right := parts[:n-1], parts[n:2*n-1]
-	for i := range left {
-		b, err := comparisonOperand(left[i], right[i])
+	steps := make([]evaluator, n)
+	for i := range steps {
+		a, b := parts[i], parts[i+n]
+		right, err := comparisonOperand(a, b)
 		if err != nil {
 			return term{}, err
 		}
-		right[i] = b
+		steps[i] = orderStep(a, right, i == n-1)
 	}
-	return term{kind: kindBoolean, run: func(f *frame) (any, error) {
-		for i := range left {
-			a, b := &left[i], &right[i]
-			x, err := a.read(f)
-			if err != nil {
-				return nil, err
-			}
-			y, err := b.read(f)
-			if err != nil || x == nil || y == nil {
-				return nil, err
-			}
-			c, ok := valueOrder(x, y, a.fold(b))
-			if !ok {
-				return compareUnlike(op, x, y)
-			}
-			if c != 0 {
-				return Compare(op, c, 0), nil
-			}
-		}
-		return last.read(f)
-	}}, nil
-}
-
-// Direct keyset filters avoid boxing the sort key or reading later
-// columns when an earlier key has already decided the comparison.
-func rowOrder(op sql.Token, left, right []term) evaluator {
-	steps := make([]evaluator, len(left))
-	for i, x := range left {
-		y := right[i]
-		if x.text == nil || x.fold(&y) || y.kind != kindText {
-			steps[i] = fuse(op, "ordering", x, y, false)
-			if steps[i] == nil {
-				return nil
-			}
-			continue
-		}
-		read := y.text
-		if c, ok := y.literal(); ok {
-			text, valid := c.(string)
-			read = func() (string, bool) { return text, valid }
-		}
-		if read == nil {
-			return nil
-		}
-		steps[i] = func(*frame) (scalar, error) {
-			a, ok := x.text()
-			b, valid := read()
-			return scalar{i: int64(strings.Compare(a, b)), valid: ok && valid}, nil
-		}
-	}
-	return func(f *frame) (scalar, error) {
+	return term{kind: kindBoolean, eval: func(f *frame) (scalar, error) {
 		for _, step := range steps {
 			v, err := step(f)
 			if err != nil || !v.valid {
@@ -459,5 +412,42 @@ func rowOrder(op sql.Token, left, right []term) evaluator {
 			}
 		}
 		return scalar{truth: op == sql.LE || op == sql.GE, valid: true}, nil
+	}}, nil
+}
+
+// Decide each pair independently so a mixed key can still use unboxed
+// numbers and borrowed text. Later columns run only after an equal pair.
+func orderStep(a, b term, last bool) evaluator {
+	if eval := fuse(0, "ordering", a, b, false); eval != nil {
+		return eval
 	}
+	fold := a.fold(&b)
+	if a.text != nil && !fold {
+		if read := b.textReader(); read != nil {
+			return func(*frame) (scalar, error) {
+				x, ok := a.text()
+				y, valid := read()
+				return scalar{i: int64(strings.Compare(x, y)), valid: ok && valid}, nil
+			}
+		}
+	}
+	return func(f *frame) (scalar, error) {
+		x, err := a.read(f)
+		if err != nil || last && x == nil {
+			return scalar{}, err
+		}
+		y, err := b.read(f)
+		if err != nil || x == nil || y == nil {
+			return scalar{}, err
+		}
+		c, err := ordered(x, y, fold, false)
+		return scalar{i: int64(c), valid: err == nil}, err
+	}
+}
+
+func (a *term) textReader() func() (string, bool) {
+	if s, ok := a.value.(string); ok && a.kind == kindText {
+		return func() (string, bool) { return s, true }
+	}
+	return a.text
 }

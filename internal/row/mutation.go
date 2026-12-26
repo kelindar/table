@@ -49,11 +49,12 @@ func (m *Mutation) Valid(defs map[string]schema.Definition, maxBytes int) bool {
 
 // Apply replays a durable mutation into a checkpoint.
 func (m Mutation) Apply(records map[string]codec.Record, defs map[string]schema.Definition) error {
-	payload, changed, err := m.Prepare(records[m.ID], defs, KeepFrames)
+	r := records[m.ID]
+	payload, changed, err := m.Prepare(r, defs, KeepFrames)
 	if err != nil || !changed {
 		return err
 	}
-	m.Install(records, payload)
+	records[m.ID] = m.Install(r, payload)
 	return nil
 }
 
@@ -111,9 +112,8 @@ func (m Mutation) Prepare(current codec.Record, defs map[string]schema.Definitio
 	return raw.Freeze(mode), true, nil
 }
 
-// Install publishes a prepared payload and advances winning field stamps.
-func (m Mutation) Install(records map[string]codec.Record, payload []byte) {
-	r := records[m.ID]
+// Install advances the owned field stamps and attaches the prepared payload.
+func (m Mutation) Install(r codec.Record, payload []byte) codec.Record {
 	if m.Existence != Unchanged && m.Stamp.Newer(r.Existence) {
 		r.Exists = m.Existence == Visible
 		r.Existence = m.Stamp
@@ -130,5 +130,5 @@ func (m Mutation) Install(records map[string]codec.Record, payload []byte) {
 		r.Base = nil
 	}
 	r.Payload = payload
-	records[m.ID] = r
+	return r
 }

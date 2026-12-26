@@ -70,10 +70,12 @@ func TestGroupCache(t *testing.T) {
 		{"SELECT count(*) FROM t WHERE n = ? GROUP BY x HAVING sum(n)>?", false},
 		{"SELECT sum(n) FROM t WHERE n = ? GROUP BY x ORDER BY sum(n)+?", false},
 		{"SELECT DISTINCT x FROM t WHERE EXISTS (SELECT 1 FROM u)", false},
-		{"SELECT n FROM t", false},
+		{"SELECT n FROM t", true},
+		{"SELECT n+? FROM t", false},
+		{"SELECT n+1 FROM t WHERE n>?", true},
 	} {
 		stmt := mustParse(t, tc.query)
-		assert.Equal(t, tc.reusable, stmt.CacheGroup, tc.query)
+		assert.Equal(t, tc.reusable, stmt.CacheProjection, tc.query)
 	}
 }
 

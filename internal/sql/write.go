@@ -46,7 +46,7 @@ func (w *batch) run(ctx context.Context, t *table.Table, s *Statement, returning
 			w.b.args = args
 			access = plan.AccessFor(where)
 		}
-		ids, err = w.b.writeIDs(ctx, t, access, s.Window, new([1]string))
+		ids, err = w.b.writeIDs(ctx, t, access, s.Window, returning)
 		if err != nil {
 			return Result{}, err
 		}
@@ -64,7 +64,7 @@ func (w *batch) run(ctx context.Context, t *table.Table, s *Statement, returning
 	if w.insert {
 		return w.write(ctx, t, nil, len(w.values)/len(w.columns))
 	}
-	return w.change(ctx, t, ids, returning)
+	return w.write(ctx, t, ids, len(ids))
 }
 
 // Drain every receipt, even when admission failed partway through a batch.
@@ -262,53 +262,25 @@ func (w *batch) bindInsert(ctx context.Context, n *ast.InsertStatement, source *
 	return b.checkWrites(len(w.values)/len(w.columns), n.ReturningClause)
 }
 
-// An ordered write binds WHERE during SELECT. Keep the predicate for
-// rechecking candidates after the read lock has been released.
-func (b *binder) writeIDs(ctx context.Context, t *table.Table, access plan.Access, window *ast.SelectStatement, scratch *[1]string) ([]string, error) {
-	if window == nil {
-		return b.bindAccess(ctx, access, scratch)
-	}
-	b.mode = writeCandidates
-	selected, err := b.selectRows(ctx, t, window, &Statement{Statement: plan.Statement{Access: access}})
-	if err != nil {
-		return nil, err
-	}
-	ids := make([]string, len(selected.Values))
-	for i, id := range selected.Values {
-		var ok bool
-		if ids[i], ok = id.(string); !ok {
-			return nil, table.ErrInvalidID
-		}
-	}
-	return ids, nil
-}
-
 var errSkip = errors.New("row no longer matches")
 
-func (w *batch) change(ctx context.Context, t *table.Table, ids []string, returning *ast.ReturningClause) (Result, error) {
-	b := w.b
-	if ids == nil {
-		// Each holds a read lock. Collect only IDs and release it before writes.
-		for row, err := range t.Each(ctx) {
-			if err != nil {
-				return Result{}, err
-			}
-			keep, err := b.accept(w.reader, &row)
-			if err != nil {
-				return Result{}, err
-			}
-			if !keep {
-				continue
-			}
-			if err := b.checkWrites(len(ids)+1, returning); err != nil {
-				return Result{}, err
-			}
-			ids = append(ids, row.ID())
+// A point write checks the predicate under the write lock. All other
+// writes select IDs with the regular scan and recheck before applying.
+func (b *binder) writeIDs(ctx context.Context, t *table.Table, access plan.Access, window *ast.SelectStatement, returning *ast.ReturningClause) ([]string, error) {
+	if window == nil && access.IDs != nil {
+		ids, err := b.bindAccess(ctx, access, new([1]string))
+		if err == nil && !b.validate {
+			err = b.checkWrites(len(ids), returning)
 		}
-	} else if err := b.checkWrites(len(ids), returning); err != nil {
-		return Result{}, err
+		return ids, err
 	}
-	return w.write(ctx, t, ids, len(ids))
+	if window == nil {
+		window = &ast.SelectStatement{}
+	}
+	b.mode = writeCandidates
+	s := selection{returning: returning}
+	_, err := s.run(ctx, b, t, window, &Statement{Statement: plan.Statement{Access: access}})
+	return s.candidates, err
 }
 
 // Check candidates before issuing the first receipt, even for direct ID lists.

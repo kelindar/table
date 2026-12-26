@@ -13,6 +13,7 @@ import (
 	"github.com/kelindar/bitmap"
 	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/column"
+	"github.com/kelindar/table/internal/row"
 	"github.com/kelindar/table/internal/wait"
 	"github.com/kelindar/table/internal/wal"
 )
@@ -32,8 +33,8 @@ type Table struct {
 
 	mu            sync.RWMutex // protects the row view and refresh status
 	records       map[string]recordState
-	columns       columnIndex
-	visible       int
+	columns       row.Index
+	sealing       *sealJob
 	view          atomic.Pointer[readView]
 	known         map[string]segmentState // last listing or local upload generation
 	generation    uint64
@@ -150,21 +151,16 @@ func (t *Table) Count(ctx context.Context) (int, error) {
 	if err := t.lockRows(ctx, t.mu.RLocker()); err != nil {
 		return 0, err
 	}
-	n := t.visible
+	n := t.columns.Visible
 	t.mu.RUnlock()
 	return n, nil
 }
 
-func (t *Table) track(before recordState, visible bool) {
+// Replace the directory and its visibility index together. Open scans own
+// their captured views and stay valid across sleep, reload and checkpoint adoption.
+func (t *Table) replaceRows(records map[string]recordState, index row.Index) {
+	t.records, t.columns, t.sealing = records, index, nil
 	t.view.Store(nil)
-	if before.Exists == visible {
-		return
-	}
-	if visible {
-		t.visible++
-	} else {
-		t.visible--
-	}
 }
 
 // Blocks own immutable slot identities. Only visibility and the unsealed
@@ -191,8 +187,8 @@ func (t *Table) capture(ctx context.Context, limit int) *readView {
 		return v
 	}
 	v := new(readView)
-	if t.columns.delta != nil && limit > 64 {
-		t.columns.capture(v, t.records)
+	if t.columns.Delta != nil && limit > 64 {
+		v.capture(&t.columns, t.records)
 	} else {
 		v.delta = make([]viewRow, 0, min(limit, len(t.records)))
 		for id, r := range t.records {
@@ -208,16 +204,16 @@ func (t *Table) capture(ctx context.Context, limit int) *readView {
 	return v
 }
 
-func (x *columnIndex) capture(v *readView, records map[string]recordState) {
-	v.pages = make([]pageView, 0, len(x.pages))
-	words := make(bitmap.Bitmap, 0, (len(records)+63)/64+len(x.pages))
-	for b, p := range x.pages {
+func (v *readView) capture(x *row.Index, records map[string]recordState) {
+	v.pages = make([]pageView, 0, len(x.Pages))
+	words := make(bitmap.Bitmap, 0, (len(records)+63)/64+len(x.Pages))
+	for b, p := range x.Pages {
 		start := len(words)
-		words = append(words, p.visible...)
+		words = append(words, p.Visible...)
 		v.pages = append(v.pages, pageView{b, words[start:]})
 	}
-	v.delta = make([]viewRow, 0, len(x.delta))
-	for id := range x.delta {
+	v.delta = make([]viewRow, 0, len(x.Delta))
+	for id := range x.Delta {
 		if r := records[id]; r.Exists {
 			v.delta = append(v.delta, viewRow{r.Base, id, r.Payload})
 		}

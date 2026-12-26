@@ -11,69 +11,19 @@ import (
 	"sync"
 
 	"github.com/kelindar/table"
-	"github.com/kelindar/table/internal/sql/aggregate"
+	"github.com/kelindar/table/internal/expr"
 	"github.com/kelindar/table/internal/sql/plan"
 	"github.com/kelindar/table/internal/sql/record"
 	ast "github.com/rqlite/sql"
 )
 
-// A prepared statement can share schema-bound column readers. Anything
-// containing parameters or runner scratch space stays local to the execution.
-type projection struct {
-	once    sync.Once
-	wide    *widePlan
-	fields  []record.Expression
-	columns []string
-	kinds   []string
-	err     error
-}
-
 // Prepare configures reusable readers and execution state before publication.
 func (s *Statement) Prepare() {
-	// Resolved write predicates have fresh expression nodes on every run.
-	if s.Predicate != nil {
-		return
-	}
-	switch n := s.Node.(type) {
-	case *ast.SelectStatement:
-		if s.Catalog || s.Complex {
-			return
-		}
-		s.prepareProjection(n)
-	case *ast.UpdateStatement, *ast.DeleteStatement, *ast.InsertStatement:
-	default:
+	// Resolved predicates and composed queries use fresh nodes on every run.
+	if s.Node == nil || s.Predicate != nil || s.Catalog || s.Complex {
 		return
 	}
 	s.pool = &sync.Pool{New: newExecution}
-}
-
-// Only direct columns and stars can share readers across executions.
-func (s *Statement) prepareProjection(n *ast.SelectStatement) {
-	if s.Grouped || n.Distinct.IsValid() {
-		return
-	}
-	for _, col := range n.Columns {
-		if _, ok := col.Expr.(*ast.Ident); !ok && !col.Star.IsValid() {
-			return
-		}
-	}
-	s.projection = &projection{}
-}
-
-func (p *projection) bind(ctx context.Context, b *binder, n *ast.SelectStatement, out *Result) ([]record.Expression, error) {
-	if p == nil {
-		return b.Project(ctx, n.Columns, out)
-	}
-	p.once.Do(func() {
-		var result Result
-		p.fields, p.err = b.Project(ctx, n.Columns, &result)
-		p.columns = result.Columns
-		p.kinds = result.Kinds
-		p.wide = planWide(p.fields)
-	})
-	out.Columns = p.columns
-	out.Kinds = p.kinds
-	return p.fields, p.err
 }
 
 // Bind each set in parameter order even when a previous intersection was empty.
@@ -175,11 +125,11 @@ func rows(ctx context.Context, t *table.Table, c *catalog, ids []string) iter.Se
 // A pool entry is exclusive to one execution, through Rows.Close for a
 // stream. Bound readers and runner scratch are not safe to share.
 type execution struct {
-	binding binder
-	reader  table.RowReader
-	group   *aggregate.Plan
-	entries map[ast.Expr]cachedExpr
-	text    []*parameter
+	binding    binder
+	reader     table.RowReader
+	projection projection
+	entries    map[ast.Expr]cachedExpr
+	text       []*parameter
 }
 
 // Reuse one reader across buffered stages. Streams retain it until Close.
@@ -193,8 +143,8 @@ func (b *binder) rowReader() *table.RowReader {
 func (e *execution) reset() {
 	e.binding = binder{}
 	e.reader = table.RowReader{}
-	if e.group != nil {
-		e.group.Reset()
+	if e.projection.groups != nil {
+		e.projection.groups.Reset()
 	}
 	for _, slot := range e.text {
 		slot.value = ""
@@ -210,6 +160,27 @@ type parameter struct {
 	dynamic bool
 }
 
+// Specialized patterns and inexact integers retain their original literal.
+func (s *parameter) input() (expr.Input, error) {
+	if s.dynamic {
+		switch v := s.value.(type) {
+		case string:
+			return expr.Input{Kind: kindText, Read: s.read, Text: parameterReader[string](s)}, nil
+		case float64:
+			return expr.Input{Kind: kindNumber, Real: parameterReader[float64](s)}, nil
+		case bool:
+			return expr.Input{Kind: kindBool, Read: s.read}, nil
+		case int64:
+			if int64(float64(v)) == v {
+				return expr.Input{Kind: kindInteger, Integer: parameterReader[int64](s)}, nil
+			}
+		}
+		s.dynamic = false
+	}
+	return expr.Constant(s.value)
+}
+
+func (s *parameter) read() any { return s.value }
 func parameterReader[T string | int64 | float64](slot *parameter) func() (T, bool) {
 	return func() (T, bool) {
 		v, ok := slot.value.(T)
@@ -218,32 +189,34 @@ func parameterReader[T string | int64 | float64](slot *parameter) func() (T, boo
 }
 
 type cachedExpr struct {
-	retry bool
-	field record.Expression
-	args  []*parameter
+	dynamic, disabled bool
+	field             record.Expression
+	args              []*parameter
 }
 
 // bind returns nil for values that cannot be retained in a reusable plan.
-func (c *cachedExpr) bind(e *execution, v any, dynamic bool) *parameter {
-	if c == nil {
+func (c *cachedExpr) bind(e *execution, v any) *parameter {
+	if c.disabled {
 		return nil
 	}
 	switch value := v.(type) {
 	case string:
 		// Bound the strings retained by a specialized pattern.
-		if !dynamic {
+		if !c.dynamic {
 			if len(value) > 4096 || len(c.args) >= 8 {
+				c.disabled = true
 				return nil
 			}
 			v = strings.Clone(value)
 		}
 	case int64, float64, bool, nil:
 	default:
+		c.disabled = true
 		return nil
 	}
-	slot := &parameter{value: v, dynamic: dynamic}
+	slot := &parameter{value: v, dynamic: c.dynamic}
 	c.args = append(c.args, slot)
-	if _, text := v.(string); text && dynamic {
+	if _, text := v.(string); text && c.dynamic {
 		e.text = append(e.text, slot)
 	}
 	return slot

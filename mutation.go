@@ -366,12 +366,6 @@ func (t *Table) apply(m mutation) error {
 }
 
 func (t *Table) installRow(m mutation, payload []byte) {
-	if t.columns.pages == nil && m.Existence == existenceUnchanged {
-		t.view.Store(nil)
-		m.Install(t.records, payload)
-		return
-	}
 	before := t.records[m.ID]
-	m.Install(t.records, payload)
-	t.indexRow(m.ID, before, t.records[m.ID])
+	t.putRow(m.ID, before, m.Install(before, payload))
 }

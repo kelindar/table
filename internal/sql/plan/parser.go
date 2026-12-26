@@ -11,21 +11,21 @@ import (
 
 // Statement is immutable and reusable across executions.
 type Statement struct {
-	Name          string
-	names         []string
-	first         map[string]int // first placeholder for each named input
-	inputs        int
-	Window        *ast.SelectStatement
-	Predicate     ast.Expr // Write predicate containing subqueries.
-	Edits         *Assignments
-	Schema        table.Schema
-	Node          ast.Statement
-	Query         bool
-	ShowCreate    bool
-	JSON, Complex bool
-	Catalog       bool
-	Grouped       bool
-	CacheGroup    bool // Group expressions are independent of execution-specific values.
+	Name            string
+	names           []string
+	first           map[string]int // first placeholder for each named input
+	inputs          int
+	Window          *ast.SelectStatement
+	Predicate       ast.Expr // Write predicate containing subqueries.
+	Edits           *Assignments
+	Schema          table.Schema
+	Node            ast.Statement
+	Query           bool
+	ShowCreate      bool
+	JSON, Complex   bool
+	Catalog         bool
+	Grouped         bool
+	CacheProjection bool // Projection and grouping are independent of execution-specific values.
 
 	Explain           bool
 	Analyze           bool
@@ -139,7 +139,7 @@ func Parse(text string) (Statement, error) {
 				err = indexParams(max(s.inputs, len(s.names)), n)
 				return s, err
 			}
-			s.Grouped, s.CacheGroup = grouped, reusable && (grouped || n.Distinct.IsValid())
+			s.Grouped, s.CacheProjection = grouped, reusable
 		}
 		err = s.plan(strings.Contains(text, "."))
 		if s.Explain || s.Validate {

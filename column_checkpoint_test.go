@@ -52,7 +52,7 @@ func TestColumnInput(t *testing.T) {
 		require.Error(t, err)
 	}
 	tbl.initColumns()
-	require.Contains(t, tbl.columns.delta, "bad")
+	require.Contains(t, tbl.columns.Delta, "bad")
 	require.NotEmpty(t, tbl.records["bad"].Payload)
 }
 
@@ -68,7 +68,7 @@ func TestColumnMerge(t *testing.T) {
 	tbl.initColumns()
 	require.NoError(t, tbl.mergeCheckpoint(diskCheckpoint{Records: map[string]recordState{id: r}}))
 	require.Equal(t, r.Base, tbl.records[id].Base)
-	require.Len(t, tbl.columns.pages, 2)
+	require.Len(t, tbl.columns.Pages, 2)
 	before := tbl.records[id]
 	r.Fields[scoreField] = stamp{Physical: 3, Actor: "other-column-writer"}
 	r.Fields[nameField] = r.Fields[scoreField]

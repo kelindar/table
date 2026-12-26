@@ -188,12 +188,8 @@ func (p *Plan) lookup(row *table.RowReader, key []record.Value) (int, bool) {
 			return p.index.number(key[0])
 		}
 	}
-	for i, f := range p.keys {
-		if f.DirectText() {
-			key[i].Text, key[i].Valid = row.BorrowText(f.Name)
-		} else {
-			key[i] = record.ReadValue(f, row)
-		}
+	for i := range p.keys {
+		key[i] = p.keys[i].Borrow(row)
 	}
 	index, fresh := p.index.find(key, p.fold)
 	if fresh {

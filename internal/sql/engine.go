@@ -167,8 +167,7 @@ func (s *Statement) metadata(ctx context.Context, b *binder) (Result, error) {
 // Statement combines an immutable plan with execution-local caches.
 type Statement struct {
 	plan.Statement
-	projection *projection
-	pool       *sync.Pool
+	pool *sync.Pool
 }
 
 func Parse(sql string) (Statement, error) {
