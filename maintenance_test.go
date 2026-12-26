@@ -29,11 +29,13 @@ func TestBusyPoll(t *testing.T) {
 func TestIdlePolling(t *testing.T) {
 	ctx := t.Context()
 	_, bucket := testBucket(t)
-	store := mustStore(t, "s3://table-test/poll", WithBucket(bucket), WithRefreshInterval(time.Hour))
+	store := mustStore(t, "s3://table-test/poll", WithBucket(bucket))
 	t.Cleanup(func() { assert.NoError(t, store.Close(context.Background())) })
 	calls := new(objectCalls)
 	store.storage = countedStore{store.storage, calls}
 	items := mustOpen(ctx, t, store, "items", testSchema())
+	store.cancelRefresh()
+	<-store.maintenance
 	poll := func(want int64) {
 		t.Helper()
 		calls.requests.Store(0)
@@ -41,18 +43,16 @@ func TestIdlePolling(t *testing.T) {
 		assert.Equal(t, want, calls.requests.Load())
 	}
 
-	items.lastUsed.Store(-int64(2 * time.Hour))
-	poll(2)
-	poll(2)
-	poll(0)
-	poll(2)
-	poll(0)
-	poll(0)
-	poll(0)
-	poll(2)
+	// Keep the table locally active through successive quiet polls.
+	for _, ticks := range []int{1, 2, 4, 8, 16, 32, 60, 60} {
+		for range ticks - 1 {
+			_, err := items.Count(ctx)
+			require.NoError(t, err)
+			poll(0)
+		}
+		poll(2)
+	}
 	require.NoError(t, items.Refresh(ctx))
-	poll(2)
-	items.lastUsed.Store(-int64(2 * time.Hour))
 	poll(2)
 	poll(2)
 	poll(0)
@@ -65,8 +65,12 @@ func TestIdlePolling(t *testing.T) {
 	poll(3)
 	poll(2)
 	mustRead(ctx, t, items, row.ID())
-	poll(2)
+	poll(0)
 	hibernateTable(ctx, t, items)
+	items.sweepAt = time.Now().Add(-time.Hour)
+	poll(0)
+	mustRead(ctx, t, items, row.ID())
+	require.True(t, items.sweepDue(false))
 }
 
 func TestCompactBacklog(t *testing.T) {
@@ -214,7 +218,7 @@ func TestFirstPinSweep(t *testing.T) {
 	deadline := peer.sweepAt
 	hibernateTable(ctx, t, peer)
 	require.Equal(t, deadline, peer.sweepAt)
-	peer.sweepAt = time.Now().Add(-time.Minute)
+	peer.sweepAt = time.Now().Add(-24 * time.Hour)
 	peer.maintain(ctx)
 	require.False(t, peer.isActive())
 	for _, key := range abandoned {
