@@ -287,9 +287,10 @@ return books.Unpin(ctx, v)
 and the additional segments visible to its listing, including previously
 acknowledged writes under the usual field and deletion rules. Concurrent
 uploads may be included. Writers publish pins and checkpoints through the
-same conditional write. Version numbers start at 1 per table and are never
-reused. If the response is lost after publication, a retry can create
-another version.
+same conditional write. Calls back off on conflicts and can return an error
+under sustained contention. Set a context deadline to bound the wait.
+Version numbers start at 1 per table and are never reused. If the response
+is lost after publication, a retry can create another version.
 
 Only `Pin` creates a version. Uploads, receipt waits, flushes and checkpoints
 do not. This release reads older versions and writes a compact format

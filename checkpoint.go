@@ -21,7 +21,7 @@ import (
 // advanced the root. Back off before rebuilding either kind of publication.
 func publicationAttempt(ctx context.Context, attempt int) error {
 	switch {
-	case attempt >= 16:
+	case attempt >= 40:
 		return errCheckpointConflict
 	case attempt == 0 || upload.Wait(ctx, upload.Delay(attempt-1)):
 		return nil
