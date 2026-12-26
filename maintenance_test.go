@@ -1,0 +1,297 @@
+package table
+
+import (
+	"context"
+	"io/fs"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/kelindar/table/internal/wait"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestBusyPoll(t *testing.T) {
+	// A foreground operation already owns storage. The store's only
+	// maintenance loop must be free to move on to the next table.
+	table := &Table{records: make(map[string]recordState), storageGate: wait.NewGate(), store: &Store{ctx: t.Context()}}
+	table.storageGate.Lock()
+	defer table.storageGate.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	table.maintain(ctx)
+	require.NoError(t, ctx.Err())
+}
+
+func TestIdlePolling(t *testing.T) {
+	ctx := t.Context()
+	_, bucket := testBucket(t)
+	store := mustStore(t, "s3://table-test/poll", WithBucket(bucket), WithRefreshInterval(time.Hour))
+	t.Cleanup(func() { assert.NoError(t, store.Close(context.Background())) })
+	calls := new(objectCalls)
+	store.storage = countedStore{store.storage, calls}
+	items := mustOpen(ctx, t, store, "items", testSchema())
+	poll := func(want int64) {
+		t.Helper()
+		calls.requests.Store(0)
+		items.maintain(ctx)
+		assert.Equal(t, want, calls.requests.Load())
+	}
+
+	items.lastUsed.Store(-int64(2 * time.Hour))
+	poll(2)
+	poll(2)
+	poll(0)
+	poll(2)
+	poll(0)
+	poll(0)
+	poll(0)
+	poll(2)
+	require.NoError(t, items.Refresh(ctx))
+	poll(2)
+	items.lastUsed.Store(-int64(2 * time.Hour))
+	poll(2)
+	poll(2)
+	poll(0)
+
+	other := mustStore(t, "s3://table-test/poll", WithBucket(bucket), WithRefreshInterval(time.Hour))
+	t.Cleanup(func() { assert.NoError(t, other.Close(context.Background())) })
+	writer := mustOpen(ctx, t, other, "items", nil)
+	row, r := writeValues(t, writer, ctx, "", map[string]any{scoreField: 1})
+	require.NoError(t, r.Wait())
+	poll(3)
+	poll(2)
+	mustRead(ctx, t, items, row.ID())
+	poll(2)
+	hibernateTable(ctx, t, items)
+}
+
+func TestCompactBacklog(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	peer := openShards(t, server.URL())
+	writer := openShards(t, server.URL())
+	_, r := writeValues(t, writer, ctx, "", map[string]any{scoreField: 42})
+	require.NoError(t, r.err)
+	require.NoError(t, writer.store.Flush(ctx))
+	require.NoError(t, peer.Refresh(ctx))
+	require.NoError(t, writer.writeCheckpoint(ctx))
+
+	calls := new(objectCalls)
+	peer.store.storage = countedStore{peer.store.storage, calls}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	assert.ErrorIs(t, peer.compactBacklog(canceled), context.Canceled)
+	require.NoError(t, peer.compactBacklog(ctx))
+	assert.EqualValues(t, 1, calls.requests.Load(), "only recheck the pointer after a peer published")
+	require.NoError(t, peer.Refresh(ctx))
+	require.NoError(t, peer.compactBacklog(ctx))
+	assert.Empty(t, peer.known)
+}
+
+func TestLoadPanic(t *testing.T) {
+	_, bucket := testBucket(t)
+	store := mustStore(t, "s3://table-test/open-panic", WithBucket(bucket), WithWAL(t.TempDir()))
+	defer func() { assert.NoError(t, store.Close(context.Background())) }()
+	storage := &panicListing{objectStore: store.storage}
+	store.storage = storage
+	storage.fail.Store(true)
+	require.PanicsWithValue(t, "listing unavailable", func() {
+		_, err := store.Open(t.Context(), "items", testSchema())
+		assert.NoError(t, err)
+	})
+	storage.fail.Store(false)
+	// The unpublished table must not keep the WAL locked.
+	mustOpen(t.Context(), t, store, "items", testSchema())
+}
+
+func TestPinnedBacklog(t *testing.T) {
+	ctx := t.Context()
+	server, bucket := testBucket(t)
+	server.SetRequestLogging(false)
+	store := mustStore(t, "s3://table-test/pinned-backlog", WithBucket(bucket), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
+	t.Cleanup(func() { assert.NoError(t, store.Close(context.Background())) })
+	items := mustOpen(ctx, t, store, "items", testSchema())
+	for i := range checkpointSegmentLimit {
+		writeValues(t, items, ctx, "", map[string]any{scoreField: i})
+		require.NoError(t, store.Flush(ctx))
+	}
+	v := pin(t, items)
+	items.maintain(ctx)
+	root, _, err := items.readRoot(ctx)
+	require.NoError(t, err)
+	require.NotEmpty(t, root.Head.ID)
+	require.NotEmpty(t, root.Coverage.ID)
+	items.maintain(ctx)
+	calls := new(objectCalls)
+	store.storage = countedStore{store.storage, calls}
+	items.maintain(ctx)
+	assert.EqualValues(t, 2, calls.requests.Load(), "only list and pointer, even with a full backlog held by a pin")
+	require.NoError(t, items.Unpin(ctx, v))
+	items.maintain(ctx)
+	assert.Empty(t, server.ListObjects(items.key("segments/")))
+	require.NoError(t, items.Refresh(ctx))
+	n, err := items.Count(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, checkpointSegmentLimit, n)
+	items.maintain(ctx)
+	drained, _, err := items.readRoot(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, drained.Coverage)
+	m, err := items.readCurrent(ctx, drained, keepFrames)
+	require.NoError(t, err)
+	assert.Empty(t, m.Meta.Coverage)
+	assert.Len(t, server.ListObjects(items.key("checkpoints/")), 1)
+}
+
+// Both the releasing handle and a live peer must be able to finish cleanup.
+func TestRemoteRelease(t *testing.T) {
+	for _, runner := range []string{"sleeping", "active peer"} {
+		t.Run(runner, func(t *testing.T) {
+			ctx := t.Context()
+			server, _ := testBucket(t)
+			server.SetRequestLogging(false)
+			a := openShards(t, server.URL())
+			writeValues(t, a, ctx, "", map[string]any{scoreField: 1})
+			v := pin(t, a)
+			require.NoError(t, a.Refresh(ctx))
+			require.NoError(t, a.compact(ctx))
+			require.NoError(t, a.Refresh(ctx))
+			b := openShards(t, server.URL())
+			hibernateTable(ctx, t, b)
+			require.NoError(t, b.Unpin(ctx, v))
+			require.Len(t, server.ListObjects(a.key("segments/")), 1)
+			if runner == "active peer" {
+				a.maintain(ctx)
+			} else {
+				b.maintain(ctx)
+			}
+			require.False(t, b.isActive())
+			require.Empty(t, server.ListObjects(a.key("segments/")))
+			require.Equal(t, 1, a.Stats().Rows)
+		})
+	}
+}
+
+type interruptFirstPin struct{ objectStore }
+
+func (s interruptFirstPin) Create(ctx context.Context, key string, data []byte) (string, bool, error) {
+	if strings.HasSuffix(key, "/checkpoint.bin") {
+		return "", false, errInjectedCheckpointCrash
+	}
+	return s.objectStore.Create(ctx, key, data)
+}
+
+func TestFirstPinSweep(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	a := openShards(t, server.URL())
+	original := a.store.storage
+	a.store.storage = interruptFirstPin{original}
+	for range 3 {
+		_, err := a.Pin(ctx)
+		require.ErrorIs(t, err, errInjectedCheckpointCrash)
+	}
+	a.store.storage = original
+	abandoned := server.ListObjects(a.key("checkpoints/"))
+	require.Len(t, abandoned, 3)
+	peer := openShards(t, server.URL())
+	peer.sweepAt = time.Time{}
+	peer.maintain(ctx)
+	for _, key := range abandoned {
+		_, ok := server.GetObject(key)
+		assert.False(t, ok)
+	}
+	root, _, err := peer.readRoot(ctx)
+	require.NoError(t, err)
+	require.NotEmpty(t, root.Head.ID, "a new checkpoint fences stale proposals")
+	require.Zero(t, root.Last)
+	require.EqualValues(t, 1, pin(t, a))
+}
+
+func TestCompactionBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := &Table{commandMu: wait.NewGate()}
+		run := func(ctx context.Context) error {
+			deadline, ok := ctx.Deadline()
+			require.True(t, ok)
+			require.Greater(t, time.Until(deadline), storageAttemptTimeout)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		require.False(t, a.backgroundCompact(t.Context(), run))
+		first := a.budget
+		require.False(t, a.backgroundCompact(t.Context(), run))
+		assert.Greater(t, a.budget, first)
+		assert.ErrorIs(t, a.Stats().CompactionError, context.DeadlineExceeded)
+		assert.NoError(t, a.Stats().RefreshError)
+		assert.Zero(t, a.compactAt)
+		require.False(t, a.backgroundCompact(t.Context(), func(context.Context) error { panic("storage unavailable") }))
+		assert.ErrorContains(t, a.Stats().CompactionError, "storage unavailable")
+	})
+}
+
+// Block one checkpoint listing until shutdown. Another table must still poll.
+type holdSweep struct {
+	objectStore
+	armed           atomic.Bool
+	entered, polled chan struct{}
+}
+
+func (s *holdSweep) List(ctx context.Context, key string) ([]fs.DirEntry, error) {
+	if s.armed.Load() {
+		switch {
+		case strings.HasSuffix(key, "/slow/checkpoints"):
+			select {
+			case s.entered <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		case strings.HasSuffix(key, "/fast/segments"):
+			select {
+			case s.polled <- struct{}{}:
+			default:
+			}
+		}
+	}
+	return s.objectStore.List(ctx, key)
+}
+
+func TestIndependentPolls(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	store := mustStore(t, "s3://table-test/parallel-poll", WithBucket(bucket), WithRefreshInterval(20*time.Millisecond))
+	gate := &holdSweep{objectStore: store.storage, entered: make(chan struct{}, 1), polled: make(chan struct{}, 1)}
+	store.storage = gate
+	t.Cleanup(func() { gate.armed.Store(false); require.NoError(t, store.Close(context.Background())) })
+	slow := mustOpen(ctx, t, store, "slow", testSchema())
+	fast := mustOpen(ctx, t, store, "fast", testSchema())
+	fast.lastUsed.Store(int64(time.Hour)) // Keep the peer resident while the checkpoint waits.
+	v := pin(t, slow)
+	gate.armed.Store(true)
+	require.NoError(t, slow.Unpin(ctx, v))
+	select {
+	case <-gate.entered:
+	case <-ctx.Done():
+		t.Fatal("checkpoint did not start")
+	}
+	// Ignore any listing started before the checkpoint.
+	select {
+	case <-gate.polled:
+	default:
+	}
+	select {
+	case <-gate.polled:
+	case <-ctx.Done():
+		t.Fatal("peer refresh stalled")
+	}
+	gate.armed.Store(false)
+	require.NoError(t, store.Close(ctx))
+}

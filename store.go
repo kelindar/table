@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"maps"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/kelindar/table/internal/codec"
@@ -343,6 +344,11 @@ func (s *Store) maintain() {
 	defer close(s.maintenance)
 	ticker := time.NewTicker(s.options.RefreshInterval)
 	defer ticker.Stop()
+	// One long checkpoint must not stall refreshes on unrelated tables.
+	// The storage gate already excludes overlapping polls of the same table.
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	slots := make(chan struct{}, 4)
 	ctx := s.refreshCtx
 	for {
 		select {
@@ -355,10 +361,15 @@ func (s *Store) maintain() {
 			return
 		}
 		for _, table := range tables {
-			if ctx.Err() != nil {
+			select {
+			case <-ctx.Done():
 				return
+			case slots <- struct{}{}:
 			}
-			table.maintain(ctx)
+			workers.Go(func() {
+				defer func() { <-slots }()
+				table.maintain(ctx)
+			})
 		}
 	}
 }

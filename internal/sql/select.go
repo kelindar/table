@@ -112,14 +112,15 @@ func (r *ranking) reset() bool {
 }
 
 func (r *ranking) compare(a, b int) int {
-	return r.compareKey(a, r.hits[a].row.ID(), b)
+	order := r.terms.Compare(r.keys, a*len(r.terms), b*len(r.terms))
+	return r.breakTie(order, r.hits[a].row.ID(), b)
 }
 
-func (r *ranking) compareKey(a int, id string, b int) int {
-	if c := r.terms.Compare(r.keys, a*len(r.terms), b*len(r.terms)); c != 0 {
-		return c
+func (r *ranking) breakTie(order int, id string, other int) int {
+	if order != 0 {
+		return order
 	}
-	return strings.Compare(id, r.hits[b].row.ID())
+	return strings.Compare(id, r.hits[other].row.ID())
 }
 
 func (r *ranking) worse(i, j int) bool { return r.compare(r.ranks[i], r.ranks[j]) > 0 }
@@ -455,28 +456,40 @@ func (r *ranking) read(reader *table.RowReader) []record.Value {
 	return keys
 }
 
-// Borrow text for comparisons. Only winners need to own it beyond Reset.
-func (r *ranking) add(b *binder, row *table.Row, reader *table.RowReader) error {
-	i := r.next
-	full := len(r.ranks) == r.keep
+// Compare against the heap cutoff before retaining the row. A single
+// numeric key can stay on the stack until it wins a slot.
+func (r *ranking) candidate(row *table.Row, reader *table.RowReader) []record.Value {
+	if len(r.ranks) < r.keep {
+		return r.read(reader)
+	}
+	top := r.ranks[0]
+	var key record.Value
 	var keys []record.Value
-	// Most rows miss a small numeric LIMIT. Check the cutoff before
-	// touching the scratch slot, using the same NULL and tie rules.
-	if full && len(r.terms) == 1 && r.terms[0].Number != nil {
-		var key record.Value
+	var order int
+	if len(r.terms) == 1 && r.terms[0].Number != nil {
 		key.Real, key.Valid = r.terms[0].Number(reader)
-		top := r.ranks[0]
-		if c := r.terms[0].Compare(&key, &r.keys[top]); c > 0 || c == 0 && row.ID() >= r.hits[top].row.ID() {
-			return nil
-		}
-		keys = r.slot()
-		keys[0] = key
+		order = r.terms[0].Compare(&key, &r.keys[top])
 	} else {
 		keys = r.read(reader)
-		if full && r.compareKey(i, row.ID(), r.ranks[0]) >= 0 {
-			return nil
-		}
+		order = r.terms.Compare(r.keys, r.next*len(keys), top*len(keys))
 	}
+	if r.breakTie(order, row.ID(), top) >= 0 {
+		return nil
+	}
+	if keys == nil {
+		keys = r.slot()
+		keys[0] = key
+	}
+	return keys
+}
+
+// Only winners need to own borrowed text beyond Reset.
+func (r *ranking) add(b *binder, row *table.Row, reader *table.RowReader) error {
+	keys := r.candidate(row, reader)
+	if keys == nil {
+		return nil
+	}
+	i := r.next
 	if err := r.reserve(b.meter, i); err != nil {
 		return err
 	}
@@ -490,7 +503,7 @@ func (r *ranking) add(b *binder, row *table.Row, reader *table.RowReader) error 
 	if b.catalog != nil {
 		h.catalogRow = b.catalog.current
 	}
-	if full {
+	if len(r.ranks) == r.keep {
 		r.next, r.ranks[0] = r.ranks[0], i
 		r.hits[r.next] = hit{}
 		heap.Down(r.ranks, 0, r.worse)

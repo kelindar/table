@@ -3,11 +3,9 @@ package table
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 	"time"
 
-	"github.com/kelindar/table/internal/upload"
 	"github.com/kelindar/table/internal/wait"
 	"github.com/kelindar/table/internal/wal"
 )
@@ -139,7 +137,7 @@ func (t *Table) activate(ctx context.Context) error {
 func (t *Table) install(candidate *Table) {
 	t.mu.Lock()
 	t.records, t.known, t.generation = candidate.records, candidate.known, candidate.generation
-	t.versioned = candidate.versioned
+	t.observeIndex(candidate.versioned, candidate.index)
 	t.visible, t.cursors = candidate.visible, nil
 	t.clock, t.checkpoint, t.shards = candidate.clock, candidate.checkpoint, candidate.shards
 	t.pollDelay, t.skipPolls = 1, 0
@@ -151,144 +149,4 @@ func (t *Table) install(candidate *Table) {
 	t.wal = candidate.wal
 	t.queue, t.queueBytes = candidate.queue, candidate.queueBytes
 	t.pending, t.pendingBytes = candidate.pending, candidate.pendingBytes
-}
-
-// tryPoll takes storageGate only for a resident table. Never wait while
-// holding mu, as a foreground refresh takes the locks in reverse order.
-func (t *Table) tryPoll() (segments int, ready bool) {
-	if !t.mu.TryRLock() {
-		return 0, false
-	}
-	defer t.mu.RUnlock()
-	return len(t.known), t.records != nil && t.storageGate.TryLock()
-}
-
-func (t *Table) maintain(ctx context.Context) {
-	// A busy table must not delay the rest of the store's poll.
-	segments, ready := t.tryPoll()
-	if !ready {
-		return
-	}
-	defer t.storageGate.Unlock()
-	if ctx.Err() != nil || t.store.ctx.Err() != nil {
-		return
-	}
-
-	// Only back off unused tables. Local activity, a large segment
-	// backlog or the hibernation deadline always forces a poll.
-	used := t.lastUsed.Load()
-	idle := time.Since(t.store.started) - time.Duration(used)
-	interval := t.store.options.RefreshInterval
-	active := used != t.polled || idle < interval
-	if !active && t.skipPolls > 0 && segments < t.compactAt && idle < interval*idleIntervals {
-		t.skipPolls--
-		return
-	}
-	t.polled, t.skipPolls = used, 0
-	ctx, cancel := context.WithTimeout(ctx, storageAttemptTimeout)
-	defer cancel()
-	// A storage panic must not stop polling other tables or block Close.
-	defer func() {
-		if v := recover(); v != nil {
-			t.recordRefresh(fmt.Errorf("table: maintenance panic: %v", v))
-		}
-	}()
-	err := t.refresh(ctx)
-	t.recordRefresh(err)
-	if err != nil {
-		t.pollDelay = 1
-		return
-	}
-	t.mu.RLock()
-	checkpoint := len(t.known) >= t.compactAt
-	t.mu.RUnlock()
-	if !active && !checkpoint && t.pollDelay > 0 {
-		t.pollDelay = min(2*t.pollDelay, 4)
-		t.skipPolls = t.pollDelay - 1
-	} else {
-		t.pollDelay = 1
-	}
-	if checkpoint {
-		if err := t.compactBacklog(ctx); err != nil {
-			return
-		}
-	}
-	if idle >= interval*idleIntervals {
-		t.hibernate(ctx)
-	}
-}
-
-// Stagger automatic compaction after refresh. A peer that published in the
-// meantime has already done the work. CAS still arbitrates concurrent builds.
-func (t *Table) compactBacklog(ctx context.Context) error {
-	if !upload.Wait(ctx, upload.Delay(5)) {
-		return ctx.Err()
-	}
-	head, _, err := t.readCheckpointPointer(ctx)
-	if err != nil || head.ID != t.checkpoint {
-		return err
-	}
-	return t.compact(ctx)
-}
-
-// commandMu guards residency and pending writes. Take mu as well on
-// the final check to prevent new readers between the check and eviction.
-func (t *Table) idleLocked() bool {
-	return t.records != nil && t.pending == 0 &&
-		time.Since(t.store.started)-time.Duration(t.lastUsed.Load()) >= t.store.options.RefreshInterval*idleIntervals
-}
-
-func (t *Table) hibernate(ctx context.Context) {
-	if !t.commandMu.TryLock() {
-		return
-	}
-	idle := t.idleLocked()
-	t.commandMu.Unlock()
-	if !idle || t.compact(ctx) != nil {
-		return
-	}
-	if !t.commandMu.TryLock() {
-		return
-	}
-	defer t.commandMu.Unlock()
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	// Reads or writes during compaction keep the cache resident.
-	if !t.idleLocked() {
-		return
-	}
-	// Close consumes the handle even on error. Reload it on the next access.
-	if err := t.wal.Close(); err != nil {
-		t.lastError = err
-	}
-	t.wal = nil
-	t.records, t.known = nil, nil
-	t.visible, t.cursors = 0, nil
-	t.checkpoint, t.clock, t.shards = "", stamp{}, nil
-	t.compactAt = checkpointSegmentLimit
-	t.covered = snapshot{}
-}
-
-func (t *Table) compact(ctx context.Context) error {
-	t.mu.RLock()
-	hasSegments := t.records != nil && len(t.known) > 0
-	t.mu.RUnlock()
-	if !hasSegments && !t.versioned {
-		return nil
-	}
-	plan, err := t.checkpointObjects(ctx)
-	if err != nil {
-		return err
-	}
-	names := plan.prunable()
-	if len(names) > 0 {
-		if err := t.pruneObjects(ctx, names); err != nil {
-			return err
-		}
-	}
-	// Pinned segments stay visible in listings. Wait for a fresh backlog
-	// instead of rebuilding the same checkpoint on every poll.
-	t.compactAt = checkpointSegmentLimit + len(plan.names) - len(names)
-	return nil
 }
