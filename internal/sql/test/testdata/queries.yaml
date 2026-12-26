@@ -714,3 +714,278 @@
     - sql: >-
         SELECT word,count(*) AS c FROM samples GROUP BY word
         HAVING count(cost)=0 OR min(cost) IS NULL ORDER BY word
+
+- name: documents
+  setup:
+    - sql: CREATE TABLE docs (n INTEGER,doc JSON)
+    - sql: >-
+        INSERT INTO docs(n,doc) VALUES (1,'{"a":[2,4],"k":null}'),(2,'{"a":[],"k":"cat"}'),
+        (3,'{"a":[null],"k":false}'),(4,'{}')
+    - sql: INSERT INTO docs(n) VALUES (5)
+  queries:
+    - sql: >-
+        SELECT n,json_type(doc,'$.k') AS kind,json_type(doc,'$.a[0]') AS first_kind,
+        json_array_length(doc,'$.a') AS size FROM docs ORDER BY n
+    - sql: >-
+        SELECT n,doc -> '$.k' AS encoded,doc ->> '$.k' AS decoded FROM docs ORDER BY n
+    - sql: >-
+        SELECT n,json_extract(json_insert(doc,'$.k',7),'$.k') AS if_absent,
+        json_extract(json_replace(doc,'$.k',9),'$.k') AS if_present FROM docs ORDER BY n
+    - sql: >-
+        SELECT n,json_extract(json_set(doc,'$.a[#]',n),'$.a') AS appended FROM docs WHERE n<=3 ORDER BY n
+    - sql: >-
+        SELECT json_remove('[0,1,2,3]','$[0]','$[1]') AS shifted,json_remove('{"x":1}','$') AS erased
+    - sql: >-
+        SELECT json_insert('[1,2]','$[2]',3) AS at_end,json_set('[1]','$[3]',4) AS gap,
+        json_replace('[1]','$[1]',2) AS absent
+    - sql: >-
+        SELECT json_set('{}','$.a',json_array(1),'$.a[#]',2) AS chained,
+        json_set('{}','$.a','[1]') AS quoted
+    - sql: >-
+        SELECT json_patch('{"a":{"b":2,"c":3},"d":[1,2]}','{"a":{"b":null},"d":[4]}') AS merged,
+        json_patch('[1]','{"k":1}') AS replaced
+    - sql: >-
+        SELECT json_array(json_object('k',1),json_array(NULL,2),'[3]') AS nested,
+        json_object('one',json_extract('[42]','$[0]')) AS scalar
+    - sql: >-
+        SELECT json_group_array(json_extract(doc,'$.k') ORDER BY n) AS packed FROM docs WHERE n<>3
+    - sql: >-
+        SELECT json_group_array(n) FILTER (WHERE n<0) AS empty_array,
+        json_group_object(CAST(n AS TEXT),n) FILTER (WHERE n<0) AS empty_object FROM docs
+    - sql: >-
+        SELECT json_group_object(CAST(n AS TEXT),json_array_length(doc,'$.a') ORDER BY n DESC) AS lengths FROM docs
+    - sql: >-
+        SELECT n,json_group_array(n) OVER (ORDER BY n ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS neighbors
+        FROM docs ORDER BY n
+    - sql: >-
+        SELECT n FROM docs WHERE json_valid(doc) AND json_type(doc,'$.k')='null' ORDER BY n
+    - sql: >-
+        SELECT json_extract(json_patch('{"n":9007199254740993}','{"added":true}'),'$.n') AS exact
+
+- name: calendar
+  queries:
+    - sql: >-
+        SELECT date('2024-01-31','+1 month') AS rollover,date('2024-02-29','+1 year') AS anniversary
+    - sql: >-
+        SELECT date('2024-02-20','start of month','+1 month','-1 day') AS last_day,
+        date('2024-02-20','-1 day','start of year') AS year_start
+    - sql: >-
+        SELECT date('2024-01-01T00:15:00+05:30') AS utc_day,time('2023-12-31T23:45:00-02:30') AS utc_time
+    - sql: >-
+        SELECT time('23:59','+61 seconds') AS wrapped,date('00:15','-1 hour') AS anchored
+    - sql: >-
+        SELECT strftime('%j/%w %% %f','2024-02-29T12:34:56.125Z') AS parts,
+        strftime('%s',-1,'unixepoch') AS negative
+    - sql: >-
+        SELECT julianday('2000-01-01 12:00:00') AS noon,
+        julianday('2000-03-01')-julianday('2000-02-28') AS leap_span
+    - sql: >-
+        SELECT timediff('2024-03-01 00:00:00','2024-02-29 23:59:59') AS forward,
+        timediff('2023-02-28','2024-02-29') AS backward
+    - sql: >-
+        SELECT date_diff('hour','2024-01-01 00:59:59','2024-01-01 01:00:00') AS boundaries
+      sqlite: >-
+        SELECT unixepoch('2024-01-01 01:00:00')/3600-unixepoch('2024-01-01 00:59:59')/3600 AS boundaries
+    - sql: >-
+        SELECT date(date_trunc('month','2024-01-01T00:15:00+01:00')) AS bucket
+      sqlite: >-
+        SELECT date('2024-01-01T00:15:00+01:00','start of month') AS bucket
+    - sql: >-
+        SELECT strftime('%F %T',date_add('second','1999-12-31 23:59:59',1)) AS rollover
+      sqlite: >-
+        SELECT strftime('%F %T','1999-12-31 23:59:59','+1 second') AS rollover
+
+- name: scalars
+  queries:
+    - sql: >-
+        SELECT trim('xyx猫yxx','xy') AS chars,ltrim('ççabcç','ç') AS leading,rtrim('a  ') AS trailing
+    - sql: >-
+        SELECT replace('aaaaa','aa','b') AS nonoverlap,replace('word','','x') AS unchanged
+    - sql: >-
+        SELECT substr('猫abc',3,-2) AS backwards,substr('αβγ',0,2) AS zero_start,
+        substr('abcdef',-9,5) AS clipped
+    - sql: >-
+        SELECT length('é猫') AS codepoints,octet_length('é猫') AS bytes,hex('é') AS encoded
+    - sql: >-
+        SELECT hex(unhex('00aBff')) AS round_trip,octet_length(unhex('000100')) AS embedded_zero
+    - sql: >-
+        SELECT concat('x',NULL,'y') AS joined,concat_ws('/',NULL,'a','','b',NULL) AS separated,
+        concat_ws(NULL,'a','b') AS no_separator
+    - sql: >-
+        SELECT 'a?b' GLOB 'a[?]b' AS escaped,'é' GLOB '[^a-z]' AS negated,'cats' GLOB 'c*t?' AS backtrack
+    - sql: >-
+        SELECT iif(NULL,abs(-9223372036854775808),42) AS guarded,
+        CASE WHEN 0=1 THEN abs(-9223372036854775808) WHEN 1=1 THEN 3 END AS later
+    - sql: >-
+        SELECT sign(-1.25) AS negative,trunc(-2.75) AS toward_zero,mod(-7.5,2.0) AS remainder
+    - sql: >-
+        SELECT round(-2.5) AS tie,round(123.456,2) AS precision,round(9.95,0) AS carry
+    - sql: >-
+        SELECT power(2,-3) AS reciprocal,log(2,8) AS exponent,ceil(-0.75) AS ceiling,floor(-0.75) AS lower_bound
+    - sql: >-
+        SELECT sin(pi()/2) AS sine,degrees(atan2(1,1)) AS angle,sqrt(81) AS root
+    - sql: >-
+        SELECT 7 << -1 AS reverse_shift,-8 >> 70 AS sign_fill,1 << 64 AS overflow_shift
+    - sql: >-
+        SELECT CAST('00042' AS INTEGER) AS digits,CAST('-1.25e2' AS REAL) AS scientific,
+        CAST(9007199254740993 AS TEXT) AS exact
+
+- name: rebind
+  setup:
+    - sql: CREATE TABLE inputs(n INTEGER,word TEXT,cost REAL)
+    - sql: INSERT INTO inputs(n,word,cost) VALUES (1,'a_b',1.25),(2,'a%b',-0.5),(3,'axb',0.0)
+    - sql: INSERT INTO inputs(n) VALUES (4)
+  queries:
+    - sql: SELECT ? AS value,? IS NULL AS missing
+      bindings: [[9007199254740993,null], [null,0], [0.125,""], ["猫",null], [-1,1]]
+    - sql: SELECT n,n+? AS total FROM inputs WHERE n>=? ORDER BY n LIMIT ?
+      bindings: [[1,1,2], [0.5,2.5,4], [null,4,1], [-3,2,0], [2,1,4]]
+    - sql: SELECT n,n IN (?,?,?,?,?,?,?,?,?) AS found FROM inputs ORDER BY n
+      bindings:
+        - [1,1,1,1,1,1,1,1,null]
+        - [0,0,2,3,5,6,7,8,9]
+        - [null,null,null,null,null,null,null,null,null]
+        - [11,10,9,8,7,6,5,4,3]
+    - sql: SELECT n,CASE WHEN n=? THEN ? ELSE ? END AS chosen FROM inputs ORDER BY n
+      bindings: [[1,"",null], [2,null,3], [null,2.5,-1.25], [3,"ab","c"]]
+    - sql: SELECT json_extract(?,?) AS element
+      bindings:
+        - ['{"k":[1]}', '$.k[0]']
+        - ['{"k":"ok"}', '$.k']
+        - ['[true]', '$[0]']
+        - ['[]', '$[0]']
+        - [null, '$']
+    - sql: SELECT n FROM inputs WHERE word LIKE ? ESCAPE ? ORDER BY n
+      bindings: [["a!_b","!"], ["a_%","!"], ["a#%b","#"], ["a!_b","#"]]
+    - sql: SELECT group_concat(word,? ORDER BY n) AS joined FROM inputs WHERE n>?
+      bindings: [["/",0], ["",1], ["猫",0], [",",3]]
+    - sql: SELECT n,lag(n,?,?) OVER (ORDER BY n) AS prior FROM inputs ORDER BY n
+      bindings: [[1,-1], [0,0], [4,null], [2,99]]
+    - sql: >-
+        WITH cut AS (SELECT n,cost+? AS price FROM inputs WHERE n>?)
+        SELECT n,price*? AS adjusted FROM cut WHERE price<? ORDER BY n LIMIT ? OFFSET ?
+      bindings: [[1,0,2,3,2,1], [0.25,1,4,1,1,0], [0,0,0.5,2,3,0]]
+
+- name: statistics
+  setup:
+    - sql: CREATE TABLE metrics(i INTEGER,x REAL,w REAL,tag TEXT)
+    - sql: INSERT INTO metrics(i,x,w,tag) VALUES (1,-3,1,'a'),(2,0,-1,'b'),(3,4,0,'b'),(4,9,2,'c')
+    - sql: INSERT INTO metrics(i,w,tag) VALUES (5,10,'a')
+    - sql: INSERT INTO metrics(i,x,tag) VALUES (6,11,'b')
+    - sql: INSERT INTO metrics(i,x,w) VALUES (7,15,3)
+  queries:
+    - sql: SELECT weighted_avg(x,w) AS mean FROM metrics
+      sqlite: SELECT sum(x*w)/nullif(sum(w) FILTER (WHERE x IS NOT NULL),0) AS mean FROM metrics
+    - sql: SELECT weighted_avg(x,w) AS balanced FROM metrics WHERE i<=3
+      sqlite: SELECT sum(x*w)/nullif(sum(w),0) AS balanced FROM metrics WHERE i<=3
+    - sql: SELECT arg_min(tag,x) AS lo,arg_max(tag,x) AS hi FROM metrics
+      sqlite: >-
+        SELECT (SELECT tag FROM metrics WHERE tag IS NOT NULL AND x IS NOT NULL ORDER BY x LIMIT 1) AS lo,
+        (SELECT tag FROM metrics WHERE tag IS NOT NULL AND x IS NOT NULL ORDER BY x DESC LIMIT 1) AS hi
+    - sql: SELECT mode(tag) AS common FROM metrics
+      sqlite: SELECT tag AS common FROM metrics WHERE tag IS NOT NULL GROUP BY tag ORDER BY count(*) DESC LIMIT 1
+    - sql: SELECT tag,var_pop(x) AS pop,var_samp(x) AS sample FROM metrics GROUP BY tag ORDER BY tag
+      sqlite: >-
+        SELECT tag,avg(x*x)-avg(x)*avg(x) AS pop,(sum(x*x)-sum(x)*avg(x))/(count(x)-1) AS sample
+        FROM metrics GROUP BY tag ORDER BY tag
+    - sql: SELECT covar_pop(x,w) AS pop,covar_samp(x,w) AS sample,corr(x,w) AS r FROM metrics
+      sqlite: >-
+        WITH pairs AS (SELECT x,w FROM metrics WHERE x IS NOT NULL AND w IS NOT NULL)
+        SELECT avg(x*w)-avg(x)*avg(w) AS pop,(sum(x*w)-sum(x)*avg(w))/(count(*)-1) AS sample,
+        (avg(x*w)-avg(x)*avg(w))/sqrt((avg(x*x)-avg(x)*avg(x))*(avg(w*w)-avg(w)*avg(w))) AS r FROM pairs
+    - sql: SELECT corr(x,w) AS constant,covar_samp(x,w) AS sample FROM metrics WHERE i IN (5,6,7)
+      sqlite: >-
+        SELECT (avg(x*w)-avg(x)*avg(w))/sqrt((avg(x*x)-avg(x)*avg(x))*(avg(w*w)-avg(w)*avg(w))) AS constant,
+        (sum(x*w)-sum(x)*avg(w))/(count(*)-1) AS sample FROM metrics WHERE i IN (5,6,7) AND x*w IS NOT NULL
+    - sql: SELECT median(x) AS center,percentile_disc(x,0.5) AS lower_mid FROM metrics
+      sqlite: >-
+        SELECT avg(x) AS center,min(x) AS lower_mid FROM
+        (SELECT x FROM metrics WHERE x IS NOT NULL ORDER BY x LIMIT 2 OFFSET 2)
+    - sql: SELECT percentile(x,25) AS q1,percentile_cont(x,0.75) AS q3 FROM metrics
+      sqlite: >-
+        WITH ordered AS (SELECT x,row_number() OVER (ORDER BY x) AS r FROM metrics WHERE x IS NOT NULL)
+        SELECT sum(CASE r WHEN 2 THEN 0.75*x WHEN 3 THEN 0.25*x END) AS q1,
+        sum(CASE r WHEN 4 THEN 0.25*x WHEN 5 THEN 0.75*x END) AS q3 FROM ordered
+    - sql: SELECT tag,bool_and(w>0) AS every_row,bool_or(w>0) AS some_row,count_if(w>0) AS positives FROM metrics GROUP BY tag ORDER BY tag
+      sqlite: SELECT tag,min(w>0) AS every_row,max(w>0) AS some_row,count(*) FILTER (WHERE w>0) AS positives FROM metrics GROUP BY tag ORDER BY tag
+    - sql: SELECT tag,sum(sum(x)) OVER (ORDER BY tag NULLS LAST) AS running FROM metrics GROUP BY tag ORDER BY tag NULLS LAST
+    - sql: SELECT i,group_concat(tag,'/') OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS trail FROM metrics ORDER BY i
+
+- name: selfcopy
+  setup:
+    - sql: CREATE TABLE ledger(n INTEGER,amount INTEGER,note TEXT)
+    - sql: INSERT INTO ledger(n,amount,note) VALUES (1,5,'a'),(2,-2,'b'),(3,7,'a')
+  verify: SELECT n,amount,note FROM ledger ORDER BY n
+  queries:
+    - sql: INSERT INTO ledger(n,amount,note) SELECT n+10,-amount,note FROM ledger ORDER BY n RETURNING n,amount
+      restore: DELETE FROM ledger WHERE n>=11
+    - sql: INSERT INTO ledger(n,amount,note) SELECT min(n)+20,sum(amount),note FROM ledger GROUP BY note
+      exec: true
+      restore: DELETE FROM ledger WHERE n>=21
+    - sql: UPDATE ledger SET amount=n,n=amount+30 WHERE n=2 RETURNING amount,n,note
+      restore: UPDATE ledger SET amount=-2,n=2 WHERE n=28
+    - sql: DELETE FROM ledger WHERE n>20 AND amount=2 RETURNING n,note
+      restore: INSERT INTO ledger(n,amount,note) VALUES (28,2,'b')
+
+- name: derived_comparisons
+  queries:
+    - sql: >-
+        WITH t(x) AS (SELECT 'a' COLLATE NOCASE UNION ALL SELECT 'B')
+        SELECT x,count(*) AS c FROM t GROUP BY x ORDER BY x
+    - sql: >-
+        WITH t(x) AS (SELECT 'a' COLLATE NOCASE UNION ALL SELECT 'B')
+        SELECT nullif(x,'A') AS v FROM t ORDER BY x
+    - sql: >-
+        WITH t(x) AS (SELECT 'a' COLLATE NOCASE UNION ALL SELECT 'B')
+        SELECT CASE x WHEN 'A' THEN 1 ELSE 2 END AS v FROM t ORDER BY x
+    - sql: >-
+        WITH t(x) AS (SELECT 'a' COLLATE NOCASE UNION ALL SELECT 'B')
+        SELECT x IN (SELECT 'A') AS v FROM t ORDER BY x
+    - sql: >-
+        WITH t(i,x) AS (SELECT 1,'a' COLLATE NOCASE UNION ALL SELECT 2,'B')
+        SELECT arg_min(i,x COLLATE BINARY) AS lo FROM t
+      sqlite: >-
+        WITH t(i,x) AS (SELECT 1,'a' COLLATE NOCASE UNION ALL SELECT 2,'B')
+        SELECT i AS lo FROM t ORDER BY x COLLATE BINARY LIMIT 1
+    - sql: >-
+        WITH t(i,x) AS (SELECT 1,'a' COLLATE NOCASE UNION ALL SELECT 2,'B')
+        SELECT group_concat(i ORDER BY x) AS ids,min(x) AS first_key FROM t
+    - sql: >-
+        WITH t(x) AS (SELECT 'a' COLLATE NOCASE UNION ALL SELECT 'A')
+        SELECT count(*) AS c FROM t GROUP BY x HAVING x COLLATE BINARY='a'
+
+- name: group_comparisons
+  queries:
+    - sql: >-
+        WITH t(x) AS (SELECT 'a' COLLATE NOCASE UNION ALL SELECT 'A')
+        SELECT count(*) AS c FROM t GROUP BY x HAVING x='A'
+    - sql: >-
+        WITH t(x) AS (SELECT 'a' COLLATE NOCASE UNION ALL SELECT 'A')
+        SELECT x='A' AS eq,count(*) AS c FROM t GROUP BY x
+    - sql: >-
+        WITH t(i,x) AS (SELECT 1,'a' COLLATE NOCASE UNION ALL SELECT 2,'B')
+        SELECT arg_min(i,x) AS lo,arg_max(i,x) AS hi FROM t
+      sqlite: >-
+        WITH t(i,x) AS (SELECT 1,'a' COLLATE NOCASE UNION ALL SELECT 2,'B')
+        SELECT (SELECT i FROM t ORDER BY x LIMIT 1) AS lo,(SELECT i FROM t ORDER BY x DESC LIMIT 1) AS hi
+    - sql: >-
+        WITH t(i,x) AS (SELECT 1,'a' UNION ALL SELECT 2,'B')
+        SELECT arg_min(i,x COLLATE NOCASE) AS lo FROM t
+      sqlite: >-
+        WITH t(i,x) AS (SELECT 1,'a' UNION ALL SELECT 2,'B')
+        SELECT i AS lo FROM t ORDER BY x COLLATE NOCASE LIMIT 1
+
+- name: null_separator
+  queries:
+    - sql: >-
+        WITH t(i,x) AS (SELECT 1,'a' UNION ALL SELECT 2,'b')
+        SELECT group_concat(x,? ORDER BY i) AS joined FROM t
+      bindings: [["/"], [null]]
+
+- name: delete_subquery
+  setup:
+    - sql: CREATE TABLE ledger(n INTEGER)
+    - sql: INSERT INTO ledger(n) VALUES (1),(2)
+  queries:
+    - sql: DELETE FROM ledger WHERE n=(SELECT max(n) FROM ledger) RETURNING n
+      restore: INSERT INTO ledger(n) VALUES (2)

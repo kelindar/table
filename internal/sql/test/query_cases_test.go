@@ -45,7 +45,7 @@ func runSuites(t *testing.T, suites []suite, b *bench.B) {
 						require.NotEmpty(t, q.SQL)
 						// An independent stream keeps a filtered case identical to a full run.
 						gen := rand.New(rand.NewPCG(seed, uint64(i+1)))
-						if q.Prepared > 0 {
+						if q.Prepared > 0 || len(q.Bindings) > 0 {
 							q.prepared(t, db, ref, gen, b)
 							return
 						}
@@ -79,8 +79,10 @@ func (q query) check(t *testing.T, db, ref *sql.DB) {
 	case q.SQLite != "":
 		actual, err := db.QueryContext(t.Context(), q.SQL, q.Args...)
 		require.NoError(t, err, q.SQL)
+		defer actual.Close()
 		expected, err := ref.QueryContext(t.Context(), q.SQLite, q.Args...)
 		require.NoError(t, err, q.SQLite)
+		defer expected.Close()
 		compareRows(t, actual, expected, q.SQL)
 	default:
 		compare(t, db, ref, q.SQL, q.Args...)
@@ -122,13 +124,22 @@ func (q query) prepared(t *testing.T, db, ref *sql.DB, rng *rand.Rand, b *bench.
 	other, err := ref.Prepare(q.SQL)
 	require.NoError(t, err)
 	defer other.Close()
-	for i := range q.Prepared {
-		pattern := []string{"[ab]*", "*A", "?", "*", "c*"}[rng.IntN(5)]
-		bound := rng.IntN(96)
+	require.Empty(t, q.Args)
+	require.Empty(t, q.SQLite)
+	if len(q.Bindings) > 0 {
+		require.Zero(t, q.Prepared)
+	}
+	for i := range max(q.Prepared, len(q.Bindings)) {
+		if q.Prepared > 0 {
+			pattern := []string{"[ab]*", "*A", "?", "*", "c*"}[rng.IntN(5)]
+			q.Args = []any{rng.IntN(96), pattern}
+		} else {
+			q.Args = q.Bindings[i]
+		}
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
-			comparePrepared(t, stmt, other, q.SQL, bound, pattern)
+			t.Logf("args: %v", q.Args)
+			comparePrepared(t, stmt, other, q.SQL, q.Args...)
 			if b != nil {
-				q.Args = []any{bound, pattern}
 				q.measure(t, b, db, ref, stmt, other)
 			}
 		})

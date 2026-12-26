@@ -235,7 +235,7 @@ func (t *translator) translate(x sql.Expr) (term, error) {
 			return term{}, err
 		}
 		if in.Read != nil {
-			return term{kind: in.Kind, run: func(*frame) (any, error) { return in.Read(), nil }}, nil
+			return term{kind: in.Kind, inherited: in.Collation, run: func(*frame) (any, error) { return in.Read(), nil }}, nil
 		}
 	}
 	switch n := x.(type) {

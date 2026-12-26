@@ -11,9 +11,10 @@ import (
 
 // One listing and one version index serve both checkpointing and cleanup.
 type compaction struct {
-	live  map[string]int
-	held  map[string]bool
-	names []string
+	released Version
+	live     map[string]int
+	held     map[string]bool
+	names    []string
 }
 
 func (plan compaction) prunable() []string {

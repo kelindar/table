@@ -11,6 +11,32 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestWriteSubqueries(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE ledger(n INTEGER)")
+	mustRun(t, e, "INSERT INTO ledger(n) VALUES(1),(2),(3)")
+	_, err := runSQL(t, e, "DELETE FROM ledger WHERE n=(SELECT 1,2)")
+	require.ErrorContains(t, err, "single column")
+	e.Options.MaxScannedRows = 1
+	_, err = runSQL(t, e, "DELETE FROM ledger WHERE n=(SELECT max(n) FROM ledger)")
+	require.ErrorContains(t, err, "scan exceeds")
+	e.Options.MaxScannedRows = 0
+	stmt := mustPrepare(t, "DELETE FROM ledger WHERE n>? AND n=(SELECT max(n) FROM ledger WHERE n<=?) RETURNING n")
+	for _, want := range []int64{3, 2} {
+		out, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: int64(0)}, {Value: int64(3)}}, true)
+		require.NoError(t, err)
+		require.Equal(t, []any{want}, out.Values)
+	}
+	out := mustRun(t, e, "UPDATE ledger SET n=4 WHERE n IN (SELECT n FROM ledger) RETURNING n")
+	require.Equal(t, []any{int64(4)}, out.Values)
+	stmt = mustPrepare(t, "UPDATE ledger SET n=? WHERE n=(SELECT max(l.n) FROM ledger AS l WHERE l.n<?) ORDER BY n LIMIT ? RETURNING n+? AS adjusted")
+	out, err = stmt.Run(t.Context(), e, []driver.NamedValue{{Value: int64(6)}, {Value: int64(5)}, {Value: int64(1)}, {Value: int64(7)}}, true)
+	require.NoError(t, err)
+	require.Equal(t, []any{int64(13)}, out.Values)
+	mustRun(t, e, "UPDATE ledger SET n=7 WHERE EXISTS (SELECT n FROM ledger WHERE n=6) LIMIT 1")
+	require.Equal(t, []any{int64(7)}, mustRun(t, e, "SELECT max(n) FROM ledger").Values)
+}
+
 func TestWriteGuard(t *testing.T) {
 	for _, q := range []string{"UPDATE t SET x=1", "DELETE FROM t"} {
 		_, err := Parse(q)

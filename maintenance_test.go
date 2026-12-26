@@ -382,6 +382,49 @@ func TestPeerPins(t *testing.T) {
 	require.EqualValues(t, 1, root.Released)
 }
 
+func TestSweepPublication(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	a := openShards(t, server.URL())
+	first, second := pin(t, a), pin(t, a)
+	require.NoError(t, a.Unpin(ctx, first))
+	require.NoError(t, a.Unpin(ctx, second))
+	// A sweep planned before the second release must not mark it clean.
+	require.NoError(t, a.finishSweep(ctx, 1))
+	root, _, err := a.readRoot(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, root.pendingRelease())
+	a.store.storage = &failCheckpointReplace{objectStore: a.store.storage, fail: true}
+	require.ErrorIs(t, a.compact(ctx), errInjectedCheckpointCrash)
+	peer := openShards(t, server.URL())
+	require.True(t, peer.sweepAt.IsZero())
+	require.NoError(t, peer.compact(ctx))
+	root, _, err = peer.readRoot(ctx)
+	require.NoError(t, err)
+	require.Zero(t, root.pendingRelease())
+}
+
+func TestCleanReopen(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	a := openShards(t, server.URL())
+	seedShards(t, a)
+	pin(t, a)
+	poll := func() int64 {
+		b := openShards(t, server.URL())
+		calls := new(objectCalls)
+		b.store.storage = countedStore{b.store.storage, calls}
+		b.maintain(ctx)
+		return calls.requests.Load()
+	}
+	baseline := poll()
+	require.NoError(t, a.Unpin(ctx, pin(t, a)))
+	require.NoError(t, a.compact(ctx))
+	require.Equal(t, baseline, poll())
+	require.Equal(t, baseline, poll())
+}
+
 func TestIdleCleanup(t *testing.T) {
 	ctx := t.Context()
 	server, _ := testBucket(t)

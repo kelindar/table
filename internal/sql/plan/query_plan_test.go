@@ -49,11 +49,47 @@ func TestDerivedFilter(t *testing.T) {
 	assert.ErrorContains(t, err, "unsupported SELECT")
 }
 
+func TestPredicateSlots(t *testing.T) {
+	for _, q := range []string{
+		"DELETE FROM jobs WHERE n=(SELECT max(j.n) FROM jobs AS j WHERE n<?)",
+		"UPDATE jobs SET n=? WHERE n IN (SELECT n FROM jobs WHERE n>?) ORDER BY n LIMIT ?",
+		"UPDATE jobs SET n=? WHERE EXISTS (SELECT 1 FROM jobs WHERE n=?) LIMIT ? RETURNING n+?",
+	} {
+		t.Run(q, func(t *testing.T) {
+			s := mustParse(t, q)
+			require.NotNil(t, s.Predicate)
+			slots := make(map[int]bool)
+			visit := ast.VisitFunc(func(node ast.Node) (ast.Node, error) {
+				if b, ok := node.(*ast.BindExpr); ok {
+					slots[-b.NamePos.Offset] = true
+				}
+				return node, nil
+			})
+			_, err := ast.Walk(visit, s.Node)
+			require.NoError(t, err)
+			if s.Window != nil {
+				limit, ok := s.Window.LimitExpr.(*ast.BindExpr)
+				require.True(t, ok)
+				require.Equal(t, -3, limit.NamePos.Offset)
+				slots[3] = true
+			}
+			for i := range s.NumInput() {
+				require.True(t, slots[i+1])
+			}
+		})
+	}
+}
+
 func TestParameterSlots(t *testing.T) {
+	// Reject an inconsistent placeholder count before executing a write.
+	write := mustParse(t, "DELETE FROM jobs WHERE n=(SELECT ?)")
+	write.inputs++
+	require.ErrorContains(t, write.plan(false), "expected 2 parameters")
+
 	n, ok := mustParse(t, "SELECT ?, ?").Node.(*ast.SelectStatement)
 	require.True(t, ok)
-	require.ErrorContains(t, indexParams(n, 3), "expected 3 parameters")
-	require.NoError(t, indexParams(n, 2))
+	require.ErrorContains(t, indexParams(3, n), "expected 3 parameters")
+	require.NoError(t, indexParams(2, n))
 	for i, col := range n.Columns {
 		bind, ok := col.Expr.(*ast.BindExpr)
 		require.True(t, ok)

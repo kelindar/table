@@ -47,7 +47,17 @@ func (root *tableRoot) decode(data []byte) bool {
 	if codec.Unpack(objectLiveRoot, data, root) == nil {
 		return true
 	}
-	// Previous live roots ended after Coverage.
+	// Older live roots ended after Released or Coverage.
+	var unswept struct {
+		Head            checkpoint.Pointer
+		Last            Version
+		Index, Coverage checkpoint.Pointer
+		Released        Version
+	}
+	if codec.Unpack(objectLiveRoot, data, &unswept) == nil {
+		*root = tableRoot{Head: unswept.Head, Last: unswept.Last, Index: unswept.Index, Coverage: unswept.Coverage, Released: unswept.Released}
+		return true
+	}
 	var previous struct {
 		Head            checkpoint.Pointer
 		Last            Version

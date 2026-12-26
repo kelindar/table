@@ -13,12 +13,12 @@ import (
 
 // Stages can execute in a different order from the SQL text. Index the
 // original placeholders before publishing the tree, once per statement.
-func indexParams(n *ast.SelectStatement, inputs int) error {
+func indexParams(inputs int, parts ...ast.Node) error {
 	if inputs == 0 {
 		return nil
 	}
 	binds := make([]*ast.BindExpr, 0, inputs)
-	_, err := ast.Walk(ast.VisitFunc(func(node ast.Node) (ast.Node, error) {
+	visit := ast.VisitFunc(func(node ast.Node) (ast.Node, error) {
 		if b, ok := node.(*ast.BindExpr); ok {
 			if b.Name != "?" {
 				return nil, fmt.Errorf("expected positional ?")
@@ -26,14 +26,17 @@ func indexParams(n *ast.SelectStatement, inputs int) error {
 			binds = append(binds, b)
 		}
 		return node, nil
-	}), n)
-	if err != nil {
-		return err
+	})
+	for _, part := range parts {
+		start := len(binds)
+		if _, err := ast.Walk(visit, part); err != nil {
+			return err
+		}
+		slices.SortFunc(binds[start:], func(a, b *ast.BindExpr) int { return cmp.Compare(a.NamePos.Offset, b.NamePos.Offset) })
 	}
 	if len(binds) != inputs {
 		return fmt.Errorf("expected %d parameters", inputs)
 	}
-	slices.SortFunc(binds, func(a, b *ast.BindExpr) int { return cmp.Compare(a.NamePos.Offset, b.NamePos.Offset) })
 	// Use the same negative slots as generated subquery values. Keep the
 	// original line and column for error reporting.
 	for i, b := range binds {

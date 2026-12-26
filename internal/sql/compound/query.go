@@ -197,8 +197,22 @@ func (q *Query) bind(v any) *ast.BindExpr {
 	return &ast.BindExpr{Name: "?", NamePos: ast.Pos{Offset: -len(q.params)}}
 }
 func (q *Query) stage(ctx context.Context, n *ast.SelectStatement, input *Result) (Result, error) {
-	// Replace nested SELECTs with typed parameters, never interpolated SQL.
+	if err := q.resolve(ctx, n); err != nil {
+		return Result{}, err
+	}
+	return q.Select(ctx, n, input, q.params)
+}
 
+// Predicate resolves uncorrelated subqueries once before a write scans or edits rows.
+func (q Query) Predicate(ctx context.Context, where ast.Expr, args []driver.NamedValue) (ast.Expr, []driver.NamedValue, error) {
+	q.params = args[:len(args):len(args)]
+	n := &ast.SelectStatement{WhereExpr: ast.CloneExpr(where)}
+	err := q.resolve(ctx, n)
+	return n.WhereExpr, q.params, err
+}
+
+// Replace nested SELECTs with typed parameters, never interpolated SQL.
+func (q *Query) resolve(ctx context.Context, n *ast.SelectStatement) error {
 	_, err := ast.Walk(ast.VisitFunc(func(node ast.Node) (ast.Node, error) {
 		switch v := node.(type) {
 		case *ast.Exists:
@@ -225,10 +239,7 @@ func (q *Query) stage(ctx context.Context, n *ast.SelectStatement, input *Result
 		}
 		return node, nil
 	}), n)
-	if err != nil {
-		return Result{}, err
-	}
-	return q.Select(ctx, n, input, q.params)
+	return err
 }
 
 func (q *Query) list(ctx context.Context, list *ast.ExprList) error {

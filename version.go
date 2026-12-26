@@ -30,10 +30,18 @@ type tableRoot struct {
 	Index    checkpoint.Pointer
 	Coverage checkpoint.Pointer // Live-only, never retained by a pin.
 	Released Version            // Count of successful releases, including those between polls.
+	Swept    Version            // Last release covered by a completed cleanup.
 }
 
 func (root tableRoot) validIndex() bool {
-	return root.Last != 0 && root.Released <= root.Last && version.ValidParts(root.Index) && version.ValidParts(root.Coverage) && (root.Coverage.ID == "" || root.Head.ID != "")
+	return root.Last != 0 && root.Swept <= root.Released && root.Released <= root.Last && version.ValidParts(root.Index) && version.ValidParts(root.Coverage) && (root.Coverage.ID == "" || root.Head.ID != "")
+}
+
+func (root tableRoot) pendingRelease() Version {
+	if root.Swept == root.Released {
+		return 0
+	}
+	return root.Released
 }
 
 type snapshot struct {
@@ -115,7 +123,7 @@ func (t *Table) changeVersion(ctx context.Context, remove Version) (Version, err
 		if err != nil {
 			return 0, err
 		}
-		t.observeHistory(root.Last != 0, root.Released)
+		t.observeHistory(root.Last != 0, root.pendingRelease())
 		previous := root.Index
 		var change pageChange
 		err = t.updateIndex(ctx, &root, remove, &change)
@@ -135,7 +143,7 @@ func (t *Table) changeVersion(ctx context.Context, remove Version) (Version, err
 			t.sweepAt = time.Time{} // Publication may have left an unreachable proposal.
 			return 0, err
 		case ok:
-			t.observeHistory(true, root.Released)
+			t.observeHistory(true, root.pendingRelease())
 			t.discardParts(ctx, previous)
 			t.discardParts(ctx, change.before)
 			return root.Last, nil

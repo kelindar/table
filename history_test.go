@@ -593,4 +593,13 @@ func TestRootUpgrade(t *testing.T) {
 	require.EqualValues(t, 5, root.Last)
 	require.EqualValues(t, 2, root.Coverage.Parts)
 	require.Zero(t, root.Released)
+	data, err = codec.Pack(objectLiveRoot, struct {
+		Head            checkpoint.Pointer
+		Last            Version
+		Index, Coverage checkpoint.Pointer
+		Released        Version
+	}{root.Head, root.Last, root.Index, root.Coverage, 2})
+	require.NoError(t, err)
+	require.True(t, root.decode(data))
+	require.EqualValues(t, 2, root.pendingRelease())
 }

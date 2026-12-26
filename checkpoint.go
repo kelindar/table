@@ -51,7 +51,7 @@ func (t *Table) checkpointObjects(ctx context.Context) (*compaction, error) {
 		if err != nil {
 			return nil, err
 		}
-		var plan compaction
+		plan := compaction{released: root.pendingRelease()}
 		next, err := t.buildCheckpoint(ctx, root, len(candidates), &plan)
 		retry, err := t.retryCheckpoint(ctx, etag, err)
 		switch {
@@ -86,7 +86,8 @@ func (t *Table) advance(ctx context.Context, etag string, root *tableRoot, next 
 	if err != nil || current.Head.ID != next.ParentID {
 		return false, err
 	}
-	root.Last, root.Index, root.Released = current.Last, current.Index, current.Released
+	root.Last, root.Index = current.Last, current.Index
+	root.Released, root.Swept = current.Released, current.Swept
 	if ok, err := t.publishRoot(ctx, etag, *root); !ok || err != nil {
 		return false, err
 	}

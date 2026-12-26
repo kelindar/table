@@ -16,6 +16,7 @@ type Statement struct {
 	first         map[string]int // first placeholder for each named input
 	inputs        int
 	Window        *ast.SelectStatement
+	Predicate     ast.Expr // Write predicate containing subqueries.
 	Edits         *Assignments
 	Schema        table.Schema
 	Node          ast.Statement
@@ -135,7 +136,7 @@ func Parse(text string) (Statement, error) {
 			staged, grouped, reusable := inspect(n)
 			if staged {
 				s.Query, s.Complex = true, true
-				err = indexParams(n, max(s.inputs, len(s.names)))
+				err = indexParams(max(s.inputs, len(s.names)), n)
 				return s, err
 			}
 			s.Grouped, s.CacheGroup = grouped, reusable && (grouped || n.Distinct.IsValid())
@@ -185,11 +186,34 @@ func (s *Statement) plan(qualified bool) error {
 	if err != nil {
 		return err
 	}
-	s.Access = planAccess(where)
+	if _, read := s.Node.(*ast.SelectStatement); !read && where != nil {
+		if err := s.planPredicate(where); err != nil {
+			return err
+		}
+	}
+	s.Access = AccessFor(where)
 	if single {
 		return s.planTable(source)
 	}
 	return nil
+}
+
+func (s *Statement) planPredicate(where ast.Expr) error {
+	if staged, _, _ := inspect(&ast.SelectStatement{WhereExpr: where}); !staged {
+		return nil
+	}
+	s.Predicate = where
+	inputs := max(s.inputs, len(s.names))
+	if update, ok := s.Node.(*ast.UpdateStatement); ok && s.Window != nil {
+		// UPDATE's ordering and limit are parsed separately, before RETURNING.
+		head := *update
+		head.ReturningClause = nil
+		if update.ReturningClause != nil {
+			return indexParams(inputs, &head, s.Window, update.ReturningClause)
+		}
+		return indexParams(inputs, &head, s.Window)
+	}
+	return indexParams(inputs, s.Node)
 }
 
 func (s *Statement) planSelect(n *ast.SelectStatement, single bool) error {

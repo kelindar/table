@@ -15,6 +15,12 @@ It normalizes booleans to integers and bytes to strings and uses an absolute
 tolerance of 1e-9 for floating-point results. Writes also check the final
 table contents after each statement.
 
+The regular test run also executes `TestSQLiteErrors` in
+[reference_test.go](reference_test.go). These cases require both engines
+to reject the statement, either when opening the query or while consuming
+rows. Error messages are engine-specific. These cases are excluded from
+timings.
+
 ## Adding a case
 
 Add a `sql` entry under a suite's `queries`. Use explicit aliases for computed
@@ -30,6 +36,16 @@ equivalent SQLite query in `sqlite`.
   queries:
     - sql: SELECT n FROM t WHERE n > ? ORDER BY n
       args: [0]
+```
+
+Use `bindings` to reuse one prepared statement across an explicit sequence
+of argument lists. Run the entire query number to replay type changes and
+other transitions in order. For example, the following switches from an
+integer to NULL to text and back to an integer.
+
+```yaml
+    - sql: SELECT ? AS value
+      bindings: [[1], [null], ["1"], [2]]
 ```
 
 Each seed gets fresh databases. The optional `data` generator uses `insert`

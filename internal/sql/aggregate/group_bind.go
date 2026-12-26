@@ -131,7 +131,11 @@ func (p *Plan) output(ctx context.Context, b Binder, x ast.Expr, aliases bool) (
 		return expr.Constant(v)
 	}, func(node ast.Expr) (expr.Input, error) {
 		f, err := p.resolve(ctx, b, node, aliases)
-		return expr.Input{Kind: f.Kind, Read: f.Read}, err
+		in := expr.Input{Kind: f.Kind, Read: f.Read}
+		if f.slot != 0 {
+			in.Collation = b.Source().ColumnCollation(p.keyRefs[f.slot-1].node)
+		}
+		return in, err
 	})
 	if err != nil {
 		return groupField{}, err
@@ -285,7 +289,13 @@ func (a *aggregate) bind(ctx context.Context, b Binder, p *Plan, args []ast.Expr
 	a.source = p.inputs[a.input].Kind
 	var keyKind string
 	if a.reducer.input == pairInput {
-		a.key, err = p.slot(ctx, b, args[1], "")
+		// Paired reducers compare the second argument, never the payload.
+		key, collation, err := record.SortExpr(args[1], b.Source())
+		if err != nil {
+			return err
+		}
+		a.nocase = collation == expr.NoCase
+		a.key, err = p.slot(ctx, b, key, "")
 		if err != nil {
 			return err
 		}
@@ -315,7 +325,7 @@ func (a *aggregate) option(b Binder, args []ast.Expr) error {
 	if a.reducer.input == concatInput {
 		var ok bool
 		a.separator, ok = v.(string)
-		if !ok {
+		if !ok && v != nil {
 			return fmt.Errorf("group_concat separator must be text")
 		}
 		return nil

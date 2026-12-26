@@ -23,7 +23,7 @@ type maintenance struct {
 }
 
 func (m *maintenance) observeHistory(versioned bool, released Version) {
-	if released != m.released {
+	if released != 0 && released != m.released {
 		m.sweepAt = time.Time{}
 	}
 	m.versioned, m.released = versioned, released
@@ -246,6 +246,11 @@ func (t *Table) compact(ctx context.Context) error {
 			return err
 		}
 	}
+	if plan.released != 0 {
+		if err := t.finishSweep(ctx, plan.released); err != nil {
+			return err
+		}
+	}
 	t.recordCompaction(nil)
 	// Pinned segments stay visible in listings. Wait for a fresh backlog
 	// instead of rebuilding the same checkpoint on every poll.
@@ -255,4 +260,18 @@ func (t *Table) compact(ctx context.Context) error {
 		t.sweepAt = time.Time{} // Retire the now-empty coverage list on the next poll.
 	}
 	return nil
+}
+
+// Acknowledge only releases included in the mark set, after all deletions.
+// A racing publication leaves cleanup pending for another poll.
+func (t *Table) finishSweep(ctx context.Context, released Version) error {
+	root, etag, err := t.readRoot(ctx)
+	if err != nil || root.pendingRelease() != released {
+		return err
+	}
+	// Observe the pending release again if a concurrent pin wins the CAS.
+	t.released = 0
+	root.Swept = released
+	_, err = t.publishRoot(ctx, etag, root)
+	return err
 }

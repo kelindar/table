@@ -76,7 +76,7 @@ scan:
 		if err != nil {
 			return err
 		}
-		t.observeHistory(root.Last != 0, root.Released)
+		t.observeHistory(root.Last != 0, root.pendingRelease())
 		if root.Coverage != t.covered.Head {
 			t.covered = snapshot{}
 		}

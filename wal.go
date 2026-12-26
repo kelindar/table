@@ -113,7 +113,10 @@ func (t *Table) replay(pos wal.Position, payload []byte) error {
 	}
 	size := int64(len(payload))
 	opts := &t.store.options
-	if t.pending > 0 && (t.pending >= opts.MaxPendingWrites || size > opts.MaxPendingBytes-t.pendingBytes) {
+	if size > opts.MaxPendingBytes {
+		return fmt.Errorf("table: WAL record needs %d pending bytes: %w", size, ErrTooLarge)
+	}
+	if t.pending >= opts.MaxPendingWrites || size > opts.MaxPendingBytes-t.pendingBytes {
 		return ErrBackpressure
 	}
 	if err := t.store.reservePending(1, size); err != nil {

@@ -179,6 +179,7 @@ FROM books GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 10;
 `JSON_GROUP_OBJECT(key, value)` accepts text keys and skips missing keys.
 For these functions and `GROUP_CONCAT`, specify input order inside the
 call when it matters. Ordered calls buffer their inputs per group.
+A NULL separator in `GROUP_CONCAT` joins values without a delimiter.
 
 ```sql
 SELECT JSON_GROUP_ARRAY(title ORDER BY price NULLS LAST, _id),
@@ -318,7 +319,9 @@ DELETE FROM books WHERE price = 0 ORDER BY _id LIMIT 100;
 
 `INSERT … SELECT` reads the complete source before inserting. Filtered
 updates and deletes collect candidate IDs and check the predicate again
-under the write lock for each row. The driver waits for durability in
+under the write lock for each row. Uncorrelated subqueries in the
+predicate run once before candidate selection. Their results stay fixed
+during the per-row checks. The driver waits for durability in
 batches of up to 128 receipts. Bulk writes can partially succeed. On
 failure, earlier writes remain and the error includes the number of
 confirmed writes if any. Check the table before retrying.

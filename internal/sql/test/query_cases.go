@@ -20,6 +20,7 @@ type suite struct {
 type query struct {
 	SQL, SQLite, Restore string
 	Args                 []any
+	Bindings             [][]any
 	Repeat, Prepared     int
 	Exec                 bool
 }
