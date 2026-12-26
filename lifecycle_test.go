@@ -165,3 +165,48 @@ func TestWakeClosing(t *testing.T) {
 	mustRead(ctx, t, recovered, "recovered")
 	require.NoError(t, reopened.Close(ctx))
 }
+
+type failedDrain struct{ objectStore }
+
+func (failedDrain) Write(context.Context, string, []byte) error { return errInjectedCheckpointCrash }
+
+func TestReplayBudget(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx := t.Context()
+	dir := t.TempDir()
+	open := func() *Store {
+		return mustStore(t, "s3://table-test", WithBucket(bucket), WithWAL(dir), WithStorePending(1, 1<<20), WithFlushInterval(time.Hour))
+	}
+	writer := open()
+	items := mustOpen(ctx, t, writer, "items", testSchema())
+	row, r := writeValues(t, items, ctx, "", map[string]any{scoreField: 1})
+	require.NoError(t, r.err)
+	// Simulate a second, pre-upgrade writer using the other root spelling.
+	alias, err := wal.OpenFor(dir, writer.destination, ".", "items")
+	require.NoError(t, err)
+	data, err := codec.Pack(objectMutation, mutation{ID: "other", Stamp: stamp{Physical: 1, Actor: "peer"}, Existence: existenceVisible})
+	require.NoError(t, err)
+	_, err = alias.Append(data)
+	require.NoError(t, err)
+	require.NoError(t, alias.Close())
+	writer.cancelRefresh()
+	require.NoError(t, writer.stopUploads())
+
+	reader := open()
+	original := reader.storage
+	reader.storage = failedDrain{original}
+	_, err = reader.Open(ctx, "items", nil)
+	require.ErrorIs(t, err, errInjectedCheckpointCrash)
+	require.Zero(t, reader.pending)
+	require.Zero(t, reader.pendingBytes)
+	reader.storage = original
+	recovered := mustOpen(ctx, t, reader, "items", nil)
+	mustRead(ctx, t, recovered, row.ID())
+	mustRead(ctx, t, recovered, "other")
+	require.NoError(t, reader.Close(ctx))
+	peer := open()
+	reopened := mustOpen(ctx, t, peer, "items", nil)
+	mustRead(ctx, t, reopened, row.ID())
+	mustRead(ctx, t, reopened, "other")
+	require.NoError(t, peer.Close(ctx))
+}

@@ -87,7 +87,7 @@ func (t *Table) load(ctx context.Context) (loaded *Table, err error) {
 	if err = candidate.refresh(ctx); err != nil {
 		return nil, err
 	}
-	if err = candidate.wal.Replay(ctx, candidate.replay); err != nil {
+	if err = candidate.replayWAL(ctx); err != nil {
 		return nil, err
 	}
 	if err = ctx.Err(); err != nil {

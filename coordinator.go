@@ -15,7 +15,10 @@ func (t *Table) start() {
 		t.commandMu = wait.NewGate()
 	}
 	t.storageGate = wait.NewGate()
-	t.sweepAt = time.Now().Add(time.Hour)
+	// Keep the immediate sweep scheduled by a release observed during load.
+	if t.released == 0 {
+		t.sweepAt = time.Now().Add(time.Hour)
+	}
 	if t.store.options.WALDir != "" {
 		t.handoff = make(chan struct{})
 	}
@@ -117,21 +120,33 @@ func (t *Table) flushQueued() error {
 }
 
 func (t *Table) submit(b *batch) {
+	long := b.budget > storageAttemptTimeout
+	if long && !tryLong(&t.store.longUploads, maxUploads) {
+		b.retryAt = time.Now().Add(upload.Delay(b.attempt))
+		t.schedule(time.Until(b.retryAt))
+		return
+	}
 	b.running = t.store.uploads.TryEnqueue(func() {
 		err := t.upload(t.store.ctx, b)
+		if long {
+			t.store.longUploads.Add(-1)
+		}
 		t.post(func() error { t.finish(b, err); return nil })
 	})
 	if !b.running {
+		if long {
+			t.store.longUploads.Add(-1)
+		}
 		t.schedule(upload.Delay(0))
 	}
 }
 
 // Treat a storage panic like a failed attempt so the batch can retry.
 func (t *Table) upload(ctx context.Context, b *batch) (err error) {
-	attempt, cancel := context.WithTimeout(ctx, storageAttemptTimeout)
-	defer cancel()
 	defer recoverStorage(&err)
-	return t.store.storage.Write(attempt, b.key, b.data)
+	return backgroundAttempt(ctx, &b.budget, storageAttemptTimeout, func(attempt context.Context) error {
+		return t.store.storage.Write(attempt, b.key, b.data)
+	})
 }
 
 func (t *Table) finish(b *batch, err error) {

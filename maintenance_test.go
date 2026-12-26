@@ -157,7 +157,7 @@ func TestPinnedBacklog(t *testing.T) {
 
 // Both the releasing handle and a live peer must be able to finish cleanup.
 func TestRemoteRelease(t *testing.T) {
-	for _, runner := range []string{"sleeping", "active peer"} {
+	for _, runner := range []string{"sleeping", "active peer", "reopened"} {
 		t.Run(runner, func(t *testing.T) {
 			ctx := t.Context()
 			server, _ := testBucket(t)
@@ -172,9 +172,12 @@ func TestRemoteRelease(t *testing.T) {
 			hibernateTable(ctx, t, b)
 			require.NoError(t, b.Unpin(ctx, v))
 			require.Len(t, server.ListObjects(a.key("segments/")), 1)
-			if runner == "active peer" {
+			switch runner {
+			case "active peer":
 				a.maintain(ctx)
-			} else {
+			case "reopened":
+				openShards(t, server.URL()).maintain(ctx)
+			default:
 				b.maintain(ctx)
 			}
 			require.False(t, b.isActive())

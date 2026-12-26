@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/kelindar/table/internal/upload"
@@ -179,18 +180,18 @@ func backgroundAttempt(ctx context.Context, budget *time.Duration, initial time.
 	return err
 }
 
-// Reserve one worker for ordinary polls even when retries have grown to hours.
-func (s *Store) tryLong() bool {
-	if s.longRunning.Add(1) < maintenanceWorkers {
+// Reserve one worker in each pool for short attempts.
+func tryLong(busy *atomic.Int32, workers int32) bool {
+	if busy.Add(1) < workers {
 		return true
 	}
-	s.longRunning.Add(-1)
+	busy.Add(-1)
 	return false
 }
 
 func (t *Table) backgroundRefresh(ctx context.Context) bool {
 	if t.refreshBudget > storageAttemptTimeout {
-		if !t.store.tryLong() {
+		if !tryLong(&t.store.longRunning, maintenanceWorkers) {
 			return false
 		}
 		defer t.store.longRunning.Add(-1)
@@ -204,7 +205,7 @@ func (t *Table) backgroundRefresh(ctx context.Context) bool {
 }
 
 func (t *Table) backgroundCompact(ctx context.Context, run func(context.Context) error) (ok bool) {
-	if !t.store.tryLong() {
+	if !tryLong(&t.store.longRunning, maintenanceWorkers) {
 		return false
 	}
 	defer t.store.longRunning.Add(-1)
