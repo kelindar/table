@@ -80,8 +80,8 @@ func SealBlock(b *column.Block, n int, defs map[string]schema.Definition) bool {
 	return b.SealRows(n)
 }
 
-// Reserve space for packed vectors only where a field stamp is present.
-func newBlock(ids []string, records map[string]codec.Record, defs map[string]schema.Definition) *column.Block {
+// NewBlock reserves space for packed vectors only where a field stamp is present.
+func NewBlock(ids []string, records map[string]codec.Record, defs map[string]schema.Definition) *column.Block {
 	b := &column.Block{Fields: make(map[string]*column.Values)}
 	budget := MaxBlockBytes
 	for name, d := range defs {
@@ -104,11 +104,26 @@ func newBlock(ids []string, records map[string]codec.Record, defs map[string]sch
 
 // BuildBlock packs records into an immutable block in the given ID order.
 func BuildBlock(ids []string, records map[string]codec.Record, defs map[string]schema.Definition) (*column.Block, error) {
-	b := newBlock(ids, records, defs)
+	b := NewBlock(ids, records, defs)
+	return b, FillBlock(b, defs, len(ids), func(i int) BlockInput { return InputOf(records[ids[i]]) })
+}
+
+// BlockInput borrows immutable data without retaining the mutable stamp map.
+type BlockInput struct {
+	Base    *column.Ref
+	Payload []byte
+	Fields  int
+}
+
+// InputOf captures the record data needed to build a block after the writer resumes.
+func InputOf(r codec.Record) BlockInput { return BlockInput{r.Base, r.Payload, len(r.Fields)} }
+
+// FillBlock packs a checkpoint or frozen batch in slot order.
+func FillBlock(b *column.Block, defs map[string]schema.Definition, n int, at func(int) BlockInput) error {
 	var buf Buffer
 	size := 0
-	for i, id := range ids {
-		r := records[id]
+	for i := range n {
+		r := at(i)
 		var raw Payload
 		var err error
 		switch {
@@ -122,21 +137,21 @@ func BuildBlock(ids []string, records map[string]codec.Record, defs map[string]s
 			raw, err = buf.Cached(r.Payload)
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
 		size += len(raw.JSON) + len(raw.Data)
 		if size > MaxBlockBytes {
-			return nil, store.ErrTooLarge
+			return store.ErrTooLarge
 		}
 		if r.Base != nil {
 			continue
 		}
-		if err := appendColumns(b, defs, uint32(i), raw, len(r.Fields)); err != nil {
-			return nil, err
+		if err := appendColumns(b, defs, uint32(i), raw, r.Fields); err != nil {
+			return err
 		}
 	}
-	if !SealBlock(b, len(ids), defs) {
-		return nil, ErrInvalidSegment
+	if !SealBlock(b, n, defs) {
+		return ErrInvalidSegment
 	}
-	return b, nil
+	return nil
 }

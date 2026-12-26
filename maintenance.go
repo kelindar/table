@@ -159,7 +159,8 @@ func (t *Table) hibernate(ctx context.Context) {
 	t.wal = nil
 	t.records, t.known = nil, nil
 	t.columns = columnIndex{}
-	t.visible, t.cursors = 0, nil
+	t.visible = 0
+	t.view.Store(nil)
 	t.checkpoint, t.clock, t.shards = "", stamp{}, nil
 	t.held = 0
 	t.covered = snapshot{}

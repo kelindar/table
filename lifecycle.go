@@ -140,7 +140,8 @@ func (t *Table) install(candidate *Table) {
 	t.columns = candidate.columns
 	t.held = candidate.held
 	t.observeHistory(candidate.versioned, candidate.released)
-	t.visible, t.cursors = candidate.visible, nil
+	t.visible = candidate.visible
+	t.view.Store(nil)
 	t.clock, t.checkpoint, t.shards = candidate.clock, candidate.checkpoint, candidate.shards
 	t.pollDelay, t.skipPolls = 1, 0
 	t.lastRefresh, t.refreshErr = candidate.lastRefresh, candidate.refreshErr

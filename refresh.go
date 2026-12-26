@@ -97,7 +97,7 @@ func (t *Table) refreshSegments(ctx context.Context, names []string, etag string
 		}
 		if err := t.call(ctx, func() error {
 			t.mu.Lock()
-			defer t.mu.Unlock()
+			defer t.unlockRows()
 			return t.mergeSegment(name, seg)
 		}); err != nil {
 			return false, err

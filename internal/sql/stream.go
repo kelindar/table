@@ -10,9 +10,7 @@ import (
 	"github.com/kelindar/table/internal/sql/record"
 )
 
-// A stream owns its current row and reusable projection buffer. It
-// never suspends Table.Each across driver calls, which would keep a
-// table read lock while the client processes the previous result.
+// A stream owns its snapshot and reusable projection buffer.
 type rowStream struct {
 	*binder
 	fields        []record.Expression

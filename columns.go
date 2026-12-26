@@ -1,6 +1,7 @@
 package table
 
 import (
+	"bytes"
 	"errors"
 
 	"github.com/kelindar/bitmap"
@@ -11,31 +12,22 @@ import (
 // Pages are immutable. The table owns the visibility masks separately,
 // so old rows and cursors need no locks to read a superseded slot.
 type liveBlock struct {
-	slots   []*column.Ref
-	visible bitmap.Bitmap
-	used    int
+	attached bitmap.Bitmap
+	visible  bitmap.Bitmap
+	used     int
 }
 
 type columnIndex struct {
-	pages map[*column.Block]*liveBlock
-	delta map[string]struct{}
-	limit int
-}
-
-// Upper bound for vector candidates under the Each read lock.
-func (x *columnIndex) count(field string) int {
-	n := len(x.delta)
-	for b, p := range x.pages {
-		if values := b.Fields[field]; values != nil {
-			n += min(p.used, values.Valid.Count())
-		}
-	}
-	return n
+	pages   map[*column.Block]*liveBlock
+	delta   map[string]struct{}
+	limit   int
+	pending *sealJob
 }
 
 const blockRows = row.BlockRows
 
 func (t *Table) initColumns() {
+	t.view.Store(nil)
 	t.columns = columnIndex{pages: make(map[*column.Block]*liveBlock), delta: make(map[string]struct{}), limit: blockRows}
 	// Bound large vector pages even when the original frames compress well.
 	width := 0
@@ -48,7 +40,9 @@ func (t *Table) initColumns() {
 	for id, r := range t.records {
 		t.columns.add(id, r)
 	}
-	t.sealDelta()
+	if t.storageGate == nil {
+		t.sealDelta()
+	}
 }
 
 // Each ID belongs to one page or to the delta, including deleted rows.
@@ -60,11 +54,11 @@ func (x *columnIndex) add(id string, r recordState) {
 	}
 	p := x.pages[ref.Block]
 	if p == nil {
-		p = &liveBlock{slots: make([]*column.Ref, ref.Block.Len())}
+		p = new(liveBlock)
 		x.pages[ref.Block] = p
 	}
-	if p.slots[ref.Slot] == nil {
-		p.slots[ref.Slot] = ref
+	if !p.attached.Contains(ref.Slot) {
+		p.attached.Set(ref.Slot)
 		p.used++
 	}
 	if r.Exists {
@@ -75,7 +69,9 @@ func (x *columnIndex) add(id string, r recordState) {
 }
 
 // Update the scan index under mu.
-func (t *Table) indexRow(id string, old *column.Ref, r recordState) {
+func (t *Table) indexRow(id string, before, r recordState) {
+	t.track(before, r.Exists)
+	old := before.Base
 	x := &t.columns
 	if x.pages == nil {
 		if len(t.records) >= blockRows || r.Base != nil {
@@ -87,28 +83,55 @@ func (t *Table) indexRow(id string, old *column.Ref, r recordState) {
 		x.detach(old, x.pages[old.Block])
 	}
 	x.add(id, r)
-	t.sealDelta()
+	if t.storageGate == nil {
+		t.sealDelta()
+	}
 }
 
 // Evacuate sparse pages to avoid retaining a whole page for a single row.
 func (x *columnIndex) detach(old *column.Ref, p *liveBlock) {
 	p.visible.Remove(old.Slot)
-	p.slots[old.Slot] = nil
+	p.attached.Remove(old.Slot)
 	p.used--
-	if p.used*2 >= len(p.slots) {
+	if p.used*2 >= old.Block.Len() {
 		return
 	}
 	delete(x.pages, old.Block)
-	for _, ref := range p.slots {
-		if ref != nil {
-			x.delta[ref.ID] = struct{}{}
-		}
+	p.attached.Range(func(i uint32) { x.delta[old.Block.Refs[i].ID] = struct{}{} })
+}
+
+// The directory stays authoritative while a frozen batch is being packed.
+// New edits replace payloads in the same delta, so reads need no overlay.
+type sealJob struct {
+	block *column.Block
+	rows  []row.BlockInput
+	done  chan struct{}
+	err   error
+}
+
+// commandMu serializes freezing and publication. Release the reader lock
+// before allocating or waiting for a builder. Unpublished tables build inline.
+func (t *Table) unlockRows() {
+	t.mu.Unlock()
+	if t.storageGate != nil {
+		t.sealDelta()
 	}
 }
 
 func (t *Table) sealDelta() {
 	x := &t.columns
-	for len(x.delta) >= x.limit {
+	for x.limit > 0 && len(x.delta) >= x.limit {
+		if j := x.pending; j != nil {
+			if len(x.delta) < 2*x.limit {
+				return
+			}
+			// Backpressure at two batches. The builder signals before taking commandMu.
+			<-j.done
+			if !t.installBlock(j) {
+				return
+			}
+			continue
+		}
 		ids := make([]string, 0, x.limit)
 		for id := range x.delta {
 			ids = append(ids, id)
@@ -116,24 +139,67 @@ func (t *Table) sealDelta() {
 				break
 			}
 		}
-		b, err := row.BuildBlock(ids, t.records, t.fields)
-		if err != nil {
-			// Large variable-width fields can exceed the estimate. Retry a
-			// smaller page, keeping the original rows intact until it fits.
-			if errors.Is(err, ErrTooLarge) && x.limit > 1 {
-				x.limit /= 2
-				continue
-			}
+		b := row.NewBlock(ids, t.records, t.fields)
+		b.Refs = make([]column.Ref, len(ids))
+		j := &sealJob{block: b, rows: make([]row.BlockInput, len(ids))}
+		for i, id := range ids {
+			j.rows[i] = row.InputOf(t.records[id])
+			b.Refs[i] = column.Ref{ID: id, Block: b, Slot: uint32(i)}
+		}
+		if t.storageGate != nil && len(x.delta) < 2*x.limit {
+			j.done = make(chan struct{})
+			x.pending = j
+			go t.buildAsync(j)
 			return
 		}
-		refs := make([]column.Ref, len(ids))
-		for i, id := range ids {
-			r := t.records[id]
-			refs[i] = column.Ref{Block: b, Slot: uint32(i), ID: id}
-			r.Base, r.Payload = &refs[i], nil
-			t.records[id] = r
-			delete(x.delta, id)
-			x.add(id, r)
+		j.build(t.fields)
+		if !t.installBlock(j) {
+			return
 		}
 	}
+}
+
+func (j *sealJob) build(defs fields) {
+	j.err = row.FillBlock(j.block, defs, len(j.rows), func(i int) row.BlockInput { return j.rows[i] })
+}
+
+func (t *Table) buildAsync(j *sealJob) {
+	j.build(t.fields)
+	close(j.done)
+	t.commandMu.Lock()
+	defer t.commandMu.Unlock()
+	// A writer may already have installed this batch, or the table slept.
+	if t.columns.pending == j && t.installBlock(j) {
+		t.sealDelta()
+	}
+}
+
+func (t *Table) installBlock(j *sealJob) bool {
+	x := &t.columns
+	x.pending = nil
+	if j.err != nil {
+		if errors.Is(j.err, ErrTooLarge) && x.limit > 1 {
+			x.limit /= 2
+			return true
+		}
+		return false
+	}
+	if t.storageGate != nil {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+	}
+	for i, old := range j.rows {
+		ref := &j.block.Refs[i]
+		r := t.records[ref.ID]
+		// Deletes and restores can reuse the bytes. A new payload wins unchanged.
+		if r.Base != old.Base || !bytes.Equal(r.Payload, old.Payload) {
+			continue
+		}
+		r.Base, r.Payload = ref, nil
+		t.records[ref.ID] = r
+		delete(x.delta, ref.ID)
+		x.add(ref.ID, r)
+	}
+	t.view.Store(nil)
+	return true
 }

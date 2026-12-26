@@ -9,10 +9,21 @@ import (
 	"github.com/kelindar/bitmap"
 )
 
+// Filter is an optional scan hint. SQL still evaluates the predicate for
+// every candidate, including pending rows with no bitmap.
+type Filter struct {
+	Name string
+	Bit  int
+}
+
+// Filters is the private context key for query-local []Filter hints.
+type Filters struct{}
+
 // Block stores scalars in the built-in _row column and extracts blobs and
 // vectors into Fields. A user field called _row remains unambiguous.
 type Block struct {
 	rows   int
+	Refs   []Ref `binary:"-"` // Stable slot identities, shared by all readers.
 	Row    Values
 	Fields map[string]*Values
 

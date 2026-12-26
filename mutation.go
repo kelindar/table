@@ -341,7 +341,7 @@ func (t *Table) publish(writes []stagedWrite) {
 		t.installRow(item.Mutation, item.payload)
 		t.enqueue(item.queued)
 	}
-	t.mu.Unlock()
+	t.unlockRows()
 	if len(t.queue) == len(writes) {
 		t.schedule(t.store.options.FlushInterval)
 	}
@@ -366,13 +366,12 @@ func (t *Table) apply(m mutation) error {
 }
 
 func (t *Table) installRow(m mutation, payload []byte) {
-	if t.columns.pages == nil && m.Existence == existenceUnchanged && len(t.cursors) == 0 {
+	if t.columns.pages == nil && m.Existence == existenceUnchanged {
+		t.view.Store(nil)
 		m.Install(t.records, payload)
 		return
 	}
 	before := t.records[m.ID]
 	m.Install(t.records, payload)
-	r := t.records[m.ID]
-	t.track(m.ID, before, r.Exists)
-	t.indexRow(m.ID, before.Base, r)
+	t.indexRow(m.ID, before, t.records[m.ID])
 }

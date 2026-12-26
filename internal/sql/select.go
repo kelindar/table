@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/kelindar/table"
+	"github.com/kelindar/table/internal/column"
 	"github.com/kelindar/table/internal/heap"
 	"github.com/kelindar/table/internal/sql/aggregate"
 	"github.com/kelindar/table/internal/sql/plan"
@@ -155,6 +156,13 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 			s.out.Values = []any{int64(total)}
 		}
 		return s.out, err
+	}
+	if t != nil && ids == nil && b.meter == nil && n.WhereExpr != nil {
+		var filters []column.Filter
+		b.bitmapFilters(n.WhereExpr, &filters)
+		if len(filters) > 0 {
+			ctx = context.WithValue(ctx, column.Filters{}, filters)
+		}
 	}
 	reader := b.rowReader()
 	if t != nil && ids == nil && s.fields != nil && len(n.OrderingTerms) == 0 && b.mode == directSelect {

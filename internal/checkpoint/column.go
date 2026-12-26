@@ -83,7 +83,7 @@ func bindColumns(page *columnCheckpoint, defs map[string]schema.Definition, hash
 	if err := ValidateHeader(c, hash); err != nil {
 		return err
 	}
-	refs := make([]column.Ref, n)
+	b.Refs = make([]column.Ref, n)
 	var seen bitmap.Bitmap
 	values := 0
 	for _, col := range b.Fields {
@@ -98,7 +98,7 @@ func bindColumns(page *columnCheckpoint, defs map[string]schema.Definition, hash
 			return ErrInvalidSegment
 		}
 		seen.Set(slot)
-		ref := &refs[slot]
+		ref := &b.Refs[slot]
 		*ref = column.Ref{ID: id, Slot: slot, Block: b, FrameSize: binary.LittleEndian.Uint32(r.Payload[4:])}
 		count, err := checkSlot(ref, r.Fields, c.MaxClock, defs, maxValueBytes)
 		if err != nil {

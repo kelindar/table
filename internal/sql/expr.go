@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/kelindar/table"
+	"github.com/kelindar/table/internal/column"
 	"github.com/kelindar/table/internal/expr"
 	"github.com/kelindar/table/internal/sql/limit"
 	"github.com/kelindar/table/internal/sql/plan"
@@ -139,6 +140,34 @@ func (b *binder) Expr(ctx context.Context, x ast.Expr) (record.Expression, error
 		}
 	}
 	return b.compiled(ctx, x)
+}
+
+// Only push a leading conjunction. Skipping a row before an earlier
+// expression runs could suppress an evaluation error or change short circuiting.
+func (b *binder) bitmapFilters(x ast.Expr, out *[]column.Filter) bool {
+	bit := 1
+	switch n := x.(type) {
+	case *ast.ParenExpr:
+		return b.bitmapFilters(n.X, out)
+	case *ast.BinaryExpr:
+		if n.Op == ast.AND {
+			return b.bitmapFilters(n.X, out) && b.bitmapFilters(n.Y, out)
+		}
+		v, ok := n.Y.(*ast.BoolLit)
+		if n.Op != ast.EQ || !ok {
+			return false
+		}
+		if !v.Value {
+			bit = 0
+		}
+		x = n.X
+	}
+	col, ok := x.(*ast.Ident)
+	if !ok || !strings.HasPrefix(b.schema[col.Name], "BOOLEAN") {
+		return false
+	}
+	*out = append(*out, column.Filter{Name: col.Name, Bit: bit})
+	return true
 }
 
 func (b *binder) Where(ctx context.Context, x ast.Expr) (record.Predicate, error) {

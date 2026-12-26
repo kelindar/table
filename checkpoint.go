@@ -271,7 +271,7 @@ func (t *Table) readCheckpointObject(ctx context.Context, id string, mode row.Mo
 
 func (t *Table) mergeCheckpoint(snapshot diskCheckpoint) error {
 	t.mu.Lock()
-	defer t.mu.Unlock()
+	defer t.unlockRows()
 
 	switch len(t.records) {
 	case 0:
@@ -286,9 +286,8 @@ func (t *Table) mergeCheckpoint(snapshot diskCheckpoint) error {
 					return err
 				}
 			}
-			t.track(id, current, record.Exists)
 			t.records[id] = record
-			t.indexRow(id, current.Base, record)
+			t.indexRow(id, current, record)
 		}
 	}
 	for _, name := range snapshot.Coverage {
@@ -305,7 +304,7 @@ func (t *Table) mergeCheckpoint(snapshot diskCheckpoint) error {
 // An empty table can take ownership of the freshly decoded checkpoint map.
 func (t *Table) adoptRecords(records map[string]recordState) {
 	t.records = records
-	t.cursors = nil // Existing cursors still own their empty map.
+	t.view.Store(nil)
 	t.visible = 0
 	indexed := len(t.records) >= blockRows
 	for _, r := range t.records {

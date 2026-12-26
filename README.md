@@ -178,9 +178,10 @@ for row, err := range books.Each(ctx) {
 fmt.Println(missing)
 ```
 
-`Each` and scalar `Find` hold a read lock during the loop. If you plan to
-update the matching books, collect their IDs and call `Write` after the
-loop. To keep a whole row, use `row.Clone()`. Inside write callbacks,
+`Each`, `Find`, `Cursor` and `Snapshot` read a consistent local view.
+Loops run without holding table locks, so you can write while scanning.
+Changes appear in subsequent scans. Use `row.Clone()` to keep a row
+after the loop. Inside write callbacks,
 work only with the supplied row.
 
 ### Finding similar books

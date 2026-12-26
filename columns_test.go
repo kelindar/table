@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -195,6 +196,12 @@ func fillColumnTable(t *testing.T, a *Table) (string, []byte) {
 		}
 		writeValues(t, a, ctx, "", vals)
 	}
+	a.commandMu.Lock()
+	if j := a.columns.pending; j != nil {
+		<-j.done
+		a.installBlock(j)
+	}
+	a.commandMu.Unlock()
 	require.NotEmpty(t, a.columns.pages)
 	packed := mustRead(ctx, t, a, id)
 	require.NotNil(t, packed.base)
@@ -439,4 +446,213 @@ func TestVectorBatches(t *testing.T) {
 			require.Equal(t, 346, count)
 		}
 	}
+}
+
+// Hold commandMu to prevent publication until the frozen rows have
+// received a newer local edit and a concurrent remote field update.
+func TestFrozenDelta(t *testing.T) {
+	tbl := benchmarkReadTable()
+	tbl.start()
+	tbl.commandMu.Lock()
+	defer tbl.commandMu.Unlock()
+	tbl.initColumns()
+	tbl.sealDelta()
+	j := tbl.columns.pending
+	require.NotNil(t, j)
+	id := j.block.Refs[0].ID
+	other := j.block.Refs[1].ID
+	old := mustRead(t.Context(), t, tbl, id)
+	tbl.mu.Lock()
+	err := tbl.apply(mutation{ID: id, Field: nameField, Value: cell{Type: tbl.fields[nameField].Kind, Text: "edited"}, Stamp: stamp{Actor: "editor", Physical: 4}})
+	require.NoError(t, err)
+	require.NoError(t, tbl.apply(mutation{ID: id, Field: scoreField, Value: cell{Type: tbl.fields[scoreField].Kind, Number: 77}, Stamp: stamp{Actor: "replica", Physical: 3}}))
+	require.NoError(t, tbl.apply(mutation{ID: other, Existence: existenceDeleted, Stamp: stamp{Actor: "replica", Physical: 5}}))
+	tbl.unlockRows()
+	next, stop, err := tbl.Cursor(t.Context())
+	require.NoError(t, err)
+	defer stop()
+	<-j.done
+	require.True(t, tbl.installBlock(j))
+	require.Contains(t, tbl.columns.delta, id)
+	require.NotNil(t, tbl.records[other].Base)
+	name, _ := old.Get[string](nameField)
+	require.Equal(t, id, name)
+	check := func(r Row) {
+		v, _ := r.Get[string](nameField)
+		score, _ := r.Get[float64](scoreField)
+		require.Equal(t, "edited", v)
+		require.Equal(t, 77.0, score)
+	}
+	check(mustRead(t.Context(), t, tbl, id))
+	seen := 0
+	for row, ok := next(); ok; row, ok = next() {
+		require.NotEqual(t, other, row.ID())
+		if row.ID() == id {
+			check(row)
+		}
+		seen++
+	}
+	require.Equal(t, blockRows-1, seen)
+}
+
+func TestSnapshotChurn(t *testing.T) {
+	tbl := benchmarkReadTable()
+	tbl.initColumns()
+	ctx := t.Context()
+	next, stop, err := tbl.Cursor(ctx)
+	require.NoError(t, err)
+	defer stop()
+	n := 0
+	for row, err := range tbl.Each(ctx) {
+		require.NoError(t, err)
+		tbl.mu.Lock()
+		err = tbl.apply(mutation{ID: row.ID(), Field: nameField, Value: cell{Type: tbl.fields[nameField].Kind, Text: "changed"}, Stamp: stamp{Actor: "churn", Physical: 2}})
+		tbl.mu.Unlock()
+		require.NoError(t, err)
+		n++
+	}
+	require.Equal(t, blockRows, n)
+	for row, ok := next(); ok; row, ok = next() {
+		v, _ := row.Get[string](nameField)
+		require.Equal(t, row.ID(), v)
+		n--
+	}
+	require.Zero(t, n)
+	for row, err := range tbl.Find(ctx, nameField, "changed") {
+		require.NoError(t, err)
+		tbl.mu.Lock()
+		err = tbl.apply(mutation{ID: row.ID(), Existence: existenceDeleted, Stamp: stamp{Actor: "churn", Physical: 3}})
+		tbl.mu.Unlock()
+		require.NoError(t, err)
+		n++
+	}
+	require.Equal(t, blockRows, n)
+}
+
+func TestSealPressure(t *testing.T) {
+	tbl := benchmarkReadTable()
+	tbl.start()
+	tbl.commandMu.Lock()
+	defer tbl.commandMu.Unlock()
+	tbl.initColumns()
+	tbl.sealDelta()
+	// Simulate a second full batch arriving before the builder publishes.
+	for i := range blockRows {
+		id := fmt.Sprint(i)
+		tbl.records[id] = tbl.records["row-0000"]
+		tbl.columns.delta[id] = struct{}{}
+	}
+	tbl.sealDelta()
+	require.Len(t, tbl.columns.pages, 1)
+	require.Len(t, tbl.columns.delta, blockRows)
+	j := tbl.columns.pending
+	require.NotNil(t, j)
+	<-j.done
+	require.True(t, tbl.installBlock(j))
+	require.Len(t, tbl.columns.pages, 2)
+	require.Empty(t, tbl.columns.delta)
+}
+
+// Measure the writer critical path while a reader continuously scans the table.
+// Leave WAL and network latency out of both the throughput and p99 samples.
+func BenchmarkScanWriter(b *testing.B) {
+	for _, n := range []int{10000, 100000, 1000000} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			benchmarkWriter(b, n)
+		})
+	}
+}
+
+func benchmarkWriter(b *testing.B, n int) {
+	tbl := &Table{store: &Store{started: time.Now()}, records: make(map[string]recordState, n), visible: n, fields: mustFields(testSchema())}
+	r := recordState{Exists: true, Fields: map[string]stamp{scoreField: {Physical: 1}}, Payload: []byte(`{"score":1}`)}
+	for i := range n {
+		tbl.records[strconv.Itoa(i)] = r
+		if i == 0 {
+			r.Fields = map[string]stamp{scoreField: {Physical: 1}}
+		}
+	}
+	tbl.initColumns()
+	tbl.start()
+	stop := scanContinuously(b.Context(), tbl)
+	defer stop()
+	var samples [4096]int64
+	m := mutation{ID: "0", Field: scoreField, Value: cell{Type: tbl.fields[scoreField].Kind}, Stamp: stamp{Physical: 2}}
+	for i := 0; b.Loop(); i++ {
+		m.Stamp.Physical++
+		m.Value.Number = float64(i)
+		start := time.Now()
+		tbl.commandMu.Lock()
+		tbl.mu.Lock()
+		err := tbl.apply(m)
+		tbl.unlockRows()
+		tbl.commandMu.Unlock()
+		samples[i%len(samples)] = time.Since(start).Nanoseconds()
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	times := samples[:min(b.N, len(samples))]
+	slices.Sort(times)
+	b.ReportMetric(float64(times[len(times)*99/100]), "p99-ns")
+}
+
+func scanContinuously(parent context.Context, tbl *Table) func() {
+	ctx, cancel := context.WithCancel(parent)
+
+	ready, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		first := true
+		for ctx.Err() == nil {
+			for _, err := range tbl.Each(ctx) {
+				if err != nil {
+					return
+				}
+				if first {
+					close(ready)
+					first = false
+				}
+			}
+		}
+	}()
+	<-ready
+
+	return func() { cancel(); <-done }
+}
+
+func TestScanCancellation(t *testing.T) {
+	tbl := benchmarkReadTable()
+	tbl.fields = mustFields(Schema{nameField: textType, scoreField: realType, "v": vec4Pair})
+	tbl.initColumns()
+	for _, err := range tbl.Find(t.Context(), "v", []float32{1, 0}) {
+		t.Fatalf("unexpected result for missing vectors: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, _, err := tbl.Cursor(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+	_, err = tbl.Count(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+	for _, at := range []int{2, 3, blockRows + 4} {
+		var last error
+		for _, err := range tbl.Find(&countContext{cancelAt: at}, nameField, "*") {
+			last = err
+		}
+		require.ErrorIs(t, last, context.Canceled)
+	}
+}
+
+func TestSealRetry(t *testing.T) {
+	tbl := benchmarkReadTable()
+	tbl.initColumns()
+	require.True(t, tbl.installBlock(&sealJob{err: ErrTooLarge}))
+	require.Equal(t, blockRows/2, tbl.columns.limit)
+	require.False(t, tbl.installBlock(&sealJob{err: ErrInvalidSegment}))
+	tbl.columns.limit = 1
+	require.False(t, tbl.installBlock(&sealJob{err: ErrTooLarge}))
+	bad := recordState{Payload: []byte("broken")}
+	_, err := row.BuildBlock([]string{"bad"}, map[string]recordState{"bad": bad}, tbl.fields)
+	require.Error(t, err)
 }
