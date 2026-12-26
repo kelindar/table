@@ -209,7 +209,8 @@ func (r *Row) stage(field string, value *cell) {
 // bytes for []byte or jsontext.Value and decodes into concrete Go types.
 // Vectors return an owned []float32. Dictionary values return their string label.
 // Missing fields and incompatible or lossy conversions return false.
-// Sealed rows read the requested column directly. Delta rows reuse decoded JSON.
+// Sealed rows read scalars from _row and use indexes for booleans.
+// Blobs and vectors read directly from their packed columns.
 func (r *Row) Get[T any](field string) (T, bool) {
 	var buf rowBuffer
 	return r.read[T](field, &buf)
@@ -222,29 +223,33 @@ func (r *Row) stored() bool {
 
 // Decode native scalar types directly. Edits and conversions use the full cell.
 func (r *Row) read[T any](field string, buf *rowBuffer) (zero T, ok bool) {
-	if !r.stored() {
+	if r.editField != "" || r.edits != nil {
 		return r.convert[T](field, buf)
 	}
-	if _, err := r.unpack(buf); err != nil {
+	doc, err := r.unpack(buf)
+	if err != nil {
 		return zero, false
 	}
 	switch any(zero).(type) {
 	case string:
 		if r.schema[field].Kind == column.Text {
-			input := codec.Lookup(r.payload, field)
-			return native[T](strings.Clone(input.Str), input.Type == gjson.String)
+			input := codec.Lookup(doc, field)
+			if r.base == nil {
+				input.Str = strings.Clone(input.Str)
+			}
+			return native[T](input.Str, input.Type == gjson.String)
 		}
 	case float64:
 		if r.schema[field].Kind == column.Real {
-			return native[T](readReal(codec.Lookup(r.payload, field)))
+			return native[T](readReal(codec.Lookup(doc, field)))
 		}
 	case int64:
 		if r.schema[field].Kind == column.Integer {
-			return native[T](readInteger(codec.Lookup(r.payload, field)))
+			return native[T](readInteger(codec.Lookup(doc, field)))
 		}
 	case bool:
-		if r.schema[field].Kind == column.Boolean {
-			return native[T](readBool(codec.Lookup(r.payload, field)))
+		if r.base == nil && r.schema[field].Kind == column.Boolean {
+			return native[T](readBool(codec.Lookup(doc, field)))
 		}
 	}
 	return r.convert[T](field, buf)
@@ -283,6 +288,16 @@ func (r *Row) field(field string, buf *rowBuffer) (cell, bool) {
 // The zero cell denotes a missing field. A row keeps its unpacked data until reset.
 func (r *Row) lookup(field string, d definition, buf *rowBuffer) (cell, []byte, error) {
 	if r.base != nil {
+		if d.Kind == column.Boolean {
+			if masks := r.base.Block.Bools[field]; masks != nil {
+				for bit := range masks {
+					if masks[bit].Contains(r.base.Slot) {
+						return cell{Type: column.Boolean, Integer: int64(bit)}, nil, nil
+					}
+				}
+			}
+			return cell{}, nil, nil
+		}
 		v, data := columnCell(r.base, field, d)
 		return v, data, nil
 	}
@@ -305,6 +320,10 @@ func (r *Row) lookup(field string, d definition, buf *rowBuffer) (cell, []byte, 
 }
 
 func (r *Row) unpack(buf *rowBuffer) ([]byte, error) {
+	if r.base != nil {
+		doc, _ := r.base.Block.Row.At(r.base.Slot)
+		return doc, nil
+	}
 	// Delta rows are unpacked at most once per snapshot.
 	if len(r.payload) > 0 && r.payload[0] != '{' {
 		raw, err := buf.cached(r.payload)
@@ -525,6 +544,12 @@ func invalidField(field string) error {
 // starts, loaded tables remain scannable; sleeping tables yield ErrClosed.
 // Breaking the loop stops without an error.
 func (t *Table) Each(ctx context.Context) iter.Seq2[Row, error] {
+	return t.each(ctx, "", 0)
+}
+
+// Boolean Find intersects the matching slots with visibility. Pending
+// rows still go through the ordinary match predicate.
+func (t *Table) each(ctx context.Context, field string, bit int) iter.Seq2[Row, error] {
 	return func(yield func(Row, error) bool) {
 		if err := t.lockRows(ctx, t.mu.RLocker()); err != nil {
 			yield(Row{}, err)
@@ -535,42 +560,61 @@ func (t *Table) Each(ctx context.Context) iter.Seq2[Row, error] {
 			return
 		}
 		row := t.row("", nil)
-		visit := func(id string, base *blocks.Ref, payload []byte) bool {
+		complete := t.visitRows(field, bit, func(id string, base *blocks.Ref, payload []byte) bool {
 			if err := ctx.Err(); err != nil {
 				yield(Row{}, err)
 				return false
 			}
 			row.id, row.base, row.payload = id, base, payload
 			return yield(row, nil)
-		}
-		for _, p := range t.columns.pages {
-			for word, mask := range p.visible {
-				for ; mask != 0; mask &= mask - 1 {
-					ref := p.slots[word*64+bits.TrailingZeros64(mask)]
-					if !visit(ref.ID, ref, nil) {
-						return
-					}
-				}
-			}
-		}
-		if t.columns.delta == nil {
-			for id, r := range t.records {
-				if r.Exists && !visit(id, r.Base, r.Payload) {
-					return
-				}
-			}
-		} else {
-			for id := range t.columns.delta {
-				r := t.records[id]
-				if r.Exists && !visit(id, r.Base, r.Payload) {
-					return
-				}
-			}
-		}
-		if err := ctx.Err(); err != nil {
+		})
+		if err := ctx.Err(); complete && err != nil {
 			yield(Row{}, err)
 		}
 	}
+}
+
+func (t *Table) visitRows(field string, bit int, visit func(string, *blocks.Ref, []byte) bool) bool {
+	if t.columns.delta == nil {
+		for id, r := range t.records {
+			if r.Exists && !visit(id, r.Base, r.Payload) {
+				return false
+			}
+		}
+		return true
+	}
+	for b, p := range t.columns.pages {
+		if !p.scan(b, field, bit, visit) {
+			return false
+		}
+	}
+	for id := range t.columns.delta {
+		r := t.records[id]
+		if r.Exists && !visit(id, r.Base, r.Payload) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *liveBlock) scan(b *blocks.Block, field string, bit int, visit func(string, *blocks.Ref, []byte) bool) bool {
+	matches := p.visible
+	if field != "" {
+		masks := b.Bools[field]
+		if masks == nil {
+			return true
+		}
+		matches = masks[bit]
+	}
+	for word := range min(len(p.visible), len(matches)) {
+		for mask := p.visible[word] & matches[word]; mask != 0; mask &= mask - 1 {
+			ref := p.slots[word*64+bits.TrailingZeros64(mask)]
+			if !visit(ref.ID, ref, nil) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // RowReader reuses decompression and vector buffers across rows in a scan.

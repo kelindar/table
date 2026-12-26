@@ -62,3 +62,18 @@ func TestCopy(t *testing.T) {
 	require.NotContains(t, dst.Fields, "b")
 	require.Equal(t, []byte("{}"), dst.Row.Data)
 }
+
+func TestBooleanCopy(t *testing.T) {
+	var src, dst Block
+	const key = "active"
+	src.IndexBool(key, 0, 0)
+	src.IndexBool(key, 129, 1)
+	src.IndexBool("private", 129, 0)
+	for i, slot := range []uint32{129, 64, 0} {
+		dst.Copy(uint32(i), &Ref{Block: &src, Slot: slot})
+	}
+	require.Equal(t, bitmap.Bitmap{4}, dst.Bools["active"][0])
+	require.Equal(t, bitmap.Bitmap{1}, dst.Bools["active"][1])
+	require.Equal(t, bitmap.Bitmap{1}, dst.Bools["private"][0])
+	require.Empty(t, dst.Bools["private"][1])
+}

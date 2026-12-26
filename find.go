@@ -52,7 +52,15 @@ func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Mat
 		var hits []search.Hit
 		var buf rowBuffer
 
-		for row, err := range t.Each(ctx) {
+		var filter string
+		bit := 0
+		if d.Kind == column.Boolean {
+			filter = field
+			if match(cell{Type: column.Boolean, Integer: 1}) {
+				bit = 1
+			}
+		}
+		for row, err := range t.each(ctx, filter, bit) {
 			if err != nil {
 				yield(Match{}, err)
 				return

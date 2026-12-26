@@ -15,6 +15,7 @@ import (
 )
 
 const (
+	flagField    = "flag"
 	vector768    = "VECTOR32(768)"
 	vec8Pair     = "VECTOR8(2)"
 	residualName = "_row"
@@ -79,6 +80,7 @@ func BenchmarkColumnFind(b *testing.B) {
 	const dims = 768
 	for _, n := range []int{1024, 16384} {
 		tbl := &Table{store: &Store{started: time.Now()}, fields: mustFields(Schema{"v": vector768}), records: make(map[string]recordState, n)}
+		stamps := map[string]stamp{"v": {Physical: 1, Actor: "vector-bench"}}
 		v := make([]float32, dims)
 		for i := range n {
 			for j := range v {
@@ -86,7 +88,7 @@ func BenchmarkColumnFind(b *testing.B) {
 			}
 			data := make([]byte, dims*4)
 			simd.Pack(data, v, 32)
-			tbl.records[strconv.Itoa(i)] = recordState{Exists: true, Payload: codec.Compress(codec.JoinRow([]byte(`{"v":0}`), data))}
+			tbl.records[strconv.Itoa(i)] = recordState{Exists: true, Fields: stamps, Payload: codec.Compress(codec.JoinRow([]byte(`{"v":0}`), data))}
 		}
 		for _, mode := range []string{"rows", "columns"} {
 			if mode == "columns" {
@@ -103,6 +105,10 @@ func checkColumnRow(t *testing.T, tbl *Table, id string, want []byte) {
 	t.Helper()
 	ctx := t.Context()
 	r := mustRead(ctx, t, tbl, id)
+	flag, present := r.Get[bool]("ok")
+	require.True(t, present && flag)
+	require.Len(t, r.base.Block.Fields, 4)
+	require.Contains(t, r.base.Block.Fields, "raw")
 	raw, e := r.MarshalJSON()
 	require.NoError(t, e)
 	assert.JSONEq(t, string(want), string(raw))
@@ -312,6 +318,86 @@ func BenchmarkColumnAdmission(b *testing.B) {
 		}
 		if err := tbl.apply(ms[i%len(ms)]); err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+func TestBooleanIndex(t *testing.T) {
+	tbl := benchmarkReadTable()
+	tbl.fields = mustFields(Schema{nameField: textType, scoreField: realType, flagField: booleanType, "absent": booleanType})
+	ctx := t.Context()
+	const first = "row-0001"
+	const second = "row-0002"
+	change := func(id string, n int64, m mutation) {
+		t.Helper()
+		m.ID = id
+		m.Stamp = stamp{Actor: "flags", Physical: n}
+		require.NoError(t, tbl.apply(m))
+	}
+	flag := func(bit int64) mutation {
+		return mutation{Field: flagField, Value: cell{Type: tbl.fields[flagField].Kind, Integer: bit}}
+	}
+	change(first, 2, flag(1))
+	change(second, 2, flag(0))
+	tbl.initColumns()
+	check := func(field string, query any, want ...string) {
+		t.Helper()
+		var ids []string
+		for m, err := range tbl.Find(ctx, field, query) {
+			require.NoError(t, err)
+			ids = append(ids, m.ID())
+		}
+		require.ElementsMatch(t, want, ids)
+	}
+	check(flagField, true, first)
+	check(flagField, false, second)
+	check("absent", false)
+	old := mustRead(ctx, t, tbl, first)
+	change(first, 3, mutation{Existence: existenceDeleted})
+	check(flagField, true)
+	change(first, 4, mutation{Existence: existenceVisible})
+	check(flagField, true, first)
+	change(first, 5, flag(0))
+	check(flagField, false, first, second)
+	check(flagField, true)
+	v, ok := old.Get[bool](flagField)
+	require.True(t, ok && v)
+	missing := mustRead(ctx, t, tbl, "row-0003")
+	_, ok = missing.Get[bool](flagField)
+	require.False(t, ok)
+	t.Run("repack", func(t *testing.T) { checkRepack(t, tbl, first, second) })
+}
+
+func checkRepack(t *testing.T, tbl *Table, first, second string) {
+	t.Helper()
+	// Repack a mix of delta and sealed rows. The original block is immutable.
+	b, err := tbl.fields.buildBlock([]string{first, second}, tbl.records)
+	require.NoError(t, err)
+	require.Equal(t, 2, b.Bools[flagField][0].Count())
+	require.Empty(t, b.Bools[flagField][1])
+	require.Empty(t, b.Fields)
+}
+
+func BenchmarkBooleanFind(b *testing.B) {
+	tbl := benchmarkReadTable()
+	tbl.fields = mustFields(Schema{nameField: textType, scoreField: realType, flagField: booleanType})
+	for i := range blockRows {
+		id := fmt.Sprintf("row-%04d", i)
+		v, _ := boolCell(i%8 == 0, true)
+		require.NoError(b, tbl.apply(mutation{ID: id, Field: flagField, Value: v, Stamp: stamp{Physical: 2, Actor: "boolean-bench"}}))
+	}
+	tbl.initColumns()
+	b.ReportAllocs()
+	for b.Loop() {
+		n := 0
+		for _, err := range tbl.Find(b.Context(), flagField, true) {
+			if err != nil {
+				b.Fatal(err)
+			}
+			n++
+		}
+		if n != blockRows/8 {
+			b.Fatal(n)
 		}
 	}
 }
