@@ -44,7 +44,7 @@ func FuzzColumnCheck(f *testing.F) {
 		{"start", "DATETIME >= '2025-01-01T00:00:00Z'"},
 		{"enabled", "BOOLEAN = true"},
 		{"amount", "INTEGER CHECK (amount % 2 = 0)"},
-		{"v", "vector32(3)"},
+		{"v", "vector16(3)"},
 		{"a\"b", "text IN ('one','two')"},
 	} {
 		f.Add(seed[0], seed[1])

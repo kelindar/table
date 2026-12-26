@@ -43,9 +43,9 @@ func TestStableFieldTypes(t *testing.T) {
 	const path = "github.com/kelindar/table"
 	assert.Equal(t, path, reflect.TypeFor[Type]().PkgPath())
 	assert.Equal(t, path, reflect.TypeFor[Schema]().PkgPath())
-	assert.Equal(t, []Type{1, 2, 3, 6, 7, 8, 128, 129, 130, 131}, []Type{
+	assert.Equal(t, []Type{1, 2, 3, 6, 7, 8, 133, 129, 132, 131}, []Type{
 		TypeText, TypeReal, TypeDateTime, TypeInteger, TypeBoolean, TypeJSON,
-		TypeVector8, TypeVector16, TypeVector32, TypeBlob,
+		TypeVector8, TypeVector16, TypeVector4, TypeBlob,
 	})
 	assert.Equal(t, Type(4), Type(column.Dictionary))
 }
@@ -61,12 +61,13 @@ func mustFields(s Schema) fields {
 const (
 	textType         = "TEXT"
 	legacyVectorType = "VECTOR(2)"
-	vec32Pair        = "VECTOR32(2)"
-	vec32Single      = "VECTOR32(1)"
+
+	vec16Single = "VECTOR16(1)"
+	statusField = "status"
 )
 
 func TestSchemaTypes(t *testing.T) {
-	for _, decl := range []string{"ENUM", "enum()", "ENUM('a',)", "ENUM('a','a')", "ENUM('x' 'y')", "ENUM('a)", "ENUM(a)", "ENUM('a')x", "enum('a','\xff')", "vector", legacyVectorType, "VECTOR64(2)", "vector32(0)", "vector(0)", "VECTOR(-1)", "vector(1.5)", "vector(1,2)", "TEXT()", "select"} {
+	for _, decl := range []string{"ENUM", "enum()", "ENUM('a',)", "ENUM('a','a')", "ENUM('x' 'y')", "ENUM('a)", "ENUM(a)", "ENUM('a')x", "enum('a','\xff')", "vector", legacyVectorType, "VECTOR64(2)", "vector16(0)", "vector(0)", "VECTOR(-1)", "vector(1.5)", "vector(1,2)", "TEXT()", "select"} {
 		t.Run(decl, func(t *testing.T) {
 			_, _, err := Schema{"x": decl}.compile()
 			assert.ErrorIs(t, err, ErrInvalidSchema)
@@ -96,13 +97,13 @@ func TestTypedRows(t *testing.T) {
 		return s
 	}
 	store := open()
-	schema := Schema{"v": " vector32 ( 02 ) ", "s": " text check (s in ('it''s, ok', 'Done')) "}
+	schema := Schema{"v": " vector16 ( 02 ) ", "s": " text check (s in ('it''s, ok', 'Done')) "}
 	tbl, err := store.Open(ctx, "items", schema)
 	require.NoError(t, err)
-	canonical := Schema{"v": vec32Pair, "s": "TEXT CHECK (s IN ('it''s, ok','Done'))"}
+	canonical := Schema{"v": vec16Pair, "s": "TEXT CHECK (s IN ('it''s, ok','Done'))"}
 	assert.Equal(t, canonical, tbl.Schema())
 	mustOpen(ctx, t, store, "items", canonical)
-	for _, other := range []Schema{{"s": "TEXT IN ('Done','it''s, ok')", "v": vec32Pair}, {"s": canonical["s"], "v": "VECTOR32(3)"}} {
+	for _, other := range []Schema{{"s": "TEXT IN ('Done','it''s, ok')", "v": vec16Pair}, {"s": canonical["s"], "v": "VECTOR16(3)"}} {
 		_, err = store.Open(ctx, "items", other)
 		assert.ErrorIs(t, err, ErrInvalidSchema)
 		assert.NotEqual(t, schemaHash(canonical), schemaHash(other))
@@ -146,15 +147,15 @@ func assertTypedRow(t *testing.T, r Row) {
 	assert.Equal(t, []float32{1, -2}, a)
 	b, ok := r.Get[jsontext.Value]("v")
 	assert.True(t, ok)
-	assert.JSONEq(t, `"AACAPwAAAMA="`, string(b))
+	assert.JSONEq(t, `"ADwAwA=="`, string(b))
 	raw, err := r.MarshalJSON()
 	require.NoError(t, err)
-	assert.JSONEq(t, `{"s":"Done","v":"AACAPwAAAMA="}`, string(raw))
+	assert.JSONEq(t, `{"s":"Done","v":"ADwAwA=="}`, string(raw))
 	require.NoError(t, r.UnmarshalJSON(raw))
 }
 
 func TestTypedValidation(t *testing.T) {
-	defs := mustFields(Schema{"s": "TEXT IN ('a','A')", "v": vec32Single})
+	defs := mustFields(Schema{"s": "TEXT IN ('a','A')", "v": vec16Single})
 	r := Row{schema: defs}
 	for _, v := range []any{1, "b", jsontext.Value("0")} {
 		assert.ErrorIs(t, r.Set("s", v), ErrInvalidValue)
@@ -162,11 +163,11 @@ func TestTypedValidation(t *testing.T) {
 	for _, v := range []any{1, []float32{}, []float32{1, 2}, []float32{float32(math.Inf(1))}, []float32{float32(math.NaN())}, jsontext.Value(`"123"`), jsontext.Value(`"!!!!!!!!"`), jsontext.Value(`"AACAfw=="`)} {
 		assert.ErrorIs(t, r.Set("v", v), ErrInvalidValue)
 	}
-	require.NoError(t, r.UnmarshalJSON([]byte(`{"s":"A","v":"AACAPw=="}`)))
-	r.maxValueBytes = 3
+	require.NoError(t, r.UnmarshalJSON([]byte(`{"s":"A","v":"ADw="}`)))
+	r.maxValueBytes = 1
 	assert.ErrorIs(t, r.Set("v", []float32{1}), ErrTooLarge)
 	tbl := Table{fields: defs}
-	assert.ErrorIs(t, tbl.validateValue("v", cell{Type: column.Vector32, Text: "bad"}), ErrInvalidSegment)
+	assert.ErrorIs(t, tbl.validateValue("v", cell{Type: column.Vector16, Text: "bad"}), ErrInvalidSegment)
 	for _, n := range []float64{-1, 0.5, 2, math.NaN()} {
 		assert.ErrorIs(t, tbl.validateValue("s", cell{Type: column.Dictionary, Number: n}), ErrInvalidSegment)
 	}
@@ -176,12 +177,12 @@ func TestTypedValidation(t *testing.T) {
 }
 
 func TestStoredSchema(t *testing.T) {
-	stored := Schema{"v": "VECTOR( 02 )", "s": "ENUM('on','off')"}
+	stored := Schema{"s": "ENUM('on','off')"}
 	canonical, defs, err := decodeSchemaObject(mustPackSchema(t, stored))
 	require.NoError(t, err)
-	assert.Equal(t, Schema{"v": vec32Pair, "s": "TEXT CHECK (s IN ('on','off'))"}, canonical)
-	// Original vector hashes use the canonical dimension.
-	wire := Schema{"v": legacyVectorType, "s": stored["s"]}
+	assert.Equal(t, Schema{"s": "TEXT CHECK (s IN ('on','off'))"}, canonical)
+
+	wire := Schema{"s": stored["s"]}
 	assert.Equal(t, schemaHash(wire), defs.hash(canonical))
 	for _, name := range stored {
 		_, _, err := Schema{"x": name}.compile()
@@ -248,7 +249,6 @@ func TestCheckEdits(t *testing.T) {
 }
 
 func TestEnumUpgrade(t *testing.T) {
-	const statusField = "status"
 	ctx := t.Context()
 	server, bucket := testBucket(t)
 	legacy := Schema{statusField: "ENUM('new','done')"}

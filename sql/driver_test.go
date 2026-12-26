@@ -82,7 +82,7 @@ func TestCatalog(t *testing.T) {
 func TestQueries(t *testing.T) {
 	db, _ := database(t)
 	ctx := t.Context()
-	execSQL(t, db, "CREATE TABLE products(name TEXT, status TEXT CHECK (status IN ('active','old')), price REAL CHECK (price >= 0), embedding VECTOR32(2), created DATETIME)")
+	execSQL(t, db, "CREATE TABLE products(name TEXT, status TEXT CHECK (status IN ('active','old')), price REAL CHECK (price >= 0), embedding VECTOR16(2), created DATETIME)")
 	insert, err := db.PrepareContext(ctx, "INSERT INTO products(name,status,price,embedding,created) VALUES (?, 'active', ?, ?, ?) RETURNING _id")
 	require.NoError(t, err)
 	defer insert.Close()
@@ -284,7 +284,7 @@ func TestScalarTypes(t *testing.T) {
 
 func TestBufferedValues(t *testing.T) {
 	db, _ := database(t)
-	execSQL(t, db, "CREATE TABLE facts(n INTEGER, active BOOLEAN, data BLOB, meta JSON, vec VECTOR32(2))")
+	execSQL(t, db, "CREATE TABLE facts(n INTEGER, active BOOLEAN, data BLOB, meta JSON, vec VECTOR16(2))")
 	for i := range 3 {
 		execSQL(t, db, "INSERT INTO facts(n,active,data,meta,vec) VALUES(?,?,?,?,?)", int64(1<<53)+int64(i), i != 0, []byte{byte(i)}, []byte(`[1,2]`), []float32{float32(i), 1})
 	}
@@ -324,7 +324,7 @@ func TestColumnChecks(t *testing.T) {
 func TestPackedSearch(t *testing.T) {
 	db, store := database(t)
 	ctx := t.Context()
-	for _, width := range []int{8, 16, 32} {
+	for _, width := range []int{4, 8, 16} {
 		name := fmt.Sprintf("items%d", width)
 		tbl, err := store.Open(ctx, name, table.Schema{"name": "TEXT", "vec": fmt.Sprintf("VECTOR%d(33)", width)})
 		require.NoError(t, err)
@@ -351,14 +351,16 @@ func TestPackedSearch(t *testing.T) {
 			require.NoError(t, err)
 			distances = append(distances, m.Distance)
 		}
-		require.InDeltaSlice(t, []float64{1 - math.Sqrt(0.5), 1 + math.Sqrt(0.5)}, distances, 1e-14)
-		rows := querySQL(t, db, "SELECT name, cosine_distance(vec, ?) AS d FROM "+name+" WHERE vec IS NOT NULL ORDER BY d", query)
+		require.InDeltaSlice(t, []float64{1 - math.Sqrt(0.5), 1 + math.Sqrt(0.5)}, distances, 1e-6)
+		rows := querySQL(t, db, "SELECT name, cosine_distance(vec, ?) AS d, vector_dimensions(vec) FROM "+name+" WHERE vec IS NOT NULL ORDER BY d", query)
 		var labels []string
 		var scores []float64
 		for rows.Next() {
 			var label string
 			var score sql.NullFloat64
-			require.NoError(t, rows.Scan(&label, &score))
+			var dims int
+			require.NoError(t, rows.Scan(&label, &score, &dims))
+			require.Equal(t, len(query), dims)
 			labels = append(labels, label)
 			if score.Valid {
 				scores = append(scores, score.Float64)
@@ -373,7 +375,7 @@ func TestPackedSearch(t *testing.T) {
 func TestSQLExpressions(t *testing.T) {
 	db, store := database(t)
 	execSQL(t, db, `CREATE TABLE products (
- name TEXT CHECK (lower(name) = name), price REAL, qty INTEGER CHECK (qty % 2 = 0), active BOOLEAN, cost REAL, vec VECTOR32(2))`)
+ name TEXT CHECK (lower(name) = name), price REAL, qty INTEGER CHECK (qty % 2 = 0), active BOOLEAN, cost REAL, vec VECTOR16(2))`)
 	_, err := db.Exec("INSERT INTO products (name,qty) VALUES ('Ada',2)")
 	assert.ErrorIs(t, err, table.ErrInvalidValue)
 	_, err = db.Exec("INSERT INTO products (name,qty) VALUES ('ada',3)")
@@ -517,7 +519,7 @@ func TestAggregates(t *testing.T) {
 
 func TestOrderBy(t *testing.T) {
 	db, _ := database(t)
-	execSQL(t, db, "CREATE TABLE ranks (name TEXT, tier INTEGER, score REAL, vec VECTOR32(2))")
+	execSQL(t, db, "CREATE TABLE ranks (name TEXT, tier INTEGER, score REAL, vec VECTOR16(2))")
 	for _, q := range []string{
 		"(name,tier,score) VALUES ('a',1,1)",
 		"(name,tier,score) VALUES ('b',1,3)",
@@ -1040,7 +1042,7 @@ func TestSQLAnalytics(t *testing.T) {
 
 func TestVectorMetrics(t *testing.T) {
 	db, _ := database(t)
-	execSQL(t, db, "CREATE TABLE docs(name TEXT,vec VECTOR32(2))")
+	execSQL(t, db, "CREATE TABLE docs(name TEXT,vec VECTOR16(2))")
 	execSQL(t, db, "INSERT INTO docs(name,vec) VALUES('first',?),('second',?)", []float32{3, 4}, []float32{1, 0})
 	query := []float32{0, 4}
 	var dot, norm, l2, sim float64
@@ -1050,7 +1052,7 @@ func TestVectorMetrics(t *testing.T) {
 	assert.Equal(t, 16.0, dot)
 	assert.Equal(t, 5.0, norm)
 	assert.Equal(t, 3.0, l2)
-	assert.Equal(t, 0.8, sim)
+	assert.InDelta(t, 0.8, sim, 1e-6)
 	assert.Equal(t, 2, dims)
 	assert.JSONEq(t, "[0.6,0.8]", normalized)
 	require.NoError(t, db.QueryRow("SELECT name FROM docs ORDER BY cosine_similarity(vec,?) + CASE WHEN name MATCH 'second' THEN 1 ELSE 0 END DESC LIMIT 1", query).Scan(&name))

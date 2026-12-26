@@ -39,7 +39,7 @@ func collectRows(t *testing.T, rows *sql.Rows) []map[string]any {
 
 func TestScanTypes(t *testing.T) {
 	db, _ := database(t)
-	_, err := db.Exec("CREATE TABLE facts (active BOOLEAN, created DATETIME, data BLOB, meta JSON, vec VECTOR32(2))")
+	_, err := db.Exec("CREATE TABLE facts (active BOOLEAN, created DATETIME, data BLOB, meta JSON, vec VECTOR16(2))")
 	require.NoError(t, err)
 	const textType = "TEXT"
 	for _, tc := range []struct {

@@ -181,7 +181,7 @@ func (p *checkParser) comparison(kind Type, lhs string) condition {
 		return compareColumn(p, kind, lhs, func(c Cell) float64 { return c.Number })
 	case Integer, Boolean, DateTime:
 		return compareColumn(p, kind, lhs, func(c Cell) int64 { return c.Integer })
-	case JSON, Blob, Vector8, Vector16, Vector32, Dictionary, LegacyVector:
+	case JSON, Blob, Vector8, Vector16, Vector4, Dictionary:
 		return condition{}
 	}
 	return condition{}
@@ -296,7 +296,7 @@ func literal(kind Type, s string) (Cell, bool) {
 			return c, true
 		}
 		return c, strings.EqualFold(s, "false")
-	case Dictionary, LegacyVector, JSON, Blob, Vector8, Vector16, Vector32:
+	case Dictionary, JSON, Blob, Vector8, Vector16, Vector4:
 		return Cell{}, false
 	}
 	return Cell{}, false

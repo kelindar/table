@@ -36,7 +36,7 @@ func TestReplay(t *testing.T) {
 }
 
 func TestVectorEdits(t *testing.T) {
-	_, defs, err := schema.Compile(map[string]string{"a": "VECTOR32(1)", "b": "VECTOR32(1)"})
+	_, defs, err := schema.Compile(map[string]string{"a": "VECTOR16(1)", "b": "VECTOR16(1)"})
 	require.NoError(t, err)
 	a, ok := schema.CellFrom([]float32{1}, defs["a"])
 	require.True(t, ok)

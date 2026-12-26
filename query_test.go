@@ -19,7 +19,7 @@ import (
 	rows "github.com/kelindar/table/internal/row"
 	column "github.com/kelindar/table/internal/schema"
 	"github.com/kelindar/table/internal/simd"
-	"github.com/kelindar/table/internal/wal"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -871,7 +871,7 @@ func TestMissingInteger(t *testing.T) {
 func TestReaderFallback(t *testing.T) {
 	defs := mustFields(Schema{
 		"s": "TEXT IN ('red','blue')", "name": "TEXT", "doc": "JSON",
-		"x": "REAL", "n": "INTEGER", "v": "VECTOR32(5)",
+		"x": "REAL", "n": "INTEGER", "v": "VECTOR16(5)",
 	})
 	var reader RowReader
 	t.Run("projection", func(t *testing.T) {
@@ -1087,11 +1087,11 @@ func TestBinaryRows(t *testing.T) {
 		return s
 	}
 	s := open()
-	schema := Schema{nameField: textType, "a": "vector8(3)", "b": "Vector16(3)", "c.x": "VECTOR32(3)"}
+	schema := Schema{nameField: textType, "a": "vector8(3)", "b": "Vector16(3)", "c.x": "VECTOR4(3)"}
 	tbl := mustOpen(ctx, t, s, "items", schema)
 	a := []float32{-1, 0, 1}
 	b := []float32{0.1, -0.2, 1}
-	c := []float32{1, -2, math.SmallestNonzeroFloat32}
+	c := []float32{1, -2, 0}
 	row, receipt := writeValues(t, tbl, ctx, "", map[string]any{nameField: "x", "a": a, "b": b, "c.x": c})
 	require.NoError(t, receipt.Wait())
 	id := row.ID()
@@ -1104,8 +1104,8 @@ func TestBinaryRows(t *testing.T) {
 	require.NoError(t, stored.UnmarshalJSON(raw))
 	assert.Empty(t, stored.editField)
 	assert.Empty(t, stored.edits)
-	assert.Len(t, stored.data, 7+6+12)
-	c = []float32{3, 4, 5}
+	assert.Len(t, stored.data, 34+6+18)
+	c = []float32{3, 4, 8}
 	_, receipt = writeValues(t, tbl, ctx, id, map[string]any{nameField: strings.Repeat("z", 512), "c.x": c})
 	require.NoError(t, receipt.Wait())
 	require.NoError(t, tbl.writeCheckpoint(ctx))
@@ -1125,7 +1125,7 @@ func assertVectorRow(t *testing.T, row Row, c []float32) {
 	t.Helper()
 	got, ok := row.Get[[]float32]("a")
 	require.True(t, ok)
-	assert.Equal(t, []float32{-1, 0, 1}, got)
+	assert.InDeltaSlice(t, []float32{-1, 0, 1}, got, 1e-4)
 	half, ok := row.Get[[]float32]("b")
 	require.True(t, ok)
 	assert.Equal(t, []float32{0.099975586, -0.19995117, 1}, half)
@@ -1154,7 +1154,7 @@ func assertVectorRow(t *testing.T, row Row, c []float32) {
 }
 
 func TestVectorLimits(t *testing.T) {
-	defs := mustFields(Schema{"a": "VECTOR8(1)", "b": "VECTOR16(1)", "c": vec32Single})
+	defs := mustFields(Schema{"a": "VECTOR8(1)", "b": vec16Single, "c": "VECTOR4(1)"})
 	row := Row{schema: defs}
 	for _, tc := range []struct {
 		id string
@@ -1166,11 +1166,11 @@ func TestVectorLimits(t *testing.T) {
 	} {
 		assert.ErrorIs(t, row.Set(tc.id, tc.v), ErrInvalidValue)
 	}
-	for _, x := range []float32{0, math.SmallestNonzeroFloat32, -math.MaxFloat32} {
+	for _, x := range []float32{0, 1, -127} {
 		require.NoError(t, row.Set("a", []float32{x}))
 		v, ok := row.Get[[]float32]("a")
 		require.True(t, ok)
-		assert.InDelta(t, float64(x), float64(v[0]), math.Abs(float64(x))*1e-6)
+		assert.InDelta(t, float64(x), float64(v[0]), math.Abs(float64(x))*1e-3)
 	}
 	for _, tc := range []struct {
 		id  string
@@ -1181,13 +1181,13 @@ func TestVectorLimits(t *testing.T) {
 		raw := jsontext.Value(`"` + base64.StdEncoding.EncodeToString(tc.raw) + `"`)
 		assert.ErrorIs(t, row.Set(tc.id, raw), ErrInvalidValue)
 	}
-	row.maxValueBytes = 4
+	row.maxValueBytes = 18
 	require.NoError(t, row.Set("c", []float32{1}))
 	assert.ErrorIs(t, row.Set("a", []float32{1}), ErrTooLarge)
 }
 
 func TestBinaryMerge(t *testing.T) {
-	defs := mustFields(Schema{"a": vec32Single, "b": vec32Single})
+	defs := mustFields(Schema{"a": vec16Single, "b": vec16Single})
 	old := stamp{Actor: testActor, Physical: 1}
 	recent := stamp{Actor: testActor, Physical: 2}
 	makeRecord := func(first, second string, n float32) recordState {
@@ -1209,80 +1209,29 @@ func TestBinaryMerge(t *testing.T) {
 	b, ok := row.Get[[]float32]("b")
 	require.True(t, ok)
 	assert.Equal(t, []float32{2}, b)
-	assert.Len(t, row.data, 8)
+	assert.Len(t, row.data, 4)
 	tbl := Table{fields: defs}
 	validate := func(record recordState) error {
 		return tbl.validateCheckpoint(diskCheckpoint{MaxClock: recent, Records: map[string]recordState{"row": record}}, keepFrames)
 	}
 	require.NoError(t, validate(merged))
-	for _, s := range []string{`{"a":0,"b":0}`, `{"a":0,"b":2}`, `{"a":-1,"b":4}`, `{"a":0,"b":5}`, `{"a":0,"b":4.0}`, `{"a":"AAAAAA==","b":4}`} {
+	for _, s := range []string{`{"a":0,"b":0}`, `{"a":0,"b":1}`, `{"a":-1,"b":2}`, `{"a":0,"b":5}`, `{"a":0,"b":2.0}`, `{"a":"AAA=","b":2}`} {
 		t.Run(s, func(t *testing.T) {
 			invalid := right
-			invalid.Payload = rows.Payload{JSON: []byte(s), Data: make([]byte, 8)}.Compress()
+			invalid.Payload = rows.Payload{JSON: []byte(s), Data: make([]byte, 4)}.Compress()
 			assert.ErrorIs(t, validate(invalid), ErrInvalidSegment)
 		})
 	}
-	right.Payload = rows.Payload{JSON: []byte(`{"a":-1,"b":4}`), Data: make([]byte, 8)}.Compress()
+	right.Payload = rows.Payload{JSON: []byte(`{"a":-1,"b":2}`), Data: make([]byte, 4)}.Compress()
 	_, err = checkpoint.MergeRecord(recordState{}, right, defs)
 	assert.ErrorIs(t, err, ErrInvalidSegment)
 }
 
-func TestLegacyVectors(t *testing.T) {
-	legacy := Schema{"v": legacyVectorType}
-	data, err := codec.Pack(objectSchema, legacy)
-	require.NoError(t, err)
-	schema, defs, err := decodeSchemaObject(data)
-	require.NoError(t, err)
-	assert.Equal(t, Schema{"v": vec32Pair}, schema)
-	assert.Equal(t, schemaHash(legacy), defs.hash(schema))
-	old := cell{Type: column.LegacyVector, Text: "AACAPwAAAMA="}
-	m := mutation{ID: "row", Stamp: stamp{Physical: 1, Actor: testActor}, Existence: existenceVisible, Values: map[string]cell{"v": old}}
-	tbl := Table{fields: defs, records: make(map[string]recordState), store: &Store{options: options{MaxPendingWrites: 10, MaxPendingBytes: 1024, MaxStorePendingWrites: 10, MaxStorePendingBytes: 1024, MaxBatchBytes: 1024, MaxObjectBytes: 1024}}}
-	frame, err := codec.Pack(objectMutation, m)
-	require.NoError(t, err)
-	require.NoError(t, tbl.replay(wal.Position{}, frame))
-	assert.Equal(t, column.Vector32, tbl.queue[0].Mutation.Values["v"].Type)
-	for _, p := range [][]byte{tbl.records["row"].Payload, codec.Compress([]byte(`{"v":"AACAPwAAAMA="}`))} {
-		row := Row{schema: defs, payload: p}
-		got, ok := row.Get[[]float32]("v")
-		require.True(t, ok)
-		assert.Equal(t, []float32{1, -2}, got)
+func TestRetiredVectors(t *testing.T) {
+	for _, name := range []string{"VECTOR(2)", "VECTOR32(2)"} {
+		_, _, err := decodeSchemaObject(mustPackSchema(t, Schema{"v": name}))
+		require.ErrorIs(t, err, ErrInvalidSchema)
 	}
-	old.Text = "bad"
-	assert.ErrorIs(t, tbl.validateEdit("v", &old), ErrInvalidSegment)
-	assert.ErrorIs(t, tbl.validateEdit("x", &old), ErrInvalidSegment)
-}
-
-func TestVectorUpgrade(t *testing.T) {
-	ctx := t.Context()
-	server, bucket := testBucket(t)
-	schema := Schema{"e": "VECTOR(1)", nameField: textType}
-	server.PutObject("upgrade/tables/items/schema.bin", mustPackSchema(t, schema))
-	m := mutation{ID: "row", Stamp: stamp{Physical: 1, Actor: "old"}, Existence: existenceVisible, Field: "e", Value: cell{Type: column.LegacyVector, Text: "AACAPw=="}}
-	data, err := codec.Pack(objectSegment, segment{ID: "old", SchemaHash: schemaHash(schema), Mutations: []mutation{m}})
-	require.NoError(t, err)
-	server.PutObject("upgrade/tables/items/segments/old.bin", data)
-	s := mustStore(t, "s3://table-test/upgrade", WithBucket(bucket))
-	_, err = s.Open(ctx, "items", schema)
-	assert.ErrorIs(t, err, ErrInvalidSchema)
-	tbl := mustOpen(ctx, t, s, "items", nil)
-	assert.Equal(t, vec32Single, tbl.Schema()["e"])
-	row := mustRead(ctx, t, tbl, "row")
-	value, ok := row.Get[[]float32]("e")
-	require.True(t, ok)
-	assert.Equal(t, []float32{1}, value)
-	_, receipt := writeValues(t, tbl, ctx, "row", map[string]any{"e": []float32{2}, nameField: "abc"})
-	require.NoError(t, receipt.Wait())
-	require.NoError(t, tbl.writeCheckpoint(ctx))
-	require.NoError(t, tbl.prune(ctx))
-	require.NoError(t, s.Close(ctx))
-	s = mustStore(t, "s3://table-test/upgrade", WithBucket(bucket))
-	tbl = mustOpen(ctx, t, s, "items", Schema{"e": vec32Single, nameField: textType})
-	row = mustRead(ctx, t, tbl, "row")
-	raw, err := row.MarshalJSON()
-	require.NoError(t, err)
-	assert.JSONEq(t, `{"name":"abc","e":"AAAAQA=="}`, string(raw))
-	require.NoError(t, s.Close(ctx))
 }
 
 func TestRowLimits(t *testing.T) {
@@ -1466,7 +1415,7 @@ func TestScalarValues(t *testing.T) {
 }
 
 func TestBlobResize(t *testing.T) {
-	defs := mustFields(Schema{"a.x": blobType, "b": blobType, "v": vec32Single, "n": integerType, "unused": blobType})
+	defs := mustFields(Schema{"a.x": blobType, "b": blobType, "v": vec16Single, "n": integerType, "unused": blobType})
 	p := rows.Payload{JSON: []byte("{}")}
 	set := func(id string, value any) {
 		c, ok := column.CellFrom(value, defs[id])
@@ -1490,7 +1439,7 @@ func TestBlobResize(t *testing.T) {
 		v, ok := row.Get[[]float32]("v")
 		require.True(t, ok)
 		assert.Equal(t, []float32{1.5}, v)
-		assert.Len(t, row.data, 4+3+size+1+min(1, size/128))
+		assert.Len(t, row.data, 2+3+size+1+min(1, size/128))
 	}
 	old := stamp{Physical: 1, Actor: testActor}
 	newer := stamp{Physical: 2, Actor: testActor}
@@ -1596,7 +1545,7 @@ func TestPackedReader(t *testing.T) {
 }
 
 func TestVectorSegment(t *testing.T) {
-	for _, name := range []string{"VECTOR8(768)", "VECTOR16(768)", "VECTOR32(768)"} {
+	for _, name := range []string{"VECTOR8(768)", "VECTOR16(768)", "VECTOR4(768)"} {
 		d := mustFields(Schema{"v": name})["v"]
 		c, ok := column.CellFrom(make([]float32, d.Dims), d)
 		require.True(t, ok)

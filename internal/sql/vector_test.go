@@ -13,7 +13,7 @@ import (
 
 const (
 	vectorPair = "VECTOR8(2)"
-	floatPair  = "VECTOR32(2)"
+	floatPair  = "VECTOR16(2)"
 )
 
 func TestDistanceInput(t *testing.T) {

@@ -51,6 +51,6 @@ func TestSparseRecord(t *testing.T) {
 	v, _, ok := Lookup(nil, &raw, "absent", defs["b"])
 	assert.True(t, ok)
 	assert.Zero(t, v)
-	_, _, ok = Lookup(nil, &raw, "b", schema.Definition{Kind: schema.Vector32, Dims: 2, Size: 8})
+	_, _, ok = Lookup(nil, &raw, "b", schema.Definition{Kind: schema.Vector16, Dims: 4, Size: 8})
 	assert.False(t, ok)
 }

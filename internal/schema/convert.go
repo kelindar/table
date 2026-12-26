@@ -14,12 +14,8 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// BinaryField returns borrowed packed bytes or decodes a legacy vector.
+// BinaryField returns borrowed packed bytes.
 func BinaryField(value gjson.Result, d Definition, data []byte) ([]byte, bool) {
-	if d.Kind == Vector32 && d.Stored != "" && value.Type == gjson.String {
-		c, ok := binaryJSON(value.String(), d)
-		return []byte(c.Text), ok
-	}
 	span, ok := codec.BinaryRange(value, d.Size, data)
 	if !ok {
 		return nil, false
@@ -132,13 +128,13 @@ func CellFrom(input any, d Definition) (Cell, bool) {
 		return Cell{Type: kind, Text: string(b)}, ok
 	case Text, Dictionary:
 		return d.TextCell(input)
-	case Vector8, Vector16, Vector32:
+	case Vector8, Vector16, Vector4:
 		text, ok := kind.VectorWidth().Encode(input, d.Dims)
 		return Cell{Type: kind, Text: text}, ok
 	case Real:
 		value, ok := numberValue(input)
 		return Cell{Type: kind, Number: value}, ok
-	case LegacyVector, JSON:
+	case JSON:
 		return Cell{}, false
 	case DateTime:
 		if value, ok := input.(time.Time); ok {
@@ -224,21 +220,6 @@ func binaryJSON(s string, d Definition) (Cell, bool) {
 	return c, true
 }
 
-// ValidEdit normalizes legacy vectors in place before validating a replayed edit.
-func ValidEdit(field Definition, value *Cell, maxBytes int) bool {
-	if value.Type == LegacyVector {
-		if field.Kind != Vector32 || field.Stored == "" || value.Number != 0 || value.Integer != 0 {
-			return false
-		}
-		decoded, ok := binaryJSON(value.Text, field)
-		if !ok {
-			return false
-		}
-		*value = decoded
-	}
-	return ValidValue(field, *value, maxBytes)
-}
-
 // ValidValue checks the wire representation, column constraints and size limit.
 func ValidValue(field Definition, value Cell, maxBytes int) bool {
 	if value.Type != field.Kind || !field.Accepts(value) {
@@ -254,12 +235,10 @@ func ValidValue(field Definition, value Cell, maxBytes int) bool {
 		}
 		_, ok := finite(value.Number)
 		return ok
-	case Text, Blob, JSON, Vector8, Vector16, Vector32:
+	case Text, Blob, JSON, Vector8, Vector16, Vector4:
 		return value.Number == 0 && value.Integer == 0 && field.validBytes(value.Text, maxBytes)
 	case DateTime, Integer, Boolean:
 		return value.validInteger()
-	case LegacyVector:
-		return false
 	}
 	return false
 }

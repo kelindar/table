@@ -86,7 +86,7 @@ func TestInvalidPayload(t *testing.T) {
 	_, err := splitRow([]byte{2})
 	assert.ErrorIs(t, err, ErrInvalidValue)
 	broken := Payload{JSON: []byte(`{"a":8}`), Data: make([]byte, 4)}
-	assert.ErrorIs(t, broken.Patch("a", schema.Cell{Type: schema.Vector32, Text: "abcd"}, nil), ErrInvalidValue)
+	assert.ErrorIs(t, broken.Patch("a", schema.Cell{Type: schema.Vector16, Text: "abcd"}, nil), ErrInvalidValue)
 	for _, data := range [][]byte{{128}, {9, 1}} {
 		invalid := Payload{JSON: []byte(`{"b":0}`), Data: data}
 		assert.ErrorIs(t, invalid.Patch("b", schema.Cell{Type: schema.Blob}, nil), ErrInvalidValue)
@@ -96,13 +96,13 @@ func TestInvalidPayload(t *testing.T) {
 }
 
 func TestBlobOffsets(t *testing.T) {
-	defs := map[string]schema.Definition{"a.x": {Kind: schema.Blob}, "v": {Kind: schema.Vector32, Size: 4}, "n": {Kind: schema.Integer}}
+	defs := map[string]schema.Definition{"a.x": {Kind: schema.Blob}, "v": {Kind: schema.Vector16, Size: 4}, "n": {Kind: schema.Integer}}
 	var p Payload
 	require.NoError(t, p.Load(nil))
 	require.NoError(t, p.Patch("a.x", schema.Cell{Type: schema.Blob, Text: "abc"}, defs))
-	require.NoError(t, p.Patch("v", schema.Cell{Type: schema.Vector32, Text: "abcd"}, defs))
+	require.NoError(t, p.Patch("v", schema.Cell{Type: schema.Vector16, Text: "abcd"}, defs))
 	require.NoError(t, p.Patch("n", schema.Cell{Type: schema.Integer, Integer: 1}, defs))
-	require.NoError(t, p.Patch("v", schema.Cell{Type: schema.Vector32, Text: "wxyz"}, defs))
+	require.NoError(t, p.Patch("v", schema.Cell{Type: schema.Vector16, Text: "wxyz"}, defs))
 	require.NoError(t, p.Patch("a.x", schema.Cell{Type: schema.Blob, Text: strings.Repeat("a", 128)}, defs))
 	assert.JSONEq(t, `{"a.x":0,"v":130,"n":1}`, string(p.JSON))
 	assert.Equal(t, "wxyz", string(p.Data[130:]))

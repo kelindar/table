@@ -4,6 +4,8 @@ github.com/kelindar/binary v1.2.3 h1:mgTKgZjQxbxwOKBBog+Re4WJ8glVX4ZNjyjiAyr4iNg
 github.com/kelindar/binary v1.2.3/go.mod h1:WeRDW1ZGXDsyx270wTg5OwBelrArAz7RUNqkldmu+HQ=
 github.com/kelindar/bitmap v1.6.1 h1:/BP5qfJ8Qz3FL+JDsiKkfeX5JA4nLXblGa7+pwHV6zE=
 github.com/kelindar/bitmap v1.6.1/go.mod h1:wZC/sgEF/d9mrgYpuQyUTtsqW7ig5m7RVhz0HwG4+sI=
+github.com/kelindar/floats v0.1.0 h1:Z5Jp9TVyQPq7v1xMeWlO5bQSYZd9FRPLw8Ehqlx4KNQ=
+github.com/kelindar/floats v0.1.0/go.mod h1:YZIQWiOY1H8VbruOvXUpKUMNcSaQ67OHwRvcfzJOXdM=
 github.com/kelindar/s3 v0.4.3 h1:Tq2g/dLIWrME4k3ia4EcaYlV18RwNcnCLMJjGToD7qU=
 github.com/kelindar/s3 v0.4.3/go.mod h1:TAEdBueE40MsmluJ9HTzfAqXP+Hju59XkYDlJ258as4=
 github.com/kelindar/simd v1.2.0 h1:1nSnINZRchuZwjnfqM01gV04RkJg0zz62ZC4hZQRYis=

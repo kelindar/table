@@ -13,9 +13,9 @@ import (
 )
 
 func TestConversion(t *testing.T) {
-	_, ok := (Cell{Type: Real, Number: math.NaN()}).As[jsontext.Value]()
+	_, ok := (Cell{Type: Real, Number: math.NaN()}).As[jsontext.Value](0)
 	assert.False(t, ok)
-	_, ok = (Cell{Type: Text, Text: "true"}).As[bool]()
+	_, ok = (Cell{Type: Text, Text: "true"}).As[bool](0)
 	assert.False(t, ok)
 	_, ok = numberAs[complex64](1)
 	assert.False(t, ok)
@@ -53,18 +53,18 @@ func TestNativeValues(t *testing.T) {
 	date, ok := DateCell(time.Unix(0, 42))
 	require.True(t, ok)
 	assert.Equal(t, time.Unix(0, 42).UTC(), date.Value())
-	nanos, ok := date.As[int64]()
+	nanos, ok := date.As[int64](0)
 	assert.True(t, ok)
 	assert.Equal(t, int64(42), nanos)
 	number := Cell{Type: Real, Number: 42}
 	assert.Equal(t, 42.0, number.Value())
-	n, ok := number.As[uint]()
+	n, ok := number.As[uint](0)
 	assert.True(t, ok)
 	assert.Equal(t, uint(42), n)
-	x, ok := number.As[float32]()
+	x, ok := number.As[float32](0)
 	assert.True(t, ok)
 	assert.Equal(t, float32(42), x)
-	raw, ok := (Cell{Type: JSON, Text: "[1]"}).As[jsontext.Value]()
+	raw, ok := (Cell{Type: JSON, Text: "[1]"}).As[jsontext.Value](0)
 	assert.True(t, ok)
 	assert.JSONEq(t, "[1]", string(raw))
 }
@@ -72,19 +72,21 @@ func TestNativeValues(t *testing.T) {
 func TestPackedValues(t *testing.T) {
 	blob := Cell{Type: Blob, Text: "abc"}
 	assert.Equal(t, []byte("abc"), blob.Value())
-	raw, ok := blob.As[jsontext.Value]()
+	raw, ok := blob.As[jsontext.Value](0)
 	require.True(t, ok)
 	assert.Equal(t, "\"YWJj\"", string(raw))
-	_, ok = blob.As[string]()
+	_, ok = blob.As[string](0)
 	assert.False(t, ok)
-	for _, decl := range []string{"VECTOR8(2)", "VECTOR16(2)", "VECTOR32(2)"} {
+	for _, decl := range []string{"VECTOR8(2)", "VECTOR16(2)", "VECTOR4(2)"} {
 		_, d := parseType(decl)
 		v := []float32{1, -1}
 		packed, ok := d.Kind.VectorWidth().Encode(v, d.Dims)
 		require.True(t, ok)
 		c := Cell{Type: d.Kind, Text: packed}
-		assert.Equal(t, v, c.Value())
-		p, ok := c.As[simd.Packed]()
+		decoded, ok := c.As[[]float32](d.Dims)
+		require.True(t, ok)
+		assert.InDeltaSlice(t, v, decoded, 0.15)
+		p, ok := c.As[simd.Packed](d.Dims)
 		require.True(t, ok)
 		assert.Equal(t, packed, string(p.Data))
 	}

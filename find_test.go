@@ -17,7 +17,7 @@ import (
 func TestFind(t *testing.T) {
 	ctx := t.Context()
 	_, bucket := testBucket(t)
-	schema := Schema{"v.8": "VECTOR8(2)", "v16": "VECTOR16(2)", "v32": "VECTOR32(2)", "name": "TEXT", "score": "REAL", "status": "TEXT IN ('active','done')", "date": "DATETIME"}
+	schema := Schema{"v.8": vec8Pair, "v16": vec16Pair, "v4": vec4Pair, nameField: textType, scoreField: realType, statusField: "TEXT IN ('active','done')", legacyDate: dateTimeType}
 	open := func() (*Store, *Table) {
 		s := mustStore(t, "s3://table-test/find", WithBucket(bucket))
 		tbl := mustOpen(ctx, t, s, "items", schema)
@@ -28,9 +28,9 @@ func TestFind(t *testing.T) {
 	var ids []string
 	for i, v := range [][]float32{{1, 0}, {0, 1}, {0, 5}, {-1, 0}, {0, 0}, {1, 0}} {
 		name := []string{"Green tea", "green TEA", "tea", "cocoa", "water", "tea"}[i]
-		values := map[string]any{"name": name, "score": i, "date": date.Add(time.Duration(i)), "status": "active", "v.8": v, "v16": v, "v32": v}
+		values := map[string]any{nameField: name, scoreField: i, legacyDate: date.Add(time.Duration(i)), statusField: "active", "v.8": v, "v16": v, "v4": v}
 		if i == 0 {
-			values["status"] = "done"
+			values[statusField] = "done"
 		}
 		row, _ := writeValues(t, items, ctx, "", values)
 		ids = append(ids, row.ID())
@@ -44,15 +44,15 @@ func TestFind(t *testing.T) {
 			query any
 			want  []string
 		}{
-			{"name", "tea", []string{ids[0], ids[2]}}, {"name", "*TE?", ids[1:2]},
-			{"score", int16(3), ids[3:4]}, {"date", date, ids[:1]}, {"status", "done", ids[:1]},
-			{"score", 42, nil}, {"name", "xyz", nil},
+			{nameField, "tea", []string{ids[0], ids[2]}}, {nameField, "*TE?", ids[1:2]},
+			{scoreField, int16(3), ids[3:4]}, {legacyDate, date, ids[:1]}, {statusField, "done", ids[:1]},
+			{scoreField, 42, nil}, {nameField, "xyz", nil},
 		} {
 			var got []string
 			for match, err := range items.Find(ctx, tc.field, tc.query) {
 				require.NoError(t, err)
 				assert.Zero(t, match.Distance)
-				_, ok := match.Get[string]("name")
+				_, ok := match.Get[string](nameField)
 				assert.True(t, ok)
 				got = append(got, match.ID())
 			}
@@ -62,7 +62,7 @@ func TestFind(t *testing.T) {
 	check := func(t *testing.T) {
 		want := slices.Clone(ids[:4])
 		slices.Sort(want[1:3])
-		for _, field := range []string{"v.8", "v16", "v32"} {
+		for _, field := range []string{"v.8", "v16", "v4"} {
 			query := []float32{1, 0}
 			seq := items.Find(ctx, field, query)
 			query[0] = 0
@@ -87,7 +87,7 @@ func TestFind(t *testing.T) {
 			field string
 			query any
 		}{
-			{"missing", "x"}, {"score", "1"}, {"name", 2}, {"status", "other"}, {"v16", []float32{0, 0}}, {"v16", []float32{1}}, {"v32", []float32{float32(math.NaN()), 0}}, {"v.8", "bad"},
+			{"unknownField", "x"}, {scoreField, "1"}, {nameField, 2}, {statusField, "not-a-status"}, {"v16", []float32{0, 0}}, {"v16", []float32{1}}, {"v4", []float32{float32(math.NaN()), 0}}, {"v.8", "not-a-vector"},
 		} {
 			n := 0
 			for _, err := range items.Find(ctx, tc.field, tc.query) {
@@ -98,9 +98,9 @@ func TestFind(t *testing.T) {
 		}
 	})
 	t.Run("stop", func(t *testing.T) {
-		for _, field := range []string{"name", "v32"} {
+		for _, field := range []string{nameField, "v4"} {
 			var query any = "*"
-			if field == "v32" {
+			if field == "v4" {
 				query = []float32{1, 0}
 			}
 			n := 0
@@ -142,9 +142,9 @@ func TestFindErrors(t *testing.T) {
 		query                any
 		err                  error
 	}{
-		{"x", "TEXT", "broken", "", nil},
-		{"x", "TEXT", `{"x":123}`, "", ErrInvalidValue},
-		{"x", "VECTOR32(1)", `{"x":0}`, []float32{1}, ErrInvalidValue},
+		{"x", textType, "broken", "", nil},
+		{"x", textType, `{"x":123}`, "", ErrInvalidValue},
+		{"x", "VECTOR4(1)", `{"x":0}`, []float32{1}, ErrInvalidValue},
 	} {
 		payload := []byte(tc.payload)
 		if payload[0] == '{' {
@@ -191,10 +191,10 @@ func TestEmbedder(t *testing.T) {
 	})
 	s := mustStore(t, "s3://table-test/embed", WithBucket(bucket), WithEmbedder(model))
 	defer func() { assert.NoError(t, s.Close(context.Background())) }()
-	tbl := mustOpen(ctx, t, s, "items", Schema{"e": "VECTOR8(2)", "name": "TEXT"})
+	tbl := mustOpen(ctx, t, s, "items", Schema{"e": vec8Pair, nameField: textType})
 	var clone Row
 	tea, receipt := tbl.Insert(ctx, func(r *Row) error {
-		if err := r.Set("name", "tea"); err != nil {
+		if err := r.Set(nameField, "tea"); err != nil {
 			return err
 		}
 		if err := r.Set[string]("e", "tea"); err != nil {
@@ -203,13 +203,13 @@ func TestEmbedder(t *testing.T) {
 		clone = r.Clone()
 		v, ok := r.Get[[]float32]("e")
 		assert.True(t, ok)
-		assert.Equal(t, []float32{1, 0}, v)
+		assert.InDeltaSlice(t, []float32{1, 0}, v, 1e-4)
 		return nil
 	})
 	require.NoError(t, receipt.Wait())
 	assert.Nil(t, tea.embed)
 	assert.Nil(t, clone.embed)
-	cold, receipt := writeValues(t, tbl, ctx, "", map[string]any{"e": []float32{0, 1}, "name": "ice"})
+	cold, receipt := writeValues(t, tbl, ctx, "", map[string]any{"e": []float32{0, 1}, nameField: "ice"})
 	require.NoError(t, receipt.Wait())
 	seq := tbl.Find(ctx, "e", "warm")
 	assert.Equal(t, []string{"tea"}, calls)
@@ -224,7 +224,7 @@ func TestEmbedder(t *testing.T) {
 	for _, err := range tbl.Find(ctx, "e", []float32{1, 0}) {
 		require.NoError(t, err)
 	}
-	for _, err := range tbl.Find(ctx, "name", "te") {
+	for _, err := range tbl.Find(ctx, nameField, "te") {
 		require.NoError(t, err)
 	}
 	_, receipt = tbl.Write(ctx, cold.ID(), func(r *Row) error {
@@ -246,14 +246,14 @@ func TestEmbedder(t *testing.T) {
 			}
 			assert.Equal(t, 1, n)
 			_, receipt := tbl.Write(ctx, tea.ID(), func(r *Row) error {
-				if err := r.Set("name", "changed"); err != nil {
+				if err := r.Set(nameField, "changed"); err != nil {
 					return err
 				}
 				return r.Set("e", tc.query)
 			})
 			assert.ErrorIs(t, receipt.Wait(), tc.want)
 			original := mustRead(ctx, t, tbl, tea.ID())
-			name, _ := original.Get[string]("name")
+			name, _ := original.Get[string](nameField)
 			assert.Equal(t, "tea", name)
 		})
 	}
@@ -272,7 +272,7 @@ func TestEmbedderDisabled(t *testing.T) {
 	_, bucket := testBucket(t)
 	s := mustStore(t, "s3://table-test/no-model", WithBucket(bucket), WithEmbedder(testEmbedder(nil)), WithEmbedder(nil))
 	defer func() { assert.NoError(t, s.Close(ctx)) }()
-	tbl := mustOpen(ctx, t, s, "items", Schema{"e": "VECTOR16(2)"})
+	tbl := mustOpen(ctx, t, s, "items", Schema{"e": vec16Pair})
 	_, receipt := tbl.Insert(ctx, func(row *Row) error { return row.Set("e", "text") })
 	assert.ErrorIs(t, receipt.Wait(), ErrInvalidValue)
 	for _, err := range tbl.Find(ctx, "e", "text") {

@@ -3,7 +3,6 @@ package simd
 
 import (
 	"math"
-	"slices"
 )
 
 //go:generate go run github.com/kelindar/gocc/cmd/gocc@v0.4.0 csrc/dot.c -p simd -o . -a arm64 -O3 -l -s _arm64
@@ -46,7 +45,9 @@ func NewCosine(v []float32) (Cosine, bool) {
 	if !(norm2 > 0) || math.IsInf(norm2, 0) {
 		return Cosine{}, false
 	}
-	return Cosine{slices.Clone(v), norm2}, true
+	padded := make([]float32, Padded(len(v)))
+	copy(padded, v)
+	return Cosine{padded[:len(v)], norm2}, true
 }
 
 // Distance returns 1 minus the cosine, or false for incompatible vectors.

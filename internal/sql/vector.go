@@ -109,10 +109,7 @@ func vectorUnary(name, column string) record.Expression {
 			if !ok {
 				return 0, false
 			}
-			if p.Width == 8 {
-				return int64(len(p.Data) - 4), true
-			}
-			return int64(len(p.Data) * 8 / p.Width), true
+			return int64(p.Dims), true
 		}}
 	case "vector_norm":
 		return record.Expression{Kind: "number", Number: func(r *table.RowReader) (float64, bool) {

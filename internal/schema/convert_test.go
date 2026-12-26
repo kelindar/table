@@ -33,7 +33,7 @@ func TestCellFrom(t *testing.T) {
 		{dateDecl, `"2020-01-01T00:00:00Z"`, instant},
 		{"BLOB", `"YWJj"`, []byte("abc")},
 		{"JSON", `{"z":1,"a":2}`, map[string]int{"a": 2, "z": 1}},
-		{"VECTOR32(1)", `"AACAPw=="`, []float32{1}},
+		{"VECTOR16(1)", `"ADw="`, []float32{1}},
 	} {
 		t.Run(tc.decl, func(t *testing.T) {
 			_, d := parseColumn("x", tc.decl)
@@ -56,7 +56,7 @@ func TestInvalidInput(t *testing.T) {
 		input any
 	}{
 		{Text, 1}, {Text, jsontext.Value("null")}, {Text, jsontext.Value("1")}, {DateTime, 1}, {DateTime, jsontext.Value(`"bad"`)},
-		{Integer, jsontext.Value("1.5")}, {Integer, jsontext.Value("true")}, {Real, jsontext.Value("false")}, {Boolean, "false"}, {LegacyVector, "abc"},
+		{Integer, jsontext.Value("1.5")}, {Integer, jsontext.Value("true")}, {Real, jsontext.Value("false")}, {Boolean, "false"}, {Vector4, "abc"},
 	} {
 		_, ok := CellFrom(tc.input, Definition{Kind: tc.kind})
 		assert.False(t, ok)
@@ -101,25 +101,8 @@ func TestStoredCell(t *testing.T) {
 	assert.False(t, ok)
 }
 
-func TestLegacyEdit(t *testing.T) {
-	_, d := storedColumn("v", "VECTOR(1)")
-	old := Cell{Type: LegacyVector, Text: "AACAPw=="}
-	raw, ok := BinaryField(gjson.Parse(`"AACAPw=="`), d, nil)
-	require.True(t, ok)
-	assert.False(t, ValidValue(d, old, 4))
-	assert.False(t, ValidValue(Definition{Kind: LegacyVector}, old, 4))
-	assert.False(t, ValidValue(Definition{}, Cell{}, 4))
-	assert.False(t, ValidEdit(Definition{Kind: Vector32}, &old, 4))
-	for _, s := range []string{"AA==", "!!!!!!!!", "AACAfw=="} {
-		bad := Cell{Type: LegacyVector, Text: s}
-		assert.False(t, ValidEdit(d, &bad, 4))
-	}
-	require.True(t, ValidEdit(d, &old, 4))
-	assert.Equal(t, Cell{Type: Vector32, Text: string(raw)}, old)
-	assert.Equal(t, []float32{1}, old.Value())
-}
-
 func TestInvalidValue(t *testing.T) {
+	assert.False(t, ValidValue(Definition{}, Cell{}, 4))
 	for _, tc := range []struct {
 		decl string
 		c    Cell
@@ -132,7 +115,7 @@ func TestInvalidValue(t *testing.T) {
 		{textDecl, Cell{Type: Text, Text: "\xff"}},
 		{"BLOB", Cell{Type: Blob, Text: "12345678"}},
 		{"JSON", Cell{Type: JSON, Text: "[ 1 ]"}},
-		{"VECTOR32(1)", Cell{Type: Vector32, Text: "123"}},
+		{"VECTOR16(1)", Cell{Type: Vector16, Text: "123"}},
 		{"TEXT IN ('a')", Cell{Type: Dictionary, Number: 2}},
 	} {
 		_, d := parseColumn("x", tc.decl)

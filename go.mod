@@ -5,6 +5,7 @@ go 1.27.0
 require (
 	github.com/kelindar/binary v1.2.3
 	github.com/kelindar/bitmap v1.6.1
+	github.com/kelindar/floats v0.1.0
 	github.com/kelindar/s3 v0.4.3
 	github.com/klauspost/compress v1.21.0
 	github.com/rqlite/sql v0.0.0-20261016220845-5c0832fea6e1
@@ -12,7 +13,6 @@ require (
 	github.com/tidwall/gjson v1.22.0
 	github.com/tidwall/sjson v1.2.12
 	github.com/tidwall/wal v1.2.1
-	github.com/x448/float16 v0.8.4
 	github.com/zeebo/xxh3 v1.2.1
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.51.0

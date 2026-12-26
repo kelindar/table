@@ -286,7 +286,6 @@ func (t *Table) validateSegment(seg segment) error {
 	return nil
 }
 
-// Normalize old Base64 cells in the owned segment or WAL entry before replay.
 func (t *Table) validateMutation(m *mutation) error {
 	switch {
 	case validateID(m.ID) != nil || !m.Stamp.Valid() || m.Existence > existenceDeleted,
@@ -294,17 +293,11 @@ func (t *Table) validateMutation(m *mutation) error {
 		m.Field == "" && m.Value != (cell{}):
 		return ErrInvalidSegment
 	case m.Field != "":
-		if err := t.validateEdit(m.Field, &m.Value); err != nil {
-			return err
-		}
+		return t.validateValue(m.Field, m.Value)
 	}
 	for field, value := range m.Values {
-		legacy := value.Type == column.LegacyVector
-		if err := t.validateEdit(field, &value); err != nil {
+		if err := t.validateValue(field, value); err != nil {
 			return err
-		}
-		if legacy {
-			m.Values[field] = value
 		}
 	}
 	return nil
@@ -315,13 +308,6 @@ func (t *Table) maxValueBytes() int {
 		return 0
 	}
 	return t.store.options.MaxValueBytes
-}
-
-func (t *Table) validateEdit(id string, value *cell) error {
-	if !column.ValidEdit(t.fields[id], value, t.maxValueBytes()) {
-		return ErrInvalidSegment
-	}
-	return nil
 }
 
 func (t *Table) validateValue(id string, value cell) error {

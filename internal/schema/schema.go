@@ -19,14 +19,15 @@ import (
 var ErrInvalid = errors.New("table: invalid schema")
 
 // ObjectTag identifies persisted declaration maps.
-const ObjectTag = 6
+const ObjectTag = 17
+const previousTag = 6
 const legacyTag = 1
 
 // Definition holds the compiled constraints and storage layout of a column.
 type Definition struct {
 	Kind   Type
 	check  predicate
-	Stored string // Original declaration for legacy enum and vector hashes.
+	Stored string // Original declaration for legacy enum hashes.
 	Labels []string
 	IDs    map[string]int
 	Dims   int
@@ -68,10 +69,6 @@ func storedColumn(id, decl string) (string, Definition) {
 			return "", Definition{}
 		}
 		d.Stored = decl
-		return name, d
-	case strings.HasPrefix(decl, "VECTOR("):
-		name, d := parseColumn(id, "VECTOR32"+decl[len("VECTOR"):])
-		d.Stored = strings.Replace(name, "VECTOR32(", "VECTOR(", 1)
 		return name, d
 	}
 	return parseColumn(id, decl)
@@ -123,8 +120,8 @@ func parseType(decl string) (string, Definition) {
 		d.Kind = Vector8
 	case "VECTOR16":
 		d.Kind = Vector16
-	case "VECTOR32":
-		d.Kind = Vector32
+	case "VECTOR4":
+		d.Kind = Vector4
 	default:
 		return "", Definition{}
 	}
@@ -214,8 +211,21 @@ func Decode(data []byte) (map[string]string, map[string]Definition, error) {
 		return Compile(schema)
 	}
 	var schema map[string]string
-	if err := codec.Unpack(ObjectTag, data, &schema); err != nil {
+	tag := byte(ObjectTag)
+	if len(data) > 5 && data[5] == previousTag {
+		tag = previousTag
+	}
+	if err := codec.Unpack(tag, data, &schema); err != nil {
 		return nil, nil, fmt.Errorf("table: decode schema: %w", err)
 	}
-	return compile(schema, storedColumn)
+	canonical, defs, err := compile(schema, storedColumn)
+	// Old VECTOR8 had a single float32 scale. Its length can coincide with Q8.
+	if tag == previousTag {
+		for id, d := range defs {
+			if d.Kind == Vector8 {
+				return nil, nil, fmt.Errorf("%w: legacy VECTOR8 field %q requires migration", ErrInvalid, id)
+			}
+		}
+	}
+	return canonical, defs, err
 }
