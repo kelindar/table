@@ -578,7 +578,7 @@ func TestCursorBoundary(t *testing.T) {
 			// Flip every tombstone and visible row before the first read.
 			items.mu.Lock()
 			for id, r := range items.records {
-				items.track(id, r, !r.Exists)
+				items.track(r, !r.Exists)
 				r.Exists = !r.Exists
 				items.records[id] = r
 			}
@@ -591,7 +591,6 @@ func TestCursorBoundary(t *testing.T) {
 			stop()
 			_, ok := next()
 			assert.False(t, ok)
-			assert.Empty(t, items.cursors)
 
 			next, stop, err = items.Cursor(t.Context())
 			require.NoError(t, err)

@@ -42,7 +42,7 @@ func (b *binder) vector(ctx context.Context, n *ast.Call) (record.Expression, er
 		// An ordered write can see different versions of the same ID in
 		// the scan, the locked predicate and RETURNING. Only reuse the query.
 		previous.reader.shared = b.mode != writeCandidates
-		return previous.reader.metric(name), nil
+		return metric(name, previous.reader.read), nil
 	}
 	v, _ := arg.([]float32)
 	if text, ok := arg.(string); ok {
@@ -58,6 +58,7 @@ func (b *binder) vector(ctx context.Context, n *ast.Call) (record.Expression, er
 	if size != strconv.Itoa(len(v))+")" {
 		return record.Expression{}, fmt.Errorf("%s: %w", name, table.ErrInvalidValue)
 	}
+	var compute func(*table.RowReader) (float64, bool)
 	if name == "dot_product" || name == "l2_distance" {
 		if norm := simd.Norm(v); math.IsInf(norm, 0) || math.IsNaN(norm) {
 			return record.Expression{}, table.ErrInvalidValue
@@ -67,38 +68,32 @@ func (b *binder) vector(ctx context.Context, n *ast.Call) (record.Expression, er
 			metric = simd.L2
 		}
 		query := slices.Clone(v)
-		read := func(r *table.RowReader) (float64, bool) {
+		compute = func(r *table.RowReader) (float64, bool) {
 			x, ok := r.Get[[]float32](col.Name)
 			if !ok {
 				return 0, false
 			}
 			return metric(x, query), true
 		}
-		if !b.shareDistance {
-			return record.Expression{Kind: "number", Number: read}, nil
+	} else {
+		q, ok := simd.NewCosine(v)
+		if !ok {
+			return record.Expression{}, fmt.Errorf("%s: %w", name, table.ErrInvalidValue)
 		}
-		reader := &distanceReader{compute: read}
-		b.distance = &distanceInput{name: metricName, column: col.Name, arg: arg, reader: reader}
-		return reader.metric(name), nil
-	}
-	q, valid := simd.NewCosine(v)
-	switch {
-	case !valid:
-		return record.Expression{}, fmt.Errorf("%s: %w", name, table.ErrInvalidValue)
-	case name == "cosine_similarity" && !b.shareDistance:
-		return record.Expression{Kind: "number", Number: func(r *table.RowReader) (float64, bool) {
-			d, ok := readDistance(r, col.Name, q)
+		compute = func(r *table.RowReader) (float64, bool) {
+			vec, ok := r.Get[simd.Packed](col.Name)
 			if !ok {
 				return 0, false
 			}
-			return 1 - d, true
-		}}, nil
-	case !b.shareDistance:
-		return record.Expression{Name: "cosine_distance", Kind: "number", Number: func(r *table.RowReader) (float64, bool) { return readDistance(r, col.Name, q) }}, nil
+			return q.DistancePacked(vec)
+		}
 	}
-	reader := &distanceReader{column: col.Name, query: q}
-	b.distance = &distanceInput{name: metricName, column: col.Name, arg: arg, reader: reader}
-	return reader.metric(name), nil
+	if b.shareDistance {
+		reader := &distanceReader{compute: compute}
+		b.distance = &distanceInput{name: metricName, column: col.Name, arg: arg, reader: reader}
+		compute = reader.read
+	}
+	return metric(name, compute), nil
 }
 
 func vectorUnary(name, column string) record.Expression {
@@ -160,53 +155,36 @@ func (d *distanceInput) equal(arg any) bool {
 
 type distanceReader struct {
 	compute func(*table.RowReader) (float64, bool)
-	column  string
-	query   simd.Cosine
 	shared  bool
 	id      string
 	score   float64
 	valid   bool
 }
 
-func (d *distanceReader) metric(name string) record.Expression {
-	if name == "cosine_similarity" {
-		return record.Expression{Kind: "number", Number: func(r *table.RowReader) (float64, bool) {
-			v, ok := d.read(r)
+func (d *distanceReader) read(r *table.RowReader) (float64, bool) {
+	if !d.shared {
+		return d.compute(r)
+	}
+	if d.id != r.ID() {
+		d.id = r.ID()
+		d.score, d.valid = d.compute(r)
+	}
+	return d.score, d.valid
+}
+
+func metric(name string, read func(*table.RowReader) (float64, bool)) record.Expression {
+	f := record.Expression{Kind: "number", Number: read}
+	switch name {
+	case "cosine_distance":
+		f.Name = name
+	case "cosine_similarity":
+		f.Number = func(r *table.RowReader) (float64, bool) {
+			v, ok := read(r)
 			if !ok {
 				return 0, false
 			}
 			return 1 - v, true
-		}}
+		}
 	}
-	if d.compute != nil {
-		return record.Expression{Kind: "number", Number: d.read}
-	}
-	return d.field()
-}
-func (d *distanceReader) field() record.Expression {
-	return record.Expression{Name: "cosine_distance", Kind: "number", Number: d.read}
-}
-func (d *distanceReader) read(r *table.RowReader) (float64, bool) {
-	if d.shared && d.id == r.ID() {
-		return d.score, d.valid
-	}
-	var score float64
-	var ok bool
-	if d.compute != nil {
-		score, ok = d.compute(r)
-	} else {
-		score, ok = readDistance(r, d.column, d.query)
-	}
-	if d.shared {
-		d.id, d.score, d.valid = r.ID(), score, ok
-	}
-	return score, ok
-}
-
-func readDistance(r *table.RowReader, column string, q simd.Cosine) (float64, bool) {
-	vec, ok := r.Get[simd.Packed](column)
-	if !ok {
-		return 0, false
-	}
-	return q.DistancePacked(vec)
+	return f
 }

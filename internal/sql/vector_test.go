@@ -117,3 +117,50 @@ func TestVectorPredicate(t *testing.T) {
 		assert.Nil(t, field.Value(&table.RowReader{}))
 	}
 }
+
+func TestFilteredTopK(t *testing.T) {
+	ctx := t.Context()
+	e, srv := testEngine(t)
+	srv.SetRequestLogging(false)
+	docs, err := e.Store.Open(ctx, "docs", table.Schema{"n": integerType, "active": "BOOLEAN", "hidden": "BOOLEAN", "v": floatPair})
+	require.NoError(t, err)
+	seedRanking(t, docs)
+	stmt := mustPrepare(t, `SELECT n FROM docs WHERE (active AND hidden=false) ORDER BY cosine_distance(v,?) LIMIT 3 OFFSET 1`)
+	args := []driver.NamedValue{{Value: []float32{1, 0}}}
+	out, err := stmt.Run(ctx, e, args, true)
+	require.NoError(t, err)
+	require.Equal(t, []any{int64(4), int64(8), int64(14)}, out.Values)
+	if out.Release != nil {
+		out.Release()
+	}
+	for _, tc := range []struct {
+		where string
+		want  int64
+	}{
+		{"active AND hidden=false AND n<20", 5},
+		{"active OR hidden=false", 1571},
+		{"active AND n=1", 0},
+	} {
+		t.Run(tc.where, func(t *testing.T) {
+			got := mustRun(t, e, "SELECT count(*) FROM docs WHERE "+tc.where)
+			require.Equal(t, tc.want, got.Values[0])
+		})
+	}
+}
+
+func seedRanking(t *testing.T, docs *table.Table) {
+	ctx := t.Context()
+	for i := range 2050 {
+		_, receipt := docs.Insert(ctx, func(r *table.Row) error {
+			require.NoError(t, r.Set("n", i))
+			require.NoError(t, r.Set("active", i%2 == 0))
+			if i%5 != 0 {
+				require.NoError(t, r.Set("hidden", i%3 == 0))
+			}
+			return r.Set("v", []float32{1, float32(i)})
+		})
+		if i == 2049 {
+			require.NoError(t, receipt.Wait())
+		}
+	}
+}

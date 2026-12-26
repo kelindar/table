@@ -3,12 +3,14 @@ package table
 import (
 	"cmp"
 	"context"
-	"iter"
 	"maps"
+	"math"
+	"math/bits"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/kelindar/bitmap"
 	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/column"
 	"github.com/kelindar/table/internal/wait"
@@ -32,7 +34,7 @@ type Table struct {
 	records       map[string]recordState
 	columns       columnIndex
 	visible       int
-	cursors       map[*rowView]struct{}
+	view          atomic.Pointer[readView]
 	known         map[string]segmentState // last listing or local upload generation
 	generation    uint64
 	clock         stamp
@@ -121,7 +123,7 @@ type Stats struct {
 }
 
 // Stats takes a snapshot under the writer lock without loading a sleeping
-// table. It remains available after Close. Do not call it inside Write or Each.
+// table. It remains available after Close. Do not call it inside Write.
 func (t *Table) Stats() Stats {
 	t.commandMu.Lock()
 	defer t.commandMu.Unlock()
@@ -143,57 +145,6 @@ func (t *Table) Stats() Stats {
 	return s
 }
 
-// Snapshot returns a single-consumer cursor over the visible rows in this
-// local view. A positive limit bounds the number of captured rows. A zero
-// or negative limit includes all rows. The cursor holds no locks.
-// Each call returns an owned row and false indicates exhaustion. Drop the
-// cursor to release unread references. Decoding happens only on field access.
-func (t *Table) Snapshot(ctx context.Context, limit int) (func() (Row, bool), error) {
-	if err := t.lockRows(ctx, t.mu.RLocker()); err != nil {
-		return nil, err
-	}
-	defer t.mu.RUnlock()
-	v, err := t.snapshotLocked(ctx, limit)
-	if err != nil {
-		return nil, err
-	}
-	return v.next, nil
-}
-
-func (t *Table) snapshotLocked(ctx context.Context, limit int) (*rowBatch, error) {
-	if limit <= 0 {
-		limit = len(t.records)
-	}
-	v := &rowBatch{table: t, rows: make([]viewRow, 0, min(limit, t.visible))}
-	for id, r := range t.records {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if r.Exists {
-			v.rows = append(v.rows, viewRow{r.Base, id, r.Payload})
-			if len(v.rows) == limit {
-				break
-			}
-		}
-	}
-	return v, ctx.Err()
-}
-
-type rowBatch struct {
-	table *Table
-	rows  []viewRow
-}
-
-func (b *rowBatch) next() (Row, bool) {
-	if len(b.rows) == 0 {
-		return Row{}, false
-	}
-	r := b.rows[0]
-	b.rows[0] = viewRow{}
-	b.rows = b.rows[1:]
-	return b.table.recordRow(r.id, r.payload, r.base), true
-}
-
 // Count returns the number of visible rows in the local view.
 func (t *Table) Count(ctx context.Context) (int, error) {
 	if err := t.lockRows(ctx, t.mu.RLocker()); err != nil {
@@ -204,121 +155,178 @@ func (t *Table) Count(ctx context.Context) (int, error) {
 	return n, nil
 }
 
-type rowView struct {
-	prior map[string]viewRow
+func (t *Table) track(before recordState, visible bool) {
+	t.view.Store(nil)
+	if before.Exists == visible {
+		return
+	}
+	if visible {
+		t.visible++
+	} else {
+		t.visible--
+	}
 }
+
+// Blocks own immutable slot identities. Only visibility and the unsealed
+// tail need copying. Readers share this view until the next mutation.
+type readView struct {
+	pages []pageView
+	delta []viewRow
+}
+
+type pageView struct {
+	block   *column.Block
+	visible bitmap.Bitmap
+}
+
 type viewRow struct {
 	base    *column.Ref
 	id      string
 	payload []byte
 }
 
-// Rows are tombstoned, never removed from the live map. Go permits
-// synchronized insertions between range steps. Save the original version
-// on the first change, including a marker to suppress newly inserted IDs.
-func (t *Table) track(id string, before recordState, visible bool) {
-	if before.Exists != visible {
-		if visible {
-			t.visible++
-		} else {
-			t.visible--
+// Short limits can stop directly in the directory.
+func (t *Table) capture(ctx context.Context, limit int) *readView {
+	if v := t.view.Load(); v != nil {
+		return v
+	}
+	v := new(readView)
+	if t.columns.delta != nil && limit > 64 {
+		t.columns.capture(v, t.records)
+	} else {
+		v.delta = make([]viewRow, 0, min(limit, len(t.records)))
+		for id, r := range t.records {
+			if r.Exists {
+				v.delta = append(v.delta, viewRow{r.Base, id, r.Payload})
+			}
+			if len(v.delta) == limit || ctx.Err() != nil {
+				return v
+			}
 		}
 	}
-	for c := range t.cursors {
-		if _, ok := c.prior[id]; ok {
-			continue
+	t.view.Store(v)
+	return v
+}
+
+func (x *columnIndex) capture(v *readView, records map[string]recordState) {
+	v.pages = make([]pageView, 0, len(x.pages))
+	words := make(bitmap.Bitmap, 0, (len(records)+63)/64+len(x.pages))
+	for b, p := range x.pages {
+		start := len(words)
+		words = append(words, p.visible...)
+		v.pages = append(v.pages, pageView{b, words[start:]})
+	}
+	v.delta = make([]viewRow, 0, len(x.delta))
+	for id := range x.delta {
+		if r := records[id]; r.Exists {
+			v.delta = append(v.delta, viewRow{r.Base, id, r.Payload})
 		}
-		if c.prior == nil {
-			c.prior = make(map[string]viewRow)
-		}
-		var old viewRow
-		if before.Exists {
-			old = viewRow{before.Base, id, before.Payload}
-		}
-		c.prior[id] = old
 	}
 }
 
-const cursorSize = 64
+// Snapshot captures a local view. A positive limit bounds the number of
+// rows returned. The single-consumer iterator owns no locks.
+func (t *Table) Snapshot(ctx context.Context, limit int) (func() (Row, bool), error) {
+	s, err := t.scan(ctx, limit)
+	if err != nil {
+		return nil, err
+	}
+	return s.next, nil
+}
 
-// Cursor starts a single-consumer snapshot. Call close when finished,
-// even after exhaustion. Do not call next and close concurrently. Context
-// controls opening only. Rows are owned. Readers buffer 64 references and
-// retain the first version of each changed row while the cursor is open.
+// Cursor returns a single-consumer snapshot. Call close to release it.
+// Context controls opening only. Do not call next and close concurrently.
 func (t *Table) Cursor(ctx context.Context) (next func() (Row, bool), close func(), err error) {
-	if err := t.lockRows(ctx, &t.mu); err != nil {
+	s, err := t.scan(ctx, 0)
+	if err != nil {
 		return nil, nil, err
 	}
-	// A single batch needs neither an iterator nor tracking of later edits.
-	if len(t.records) <= cursorSize {
-		defer t.mu.Unlock()
-		v, err := t.snapshotLocked(ctx, 0)
-		if err != nil {
-			return nil, nil, err
-		}
-		return v.next, func() { v.rows = nil }, nil
+	return s.next, func() { s = scan{} }, nil
+}
+
+type scan struct {
+	readView
+	table           *Table
+	word, remaining int
+	mask            uint64
+	filters         []column.Filter
+	vector          string
+	packed          *column.Values
+}
+
+func (t *Table) scan(ctx context.Context, limit int) (scan, error) {
+	if err := t.lockRows(ctx, t.mu.RLocker()); err != nil {
+		return scan{}, err
 	}
-	records := t.records
-	view := new(rowView)
-	if t.cursors == nil {
-		t.cursors = make(map[*rowView]struct{})
+	if limit <= 0 {
+		limit = math.MaxInt
 	}
-	t.cursors[view] = struct{}{}
-	t.mu.Unlock()
-	var buf [cursorSize]viewRow
-	pull, stop := iter.Pull(func(yield func(int) bool) {
-		n := 0
-		for id, r := range records {
-			if view.prior != nil {
-				if old, changed := view.prior[id]; changed {
-					r.Payload, r.Base, r.Exists = old.payload, old.base, old.id != ""
-				}
-			}
-			if !r.Exists {
-				continue
-			}
-			buf[n] = viewRow{r.Base, id, r.Payload}
-			n++
-			if n == len(buf) {
-				if !yield(n) {
-					return
-				}
-				n = 0
-			}
+	v := t.capture(ctx, limit)
+	t.mu.RUnlock()
+	s := scan{table: t, readView: *v, remaining: limit}
+	if filters, ok := ctx.Value(column.Filters{}).([]column.Filter); ok {
+		s.filters = filters
+	}
+	return s, ctx.Err()
+}
+
+func (s *scan) next() (Row, bool) {
+	var row Row
+	if s.remaining == 0 || !s.advance(&row) {
+		*s = scan{}
+		return Row{}, false
+	}
+	s.remaining--
+	row.schema = s.table.fields
+	row.maxValueBytes = s.table.store.options.MaxValueBytes
+	return row, true
+}
+
+func (s *scan) candidates(p pageView) uint64 {
+	mask := p.visible[s.word]
+	if s.vector != "" {
+		if s.word == 0 {
+			s.packed = p.block.Fields[s.vector]
 		}
-		if n > 0 {
-			yield(n)
+		if s.packed == nil || s.word >= len(s.packed.Valid) {
+			return 0
 		}
-	})
-	i, n := 0, 0
-	closed := false
-	return func() (Row, bool) {
-			if closed {
-				return Row{}, false
-			}
-			if i == n {
-				t.mu.RLock()
-				n, _ = pull()
-				t.mu.RUnlock()
-				i = 0
-				if n == 0 {
-					return Row{}, false
-				}
-			}
-			v := buf[i]
-			buf[i] = viewRow{}
-			i++
-			return t.recordRow(v.id, v.payload, v.base), true
-		}, func() {
-			if closed {
-				return
-			}
-			closed = true
-			t.mu.Lock()
-			delete(t.cursors, view)
-			t.mu.Unlock()
-			stop()
-			clear(buf[:])
-			view.prior = nil
-		}, nil
+		mask &= s.packed.Valid[s.word]
+	}
+	for _, f := range s.filters {
+		masks := p.block.Bools[f.Name]
+		if masks == nil || s.word >= len(masks[f.Bit]) {
+			return 0
+		}
+		mask &= masks[f.Bit][s.word]
+	}
+	return mask
+}
+
+// Only identity and immutable storage change between rows of a scan.
+func (s *scan) advance(row *Row) bool {
+	for len(s.pages) > 0 {
+		p := s.pages[0]
+		if s.mask != 0 {
+			ref := &p.block.Refs[(s.word-1)*64+bits.TrailingZeros64(s.mask)]
+			s.mask &= s.mask - 1
+			row.id, row.payload, row.base = ref.ID, nil, ref
+			return true
+		}
+		if s.word == len(p.visible) {
+			s.pages = s.pages[1:]
+			s.word = 0
+			continue
+		}
+		s.mask = s.candidates(p)
+		s.word++
+	}
+	if len(s.delta) == 0 {
+		return false
+	}
+	s.packed = nil
+	r := s.delta[0]
+	s.delta = s.delta[1:]
+	row.id, row.payload, row.base = r.id, r.payload, r.base
+	return true
 }

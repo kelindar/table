@@ -7,6 +7,7 @@ import (
 
 	"github.com/kelindar/floats"
 	"github.com/kelindar/table/internal/codec"
+	blocks "github.com/kelindar/table/internal/column"
 	"github.com/kelindar/table/internal/row"
 	column "github.com/kelindar/table/internal/schema"
 	"github.com/kelindar/table/internal/search"
@@ -22,13 +23,12 @@ type Match struct {
 
 // Find scans visible rows that contain field. Text uses case-sensitive substring
 // matching, or a whole-string pattern when * or ? occurs. Other scalar fields match exactly, including
-// BLOB bytes and normalized JSON. Scalar matches stream in Each order under the
-// same read lock. Do not call table or store operations inside a scalar scan.
+// BLOB bytes and normalized JSON. Scalar matches stream from a local snapshot.
 //
 // Vector queries take a nonzero, finite []float32 of the declared dimension.
 // Find copies a vector before returning. WithEmbedder also accepts a string,
-// embedded once per iteration before locking. Find scans all rows, skips zero vectors,
-// then releases the lock and yields by increasing cosine distance and row ID.
+// embedded once per iteration before capturing the view. Find scans all rows, skips zero vectors,
+// then yields by increasing cosine distance and row ID.
 // Invalid fields and queries yield ErrInvalidValue. As with Each, use Clone to
 // retain a row. Breaking the loop stops iteration.
 func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Match, error] {
@@ -72,18 +72,29 @@ func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Mat
 		}
 		var buf row.Buffer
 
-		var filter string
-		bit := 0
-		if d.Kind == column.Boolean {
-			filter = field
-			if match(cell{Type: column.Boolean, Integer: 1}) {
-				bit = 1
-			}
+		s, err := t.scan(ctx, 0)
+		if err != nil {
+			yield(Match{}, err)
+			return
 		}
-		for row, err := range t.each(ctx, filter, bit) {
-			if err != nil {
+		if d.Kind == column.Boolean {
+			f := blocks.Filter{Name: field}
+			if match(cell{Type: column.Boolean, Integer: 1}) {
+				f.Bit = 1
+			}
+			s.filters = []blocks.Filter{f}
+		}
+		row := t.row("", nil)
+		for s.advance(&row) {
+			if err := ctx.Err(); err != nil {
 				yield(Match{}, err)
 				return
+			}
+			if d.Kind == column.Boolean && len(s.pages) > 0 {
+				if !yield(Match{Row: row}, nil) {
+					return
+				}
+				continue
 			}
 			view := row
 			value, _, err := view.lookup(field, d, &buf)
@@ -94,6 +105,9 @@ func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Mat
 			if value.Type != 0 && match(value) && !yield(Match{Row: row}, nil) {
 				return
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			yield(Match{}, err)
 		}
 	}
 }
@@ -115,7 +129,22 @@ func (t *Table) scanVectors[V floats.Vector](ctx context.Context, field string, 
 	query := q.Query(int(width))
 	var rows [batchSize]V
 	var scores [batchSize]float32
+	s, err := t.scan(ctx, 0)
+	if err != nil {
+		return nil, err
+	}
 	var hits []search.Hit
+	if len(s.pages) > 0 {
+		s.vector = field
+		n := len(s.delta)
+		for _, p := range s.pages {
+			if values := p.block.Fields[field]; values != nil {
+				n += min(p.visible.Count(), values.Valid.Count())
+			}
+		}
+		hits = make([]search.Hit, 0, n)
+	}
+
 	n := 0
 	flush := func() {
 		floats.CosineBatch(scores[:n], rows[:n], query)
@@ -124,20 +153,23 @@ func (t *Table) scanVectors[V floats.Vector](ctx context.Context, field string, 
 	}
 	var buf row.Buffer
 	var src [1][]byte
-	for row, err := range t.each(ctx, "", 0) {
-		if err != nil {
+	row := t.row("", nil)
+	for s.advance(&row) {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		view := row
-		_, packed, err := view.lookup(field, d, &buf)
-		if err != nil {
-			return nil, err
-		}
-		if len(packed) == 0 {
-			continue
-		}
-		if hits == nil && row.base != nil {
-			hits = make([]search.Hit, 0, t.columns.count(field))
+		var packed []byte
+		if s.packed != nil {
+			packed, _ = s.packed.At(row.base.Slot)
+		} else {
+			view := row
+			_, packed, err = view.lookup(field, d, &buf)
+			if err != nil {
+				return nil, err
+			}
+			if len(packed) == 0 {
+				continue
+			}
 		}
 		src[0] = packed
 		rows[n] = newRow(len(query), src[:]...)
@@ -150,7 +182,7 @@ func (t *Table) scanVectors[V floats.Vector](ctx context.Context, field string, 
 		}
 	}
 	flush()
-	return hits, nil
+	return hits, ctx.Err()
 }
 
 // scoreHits applies scores to the last batch, dropping zero-norm rows.
