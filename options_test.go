@@ -14,7 +14,7 @@ func TestOptions(t *testing.T) {
 		store := mustStore(t, "s3://table-test", WithBucket(bucket), WithFlushInterval(0))
 		t.Cleanup(func() { assert.NoError(t, store.Close(context.Background())) })
 		assert.Equal(t, options{
-			Bucket: bucket, FlushInterval: 10 * time.Millisecond, RefreshInterval: 5 * time.Second,
+			Bucket: bucket, FlushInterval: 100 * time.Millisecond, RefreshInterval: 5 * time.Second,
 			MaxBatchBytes: 1 << 20, MaxPendingWrites: 4096, MaxPendingBytes: 64 << 20,
 			MaxStorePendingWrites: 16384, MaxStorePendingBytes: 256 << 20,
 			MaxValueBytes: 1 << 20, MaxObjectBytes: 64 << 20,
@@ -35,7 +35,7 @@ func TestOptions(t *testing.T) {
 			Bucket: bucket, FlushInterval: time.Second, WALDir: dir,
 			MaxBatchBytes: 512, MaxPendingWrites: 3, MaxPendingBytes: 2048,
 			MaxStorePendingWrites: 6, MaxStorePendingBytes: 4096,
-			MaxValueBytes: 100, MaxObjectBytes: 8192, RefreshInterval: time.Hour,
+			MaxValueBytes: 100, MaxObjectBytes: 8192, RefreshInterval: time.Hour, fixedRefresh: true,
 		}, first.options)
 
 		overrides := append(append([]Option(nil), opts...), WithFlushInterval(25*time.Millisecond), WithPending(0, 0), WithoutWAL())

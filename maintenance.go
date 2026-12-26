@@ -14,7 +14,6 @@ import (
 // Serialized by storageGate. History releases and periodic sweeps are
 // independent of the backlog of newly uploaded segments.
 type maintenance struct {
-	polled                       int64
 	pollDelay, skipPolls         int
 	held                         int // Listed segments already covered by the checkpoint.
 	versioned                    bool
@@ -30,8 +29,18 @@ func (m *maintenance) observeHistory(versioned bool, released Version) {
 	m.versioned, m.released = versioned, released
 }
 
+// Keep the hourly deadline across sleep/wake cycles. Sleeping tables sweep
+// daily, but a zero deadline always requests immediate cleanup.
+func (m *maintenance) sweepDue(sleeping bool) bool {
+	deadline := m.sweepAt
+	if sleeping && !deadline.IsZero() {
+		deadline = deadline.Add(23 * time.Hour)
+	}
+	return !time.Now().Before(deadline)
+}
+
 func (m *maintenance) due(segments int) bool {
-	return segments-m.held >= checkpointSegmentLimit || !time.Now().Before(m.sweepAt)
+	return segments-m.held >= checkpointSegmentLimit || m.sweepDue(false)
 }
 
 // tryPoll takes storageGate for a resident table or pending cleanup. Never wait while
@@ -44,7 +53,7 @@ func (t *Table) tryPoll() (segments int, ready bool) {
 	if !t.storageGate.TryLock() {
 		return 0, false
 	}
-	if t.records == nil && time.Now().Before(t.sweepAt) {
+	if t.records == nil && !t.sweepDue(true) {
 		t.storageGate.Unlock()
 		return 0, false
 	}
@@ -72,45 +81,32 @@ func (t *Table) maintain(ctx context.Context) {
 		t.backgroundCompact(ctx, t.compact)
 		return
 	}
-	active, evict, due := t.pollDue(segments)
-	if !due || !t.backgroundRefresh(ctx) {
+	// Local access keeps rows resident but says nothing about remote changes.
+	idle := time.Since(t.store.started) - time.Duration(t.lastUsed.Load())
+	evict := idle >= t.store.options.RefreshInterval*idleIntervals
+	if !evict && t.skipPolls > 0 && !t.due(segments) {
+		t.skipPolls--
 		return
 	}
+	t.skipPolls = 0
+	if !t.backgroundRefresh(ctx) {
+		return
+	}
+	// Refresh clears pollDelay on a new checkpoint or unseen segment.
+	if !t.store.options.fixedRefresh {
+		const maxTicks = int(5 * time.Minute / defaultRefreshInterval)
+		t.pollDelay = min(max(1, 2*t.pollDelay), maxTicks)
+		t.skipPolls = t.pollDelay - 1
+	}
 	t.mu.RLock()
-	checkpoint := t.afterPoll(active, len(t.known))
+	checkpoint := t.due(len(t.known))
 	t.mu.RUnlock()
-	if evict {
+	switch {
+	case evict:
 		t.hibernate(ctx)
-	} else if checkpoint {
+	case checkpoint:
 		t.backgroundCompact(ctx, t.compactBacklog)
 	}
-}
-
-func (t *Table) pollDue(segments int) (activeTable, evict, due bool) {
-	// Only back off unused tables. Local activity, a large segment
-	// backlog or the hibernation deadline always forces a poll.
-	used := t.lastUsed.Load()
-	idle := time.Since(t.store.started) - time.Duration(used)
-	interval := t.store.options.RefreshInterval
-	active := used != t.polled || idle < interval
-	if !active && t.skipPolls > 0 && !t.due(segments) && idle < interval*idleIntervals {
-		t.skipPolls--
-		return false, false, false
-	}
-	t.polled, t.skipPolls = used, 0
-	return active, idle >= interval*idleIntervals, true
-}
-
-// Back off only when the latest refresh found no work on an idle table.
-func (m *maintenance) afterPoll(active bool, segments int) bool {
-	checkpoint := m.due(segments)
-	if !active && !checkpoint && m.pollDelay > 0 {
-		m.pollDelay = min(2*m.pollDelay, 4)
-		m.skipPolls = m.pollDelay - 1
-	} else {
-		m.pollDelay = 1
-	}
-	return checkpoint
 }
 
 // Stagger automatic compaction after refresh. A peer that published in the
@@ -234,7 +230,7 @@ func (t *Table) compact(ctx context.Context) error {
 	t.mu.RLock()
 	sleeping, hasSegments := t.records == nil, len(t.known) > 0
 	t.mu.RUnlock()
-	if (sleeping || !hasSegments && !t.versioned) && time.Now().Before(t.sweepAt) {
+	if (sleeping || !hasSegments && !t.versioned) && !t.sweepDue(sleeping) {
 		return nil
 	}
 	plan, err := t.checkpointObjects(ctx)

@@ -14,6 +14,36 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestStoreStats(t *testing.T) {
+	ctx := t.Context()
+	_, bucket := testBucket(t)
+	s := mustStore(t, "s3://table-test/stats", WithBucket(bucket), WithRefreshInterval(time.Hour), WithFlushInterval(time.Hour))
+	t.Cleanup(func() { assert.NoError(t, s.Close(context.Background())) })
+	require.Zero(t, s.Stats())
+	a := mustOpen(ctx, t, s, "a", testSchema())
+	b := mustOpen(ctx, t, s, "b", testSchema())
+	want := s.Stats()
+	require.EqualValues(t, 2, want.Puts)
+	for range 3 {
+		a.maintain(ctx)
+		want.Gets++
+		want.Lists++
+		require.Equal(t, want, s.Stats())
+	}
+	for _, items := range []*Table{a, b} {
+		for range 3 {
+			writeValues(t, items, ctx, "", map[string]any{scoreField: 1})
+		}
+	}
+	require.Equal(t, want, s.Stats())
+	require.NoError(t, s.Flush(ctx))
+	want.Puts += 2
+	require.Equal(t, want, s.Stats())
+	require.NoError(t, s.Close(ctx))
+	require.Greater(t, s.Stats().Puts, want.Puts)
+	require.EqualValues(t, 2, s.Stats().Deletes)
+}
+
 func TestStoreLimit(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()

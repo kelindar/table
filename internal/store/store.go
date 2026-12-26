@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"math"
+	"sync/atomic"
 
 	"github.com/kelindar/s3"
 )
@@ -16,12 +17,18 @@ var ErrTooLarge = errors.New("table: value too large")
 
 // New creates an object store with a positive encoded-object byte limit.
 func New(bucket *s3.Bucket, maxObjectBytes int64) *Store {
-	return &Store{bucket: bucket, maxObjectBytes: maxObjectBytes}
+	return &Store{Requests: new(Requests), bucket: bucket, maxObjectBytes: maxObjectBytes}
+}
+
+// Requests counts calls into the S3 client, including failed attempts.
+type Requests struct {
+	Gets, Lists, Puts, Deletes atomic.Uint64
 }
 
 // Store reads and writes opaque objects and is safe for concurrent use.
 // Reads return owned bytes. Writes borrow bytes until the call returns.
 type Store struct {
+	*Requests
 	bucket         *s3.Bucket
 	maxObjectBytes int64
 }
@@ -34,6 +41,7 @@ func (s Store) Read(ctx context.Context, key string) ([]byte, error) {
 
 // ReadVersion fetches an object and its ETag for conditional replacement.
 func (s Store) ReadVersion(ctx context.Context, key string) ([]byte, string, error) {
+	s.Gets.Add(1)
 	f, err := s.bucket.OpenContext(ctx, key)
 	if err != nil {
 		return nil, "", err
@@ -62,6 +70,7 @@ func (s Store) ReadVersion(ctx context.Context, key string) ([]byte, string, err
 
 // List returns the objects under a prefix.
 func (s Store) List(ctx context.Context, key string) ([]fs.DirEntry, error) {
+	s.Lists.Add(1)
 	var entries []fs.DirEntry
 	for entry, err := range s.bucket.List(ctx, key) {
 		if err != nil {
@@ -77,6 +86,7 @@ func (s Store) Write(ctx context.Context, key string, data []byte) error {
 	if int64(len(data)) > s.maxObjectBytes {
 		return ErrTooLarge
 	}
+	s.Puts.Add(1)
 	_, err := s.bucket.Write(ctx, key, data)
 	return err
 }
@@ -86,6 +96,7 @@ func (s Store) Create(ctx context.Context, key string, data []byte) (string, boo
 	if int64(len(data)) > s.maxObjectBytes {
 		return "", false, ErrTooLarge
 	}
+	s.Puts.Add(1)
 	return s.bucket.WriteIf(ctx, key, data, s3.IfNoneMatch("*"))
 }
 
@@ -94,11 +105,13 @@ func (s Store) Replace(ctx context.Context, key, etag string, data []byte) (stri
 	if int64(len(data)) > s.maxObjectBytes {
 		return "", false, ErrTooLarge
 	}
+	s.Puts.Add(1)
 	return s.bucket.WriteIf(ctx, key, data, s3.IfMatch(etag))
 }
 
 // Delete removes an object. Concurrent collectors may already have removed it.
 func (s Store) Delete(ctx context.Context, key string) error {
+	s.Deletes.Add(1)
 	err := s.bucket.Delete(ctx, key)
 	if err == nil || ctx.Err() != nil {
 		return err
@@ -106,6 +119,7 @@ func (s Store) Delete(ctx context.Context, key string) error {
 
 	// Delete returns an untyped error for 404. Confirm absence before
 	// treating a failed request as successful.
+	s.Gets.Add(1)
 	f, check := s.bucket.OpenContext(ctx, key)
 	if check == nil {
 		defer f.Close()

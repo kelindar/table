@@ -30,6 +30,7 @@ const (
 // A Store is safe for concurrent use. Create it with [New].
 type Store struct {
 	storage       objectStore
+	requests      *store.Requests
 	prefix        string
 	destination   string
 	actor         string
@@ -53,6 +54,19 @@ type Store struct {
 	cancelRefresh context.CancelFunc
 	maintenance   chan struct{}
 	longRunning   atomic.Int32
+}
+
+// StoreStats counts S3 client operations across all tables since New.
+// Counts include failed calls and table retries. Pagination, fallback requests
+// and retries inside the S3 client are not counted separately.
+type StoreStats struct {
+	Gets, Lists, Puts, Deletes uint64
+}
+
+// Stats reads the cumulative counters without contacting S3.
+func (s *Store) Stats() StoreStats {
+	r := s.requests
+	return StoreStats{Gets: r.Gets.Load(), Lists: r.Lists.Load(), Puts: r.Puts.Load(), Deletes: r.Deletes.Load()}
 }
 
 // New opens a store at s3://bucket or s3://bucket/prefix. The bucket must
@@ -92,6 +106,7 @@ func New(location string, opts ...Option) (*Store, error) {
 	refreshCtx, cancelRefresh := context.WithCancel(context.Background())
 	return &Store{
 		storage:       objects,
+		requests:      objects.Requests,
 		destination:   destination,
 		prefix:        prefix,
 		actor:         actor,
@@ -109,7 +124,7 @@ func New(location string, opts ...Option) (*Store, error) {
 }
 
 // Flush submits pending writes across all open tables and waits for S3.
-// Uploads normally start automatically after a 10 ms batching delay.
+// Uploads normally start automatically after a 100 ms batching delay.
 // Each table takes its own queue snapshot. Later writes may need another Flush.
 // Canceling the wait leaves uploads running. Retry with a fresh context.
 // Use [Receipt.Wait] for a single write or [Table.Refresh] to read remote changes.

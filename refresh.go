@@ -17,8 +17,7 @@ type segmentState struct {
 }
 
 // Refresh pulls changes from S3 into this table without waiting for uploads.
-// Active tables normally poll every five seconds. Call Refresh to read
-// another writer's changes sooner after its upload succeeds.
+// This bypasses the automatic polling delay and resets its backoff.
 // If a read fails or the context expires, already merged changes remain
 // visible. Retrying resumes the merge. [Table.Stats] reports the outcome.
 func (t *Table) Refresh(ctx context.Context) error {
@@ -26,6 +25,7 @@ func (t *Table) Refresh(ctx context.Context) error {
 		return ErrReadOnly
 	}
 	return t.runActive(ctx, func(ctx context.Context) error {
+		t.pollDelay, t.skipPolls = 0, 0
 		err := t.refresh(ctx)
 		t.recordRefresh(err)
 		return err

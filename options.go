@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	batchWindow            = 10 * time.Millisecond
+	batchWindow            = 100 * time.Millisecond
 	maxPending             = 4096
 	maxUploads             = 4
 	uploadBacklog          = 256 // Absorb multi-table Flush bursts without scheduling a retry per table.
@@ -40,6 +40,7 @@ type options struct {
 	MaxValueBytes         int
 	MaxObjectBytes        int64
 	RefreshInterval       time.Duration
+	fixedRefresh          bool
 }
 
 // Embedder converts text into a vector using the model that produced the
@@ -76,7 +77,7 @@ func WithBucket(bucket *s3.Bucket) Option {
 }
 
 // WithFlushInterval sets how long the store batches writes before uploading
-// automatically. The default is 10 ms. Full batches and [Store.Flush] can
+// automatically. The default is 100 ms. Full batches and [Store.Flush] can
 // trigger earlier uploads. Backlogs and retries can delay completion.
 func WithFlushInterval(interval time.Duration) Option {
 	return func(o *options) { o.FlushInterval = interval }
@@ -131,9 +132,9 @@ func WithMaxObjectBytes(bytes int64) Option {
 	return func(o *options) { o.MaxObjectBytes = bytes }
 }
 
-// WithRefreshInterval sets how often active tables poll S3 (default 5 seconds).
-// Busy tables may skip a poll. Idle tables gradually poll up to four intervals
-// apart and hibernate after twelve intervals. [Table.Refresh] bypasses the delay.
+// WithRefreshInterval sets a fixed polling interval for resident tables.
+// Zero restores adaptive polling (5 seconds to 5 minutes). Busy tables may
+// skip polls. Idle tables hibernate after twelve base intervals.
 func WithRefreshInterval(interval time.Duration) Option {
 	return func(o *options) { o.RefreshInterval = interval }
 }
@@ -151,6 +152,7 @@ func (o options) defaults() (options, error) {
 	o.MaxStorePendingBytes = cmp.Or(o.MaxStorePendingBytes, 256<<20)
 	o.MaxValueBytes = cmp.Or(o.MaxValueBytes, 1<<20)
 	o.MaxObjectBytes = cmp.Or(o.MaxObjectBytes, defaultMaxObjectBytes)
+	o.fixedRefresh = o.RefreshInterval > 0
 	o.RefreshInterval = cmp.Or(o.RefreshInterval, defaultRefreshInterval)
 	return o, nil
 }

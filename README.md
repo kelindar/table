@@ -254,12 +254,20 @@ leave both to the store.
 
 | Operation | Default behavior | When to call it yourself |
 | --- | --- | --- |
-| `store.Flush(ctx)` | Uploads start after a 10 ms batching delay, sooner for full batches. | Send pending writes across all open tables and wait for S3. |
-| `books.Refresh(ctx)` | Active tables check S3 every 5 seconds. | Pull other writers' changes into this table before reading. |
+| `store.Flush(ctx)` | Uploads start after a 100 ms batching delay, sooner for full batches. | Send pending writes across all open tables and wait for S3. |
+| `books.Refresh(ctx)` | Polling starts at 5 seconds and backs off to 5 minutes. | Pull other writers' changes into this table before reading. |
 
-Use `table.WithFlushInterval` and `table.WithRefreshInterval` to tune the
-intervals. Upload retries can delay writes. Busy tables may skip a refresh,
-and idle tables poll less often.
+Use `table.WithFlushInterval` to tune batching. Upload retries can delay writes.
+When a poll finds no new segments or checkpoint, the default interval doubles
+up to 5 minutes, even if local reads and writes continue. A new segment from
+another writer, a new checkpoint or an explicit refresh resets the delay.
+Set a positive `table.WithRefreshInterval` for fixed polling. Busy tables can
+skip polls, so the interval is no guarantee of freshness.
+
+Compare two snapshots of `store.Stats()` to measure `Gets`, `Lists`, `Puts`
+and `Deletes` across all tables. These count calls to the S3 client since the
+store opened, including failed calls. The client can issue additional requests
+for pagination, missing keys and retries.
 
 To see the sale price immediately in another process, wait for
 `sale.Wait()` to succeed in the writer, then call `books.Refresh(ctx)` in
@@ -278,10 +286,11 @@ After a timeout the store allows more time on the next attempt. Extended
 upload retries leave one worker available for new batches.
 Releasing a version schedules cleanup. Creating a version leaves the normal
 checkpoint threshold unchanged.
-Check `books.Stats().CompactionError` for cleanup failures. Even idle tables
-periodically check for objects left behind by interrupted publications
-without reloading their rows. The store reserves one worker for ordinary
-polls when checkpoints or extended refresh retries are running.
+Check `books.Stats().CompactionError` for cleanup failures. Hibernated tables
+check daily for abandoned objects without reloading rows. Local version
+releases still schedule cleanup on the next maintenance pass. The store
+reserves one worker for ordinary polls when checkpoints or extended
+refresh retries are running.
 Closing the store drains pending writes and attempts a final cleanup.
 
 ### Column storage
