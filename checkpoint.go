@@ -118,92 +118,6 @@ func (t *Table) writeCurrent(ctx context.Context, root *tableRoot, next checkpoi
 	return err
 }
 
-// One listing and one version index serve both checkpointing and cleanup.
-type compaction struct {
-	live  map[string]int
-	held  map[string]bool
-	names []string
-}
-
-func (plan compaction) prunable() []string {
-	if len(plan.held) == 0 {
-		return plan.names
-	}
-	return slices.DeleteFunc(plan.names, func(name string) bool { return plan.held[name] })
-}
-
-// Count retained objects outside the current generation.
-func (plan compaction) extra(head checkpoint.Pointer, shards []checkpoint.Shard) int {
-	live := plan.live
-	if len(live) == 0 {
-		return 0
-	}
-	n := -live[head.ID]
-	for _, parts := range live {
-		n += parts
-	}
-	for _, part := range shards {
-		n -= live[part.ID]
-	}
-	return n
-}
-
-// Retained manifests and their shared shards are roots for the same
-// sweep as the live checkpoint. Count multipart objects only once.
-func (t *Table) retain(ctx context.Context, plan *compaction, root tableRoot, previous checkpoint.Manifest) error {
-	plan.live = make(map[string]int)
-	plan.held = nil
-	if root.Index.ID == "" {
-		return nil
-	}
-	c, err := t.readCatalog(ctx, root)
-	if err != nil {
-		return err
-	}
-	plan.held = make(map[string]bool)
-	plan.live[root.Index.ID] = int(root.Index.Parts)
-	// Keep only distinct object names after marking each page.
-	for i, p := range c.Pages {
-		plan.live[p.Data.ID] = int(p.Data.Parts)
-		block, err := t.readPage(ctx, c, i)
-		if err != nil {
-			return err
-		}
-		if err := t.markVersions(ctx, plan, root.Head, previous, block); err != nil {
-			return err
-		}
-	}
-	return t.markVersions(ctx, plan, root.Head, previous, c.Tail)
-}
-
-func (t *Table) markVersions(ctx context.Context, plan *compaction, head checkpoint.Pointer, previous checkpoint.Manifest, pins versions) error {
-	for _, p := range pins {
-		for _, name := range p.Segments {
-			plan.held[name] = true
-		}
-		h := p.Head
-		if h.ID == "" || plan.live[h.ID] != 0 {
-			continue
-		}
-		plan.live[h.ID] = max(1, int(h.Parts))
-		if h.Parts == 0 {
-			continue
-		}
-		m := previous
-		if h != head {
-			var err error
-			m, err = t.readManifest(ctx, h, keepFrames)
-			if err != nil {
-				return err
-			}
-		}
-		for _, s := range m.Shards {
-			plan.live[s.ID] = 1
-		}
-	}
-	return nil
-}
-
 func (t *Table) buildCheckpoint(ctx context.Context, root tableRoot, objects int, plan *compaction) (*checkpoint.Manifest, error) {
 	head := root.Head
 	previous, err := t.readCurrent(ctx, root, keepFrames)
@@ -241,12 +155,23 @@ func (t *Table) applySegments(ctx context.Context, previous checkpoint.Manifest,
 	}
 	dirty := make([]map[string]recordState, len(previous.Shards))
 	dirty[0] = previous.Meta.Records
+	var pending []string
 	for _, name := range names {
-		if _, covered := slices.BinarySearch(previous.Meta.Coverage, name); covered {
-			continue
+		if _, covered := slices.BinarySearch(previous.Meta.Coverage, name); !covered {
+			pending = append(pending, name)
 		}
-		if err := t.replaySegment(ctx, previous, &next, dirty, name); err != nil {
+	}
+	for batch := range slices.Chunk(pending, maxShardReads) {
+		segments, err := readBatch(ctx, len(batch), func(ctx context.Context, i int) (segment, error) {
+			return t.readSegment(ctx, batch[i])
+		})
+		if err != nil {
 			return nil, err
+		}
+		for _, seg := range segments {
+			if err := t.replaySegment(ctx, previous, &next, dirty, seg); err != nil {
+				return nil, err
+			}
 		}
 	}
 	for i, part := range previous.Shards {
@@ -263,11 +188,8 @@ func (t *Table) applySegments(ctx context.Context, previous checkpoint.Manifest,
 }
 
 // Load each affected shard once, leaving untouched ranges for reuse.
-func (t *Table) replaySegment(ctx context.Context, previous checkpoint.Manifest, next *checkpoint.Manifest, dirty []map[string]recordState, name string) error {
-	seg, err := t.readSegment(ctx, name)
-	if err != nil {
-		return err
-	}
+func (t *Table) replaySegment(ctx context.Context, previous checkpoint.Manifest, next *checkpoint.Manifest, dirty []map[string]recordState, seg segment) error {
+	var err error
 	for _, m := range seg.Mutations {
 		i := checkpoint.Index(previous.Shards, m.ID)
 		if dirty[i] == nil {
@@ -277,7 +199,7 @@ func (t *Table) replaySegment(ctx context.Context, previous checkpoint.Manifest,
 			}
 		}
 		if err := t.fields.applyMutation(dirty[i], m); err != nil {
-			return fmt.Errorf("table: apply segment %q for checkpoint: %w", name, err)
+			return fmt.Errorf("table: apply segment %q for checkpoint: %w", seg.ID+".bin", err)
 		}
 		next.Meta.MaxClock = maxStamp(next.Meta.MaxClock, m.Stamp)
 	}

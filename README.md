@@ -259,6 +259,10 @@ If a price looks stale, check `books.Stats().LastRefresh` and
 
 The store automatically checkpoints durable writes and prunes the segments
 covered by each published checkpoint unless a pinned version needs them.
+Background checkpoints run independently of the refresh deadline. The
+store allows more time on the next attempt if a checkpoint times out.
+Check `books.Stats().CompactionError` for cleanup failures. Active tables
+periodically check for objects left behind by interrupted publications.
 Closing the store drains pending writes and attempts a final cleanup.
 
 ### Keeping a table version
@@ -306,7 +310,9 @@ of a released version return `table.ErrNotFound`. Existing views keep working.
 
 Pins on the same checkpoint can share a segment list within an index
 page. Each pin records how far to read in that list. New pins reuse older
-pages. Releasing a pin rewrites at most one older page.
+pages. When a list grows large, later pages link to the shared portion
+and record only new segments. Releasing a pin rewrites at most one older
+page. Cleanup can run even if the releasing table has gone idle.
 
 There is no automatic expiry. Storage grows with the number of pins and
 the distinct segments and checkpoint shards they keep alive. Each pin

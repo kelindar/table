@@ -15,7 +15,7 @@ func (t *Table) start() {
 		t.commandMu = wait.NewGate()
 	}
 	t.storageGate = wait.NewGate()
-	t.compactAt = checkpointSegmentLimit
+	t.resetSchedule()
 	if t.store.options.WALDir != "" {
 		t.handoff = make(chan struct{})
 	}

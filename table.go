@@ -45,14 +45,15 @@ func (t *Table) Read(ctx context.Context, id string) (Row, error) {
 
 // Stats describes the resident state of one table.
 type Stats struct {
-	Rows          int       // Cached records, including deleted rows retained for Restore.
-	PendingWrites int       // Published mutations awaiting upload.
-	PendingBytes  int64     // Encoded size of those mutations.
-	WALBytes      int64     // Retained WAL payload, including any staged group.
-	Uploads       int       // Prepared batches, including queued and retrying uploads.
-	LastError     error     // Most recent WAL or upload failure, retained after success.
-	LastRefresh   time.Time // Most recent successful load or refresh.
-	RefreshError  error     // Latest load or refresh error, cleared on success.
+	Rows            int       // Cached records, including deleted rows retained for Restore.
+	PendingWrites   int       // Published mutations awaiting upload.
+	PendingBytes    int64     // Encoded size of those mutations.
+	WALBytes        int64     // Retained WAL payload, including any staged group.
+	Uploads         int       // Prepared batches, including queued and retrying uploads.
+	LastError       error     // Most recent WAL or upload failure, retained after success.
+	LastRefresh     time.Time // Most recent successful load or refresh.
+	RefreshError    error     // Latest load or refresh error, cleared on success.
+	CompactionError error     // Latest checkpoint or cleanup failure, cleared on successful compaction.
 }
 
 // Stats takes a snapshot under the writer lock without loading a sleeping
@@ -63,13 +64,14 @@ func (t *Table) Stats() Stats {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	s := Stats{
-		Rows:          len(t.records),
-		PendingWrites: t.pending,
-		PendingBytes:  t.pendingBytes,
-		Uploads:       len(t.batches),
-		LastError:     t.lastError,
-		LastRefresh:   t.lastRefresh,
-		RefreshError:  t.refreshErr,
+		Rows:            len(t.records),
+		PendingWrites:   t.pending,
+		PendingBytes:    t.pendingBytes,
+		Uploads:         len(t.batches),
+		LastError:       t.lastError,
+		LastRefresh:     t.lastRefresh,
+		RefreshError:    t.refreshErr,
+		CompactionError: t.compactionErr,
 	}
 	if t.wal != nil {
 		s.WALBytes = t.wal.Bytes()

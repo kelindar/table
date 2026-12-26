@@ -166,16 +166,17 @@ type Table struct {
 	fields      fields
 	maxRowBytes int64
 
-	mu          sync.RWMutex // protects the row view and refresh status
-	records     map[string]recordState
-	visible     int
-	cursors     map[*rowView]struct{}
-	known       map[string]uint64 // last listing or local upload generation
-	generation  uint64
-	clock       stamp
-	lastUsed    atomic.Int64 // elapsed nanoseconds since store.started.
-	lastRefresh time.Time
-	refreshErr  error
+	mu            sync.RWMutex // protects the row view and refresh status
+	records       map[string]recordState
+	visible       int
+	cursors       map[*rowView]struct{}
+	known         map[string]uint64 // last listing or local upload generation
+	generation    uint64
+	clock         stamp
+	lastUsed      atomic.Int64 // elapsed nanoseconds since store.started.
+	lastRefresh   time.Time
+	refreshErr    error
+	compactionErr error
 
 	commandMu   wait.Gate     // serializes mutations and queue changes; take before mu
 	waiting     atomic.Int32  // WAL writers waiting on commandMu
@@ -183,13 +184,11 @@ type Table struct {
 	storageGate wait.Gate     // serializes storage operations without a resident worker.
 
 	// Serialized by storageGate.
-	versioned            bool
-	covered              snapshot // Immutable segment coverage used by repeated pins.
-	compactAt            int      // Known segments that trigger cleanup. Zero schedules it on the next poll.
-	checkpoint           string
-	shards               []checkpoint.Shard
-	polled               int64 // lastUsed observed at the last maintenance poll
-	pollDelay, skipPolls int
+	maintenance
+	prefix     snapshot // Cached segment prefix of the current version page.
+	covered    snapshot // Immutable segment coverage used by repeated pins.
+	checkpoint string
+	shards     []checkpoint.Shard
 
 	// commandMu protects this mutable state.
 	lastError    error
