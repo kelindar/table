@@ -32,7 +32,7 @@ func (p *Plan) Bind(ctx context.Context, b Binder, n *ast.SelectStatement) error
 	for i, term := range n.OrderingTerms {
 		var order groupField
 		var dir record.Direction
-		x, idx, err := dir.Resolve(term, p.Columns, p.Collations)
+		x, idx, err := dir.Resolve(term, p.Columns, p.Collations, b.Source())
 		if err != nil {
 			return err
 		}
@@ -225,7 +225,7 @@ func SortFields(ctx context.Context, b Binder, partitions []ast.Expr, terms []*a
 			x = term.X
 			fields[i].Direction = record.Ordering(term)
 		}
-		x, fold, err := record.SortExpr(x)
+		x, fold, err := record.SortExpr(x, b.Source())
 		if err != nil {
 			return nil, err
 		}
@@ -273,7 +273,7 @@ func (a *aggregate) bind(ctx context.Context, b Binder, p *Plan, args []ast.Expr
 		a.key = key
 		args = args[1:]
 	}
-	arg, fold, err := record.SortExpr(args[0])
+	arg, fold, err := record.SortExpr(args[0], b.Source())
 	if err != nil {
 		return err
 	}

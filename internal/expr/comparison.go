@@ -37,7 +37,7 @@ func ParseCollation(name string) (Collation, error) {
 }
 
 func (a *term) fold(b *term) bool {
-	return cmp.Or(a.collation, b.collation) == NoCase
+	return cmp.Or(a.collation, b.collation, a.inherited, b.inherited) == NoCase
 }
 
 // Bind all arguments in source order. Constant lists share a lookup across rows.
@@ -65,7 +65,7 @@ func (t *translator) inList(a term, list []sql.Expr, negate bool) (term, error) 
 		_, literal := item.literal()
 		if err != nil || !literal {
 			item, dynamic = v, true
-		} else if dynamicPair(a, v) || v.collation == NoCase && a.collation == 0 {
+		} else if dynamicPair(a, v) || a.collation == 0 && (v.collation != 0 || v.inherited != 0) {
 			dynamic = true
 		}
 		items[i] = item
@@ -88,7 +88,7 @@ func (t *translator) inList(a term, list []sql.Expr, negate bool) (term, error) 
 	case a.text != nil:
 		return membership(a, items, negate, func(*frame) (string, bool, error) {
 			text, ok := a.text()
-			if a.collation == NoCase {
+			if cmp.Or(a.collation, a.inherited) == NoCase {
 				text = strings.ToLower(text)
 			}
 			return text, ok, nil
@@ -135,7 +135,7 @@ func (a *term) listKey(v any) any {
 	case time.Time:
 		return x.UTC()
 	case string:
-		if a.collation == NoCase {
+		if cmp.Or(a.collation, a.inherited) == NoCase {
 			return strings.ToLower(x)
 		}
 	}

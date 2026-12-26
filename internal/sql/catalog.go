@@ -121,6 +121,13 @@ func (c *catalog) column(i int) record.Expression {
 	return record.Expression{Kind: d.Kinds[i], Read: func(*table.RowReader) any { return d.Values[c.current*len(d.Columns)+i] }}
 }
 
+func (b *binder) Source() *record.Result {
+	if b.catalog != nil {
+		return b.catalog.data
+	}
+	return nil
+}
+
 func (b *binder) useResult(d *record.Result) {
 	b.schema, b.catalog = nil, &catalog{data: d}
 }

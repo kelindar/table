@@ -159,7 +159,7 @@ func (b *binder) Where(ctx context.Context, x ast.Expr) (record.Predicate, error
 		switch {
 		case n.Op == ast.AND || n.Op == ast.OR:
 			return b.logical(ctx, n)
-		case nativeComparison(n):
+		case nativeComparison(n) && b.Source().ColumnCollation(n.X) == 0:
 			return b.compareColumn(ctx, n)
 		}
 	}
@@ -434,7 +434,7 @@ func (b *binder) compile(ctx context.Context, x ast.Expr, cache *cachedExpr, dyn
 		if f.Integer != nil {
 			return expr.Input{Kind: f.Kind, Integer: func() (int64, bool) { return f.Integer(b.current) }}, nil
 		}
-		in := expr.Input{Kind: f.Kind, Read: func() any { return f.Read(b.current) }}
+		in := expr.Input{Kind: f.Kind, Collation: b.Source().ColumnCollation(leaf), Read: func() any { return f.Read(b.current) }}
 		if b.catalog == nil && f.Kind == "json" && f.Name != "" {
 			name := f.Name
 			in.Document = func() (gjson.Result, bool) { return b.current.Get[gjson.Result](name) }

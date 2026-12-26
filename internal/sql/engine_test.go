@@ -125,6 +125,9 @@ func TestQueryBudgets(t *testing.T) {
 		{union, Options{MaxGroups: 1}, groupLimit},
 		{pair + "count(DISTINCT x) FROM t", Options{MaxGroups: 1}, groupLimit},
 		{pair + "mode(x) FROM t", Options{MaxGroups: 1}, groupLimit},
+		{pair + "mode(x) OVER () FROM t", Options{MaxGroups: 1}, groupLimit},
+		{pair + "mode(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t", Options{MaxGroups: 1}, groupLimit},
+		{pair + "rank() OVER (ORDER BY replace('1111111111111111','1','abcdefghijklmnopqrstuvwxyz')) FROM t", Options{MaxBufferedBytes: 512}, bufferLimit},
 		{pair + "group_concat(DISTINCT x ORDER BY x) FROM t", Options{MaxGroups: 1}, groupLimit},
 		{union, Options{MaxBufferedRows: 1}, bufferLimit},
 		{union, Options{MaxBufferedBytes: 16}, bufferLimit},
@@ -138,6 +141,33 @@ func TestQueryBudgets(t *testing.T) {
 			require.ErrorAs(t, err, &failure)
 			assert.Equal(t, "limit", failure.Code)
 			assert.ErrorContains(t, err, tc.message)
+		})
+	}
+}
+
+// The meter must release the previous frame when the left edge moves.
+func TestWindowBudget(t *testing.T) {
+	stmt := mustParse(t, "WITH t(x) AS (VALUES(1),(2),(3),(4)) SELECT mode(x) OVER (ORDER BY x ROWS BETWEEN CURRENT ROW AND CURRENT ROW) AS v FROM t ORDER BY v")
+	out, err := stmt.Run(t.Context(), &Engine{Options: Options{MaxGroups: 1, MaxBufferedBytes: 1400}}, nil, true)
+	require.NoError(t, err)
+	assert.Equal(t, []any{int64(1), int64(2), int64(3), int64(4)}, out.Values)
+}
+
+func TestDerivedCollation(t *testing.T) {
+	const source = "WITH t(i,x) AS (SELECT 1,'a' COLLATE NOCASE UNION ALL SELECT 2,'A') "
+	for query, want := range map[string][]any{
+		"SELECT count(*) FROM t WHERE x='A'":                 {int64(2)},
+		"SELECT count(*) FROM t WHERE x='A' COLLATE BINARY":  {int64(1)},
+		"SELECT count(*) FROM t WHERE x IN ('A','b')":        {int64(2)},
+		"SELECT count(*) FROM t WHERE x BETWEEN 'a' AND 'a'": {int64(2)},
+		"SELECT count(*) FROM t GROUP BY (x)":                {int64(2)},
+		"SELECT count(DISTINCT x) FROM t":                    {int64(1)},
+		"SELECT i FROM t ORDER BY (x),i":                     {int64(1), int64(2)},
+		"SELECT rank() OVER (ORDER BY x) FROM t ORDER BY i":  {int64(1), int64(1)},
+	} {
+		t.Run(query, func(t *testing.T) {
+			out := mustRun(t, &Engine{}, source+query)
+			assert.Equal(t, want, out.Values)
 		})
 	}
 }

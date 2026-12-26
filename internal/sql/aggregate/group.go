@@ -97,7 +97,7 @@ func New(ctx context.Context, b Binder, n *ast.SelectStatement, grouped bool) (*
 				}
 			}
 		}
-		inner, c, err := record.SortExpr(x)
+		inner, c, err := record.SortExpr(x, b.Source())
 		if err != nil {
 			return nil, err
 		}
@@ -113,7 +113,7 @@ func New(ctx context.Context, b Binder, n *ast.SelectStatement, grouped bool) (*
 		if col.Star.IsValid() {
 			return nil, fmt.Errorf("expected a group key or aggregate")
 		}
-		x, c, err := record.SortExpr(col.Expr)
+		x, c, err := record.SortExpr(col.Expr, b.Source())
 		if err != nil {
 			return nil, err
 		}
@@ -329,6 +329,7 @@ func (p *Plan) Reset() {
 // Binder resolves row expressions in SQL argument order. Plans own the
 // resulting readers, never the binder or the caller's context.
 type Binder interface {
+	Source() *record.Result
 	Has(string) bool
 	Expr(context.Context, ast.Expr) (record.Expression, error)
 	Project(context.Context, []*ast.ResultColumn, *record.Result) ([]record.Expression, error)

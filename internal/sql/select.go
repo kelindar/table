@@ -52,14 +52,9 @@ func (b *binder) Project(ctx context.Context, cols []*ast.ResultColumn, out *Res
 			}
 			continue
 		}
-		x, c, err := record.SortExpr(col.Expr)
+		x, c, err := record.SortExpr(col.Expr, b.Source())
 		if err != nil {
 			return nil, err
-		}
-		if id, ok := x.(*ast.Ident); ok && b.catalog != nil && c == 0 {
-			if i := slices.Index(b.catalog.data.Columns, id.Name); i >= 0 {
-				c = b.catalog.data.Collations.At(i)
-			}
 		}
 		out.Collations.Set(len(fields), width, c)
 		f, err := b.Expr(ctx, x)
@@ -380,7 +375,7 @@ func (s *selection) bindOrder(ctx context.Context, b *binder, terms []*ast.Order
 // Resolve column positions and output aliases before binding a new expression.
 func (b *binder) sortField(ctx context.Context, term *ast.OrderingTerm, fields []record.Expression, out *Result) (record.SortField, int, error) {
 	var field record.SortField
-	x, idx, err := field.Resolve(term, out.Columns, out.Collations)
+	x, idx, err := field.Resolve(term, out.Columns, out.Collations, b.Source())
 	if err != nil {
 		return field, -1, err
 	}

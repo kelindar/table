@@ -17,14 +17,15 @@ import (
 // Input is a bound SQL leaf. Read, Real and Integer read row values. Env selects the
 // single scalar supplied to a column check. Otherwise Value is a constant.
 type Input struct {
-	Kind     string
-	Value    any
-	Read     func() any
-	Text     func() (string, bool) // Borrowed for a predicate only.
-	Real     func() (float64, bool)
-	Integer  func() (int64, bool)
-	Document func() (gjson.Result, bool)
-	Env      bool
+	Collation Collation
+	Kind      string
+	Value     any
+	Read      func() any
+	Text      func() (string, bool) // Borrowed for a predicate only.
+	Real      func() (float64, bool)
+	Integer   func() (int64, bool)
+	Document  func() (gjson.Result, bool)
+	Env       bool
 }
 
 // Constant preserves SQL driver types, including signed 64-bit integers.
@@ -146,6 +147,7 @@ func result(v any, err error) (any, error) {
 type term struct {
 	kind      string
 	collation Collation
+	inherited Collation
 	parameter bool
 	document  func() (gjson.Result, bool)
 	value     any
@@ -209,7 +211,7 @@ func (t *translator) share(v term) (term, local) {
 	}
 	i := t.slots
 	t.slots++
-	return term{kind: v.kind, collation: v.collation, document: v.document, run: func(f *frame) (any, error) { return f.slots[i], nil }}, local{i, v}
+	return term{kind: v.kind, collation: v.collation, inherited: v.inherited, document: v.document, run: func(f *frame) (any, error) { return f.slots[i], nil }}, local{i, v}
 }
 
 func (l local) wrap(body term) term {
@@ -320,7 +322,7 @@ func (t *translator) translate(x sql.Expr) (term, error) {
 			_, param := x.(*sql.BindExpr)
 			return term{kind: in.Kind, parameter: param, eval: func(*frame) (scalar, error) { n, ok := read(); return scalar{i: n, valid: ok}, nil }}, nil
 		case in.Read != nil:
-			return term{kind: in.Kind, text: in.Text, document: in.Document, run: func(*frame) (any, error) { return in.Read(), nil }}, nil
+			return term{kind: in.Kind, inherited: in.Collation, text: in.Text, document: in.Document, run: func(*frame) (any, error) { return in.Read(), nil }}, nil
 		default:
 			return term{kind: in.Kind, value: in.Value}, nil
 		}

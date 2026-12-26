@@ -441,3 +441,276 @@
         DELETE FROM items WHERE TRUE
       restore: INSERT INTO items(n,word) VALUES (12,'TWO'),(13,'three')
       exec: true
+
+- name: frames
+  data: items
+  seeds: [17, 311, 991, 4001]
+  insert: INSERT INTO items(n,g,cost) VALUES
+  missing: INSERT INTO items(n) VALUES
+  setup:
+    - sql: CREATE TABLE items(n INTEGER,g TEXT,cost REAL)
+  queries:
+    - sql: >-
+        SELECT n,{fn} OVER (PARTITION BY g ORDER BY cost NULLS LAST,n
+        ROWS BETWEEN {digit} PRECEDING AND {digit} FOLLOWING) AS v
+        FROM items WHERE n {op} {id} ORDER BY n
+      repeat: 48
+    - sql: >-
+        SELECT n,{fn} OVER (PARTITION BY g ORDER BY n DESC
+        ROWS BETWEEN {digit} PRECEDING AND {digit} PRECEDING) AS v
+        FROM items ORDER BY n LIMIT 16 OFFSET {id}
+      repeat: 40
+    - sql: >-
+        SELECT n,{fn} OVER (ORDER BY n ROWS BETWEEN {digit} FOLLOWING AND {digit} FOLLOWING) AS v
+        FROM items WHERE n<={id} ORDER BY n DESC
+      repeat: 40
+    - sql: >-
+        SELECT n,lag(cost,{digit},-99.0) OVER w AS prev,lead(n,{digit},-1) OVER w AS nxt
+        FROM items WINDOW w AS (PARTITION BY g ORDER BY n DESC) ORDER BY n LIMIT {id}
+      repeat: 24
+    - sql: >-
+        SELECT n,rank() OVER w AS r,dense_rank() OVER w AS dr,count(*) OVER w AS peers
+        FROM items WHERE n>={id} WINDOW w AS (PARTITION BY g ORDER BY cost DESC NULLS LAST)
+        ORDER BY n
+      repeat: 20
+    - sql: >-
+        SELECT n,sum(cost) FILTER (WHERE n%2=0) OVER w AS total,
+        count(*) FILTER (WHERE cost IS NULL) OVER w AS missing
+        FROM items WINDOW w AS (ORDER BY n ROWS BETWEEN {digit} PRECEDING AND CURRENT ROW)
+        ORDER BY n DESC LIMIT 10 OFFSET {id}
+      repeat: 24
+    - sql: >-
+        SELECT n,count(*) OVER (ORDER BY n ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS before_n,
+        count(cost) OVER (ORDER BY n ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS after_n
+        FROM items ORDER BY n
+    - sql: >-
+        SELECT n,first_value(g) OVER (ORDER BY n ROWS BETWEEN 99 FOLLOWING AND 100 FOLLOWING) AS empty,
+        last_value(n) OVER (ORDER BY n ROWS BETWEEN 100 PRECEDING AND 99 PRECEDING) AS absent
+        FROM items ORDER BY n
+    - sql: >-
+        SELECT n,lag(n,0) OVER (ORDER BY n) AS same_row,
+        lead(n,9223372036854775807,-1) OVER (ORDER BY n) AS past_end FROM items ORDER BY n
+    - sql: >-
+        SELECT n,row_number() OVER (PARTITION BY g ORDER BY cost,n) AS a,
+        row_number() OVER (ORDER BY n DESC) AS b,rank() OVER (PARTITION BY g ORDER BY cost) AS c
+        FROM items ORDER BY n
+    - sql: >-
+        WITH ranked AS (SELECT n,g,row_number() OVER (PARTITION BY g ORDER BY cost,n) AS pos FROM items)
+        SELECT g,sum(n) AS total FROM ranked WHERE pos<=? GROUP BY g ORDER BY g
+      args: [2]
+    - sql: >-
+        SELECT n,lag(n,?,?) OVER (ORDER BY n) AS prev,sum(n) OVER (ORDER BY n
+        ROWS BETWEEN ? PRECEDING AND ? FOLLOWING) AS s FROM items WHERE n>=? ORDER BY n LIMIT ? OFFSET ?
+      args: [2, -7, 1, 3, 4, 8, 1]
+
+- name: pipelines
+  data: samples
+  seeds: [7, 73, 631, 2027]
+  insert: INSERT INTO samples(n,word,cost) VALUES
+  missing: INSERT INTO samples(n) VALUES
+  setup:
+    - sql: CREATE TABLE samples(n INTEGER,word TEXT,cost REAL)
+  queries:
+    - sql: >-
+        WITH a AS (SELECT word,cost FROM samples WHERE n {op} {n}),
+        b AS (SELECT word,cost FROM samples WHERE cost {op} {small})
+        SELECT word,cost FROM a {set} SELECT word,cost FROM b
+        ORDER BY 1 NULLS LAST,2 DESC LIMIT 15 OFFSET {digit}
+      repeat: 48
+    - sql: >-
+        SELECT n%5 AS k FROM samples WHERE n {op} {n}
+        {set} SELECT n%4 FROM samples WHERE n {op} {n}
+        {set} SELECT n%3 FROM samples WHERE n {op} {n} ORDER BY 1 LIMIT {digit}
+      repeat: 48
+    - sql: >-
+        WITH a AS (SELECT n,cost FROM samples WHERE n {op} {n} ORDER BY cost,n LIMIT {digit}),
+        b AS (SELECT n FROM a WHERE cost {op} {small})
+        SELECT n FROM samples WHERE n IN (SELECT n FROM b) ORDER BY n
+      repeat: 32
+    - sql: >-
+        SELECT n FROM samples WHERE word NOT IN
+        (SELECT word FROM samples WHERE n {op} {n} ORDER BY n LIMIT {digit} OFFSET {digit}) ORDER BY n
+      repeat: 32
+    - sql: >-
+        SELECT n,word FROM samples WHERE (cost IS NULL OR cost {op} {small})
+        AND (n%3,word) NOT IN ((1,'a'),(2,'B'),(0,NULL))
+        ORDER BY word COLLATE NOCASE,n LIMIT {digit} OFFSET {n}
+      repeat: 32
+    - sql: >-
+        SELECT word,count(*) AS c,count(DISTINCT cost) AS d,
+        sum(n) FILTER (WHERE cost {op} {small}) AS s FROM samples
+        WHERE n {op} {n} GROUP BY word HAVING count(*)>{digit}
+        ORDER BY s DESC NULLS LAST,c DESC,word LIMIT {digit}
+      repeat: 36
+    - sql: >-
+        SELECT n%5 AS k,group_concat(word,'|' ORDER BY cost DESC NULLS LAST,n)
+        FILTER (WHERE n {op} {n}) AS words FROM samples GROUP BY n%5 ORDER BY k
+      repeat: 20
+    - sql: >-
+        SELECT DISTINCT count(*) AS c FROM samples WHERE n {op} {n}
+        GROUP BY word,cost HAVING count(*)>0 ORDER BY c DESC LIMIT {digit} OFFSET {digit}
+      repeat: 20
+    - sql: >-
+        SELECT n,cost,word FROM samples WHERE n<=? AND word GLOB ?
+        ORDER BY word COLLATE NOCASE DESC,cost NULLS LAST,n LIMIT 9 OFFSET 2
+      prepared: 32
+    - sql: >-
+        SELECT word,sum(n) AS s,count(cost) AS c FROM samples WHERE n>? AND word GLOB ?
+        GROUP BY word ORDER BY s DESC,word LIMIT 4
+      prepared: 32
+    - sql: >-
+        WITH a AS (SELECT n,word FROM samples WHERE n>? AND word GLOB ?)
+        SELECT n,word FROM a ORDER BY n DESC LIMIT 7
+      prepared: 32
+
+- name: collations
+  queries:
+    - sql: >-
+        WITH t(x) AS (SELECT 'a' COLLATE NOCASE UNION ALL SELECT 'A')
+        SELECT DISTINCT x FROM t
+    - sql: >-
+        WITH t(x) AS (SELECT 'a' COLLATE NOCASE UNION ALL SELECT 'A')
+        SELECT count(*) AS matches FROM t WHERE x='a'
+    - sql: >-
+        WITH t(x) AS (SELECT 'a' COLLATE NOCASE UNION ALL SELECT 'A')
+        SELECT count(*) AS matches FROM t WHERE x COLLATE BINARY='a'
+    - sql: >-
+        WITH t(x) AS (SELECT 'a' COLLATE NOCASE UNION ALL SELECT 'A' UNION ALL SELECT NULL)
+        SELECT count(*) AS size FROM t GROUP BY x ORDER BY size
+    - sql: >-
+        WITH t(x) AS (SELECT 'a' COLLATE NOCASE UNION ALL SELECT 'A')
+        SELECT count(DISTINCT x) AS folded,count(DISTINCT x COLLATE BINARY) AS exact FROM t
+    - sql: >-
+        WITH t(i,x) AS (SELECT 1,'a' COLLATE NOCASE UNION ALL SELECT 2,'A' UNION ALL SELECT 3,'b')
+        SELECT i,rank() OVER (ORDER BY x) AS r,count(*) OVER (PARTITION BY x) AS c FROM t ORDER BY i
+    - sql: >-
+        WITH t(i,x) AS (SELECT 1,'a' COLLATE NOCASE UNION ALL SELECT 2,'A' UNION ALL SELECT 3,'b')
+        SELECT i FROM t ORDER BY x,i
+    - sql: >-
+        WITH t(i,x) AS (SELECT 1,'a' COLLATE NOCASE UNION ALL SELECT 2,'A' UNION ALL SELECT 3,'b')
+        SELECT i FROM t ORDER BY x COLLATE BINARY,i
+    - sql: >-
+        WITH t(x) AS (SELECT 'a' COLLATE NOCASE UNION ALL SELECT 'A'), u(y) AS (SELECT x FROM t)
+        SELECT count(*) AS matches FROM u WHERE y IN ('A','b')
+    - sql: >-
+        SELECT count(*) AS matches FROM (SELECT 'A' COLLATE NOCASE AS x) AS t WHERE 'a'=x
+    - sql: >-
+        WITH t(x) AS (SELECT 'A' COLLATE NOCASE UNION ALL SELECT 'a')
+        SELECT count(*) AS matches FROM t WHERE x='a' COLLATE BINARY
+    - sql: >-
+        WITH t(x) AS (SELECT 'A' COLLATE NOCASE UNION ALL SELECT 'a')
+        SELECT count(*) AS matches FROM t WHERE x||''='a'
+    - sql: >-
+        WITH t(x) AS (SELECT 'A' COLLATE NOCASE UNION ALL SELECT 'a')
+        SELECT count(*) AS matches FROM t WHERE x BETWEEN 'a' AND 'a'
+    - sql: >-
+        WITH t(x) AS (SELECT 'A' COLLATE NOCASE UNION ALL SELECT 'a')
+        SELECT count(*) AS matches FROM t WHERE x IS NOT DISTINCT FROM 'a'
+
+- name: precision
+  queries:
+    - sql: >-
+        SELECT 9007199254740993=9007199254740992.0 AS eq,9007199254740993>9007199254740992.0 AS gt
+    - sql: >-
+        SELECT -9007199254740993 < -9007199254740992.0 AS lt,9223372036854775807<9223372036854775808.0 AS hi
+    - sql: >-
+        WITH t(x) AS (VALUES (9007199254740992),(9007199254740993),(9007199254740992.0))
+        SELECT count(DISTINCT x) AS n FROM t
+    - sql: >-
+        WITH t(x) AS (VALUES (1),(1.0),(-0.0),(0),(NULL),(NULL))
+        SELECT count(*) AS n,count(x) AS present FROM t GROUP BY x ORDER BY present,n
+    - sql: >-
+        WITH t(i,x) AS (VALUES (1,9007199254740993),(2,9007199254740992.0),(3,9007199254740992))
+        SELECT i,rank() OVER (ORDER BY x) AS r FROM t ORDER BY x,i
+    - sql: >-
+        SELECT 9007199254740993 AS x EXCEPT SELECT 9007199254740992.0
+    - sql: >-
+        SELECT 9007199254740992 AS x INTERSECT SELECT 9007199254740992.0
+    - sql: >-
+        SELECT -7.0/3 AS quotient,-7%3 AS remainder,7%-3 AS positive
+    - sql: >-
+        SELECT CAST(-1.75 AS INTEGER) AS neg,CAST(1.75 AS INTEGER) AS pos
+    - sql: >-
+        SELECT json_extract('[9007199254740993]','$[0]') AS exact
+    - sql: >-
+        SELECT length('é猫') AS chars,substr('é猫abc',-4,2) AS tail,instr('é猫abc','a') AS pos
+    - sql: >-
+        SELECT date('2000-02-28','+1 day') AS leap,date('1900-02-28','+1 day') AS common
+    - sql: >-
+        SELECT unixepoch('1969-12-31 23:59:59') AS before_epoch,strftime('%Y-%m-%d %H:%M:%S',0,'unixepoch') AS epoch
+    - sql: >-
+        SELECT CASE WHEN 1=1 THEN 42 ELSE abs(-9223372036854775808) END AS safe
+    - sql: >-
+        SELECT coalesce(7,abs(-9223372036854775808)) AS safe
+
+- name: mutations
+  setup:
+    - sql: CREATE TABLE stock(n INTEGER,qty INTEGER,price REAL,label TEXT)
+    - sql: INSERT INTO stock(n,qty,price,label) VALUES (1,2,1.5,'one'),(2,5,3.0,'two'),(3,0,2.5,'three')
+    - sql: INSERT INTO stock(n) VALUES (4)
+  verify: SELECT n,qty,price,label FROM stock ORDER BY n
+  queries:
+    - sql: UPDATE stock SET qty=qty+?,label=upper(label) WHERE n=? RETURNING n,qty,label,qty*price AS value
+      args: [3, 1]
+      restore: UPDATE stock SET qty=2,label='one' WHERE n=1
+    - sql: UPDATE stock SET qty=n,n=qty WHERE n=2 RETURNING n,qty
+      restore: UPDATE stock SET qty=5,n=2 WHERE n=5
+    - sql: UPDATE stock SET qty=coalesce(qty,0)+2 WHERE n=3 AND qty IS NOT NULL RETURNING n,qty
+      restore: UPDATE stock SET qty=0 WHERE n=3
+    - sql: UPDATE stock SET qty=qty-1 WHERE qty>0 AND n IN (1,1,4)
+      exec: true
+      restore: UPDATE stock SET qty=qty+1 WHERE n=1
+    - sql: DELETE FROM stock WHERE qty>100 RETURNING n,label
+    - sql: DELETE FROM stock WHERE n=? RETURNING n,qty,price,label
+      args: [5]
+      restore: INSERT INTO stock(n,qty,price,label) VALUES (5,2,3.0,'two')
+    - sql: INSERT INTO stock(n,qty,price,label) VALUES (5,1,2.0,'again') RETURNING n,price*qty AS value
+      restore: DELETE FROM stock WHERE n=5
+    - sql: UPDATE stock SET label=label||'!' WHERE n=3 RETURNING upper(label) AS changed
+      restore: UPDATE stock SET label='three' WHERE n=3
+
+- name: nullable
+  data: samples
+  seeds: [29, 137, 271, 811]
+  insert: INSERT INTO samples(n,word,cost) VALUES
+  missing: INSERT INTO samples(n) VALUES
+  setup:
+    - sql: CREATE TABLE samples(n INTEGER,word TEXT,cost REAL)
+  queries:
+    - sql: >-
+        SELECT n,(cost {op} {small}) AND (n {op} {n}) AS both,
+        (cost {op} {small}) OR (n {op} {n}) AS either FROM samples ORDER BY n
+      repeat: 32
+    - sql: >-
+        SELECT n,NOT (word IN ('a','B',NULL)) AS excluded,
+        (cost {op} {small}) IS NOT TRUE AS rejected FROM samples
+        WHERE n {op} {n} ORDER BY n
+      repeat: 24
+    - sql: >-
+        SELECT n,(cost,n) {op} ({small},{n}) AS comparison,
+        (word,n%2) IN (('b',0),('A',1),(NULL,0)) AS member
+        FROM samples ORDER BY n LIMIT 20 OFFSET {n}
+      repeat: 24
+    - sql: >-
+        SELECT n,coalesce(nullif(cost,{small}),{digit}.0) AS amount,
+        CASE WHEN cost {op} {small} THEN NULL ELSE n END AS chosen
+        FROM samples WHERE n {op} {n} ORDER BY amount DESC,n LIMIT 15
+      repeat: 32
+    - sql: >-
+        SELECT count(*) AS rows_seen,count(cost) AS present,
+        sum(CASE WHEN word IS NULL THEN 1 ELSE 0 END) AS missing,
+        count(*) FILTER (WHERE cost {op} {small}) AS matching FROM samples WHERE n {op} {n}
+      repeat: 24
+    - sql: >-
+        SELECT n,word FROM samples WHERE word IS NOT DISTINCT FROM ?
+        ORDER BY n LIMIT ? OFFSET ?
+      args: [null, 5, 2]
+    - sql: >-
+        SELECT n,json_type(json_object('v',word),'$.v') AS kind,
+        json_extract(json_object('v',word),'$.v') AS val FROM samples ORDER BY n
+    - sql: >-
+        SELECT n FROM samples WHERE NOT (cost BETWEEN -1 AND 1 OR word IS NULL)
+        ORDER BY cost DESC,n LIMIT 9223372036854775807 OFFSET 2
+    - sql: >-
+        SELECT word,count(*) AS c FROM samples GROUP BY word
+        HAVING count(cost)=0 OR min(cost) IS NULL ORDER BY word

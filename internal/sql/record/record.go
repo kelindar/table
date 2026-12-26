@@ -294,9 +294,9 @@ func Ordering(term *ast.OrderingTerm) Direction {
 
 // Resolve binds the direction, collation and optional output position of
 // a SELECT ordering term before resolving aliases or compiling expressions.
-func (d *Direction) Resolve(term *ast.OrderingTerm, columns []string, collations Collations) (ast.Expr, int, error) {
+func (d *Direction) Resolve(term *ast.OrderingTerm, columns []string, collations Collations, source *Result) (ast.Expr, int, error) {
 	*d = Ordering(term)
-	x, fold, err := SortExpr(term.X)
+	x, fold, err := SortExpr(term.X, nil)
 	if err != nil {
 		return nil, -1, err
 	}
@@ -304,8 +304,11 @@ func (d *Direction) Resolve(term *ast.OrderingTerm, columns []string, collations
 	if id, ok := x.(*ast.Ident); ok {
 		pos = slices.Index(columns, id.Name)
 	}
-	if pos >= 0 && fold == 0 {
+	switch {
+	case fold == 0 && pos >= 0:
 		fold = collations.At(pos)
+	case fold == 0:
+		fold = source.ColumnCollation(x)
 	}
 	d.NoCase = fold == expr.NoCase
 	return x, pos, err
@@ -463,9 +466,29 @@ func (c *Collations) Set(i, width int, value expr.Collation) {
 	(*c)[i] = value
 }
 
+// ColumnCollation returns the inherited comparison rule of a derived column.
+func (out *Result) ColumnCollation(x ast.Expr) expr.Collation {
+	if out == nil || out.Collations == nil {
+		return 0
+	}
+	for {
+		switch n := x.(type) {
+		case *ast.ParenExpr:
+			x = n.X
+		case *ast.Ident:
+			if i := slices.Index(out.Columns, n.Name); i >= 0 {
+				return out.Collations.At(i)
+			}
+			return 0
+		default:
+			return 0
+		}
+	}
+}
+
 // SortExpr separates an explicit collation from its operand. Parentheses
 // around a COLLATE clause do not change which comparison it applies to.
-func SortExpr(x ast.Expr) (ast.Expr, expr.Collation, error) {
+func SortExpr(x ast.Expr, r *Result) (ast.Expr, expr.Collation, error) {
 	inner := x
 	for {
 		switch n := inner.(type) {
@@ -475,7 +498,7 @@ func SortExpr(x ast.Expr) (ast.Expr, expr.Collation, error) {
 			c, err := expr.ParseCollation(n.Collation.Name.Name)
 			return n.X, c, err
 		default:
-			return x, 0, nil
+			return x, r.ColumnCollation(inner), nil
 		}
 	}
 }
