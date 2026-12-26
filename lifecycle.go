@@ -137,6 +137,7 @@ func (t *Table) activate(ctx context.Context) error {
 func (t *Table) install(candidate *Table) {
 	t.mu.Lock()
 	t.records, t.known, t.generation = candidate.records, candidate.known, candidate.generation
+	t.columns = candidate.columns
 	t.held = candidate.held
 	t.observeHistory(candidate.versioned, candidate.released)
 	t.visible, t.cursors = candidate.visible, nil

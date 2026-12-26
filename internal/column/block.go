@@ -1,0 +1,131 @@
+// Package column stores immutable blocks of nullable packed values.
+// Slots are local to a block. A reference keeps its original block alive.
+package column
+
+import (
+	"math/bits"
+
+	"github.com/kelindar/bitmap"
+)
+
+// Block contains one physical column per extracted field. Row is the built-in
+// _row column. Keeping it separate allows a user column with the same name.
+type Block struct {
+	rows   int
+	Row    Values
+	Fields map[string]*Values
+}
+
+// Ref identifies one row in an immutable block.
+type Ref struct {
+	ID        string
+	Block     *Block
+	Slot      uint32
+	FrameSize uint32 // Original compressed size for checkpoint shard budgeting.
+}
+
+// Len is the number of logical slots, including empty and deleted rows.
+func (b *Block) Len() int { return b.rows }
+
+// SealRows validates the built-in residual column.
+func (b *Block) SealRows(n int) bool {
+	b.rows = n
+	return b.Row.Seal(n, 0)
+}
+
+// Copy appends a sealed slot without decoding or rebuilding its fields.
+func (b *Block) Copy(slot uint32, from *Ref) int {
+	size := 0
+	if doc, ok := from.Block.Row.At(from.Slot); ok {
+		b.Row.Append(slot, 0, doc)
+		size += len(doc)
+	}
+	for name, col := range from.Block.Fields {
+		data, ok := col.At(from.Slot)
+		if !ok {
+			continue
+		}
+		dst := b.Fields[name]
+		if dst == nil {
+			dst = new(Values)
+			b.Fields[name] = dst
+		}
+		dst.Append(slot, col.width, data)
+		size += len(data)
+	}
+	return size
+}
+
+// Values stores only present values. Ends contains exclusive byte offsets
+// for variable-length values. Fixed-width values need no offset array.
+type Values struct {
+	Valid bitmap.Bitmap
+	Ends  []uint32
+	Data  []byte
+
+	width int
+	ranks []uint32
+}
+
+// Append adds a present value. Callers visit slots in increasing order.
+func (c *Values) Append(slot uint32, width int, data []byte) {
+	c.Valid.Set(slot)
+	c.Data = append(c.Data, data...)
+	if width == 0 {
+		c.Ends = append(c.Ends, uint32(len(c.Data)))
+	}
+}
+
+// Seal checks all bounds before publication. Sparse columns need just one
+// prefix count per bitmap word to address their packed values in constant time.
+func (c *Values) Seal(rows, width int) bool {
+	n := c.Valid.Count()
+	if n > rows || len(c.Valid) > (rows+63)/64 {
+		return false
+	}
+	if last, ok := c.Valid.Max(); ok && int(last) >= rows {
+		return false
+	}
+	c.width = width
+	if n != rows {
+		c.ranks = make([]uint32, len(c.Valid))
+		var rank uint32
+		for i, word := range c.Valid {
+			c.ranks[i] = rank
+			rank += uint32(bits.OnesCount64(word))
+		}
+	}
+	if width > 0 {
+		return len(c.Ends) == 0 && int64(n)*int64(width) == int64(len(c.Data))
+	}
+	var end uint32
+	for _, v := range c.Ends {
+		if v < end {
+			return false
+		}
+		end = v
+	}
+	return len(c.Ends) == n && int(end) == len(c.Data)
+}
+
+// At borrows the value at slot. An empty value is distinct from a missing one.
+func (c *Values) At(slot uint32) ([]byte, bool) {
+	if c == nil || !c.Valid.Contains(slot) {
+		return nil, false
+	}
+	i := int(slot)
+	if c.ranks != nil {
+		word := slot >> 6
+		mask := uint64(1)<<(slot&63) - 1
+		i = int(c.ranks[word]) + bits.OnesCount64(c.Valid[word]&mask)
+	}
+	if c.width > 0 {
+		start := i * c.width
+		return c.Data[start : start+c.width : start+c.width], true
+	}
+	var start uint32
+	if i > 0 {
+		start = c.Ends[i-1]
+	}
+	return c.Data[start:c.Ends[i]:c.Ends[i]], true
+}

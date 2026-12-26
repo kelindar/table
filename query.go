@@ -8,11 +8,13 @@ import (
 	"iter"
 	"maps"
 	"math"
+	"math/bits"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/kelindar/table/internal/codec"
+	blocks "github.com/kelindar/table/internal/column"
 	column "github.com/kelindar/table/internal/schema"
 	"github.com/kelindar/table/internal/simd"
 	"github.com/tidwall/gjson"
@@ -24,17 +26,17 @@ import (
 // independent mutation. A Row does not support concurrent use.
 // The zero value has no ID or fields and marshals as an empty JSON object.
 type Row struct {
-	id string
+	base *blocks.Ref
+	id   string
 	// A single staged field stays inline until another field is set.
 	editField     string
 	editValue     cell
 	edits         map[string]cell                 // Staged edits; unchanged values stay in payload.
-	payload       []byte                          // Immutable JSON or compressed bytes decoded on first access.
+	payload       []byte                          // Immutable delta or compressed frame.
 	data          []byte                          // Immutable binary section after first access.
 	embed         func(string) ([]float32, error) // Only bound during Insert and Write callbacks.
 	schema        fields
 	maxValueBytes int
-	maxRowBytes   int64
 }
 
 // ID returns the stable row ID.
@@ -49,10 +51,9 @@ func (r Row) Clone() Row {
 }
 
 // MarshalJSON returns the row's schema values as a JSON object with owned bytes.
-// The row keeps its compressed payload opaque until a caller asks for its values.
 func (r Row) MarshalJSON() ([]byte, error) {
 	doc := rowPayload{data: r.data}
-	if err := doc.load(r.payload, r.maxRowBytes); err != nil {
+	if err := doc.loadRecord(recordState{Base: r.base, Payload: r.payload}, r.schema); err != nil {
 		return nil, err
 	}
 	raw := doc.json
@@ -105,7 +106,7 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 	next := *r
 	next.edits = maps.Clone(next.edits)
 	var err error
-	var previous []byte
+	var buf rowBuffer
 	visit := func(field string, input gjson.Result) bool {
 		definition, ok := r.schema[field]
 		if !ok {
@@ -118,15 +119,13 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 		}
 		_, staged := next.edits[field]
 		staged = staged || next.editField != "" && next.editField == field
-		if !staged && len(r.payload) > 0 {
-			if previous == nil {
-				previous, err = next.decode()
-				if err != nil {
-					return false
-				}
+		if !staged {
+			var current cell
+			current, _, err = next.lookup(field, definition, &buf)
+			if err != nil {
+				return false
 			}
-			current, exists := storedCell(codec.Lookup(previous, field), definition, next.data)
-			if exists && current == value {
+			if current == value {
 				return true
 			}
 		}
@@ -210,7 +209,7 @@ func (r *Row) stage(field string, value *cell) {
 // bytes for []byte or jsontext.Value and decodes into concrete Go types.
 // Vectors return an owned []float32. Dictionary values return their string label.
 // Missing fields and incompatible or lossy conversions return false.
-// The first stored-field access decodes this snapshot; later accesses reuse its JSON.
+// Sealed rows read the requested column directly. Delta rows reuse decoded JSON.
 func (r *Row) Get[T any](field string) (T, bool) {
 	var buf rowBuffer
 	return r.read[T](field, &buf)
@@ -271,29 +270,44 @@ func (r *Row) field(field string, buf *rowBuffer) (cell, bool) {
 		return r.schema[field].Resolve(value), true
 	case r.editField != "" && r.editField == field:
 		return r.schema[field].Resolve(r.editValue), true
-	case len(r.payload) > 0:
-		definition, ok := r.schema[field]
-		if !ok {
-			return cell{}, false
-		}
-		raw, err := r.unpack(buf)
-		if err != nil {
-			return cell{}, false
-		}
-		return readCell(definition, codec.Lookup(raw, field), r.data)
 	}
-	return cell{}, false
+	d := r.schema[field]
+	v, _, err := r.lookup(field, d, buf)
+	if v.Type == column.Text && r.base == nil {
+		v.Text = strings.Clone(v.Text)
+	}
+	return d.Resolve(v), err == nil && v.Type != 0
 }
 
-func (r *Row) decode() ([]byte, error) {
-	var buf rowBuffer
-	return r.unpack(&buf)
+// lookup borrows a stored cell and, for vectors, its packed bytes.
+// The zero cell denotes a missing field. A row keeps its unpacked data until reset.
+func (r *Row) lookup(field string, d definition, buf *rowBuffer) (cell, []byte, error) {
+	if r.base != nil {
+		v, data := columnCell(r.base, field, d)
+		return v, data, nil
+	}
+	raw, err := r.unpack(buf)
+	if err != nil {
+		return cell{}, nil, err
+	}
+	input := codec.Lookup(raw, field)
+	if !input.Exists() {
+		return cell{}, nil, nil
+	}
+	if d.Dims > 0 {
+		if data, ok := binaryField(input, d, r.data); ok {
+			return cell{Type: d.Kind, Text: codec.Borrow(data)}, data, nil
+		}
+	} else if v, ok := storedCell(input, d, r.data); ok {
+		return v, nil, nil
+	}
+	return cell{}, nil, invalidField(field)
 }
 
 func (r *Row) unpack(buf *rowBuffer) ([]byte, error) {
-	// JSON objects start with '{'; compressed payloads have a binary version prefix.
+	// Delta rows are unpacked at most once per snapshot.
 	if len(r.payload) > 0 && r.payload[0] != '{' {
-		raw, err := buf.unpack(r.payload, r.maxRowBytes)
+		raw, err := buf.cached(r.payload)
 		if err != nil {
 			return nil, err
 		}
@@ -517,15 +531,38 @@ func (t *Table) Each(ctx context.Context) iter.Seq2[Row, error] {
 			return
 		}
 		defer t.mu.RUnlock()
-		if len(t.records) > 0 {
-			row := t.row("", nil)
-			for id, record := range t.records {
-				if err := ctx.Err(); err != nil {
-					yield(Row{}, err)
+		if len(t.records) == 0 {
+			return
+		}
+		row := t.row("", nil)
+		visit := func(id string, base *blocks.Ref, payload []byte) bool {
+			if err := ctx.Err(); err != nil {
+				yield(Row{}, err)
+				return false
+			}
+			row.id, row.base, row.payload = id, base, payload
+			return yield(row, nil)
+		}
+		for _, p := range t.columns.pages {
+			for word, mask := range p.visible {
+				for ; mask != 0; mask &= mask - 1 {
+					ref := p.slots[word*64+bits.TrailingZeros64(mask)]
+					if !visit(ref.ID, ref, nil) {
+						return
+					}
+				}
+			}
+		}
+		if t.columns.delta == nil {
+			for id, r := range t.records {
+				if r.Exists && !visit(id, r.Base, r.Payload) {
 					return
 				}
-				row.id, row.payload = id, record.Payload
-				if record.Exists && !yield(row, nil) {
+			}
+		} else {
+			for id := range t.columns.delta {
+				r := t.records[id]
+				if r.Exists && !visit(id, r.Base, r.Payload) {
 					return
 				}
 			}
@@ -575,22 +612,18 @@ func (r *RowReader) BorrowText(field string) (string, bool) {
 func (r *RowReader) BorrowTextKey(field string) (string, int64, bool) {
 	row := &r.row
 	d := row.schema[field]
-	if !row.stored() || d.Kind != column.Text && d.Kind != column.Dictionary {
+	if row.edits != nil || row.editField != "" || d.Kind != column.Text && d.Kind != column.Dictionary {
 		s, ok := row.Get[string](field)
 		return s, 0, ok
 	}
-	if _, err := row.unpack(&r.buf); err != nil {
+	v, _, err := row.lookup(field, d, &r.buf)
+	if err != nil || v.Type == 0 {
 		return "", 0, false
 	}
-	input := codec.Lookup(row.payload, field)
-	if d.Kind == column.Dictionary {
-		if input.Type != gjson.Number || !d.ValidIndex(input.Num) {
-			return "", 0, false
-		}
-		i := int(input.Num)
-		return d.Labels[i], int64(i + 1), true
+	if v.Type == column.Dictionary {
+		return d.Labels[int(v.Number)], int64(v.Number) + 1, true
 	}
-	return input.Str, 0, input.Type == gjson.String
+	return v.Text, 0, true
 }
 
 // TextEqual compares dictionary-backed text by key. The second result
@@ -605,12 +638,8 @@ func (r *RowReader) TextEqual(field, target string) (bool, bool) {
 }
 
 func (r *RowReader) readVector[T any](field string, d definition) (zero T, ok bool) {
-	if _, err := r.row.unpack(&r.buf); err != nil {
-		return zero, false
-	}
-	input := codec.Lookup(r.row.payload, field)
-	packed, ok := binaryField(input, d, r.row.data)
-	if !ok {
+	_, packed, err := r.row.lookup(field, d, &r.buf)
+	if err != nil || len(packed) == 0 {
 		return zero, false
 	}
 	v := d.Kind.VectorWidth().Packed(packed)
@@ -636,7 +665,7 @@ func (r *RowReader) Get[T any](field string) (T, bool) {
 	switch any(zero).(type) {
 	case []float32, simd.Packed:
 		d := row.schema[field]
-		if d.Dims > 0 && row.stored() {
+		if d.Dims > 0 && row.edits == nil && row.editField == "" {
 			return r.readVector[T](field, d)
 		}
 	case gjson.Result:

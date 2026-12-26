@@ -8,6 +8,7 @@ import (
 	"reflect"
 
 	kbinary "github.com/kelindar/binary"
+	"github.com/kelindar/table/internal/column"
 )
 
 // Checkpoint retains durable rows and the segments safe to prune after publication.
@@ -18,12 +19,14 @@ type Checkpoint struct {
 	Records    map[string]Record
 }
 
-// Record stores merge metadata beside an immutable compressed JSON payload.
+// Record owns either a delta payload or an immutable base slot.
+// The checkpoint codec writes only Payload. Column blocks have their own envelope.
 type Record struct {
 	Exists    bool
 	Existence Stamp
 	Fields    map[string]Stamp
 	Payload   []byte
+	Base      *column.Ref `binary:"-"`
 }
 
 // Stamp orders concurrent values; Actor breaks equal clocks.

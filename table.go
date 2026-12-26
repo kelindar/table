@@ -6,6 +6,8 @@ import (
 	"iter"
 	"maps"
 	"time"
+
+	"github.com/kelindar/table/internal/column"
 )
 
 // ID returns the stable table ID.
@@ -19,8 +21,13 @@ func (t *Table) row(id string, payload []byte) Row {
 	return Row{
 		id: id, payload: payload, schema: t.fields,
 		maxValueBytes: t.store.options.MaxValueBytes,
-		maxRowBytes:   t.maxRowBytes,
 	}
+}
+
+func (t *Table) recordRow(id string, payload []byte, base *column.Ref) Row {
+	r := t.row(id, payload)
+	r.base = base
+	return r
 }
 
 // Read returns an owned copy of a visible row from the local view. It returns
@@ -40,7 +47,7 @@ func (t *Table) Read(ctx context.Context, id string) (Row, error) {
 	if !r.Exists {
 		return Row{}, ErrNotFound
 	}
-	return t.row(id, r.Payload), nil
+	return t.recordRow(id, r.Payload, r.Base), nil
 }
 
 // Stats describes the resident state of one table.
@@ -106,7 +113,7 @@ func (t *Table) snapshotLocked(ctx context.Context, limit int) (*rowBatch, error
 			return nil, err
 		}
 		if r.Exists {
-			v.rows = append(v.rows, viewRow{id, r.Payload})
+			v.rows = append(v.rows, viewRow{r.Base, id, r.Payload})
 			if len(v.rows) == limit {
 				break
 			}
@@ -127,7 +134,7 @@ func (b *rowBatch) next() (Row, bool) {
 	r := b.rows[0]
 	b.rows[0] = viewRow{}
 	b.rows = b.rows[1:]
-	return b.table.row(r.id, r.payload), true
+	return b.table.recordRow(r.id, r.payload, r.base), true
 }
 
 // Count returns the number of visible rows in the local view.
@@ -144,6 +151,7 @@ type rowView struct {
 	prior map[string]viewRow
 }
 type viewRow struct {
+	base    *column.Ref
 	id      string
 	payload []byte
 }
@@ -168,7 +176,7 @@ func (t *Table) track(id string, before recordState, visible bool) {
 		}
 		var old viewRow
 		if before.Exists {
-			old = viewRow{id, before.Payload}
+			old = viewRow{before.Base, id, before.Payload}
 		}
 		c.prior[id] = old
 	}
@@ -206,13 +214,13 @@ func (t *Table) Cursor(ctx context.Context) (next func() (Row, bool), close func
 		for id, r := range records {
 			if view.prior != nil {
 				if old, changed := view.prior[id]; changed {
-					r.Payload, r.Exists = old.payload, old.id != ""
+					r.Payload, r.Base, r.Exists = old.payload, old.base, old.id != ""
 				}
 			}
 			if !r.Exists {
 				continue
 			}
-			buf[n] = viewRow{id, r.Payload}
+			buf[n] = viewRow{r.Base, id, r.Payload}
 			n++
 			if n == len(buf) {
 				if !yield(n) {
@@ -243,7 +251,7 @@ func (t *Table) Cursor(ctx context.Context) (next func() (Row, bool), close func
 			v := buf[i]
 			buf[i] = viewRow{}
 			i++
-			return t.row(v.id, v.payload), true
+			return t.recordRow(v.id, v.payload, v.base), true
 		}, func() {
 			if closed {
 				return

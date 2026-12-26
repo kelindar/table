@@ -10,6 +10,7 @@ import (
 
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/identity"
+	"github.com/kelindar/table/internal/schema"
 	"github.com/kelindar/table/internal/wal"
 )
 
@@ -84,7 +85,7 @@ func (t *Table) Write(ctx context.Context, id string, edit func(*Row) error) (Ro
 		if !creating && !state.Exists {
 			return Receipt{err: ErrNotFound}
 		}
-		row := t.row(id, state.Payload)
+		row := t.recordRow(id, state.Payload, state.Base)
 		if model := t.store.options.Embedder; model != nil {
 			row.embed = func(text string) ([]float32, error) { return embedText(ctx, model, text) }
 		}
@@ -234,7 +235,7 @@ func (t *Table) exist(ctx context.Context, id string, change existence, check fu
 			return Receipt{err: ErrExists}
 		}
 		if check != nil {
-			if err := check(t.row(id, r.Payload)); err != nil {
+			if err := check(t.recordRow(id, r.Payload, r.Base)); err != nil {
 				return Receipt{err: err}
 			}
 		}
@@ -349,13 +350,15 @@ func (t *Table) apply(m mutation) error {
 }
 
 func (t *Table) installRow(m mutation, payload []byte) {
-	if m.Existence == existenceUnchanged && len(t.cursors) == 0 {
+	if t.columns.pages == nil && m.Existence == existenceUnchanged && len(t.cursors) == 0 {
 		installMutation(t.records, m, payload)
 		return
 	}
 	before := t.records[m.ID]
 	installMutation(t.records, m, payload)
-	t.track(m.ID, before, t.records[m.ID].Exists)
+	r := t.records[m.ID]
+	t.track(m.ID, before, r.Exists)
+	t.indexRow(m.ID, before.Base, r)
 }
 
 func (defs fields) applyMutation(records map[string]recordState, m mutation) error {
@@ -385,12 +388,25 @@ func edits(field string, value cell, values map[string]cell) iter.Seq2[string, c
 // prepareMutation reports whether any field or the existence stamp advances.
 func (defs fields) prepareMutation(current recordState, m mutation, mode checkpointMode) ([]byte, bool, error) {
 	var raw rowPayload
+	var vector string
 	for field, value := range edits(m.Field, m.Value, m.Values) {
 		if old, ok := current.Fields[field]; ok && !newer(m.Stamp, old) {
 			continue
 		}
-		if err := raw.load(current.Payload, 0); err != nil {
+		if err := raw.loadRecord(current, defs); err != nil {
 			return nil, false, fmt.Errorf("table: decode row payload: %w", err)
+		}
+		// A lone vector starts at offset zero. Borrow it until framing,
+		// allocating a mutable section only if another binary field follows.
+		if value.Type.Binary() && len(raw.data) == 0 {
+			switch {
+			case vector != "":
+				raw.data = []byte(vector)
+				vector = ""
+			case value.Type != schema.Blob:
+				vector = value.Text
+				value = cell{Type: schema.Integer}
+			}
 		}
 		if err := raw.patch(field, value, defs); err != nil {
 			return nil, false, fmt.Errorf("table: patch row field %q: %w", field, err)
@@ -398,6 +414,9 @@ func (defs fields) prepareMutation(current recordState, m mutation, mode checkpo
 	}
 	if raw.json == nil {
 		return current.Payload, m.Existence != existenceUnchanged && newer(m.Stamp, current.Existence), nil
+	}
+	if vector != "" {
+		return freezeBinary(raw.json, []byte(vector), mode), true, nil
 	}
 	return raw.freeze(mode), true, nil
 }
@@ -415,6 +434,9 @@ func installMutation(records map[string]recordState, m mutation, payload []byte)
 		if old, ok := r.Fields[field]; !ok || newer(m.Stamp, old) {
 			r.Fields[field] = m.Stamp
 		}
+	}
+	if payload != nil {
+		r.Base = nil
 	}
 	r.Payload = payload
 	records[m.ID] = r

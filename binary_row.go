@@ -28,17 +28,28 @@ func (p rowPayload) freeze(mode checkpointMode) []byte {
 	if p.inline() {
 		return p.json
 	}
-	frame := p.compress()
+	if len(p.data) > 0 {
+		return freezeBinary(p.json, p.data, mode)
+	}
+	frame := codec.Compress(p.json)
 	// The encoder sometimes reserves more space than the original JSON.
 	// Use that allocation for fast reads without retaining a larger buffer.
 	// Checkpoint construction already needs the frame on disk.
-	if mode == cacheRows && len(p.data) == 0 && len(p.json) > inlineLimit && len(p.json) <= cap(frame) {
+	if mode != keepFrames && len(p.json) > inlineLimit && len(p.json) <= cap(frame) {
 		if cap(p.json) <= cap(frame) {
 			return p.json
 		}
 		return append(frame[:0], p.json...)
 	}
 	return frame
+}
+
+func freezeBinary(doc, data []byte, mode checkpointMode) []byte {
+	frame := codec.JoinRow(doc, data)
+	if mode == cacheRows && len(frame) <= 16<<10 {
+		return frame
+	}
+	return codec.Compress(frame)
 }
 
 func (p rowPayload) inline() bool {
@@ -57,20 +68,18 @@ func splitRow(raw []byte) (rowPayload, error) {
 	return rowPayload{json: doc, data: data}, nil
 }
 
-func (p *rowPayload) load(payload []byte, maxBytes int64) error {
-	if p.json != nil {
-		return nil
-	}
-	if len(payload) == 0 {
-		p.json = []byte("{}")
-		return nil
-	}
-	if payload[0] == '{' {
-		p.json = slices.Clone(payload)
-		return nil
-	}
+func (p *rowPayload) load(payload []byte) error {
 	var err error
-	*p, err = decompressRowPayload(payload, maxBytes)
+	switch {
+	case len(payload) == 0:
+		p.json = []byte("{}")
+	case payload[0] == '{':
+		p.json = slices.Clone(payload)
+	case payload[0] == codec.BinaryRowTag:
+		*p, err = splitRow(slices.Clone(payload))
+	default:
+		*p, err = decompressRowPayload(payload, 0)
+	}
 	return err
 }
 
@@ -185,6 +194,15 @@ func decompressRowPayload(payload []byte, maxBytes int64) (rowPayload, error) {
 
 // rowBuffer owns scratch space. The next unpack invalidates both row sections.
 type rowBuffer []byte
+
+// Cached payloads are locally constructed or already size-checked by
+// validateCheckpoint. Disk reads always use unpack with the schema limit.
+func (buf *rowBuffer) cached(payload []byte) (rowPayload, error) {
+	if payload[0] == codec.BinaryRowTag {
+		return splitRow(payload)
+	}
+	return buf.unpack(payload, 0)
+}
 
 func (buf *rowBuffer) unpack(payload []byte, maxBytes int64) (rowPayload, error) {
 	raw, err := codec.DecompressInto(*buf, payload, maxBytes)

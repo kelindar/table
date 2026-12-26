@@ -171,6 +171,7 @@ type Table struct {
 
 	mu            sync.RWMutex // protects the row view and refresh status
 	records       map[string]recordState
+	columns       columnIndex
 	visible       int
 	cursors       map[*rowView]struct{}
 	known         map[string]segmentState // last listing or local upload generation

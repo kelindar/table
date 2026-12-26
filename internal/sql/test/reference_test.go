@@ -3,6 +3,8 @@ package test
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/kelindar/s3"
@@ -144,4 +146,65 @@ func TestSQLiteErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestColumnBlocks(t *testing.T) {
+	db, ref := databases(t)
+	execBoth(t, db, ref, "CREATE TABLE items(n INTEGER, title TEXT, price REAL)")
+	for batch := range 11 {
+		var values []string
+		for i := range 100 {
+			n := batch*100 + i
+			values = append(values, fmt.Sprintf("(%d,'title %d',%d.25)", n, n%13, n))
+		}
+		execBoth(t, db, ref, "INSERT INTO items(n,title,price) VALUES "+strings.Join(values, ","))
+	}
+	execBoth(t, db, ref, "INSERT INTO items(n) VALUES (-1)")
+	execBoth(t, db, ref, "UPDATE items SET price=price+1 WHERE n%17=0")
+	execBoth(t, db, ref, "DELETE FROM items WHERE n%19=0")
+	compare(t, db, ref, "SELECT n,title,price FROM items WHERE n<5 OR n>990 ORDER BY n")
+	compare(t, db, ref, "SELECT title,count(*) AS total,sum(price) AS amount,max(n) AS last_n FROM items GROUP BY title ORDER BY title")
+	compare(t, db, ref, "SELECT n FROM items WHERE title LIKE 'title 1%' ORDER BY price DESC,n LIMIT 20 OFFSET 3")
+}
+
+func TestColumnVectorSQL(t *testing.T) {
+	ctx := t.Context()
+	db, store := database(t)
+	docs, err := store.Open(ctx, "docs", table.Schema{"n": "INTEGER", "v": "VECTOR32(2)"})
+	require.NoError(t, err)
+	var winner string
+	for n := range 1025 {
+		row, receipt := docs.Insert(ctx, func(r *table.Row) error {
+			if err := r.Set("n", n); err != nil || n%2 != 0 {
+				return err
+			}
+			if n == 42 || n == 1024 {
+				return r.Set("v", []float32{1, 0})
+			}
+			return r.Set("v", []float32{0, 1})
+		})
+		if n == 42 {
+			winner = row.ID()
+		}
+		if n == 1024 {
+			require.NoError(t, receipt.Wait())
+		}
+	}
+	stmt, err := db.PrepareContext(ctx, "SELECT n,cosine_distance(v,?) AS d FROM docs WHERE v IS NOT NULL AND n>=? ORDER BY d,n LIMIT 1")
+	require.NoError(t, err)
+	defer stmt.Close()
+	check := func(minimum, want int) {
+		t.Helper()
+		var n int
+		var distance float64
+		require.NoError(t, stmt.QueryRowContext(ctx, []float32{1, 0}, minimum).Scan(&n, &distance))
+		require.Equal(t, want, n)
+		require.InDelta(t, 0, distance, 1e-6)
+	}
+	check(0, 42)
+	check(43, 1024)
+	require.NoError(t, docs.Delete(ctx, winner).Wait())
+	check(0, 1024)
+	require.NoError(t, docs.Restore(ctx, winner).Wait())
+	check(0, 42)
 }

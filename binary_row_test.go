@@ -56,12 +56,12 @@ func TestRowFreeze(t *testing.T) {
 			payload := rowPayload{json: doc, data: tc.data}.freeze(cacheRows)
 			assert.Equal(t, tc.inline, payload[0] == '{')
 			var edit rowPayload
-			require.NoError(t, edit.load(payload, 0))
+			require.NoError(t, edit.load(payload))
 			assert.Equal(t, doc, edit.json)
 			assert.Equal(t, tc.data, edit.data)
 			edit.json[0] = '!'
 			var snapshot rowPayload
-			require.NoError(t, snapshot.load(payload, 0))
+			require.NoError(t, snapshot.load(payload))
 			assert.Equal(t, byte('{'), snapshot.json[0])
 		})
 	}
@@ -83,7 +83,7 @@ func TestRowCapacity(t *testing.T) {
 			assert.Equal(t, data, string(cached))
 		}
 		var edited rowPayload
-		require.NoError(t, edited.load(cached, 0))
+		require.NoError(t, edited.load(cached))
 		edited.json[0] = '!'
 		assert.NotEqual(t, byte('!'), cached[0])
 	}

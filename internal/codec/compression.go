@@ -82,9 +82,9 @@ func DecompressInto(dst, payload []byte, maxBytes int64) ([]byte, error) {
 	return dst[:len(raw)], nil
 }
 
-// Binary rows use a tag distinct from the opening brace of a JSON object.
+// BinaryRowTag distinguishes unpacked binary rows from JSON and zstd frames.
 // The unsigned varint gives the JSON length. Field offsets start at data[0].
-const binaryRowTag byte = 2
+const BinaryRowTag byte = 2
 
 // JoinRow frames a row for compression. Scalar rows reuse doc unchanged.
 func JoinRow(doc, data []byte) []byte {
@@ -92,7 +92,7 @@ func JoinRow(doc, data []byte) []byte {
 		return doc
 	}
 	raw := make([]byte, 1, 1+binary.MaxVarintLen64+len(doc)+len(data))
-	raw[0] = binaryRowTag
+	raw[0] = BinaryRowTag
 	raw = binary.AppendUvarint(raw, uint64(len(doc)))
 	raw = append(raw, doc...)
 	return append(raw, data...)
@@ -104,7 +104,7 @@ func SplitRow(raw []byte) (doc, data []byte, ok bool) {
 	if len(raw) > 0 && raw[0] == '{' {
 		return raw, nil, true
 	}
-	if len(raw) == 0 || raw[0] != binaryRowTag {
+	if len(raw) == 0 || raw[0] != BinaryRowTag {
 		return nil, nil, false
 	}
 	n, k := binary.Uvarint(raw[1:])

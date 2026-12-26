@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/kelindar/table/internal/codec"
+	"github.com/kelindar/table/internal/column"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -98,4 +99,17 @@ func TestFrame(t *testing.T) {
 	size, err = Size(c)
 	require.NoError(t, err)
 	assert.Greater(t, size, int64(Target))
+}
+
+func TestColumnSize(t *testing.T) {
+	c := codec.Checkpoint{Records: make(map[string]codec.Record)}
+	for _, n := range []int{0, 1, 127, 128, 16383, 16384, 65536} {
+		c.Records["row"] = codec.Record{Payload: make([]byte, n)}
+		want, err := Size(c)
+		require.NoError(t, err)
+		c.Records["row"] = codec.Record{Base: &column.Ref{FrameSize: uint32(n)}}
+		got, err := Size(c)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
 }

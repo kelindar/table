@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 	"slices"
 	"sort"
 
@@ -110,18 +111,24 @@ func (m Manifest) Valid() bool {
 	return true
 }
 
-// Size estimates large shards and measures small ones exactly.
+// Size budgets column slots at their original compressed frame sizes.
 // A full table can exceed the codec's 32-bit frame length. Stop at a
 // lower bound for large ranges and measure precisely near the split point.
 func Size(c codec.Checkpoint) (int64, error) {
-	var bytes int64
+	var bytes, frames int64
 	for id, r := range c.Records {
+		if r.Base != nil {
+			// codec.Size sees an empty payload. Allow for its length prefix.
+			n := r.Base.FrameSize
+			frames += int64(n) + int64((bits.Len32(n)-1)/7)
+		}
 		bytes += int64(len(id) + len(r.Payload) + len(r.Existence.Actor))
-		if bytes > Target && len(c.Records) > 1 {
-			return bytes, nil
+		if bytes+frames > Target && len(c.Records) > 1 {
+			return bytes + frames, nil
 		}
 	}
-	return codec.Size(c)
+	size, err := codec.Size(c)
+	return size + frames, err
 }
 
 // Split moves the lower half of the occupied hash range out of records.
