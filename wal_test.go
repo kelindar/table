@@ -276,6 +276,12 @@ func TestWALBackpressure(t *testing.T) {
 	require.NoError(t, writer.storage.Write(ctx, durable.key, durable.data))
 	require.NoError(t, writer.Close(ctx))
 
+	// Even the first record must fit. A failed open must leave the log recoverable.
+	small := mustStore(t, "s3://table-test/wal-budget", append(opts, WithPending(0, 1))...)
+	_, err = small.Open(ctx, "items", nil)
+	require.ErrorIs(t, err, ErrTooLarge)
+	require.NoError(t, small.Close(ctx))
+
 	reader := mustStore(t, "s3://table-test/wal-budget", opts...)
 	defer func() { assert.NoError(t, reader.Close(ctx)) }()
 	var uploaded []mutation

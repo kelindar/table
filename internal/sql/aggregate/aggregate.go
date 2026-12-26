@@ -317,7 +317,7 @@ func (s *accumulator) pair(a *aggregate, x, y record.Value) error {
 	b := s.storage()
 	s.count++
 	if a.op == "arg_min" || a.op == "arg_max" {
-		order := record.Direction{Desc: a.op == "arg_max", NullsLast: true}
+		order := record.Direction{Desc: a.op == "arg_max", NoCase: a.nocase, NullsLast: true}
 		if order.Compare(&y, &b.key) < 0 {
 			s.Value = x
 			b.key = y

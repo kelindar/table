@@ -7,6 +7,8 @@ import (
 	"fmt"
 
 	"github.com/kelindar/table"
+	"github.com/kelindar/table/internal/sql/compound"
+	"github.com/kelindar/table/internal/sql/limit"
 	"github.com/kelindar/table/internal/sql/plan"
 	"github.com/kelindar/table/internal/sql/record"
 	ast "github.com/rqlite/sql"
@@ -33,7 +35,18 @@ func (w *batch) run(ctx context.Context, t *table.Table, s *Statement, returning
 	var ids []string
 	var err error
 	if !w.insert {
-		ids, err = w.b.writeIDs(ctx, t, s.Access, s.Window, new([1]string))
+		access := s.Access
+		if s.Predicate != nil {
+			stages := binder{engine: w.b.engine, meter: &limit.Meter{Options: w.b.engine.Options}, validate: w.b.validate}
+			q := compound.Query{Meter: stages.meter, Select: stages.stage}
+			where, args, e := q.Predicate(ctx, s.Predicate, w.b.args)
+			if e != nil {
+				return Result{}, e
+			}
+			w.b.args = args
+			access = plan.AccessFor(where)
+		}
+		ids, err = w.b.writeIDs(ctx, t, access, s.Window, new([1]string))
 		if err != nil {
 			return Result{}, err
 		}

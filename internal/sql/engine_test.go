@@ -156,14 +156,16 @@ func TestWindowBudget(t *testing.T) {
 func TestDerivedCollation(t *testing.T) {
 	const source = "WITH t(i,x) AS (SELECT 1,'a' COLLATE NOCASE UNION ALL SELECT 2,'A') "
 	for query, want := range map[string][]any{
-		"SELECT count(*) FROM t WHERE x='A'":                 {int64(2)},
-		"SELECT count(*) FROM t WHERE x='A' COLLATE BINARY":  {int64(1)},
-		"SELECT count(*) FROM t WHERE x IN ('A','b')":        {int64(2)},
-		"SELECT count(*) FROM t WHERE x BETWEEN 'a' AND 'a'": {int64(2)},
-		"SELECT count(*) FROM t GROUP BY (x)":                {int64(2)},
-		"SELECT count(DISTINCT x) FROM t":                    {int64(1)},
-		"SELECT i FROM t ORDER BY (x),i":                     {int64(1), int64(2)},
-		"SELECT rank() OVER (ORDER BY x) FROM t ORDER BY i":  {int64(1), int64(1)},
+		"SELECT count(*) FROM t WHERE x='A'":                   {int64(2)},
+		"SELECT count(*) FROM t WHERE x='A' COLLATE BINARY":    {int64(1)},
+		"SELECT count(*) FROM t WHERE x IN ('A','b')":          {int64(2)},
+		"SELECT count(*) FROM t WHERE x BETWEEN 'a' AND 'a'":   {int64(2)},
+		"SELECT x='A',count(*) FROM t GROUP BY x HAVING x='A'": {true, int64(2)},
+		"SELECT group_concat(i,NULL ORDER BY i) FROM t":        {"12"},
+		"SELECT count(*) FROM t GROUP BY (x)":                  {int64(2)},
+		"SELECT count(DISTINCT x) FROM t":                      {int64(1)},
+		"SELECT i FROM t ORDER BY (x),i":                       {int64(1), int64(2)},
+		"SELECT rank() OVER (ORDER BY x) FROM t ORDER BY i":    {int64(1), int64(1)},
 	} {
 		t.Run(query, func(t *testing.T) {
 			out := mustRun(t, &Engine{}, source+query)
@@ -174,11 +176,12 @@ func TestDerivedCollation(t *testing.T) {
 
 func TestQueryStages(t *testing.T) {
 	for query, want := range map[string][]any{
-		"WITH x(n) AS (VALUES (2),(1),(3)) SELECT n FROM x ORDER BY n LIMIT 1,2":                                      {int64(2), int64(3)},
-		"SELECT (SELECT 3), (SELECT 1 WHERE FALSE), EXISTS (SELECT 2)":                                                {int64(3), nil, true},
-		"SELECT 7 IN (SELECT 7 UNION SELECT 8), 1 IN (2), 3 IN (2,3)":                                                 {true, false, true},
-		"SELECT 1 UNION SELECT 2 INTERSECT SELECT 2":                                                                  {int64(2)},
-		"SELECT 1 EXCEPT SELECT 1":                                                                                    nil,
+		"WITH x(n) AS (VALUES (2),(1),(3)) SELECT n FROM x ORDER BY n LIMIT 1,2":                                                                  {int64(2), int64(3)},
+		"WITH t(i,x) AS (SELECT 1,'a' COLLATE NOCASE UNION ALL SELECT 2,'B') SELECT arg_min(i,x),arg_max(i,x),arg_min(i,x COLLATE BINARY) FROM t": {int64(1), int64(2), int64(2)},
+		"SELECT (SELECT 3), (SELECT 1 WHERE FALSE), EXISTS (SELECT 2)":                                                                            {int64(3), nil, true},
+		"SELECT 7 IN (SELECT 7 UNION SELECT 8), 1 IN (2), 3 IN (2,3)":                                                                             {true, false, true},
+		"SELECT 1 UNION SELECT 2 INTERSECT SELECT 2":                                                                                              {int64(2)},
+		"SELECT 1 EXCEPT SELECT 1": nil,
 		"SELECT 1+1 AS length, row_number() OVER () AS rn QUALIFY length('ab')=length":                                {int64(2), int64(1)},
 		"SELECT 1+1 AS integer, row_number() OVER () AS rn QUALIFY CAST('2' AS integer)=integer":                      {int64(2), int64(1)},
 		"SELECT 1+1 AS nocase, row_number() OVER () AS rn QUALIFY 'ab' COLLATE nocase='AB'":                           {int64(2), int64(1)},

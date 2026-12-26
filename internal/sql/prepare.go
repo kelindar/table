@@ -30,6 +30,10 @@ type projection struct {
 
 // Prepare configures reusable readers and execution state before publication.
 func (s *Statement) Prepare() {
+	// Resolved write predicates have fresh expression nodes on every run.
+	if s.Predicate != nil {
+		return
+	}
 	switch n := s.Node.(type) {
 	case *ast.SelectStatement:
 		if s.Catalog || s.Complex {

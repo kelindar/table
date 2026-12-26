@@ -52,8 +52,8 @@ func TestDerivedFilter(t *testing.T) {
 func TestParameterSlots(t *testing.T) {
 	n, ok := mustParse(t, "SELECT ?, ?").Node.(*ast.SelectStatement)
 	require.True(t, ok)
-	require.ErrorContains(t, indexParams(n, 3), "expected 3 parameters")
-	require.NoError(t, indexParams(n, 2))
+	require.ErrorContains(t, indexParams(3, n), "expected 3 parameters")
+	require.NoError(t, indexParams(2, n))
 	for i, col := range n.Columns {
 		bind, ok := col.Expr.(*ast.BindExpr)
 		require.True(t, ok)

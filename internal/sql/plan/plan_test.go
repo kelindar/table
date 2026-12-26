@@ -96,7 +96,7 @@ func TestIDUnion(t *testing.T) {
 	values := []ast.Expr{&ast.StringLit{Value: "a"}, &ast.StringLit{Value: "keep"}}
 	left := &ast.BinaryExpr{Op: ast.IN, X: id, Y: &ast.ExprList{Exprs: values[:1]}}
 	right := &ast.BinaryExpr{Op: ast.EQ, X: id, Y: &ast.StringLit{Value: "b"}}
-	p := planAccess(&ast.BinaryExpr{Op: ast.OR, X: left, Y: right})
+	p := AccessFor(&ast.BinaryExpr{Op: ast.OR, X: left, Y: right})
 	require.Len(t, p.IDs, 2)
 	assert.Equal(t, "'keep'", values[1].String())
 }

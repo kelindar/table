@@ -17,9 +17,10 @@ type Access struct {
 	Intersect     [][]ast.Expr
 }
 
-func planAccess(x ast.Expr) Access {
+// AccessFor separates ID lookups from residual filters.
+func AccessFor(x ast.Expr) Access {
 	if p, ok := x.(*ast.ParenExpr); ok {
-		return planAccess(p.X)
+		return AccessFor(p.X)
 	}
 	n, ok := x.(*ast.BinaryExpr)
 	if !ok {
@@ -31,13 +32,13 @@ func planAccess(x ast.Expr) Access {
 		}
 		return Access{Before: x}
 	}
-	left := planAccess(n.X)
+	left := AccessFor(n.X)
 	if left.After != nil {
 		// A residual predicate separates this lookup from any further IDs.
 		left.After = &ast.BinaryExpr{X: left.After, Op: ast.AND, Y: n.Y}
 		return left
 	}
-	right := planAccess(n.Y)
+	right := AccessFor(n.Y)
 	switch {
 	case left.IDs == nil && right.IDs == nil:
 		return Access{Before: x}
@@ -192,23 +193,30 @@ func CountAll(n *ast.SelectStatement) bool {
 }
 
 func qualify(node ast.Statement, name string) error {
-	_, err := ast.Walk(ast.VisitFunc(func(node ast.Node) (ast.Node, error) {
-		if c, ok := node.(*ast.ResultColumn); ok {
-			if ref, ok := c.Expr.(*ast.QualifiedRef); ok && ref.Star.IsValid() && ref.Schema == nil && ref.Table.Name == name {
-				c.Star = ref.Star
-				c.Expr = nil
-			}
-		}
-		if ref, ok := node.(*ast.QualifiedRef); ok {
-			if ref.Schema != nil || ref.Table.Name != name || ref.Column == nil {
-				return nil, fmt.Errorf("unknown table reference %s", ref)
-			}
-			return ref.Column, nil
-		}
-		return node, nil
-	}), node)
+	_, err := ast.Walk(qualifier(name), node)
 	return err
 }
+
+type qualifier string
+
+func (name qualifier) Visit(node ast.Node) (ast.Visitor, ast.Node, error) {
+	switch c := node.(type) {
+	case ast.SelectExpr, *ast.Exists:
+		return nil, node, nil // Nested sources resolve their own names.
+	case *ast.ResultColumn:
+		if ref, ok := c.Expr.(*ast.QualifiedRef); ok && ref.Star.IsValid() && ref.Schema == nil && ref.Table.Name == string(name) {
+			c.Star = ref.Star
+			c.Expr = nil
+		}
+	case *ast.QualifiedRef:
+		if c.Schema != nil || c.Table.Name != string(name) || c.Column == nil {
+			return nil, nil, fmt.Errorf("unknown table reference %s", c)
+		}
+		return nil, c.Column, nil
+	}
+	return name, node, nil
+}
+func (qualifier) VisitEnd(n ast.Node) (ast.Node, error) { return n, nil }
 
 type Assignments struct {
 	Cols   []*ast.Ident

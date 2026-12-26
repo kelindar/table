@@ -48,8 +48,10 @@ func compare(t *testing.T, db, ref *sql.DB, q string, args ...any) {
 	t.Helper()
 	expected, err := ref.QueryContext(t.Context(), q, args...)
 	require.NoError(t, err, q)
+	defer expected.Close()
 	actual, err := db.QueryContext(t.Context(), q, args...)
 	require.NoError(t, err, q)
+	defer actual.Close()
 	compareRows(t, actual, expected, q)
 }
 
@@ -57,15 +59,15 @@ func comparePrepared(t *testing.T, db, ref *sql.Stmt, q string, args ...any) {
 	t.Helper()
 	expected, err := ref.QueryContext(t.Context(), args...)
 	require.NoError(t, err, q)
+	defer expected.Close()
 	actual, err := db.QueryContext(t.Context(), args...)
 	require.NoError(t, err, q)
+	defer actual.Close()
 	compareRows(t, actual, expected, q)
 }
 
 func compareRows(t *testing.T, actual, expected *sql.Rows, q string) {
 	t.Helper()
-	defer actual.Close()
-	defer expected.Close()
 	names, err := expected.Columns()
 	require.NoError(t, err)
 	got, err := actual.Columns()
@@ -108,4 +110,38 @@ func compareRows(t *testing.T, actual, expected *sql.Rows, q string) {
 	}
 	require.NoError(t, expected.Err(), q)
 	require.NoError(t, actual.Err(), q)
+}
+
+// SQLite can defer evaluation until Next. Check both immediate and iteration errors.
+func TestSQLiteErrors(t *testing.T) {
+	db, ref := databases(t)
+	execBoth(t, db, ref, "CREATE TABLE bad(n INTEGER,doc TEXT)")
+	execBoth(t, db, ref, "INSERT INTO bad(n,doc) VALUES (9223372036854775807,'[1]'),(1,'{')")
+	for name, q := range map[string]string{
+		"overflow": "SELECT sum(n) FROM bad",
+		"abs":      "SELECT abs(-9223372036854775808)",
+		"document": "SELECT json_extract(doc,'$[0]') FROM bad",
+		"path":     "SELECT json_extract('[1]','bad')",
+		"escape":   "SELECT 'abc' LIKE 'a%' ESCAPE 'xx'",
+		"arity":    "SELECT coalesce(1)",
+		"compound": "SELECT 1 UNION ALL SELECT 1,2",
+		"frame":    "SELECT sum(n) OVER (ORDER BY n ROWS -1 PRECEDING) FROM bad",
+		"buckets":  "SELECT ntile(0) OVER (ORDER BY n) FROM bad",
+		"nested":   "SELECT max(sum(n)) FROM bad",
+		"ordinal":  "SELECT n FROM bad ORDER BY 2",
+		"misuse":   "SELECT n FROM bad WHERE row_number() OVER (ORDER BY n)=1",
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, d := range []*sql.DB{ref, db} {
+				rows, err := d.QueryContext(t.Context(), q)
+				if err == nil {
+					for rows.Next() {
+					}
+					err = rows.Err()
+					require.NoError(t, rows.Close())
+				}
+				require.Error(t, err, "%T accepted %s", d.Driver(), q)
+			}
+		})
+	}
 }
