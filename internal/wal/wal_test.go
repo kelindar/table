@@ -741,3 +741,27 @@ func TestLogLifecycle(t *testing.T) {
 	assert.ErrorIs(t, log.Trim(Position{}, 0), tidwallwal.ErrClosed)
 	assert.ErrorIs(t, log.Replay(t.Context(), nil), tidwallwal.ErrClosed)
 }
+
+func TestLegacyOwnership(t *testing.T) {
+	root := t.TempDir()
+	old, err := Open(root, "prefix", "items")
+	require.NoError(t, err)
+	_, err = old.Append([]byte("pending"))
+	require.NoError(t, err)
+	scoped := func() (*Log, error) { return OpenFor(root, "bucket", "prefix", "items") }
+	_, err = scoped()
+	require.ErrorIs(t, err, errWALLocked)
+	require.NoError(t, old.Close())
+	_, err = scoped()
+	require.ErrorContains(t, err, "legacy WAL")
+	old, err = Open(root, "prefix", "items")
+	require.NoError(t, err)
+	var got string
+	require.NoError(t, old.Replay(t.Context(), func(_ Position, b []byte) error { got = string(b); return nil }))
+	require.Equal(t, "pending", got)
+	require.NoError(t, old.Trim(Position{}, 0))
+	require.NoError(t, old.Close())
+	fresh, err := scoped()
+	require.NoError(t, err)
+	require.NoError(t, fresh.Close())
+}

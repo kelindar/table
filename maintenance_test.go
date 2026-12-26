@@ -216,7 +216,7 @@ func TestFirstPinSweep(t *testing.T) {
 
 func TestCompactionBudget(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		a := &Table{commandMu: wait.NewGate()}
+		a := &Table{commandMu: wait.NewGate(), store: &Store{}}
 		run := func(ctx context.Context) error {
 			deadline, ok := ctx.Deadline()
 			require.True(t, ok)
@@ -224,13 +224,17 @@ func TestCompactionBudget(t *testing.T) {
 			<-ctx.Done()
 			return ctx.Err()
 		}
+		a.store.compacting.Store(maintenanceWorkers - 1)
 		require.False(t, a.backgroundCompact(t.Context(), run))
-		first := a.budget
+		require.Zero(t, a.compactBudget)
+		a.store.compacting.Store(0)
 		require.False(t, a.backgroundCompact(t.Context(), run))
-		assert.Greater(t, a.budget, first)
+		first := a.compactBudget
+		require.False(t, a.backgroundCompact(t.Context(), run))
+		assert.Greater(t, a.compactBudget, first)
 		assert.ErrorIs(t, a.Stats().CompactionError, context.DeadlineExceeded)
 		assert.NoError(t, a.Stats().RefreshError)
-		assert.Zero(t, a.compactAt)
+		assert.True(t, a.sweepAt.IsZero())
 		require.False(t, a.backgroundCompact(t.Context(), func(context.Context) error { panic("storage unavailable") }))
 		assert.ErrorContains(t, a.Stats().CompactionError, "storage unavailable")
 	})
@@ -294,4 +298,73 @@ func TestIndependentPolls(t *testing.T) {
 	}
 	gate.armed.Store(false)
 	require.NoError(t, store.Close(ctx))
+}
+
+// Adding history alone must not cause an observer to checkpoint every edit.
+func TestPeerPins(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	writer := openShards(t, server.URL())
+	peer := openShards(t, server.URL())
+	for i := range 9 {
+		writeValues(t, writer, ctx, "", map[string]any{scoreField: i})
+		pin(t, writer)
+		peer.maintain(ctx)
+	}
+	root, _, err := peer.readRoot(ctx)
+	require.NoError(t, err)
+	require.Empty(t, root.Head.ID)
+	require.Equal(t, 9, peer.Stats().Rows)
+	// A release followed by a pin between polls still requests cleanup.
+	require.NoError(t, writer.Unpin(ctx, 1))
+	pin(t, writer)
+	peer.maintain(ctx)
+	root, _, err = peer.readRoot(ctx)
+	require.NoError(t, err)
+	require.NotEmpty(t, root.Head.ID)
+	require.EqualValues(t, 1, root.Released)
+}
+
+func TestIdleCleanup(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	items := openShards(t, server.URL())
+	seedShards(t, items)
+	require.NoError(t, items.Refresh(ctx))
+	calls := new(objectCalls)
+	items.store.storage = countedStore{items.store.storage, calls}
+	require.NoError(t, items.compact(ctx))
+	require.Zero(t, calls.requests.Load())
+	items.sweepAt = time.Time{}
+	require.NoError(t, items.compact(ctx))
+	require.Positive(t, calls.requests.Load())
+	require.Zero(t, calls.written.Load())
+}
+
+type slowShards struct{ objectStore }
+
+func (s slowShards) Read(ctx context.Context, key string) ([]byte, error) {
+	// Model a generation that needs more than a single refresh deadline.
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= storageAttemptTimeout && strings.Contains(key, "/checkpoints/") && strings.Count(key, ".") == 1 {
+		return nil, context.DeadlineExceeded
+	}
+	return s.objectStore.Read(ctx, key)
+}
+
+func TestRefreshBudget(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	writer := openShards(t, server.URL())
+	peer := openShards(t, server.URL())
+	scores := seedShards(t, writer)
+	peer.store.storage = slowShards{peer.store.storage}
+	peer.maintain(ctx)
+	require.ErrorIs(t, peer.Stats().RefreshError, context.DeadlineExceeded)
+	require.Equal(t, 2*storageAttemptTimeout, peer.refreshBudget)
+	peer.maintain(ctx)
+	require.NoError(t, peer.Stats().RefreshError)
+	checkScores(t, ctx, peer, scores)
 }

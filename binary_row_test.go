@@ -249,7 +249,7 @@ func TestLegacyVectors(t *testing.T) {
 	assert.Equal(t, schemaHash(legacy), defs.hash(schema))
 	old := cell{Type: column.LegacyVector, Text: "AACAPwAAAMA="}
 	m := mutation{ID: "row", Stamp: stamp{Physical: 1, Actor: "test"}, Existence: existenceVisible, Values: map[string]cell{"v": old}}
-	tbl := Table{fields: defs, records: make(map[string]recordState), store: &Store{options: options{MaxStorePendingWrites: 10, MaxStorePendingBytes: 1024}}}
+	tbl := Table{fields: defs, records: make(map[string]recordState), store: &Store{options: options{MaxStorePendingWrites: 10, MaxStorePendingBytes: 1024, MaxBatchBytes: 1024, MaxObjectBytes: 1024}}}
 	frame, err := codec.Pack(objectMutation, m)
 	require.NoError(t, err)
 	require.NoError(t, tbl.replay(wal.Position{}, frame))

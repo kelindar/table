@@ -271,12 +271,19 @@ func TestCheckpointLists(t *testing.T) {
 	ctx := t.Context()
 	server, _ := testBucket(t)
 	items := openShards(t, server.URL())
+	// Empty sweeps publish nothing. Give prune a real checkpoint to inspect.
+	require.NoError(t, items.writeCheckpoint(ctx))
+	head, _, err := items.readCheckpointPointer(ctx)
+	require.NoError(t, err)
+	require.Empty(t, head.ID)
+	writeValues(t, items, ctx, "", map[string]any{scoreField: 1})
+	require.NoError(t, items.store.Flush(ctx))
 	require.NoError(t, items.writeCheckpoint(ctx))
 	original := items.store.storage
 	defer func() { items.store.storage = original }()
 	items.store.storage = checkpointListing{objectStore: original, err: fs.ErrPermission}
 	assert.ErrorIs(t, items.writeCheckpoint(ctx), fs.ErrPermission)
-	_, err := items.buildCheckpoint(ctx, tableRoot{}, 0, &compaction{})
+	_, err = items.buildCheckpoint(ctx, tableRoot{}, 0, &compaction{})
 	assert.ErrorIs(t, err, fs.ErrPermission)
 	assert.ErrorIs(t, items.prune(ctx), fs.ErrPermission)
 	items.store.storage = checkpointListing{objectStore: original, err: fs.ErrNotExist}

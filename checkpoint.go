@@ -86,7 +86,7 @@ func (t *Table) advance(ctx context.Context, etag string, root *tableRoot, next 
 	if err != nil || current.Head.ID != next.ParentID {
 		return false, err
 	}
-	root.Last, root.Index = current.Last, current.Index
+	root.Last, root.Index, root.Released = current.Last, current.Index, current.Released
 	if ok, err := t.publishRoot(ctx, etag, *root); !ok || err != nil {
 		return false, err
 	}
@@ -130,6 +130,10 @@ func (t *Table) buildCheckpoint(ctx context.Context, root tableRoot, objects int
 	plan.names, err = t.segmentNames(ctx)
 	if err != nil {
 		return nil, err
+	}
+	// An empty namespace has no abandoned proposals to fence.
+	if head.ID == "" && objects == 0 && len(plan.names) == 0 {
+		return nil, nil
 	}
 	objects -= int(root.Coverage.Parts) + plan.extra(head, previous.Shards)
 	// Once pruning drains a long pinned backlog, the next sweep can

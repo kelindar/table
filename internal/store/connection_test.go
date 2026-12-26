@@ -3,6 +3,8 @@ package store
 import (
 	"testing"
 
+	"github.com/kelindar/s3"
+	"github.com/kelindar/s3/aws"
 	"github.com/kelindar/s3/mock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -55,4 +57,17 @@ func TestAmbientBucket(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "ambient", prefix)
 	require.NoError(t, st.Write(t.Context(), prefix+"/item", []byte("data")))
+}
+
+func TestDestination(t *testing.T) {
+	_, err := New(new(s3.Bucket), 1024).Destination()
+	require.Error(t, err)
+	key := aws.DeriveKey("https://example.test/", "access", "secret", "us-east-1", "s3")
+	for _, name := range []string{"first", "second"} {
+		st, _, err := Open("s3://alias/prefix", s3.NewBucket(key, name), 1024)
+		require.NoError(t, err)
+		destination, err := st.Destination()
+		require.NoError(t, err)
+		assert.Equal(t, "https://example.test/"+name, destination)
+	}
 }

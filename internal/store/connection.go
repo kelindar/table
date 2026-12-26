@@ -11,6 +11,20 @@ import (
 	"github.com/kelindar/s3/aws"
 )
 
+// Destination identifies the actual bucket, including WithBucket overrides.
+// Sub exposes the client configuration without issuing an S3 request.
+func (s Store) Destination() (string, error) {
+	dir, err := s.bucket.Sub("tables")
+	if err != nil {
+		return "", err
+	}
+	p, ok := dir.(*s3.Prefix)
+	if !ok || p.Key == nil || p.Bucket == "" {
+		return "", errors.New("table: missing S3 destination for WAL")
+	}
+	return strings.TrimRight(p.Key.BaseURI, "/") + "/" + p.Bucket, nil
+}
+
 // Open resolves the S3 location and returns a bounded store and its key prefix.
 // A supplied bucket bypasses credential discovery.
 func Open(location string, bucket *s3.Bucket, maxObjectBytes int64) (*Store, string, error) {

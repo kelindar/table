@@ -132,6 +132,7 @@ type Receipt struct {
 type Store struct {
 	storage       objectStore
 	prefix        string
+	destination   string
 	actor         string
 	started       time.Time // immutable monotonic origin for table activity.
 	closeGate     wait.Gate // serializes Close attempts
@@ -151,6 +152,7 @@ type Store struct {
 	refreshCtx    context.Context
 	cancelRefresh context.CancelFunc
 	maintenance   chan struct{}
+	compacting    atomic.Int32
 }
 
 // Table is a local view of an S3-backed table, obtained from [Store.Open].

@@ -71,7 +71,8 @@ func WithFlushInterval(interval time.Duration) Option {
 }
 
 // WithWAL enables a local write-ahead log in dir. Reuse the directory across
-// restarts for local recovery. An empty path disables the log. Default disabled.
+// restarts with the same endpoint, bucket, prefix and table name. Drain logs
+// from older releases before upgrading. An empty path disables the log.
 func WithWAL(dir string) Option {
 	return func(o *options) { o.WALDir = dir }
 }
