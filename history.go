@@ -69,6 +69,7 @@ func (t *Table) updateIndex(ctx context.Context, root *tableRoot, remove Version
 	switch {
 	case remove != 0:
 		err = t.releasePin(ctx, &c, remove, change)
+		root.Released++
 	case root.Last == math.MaxUint64:
 		return ErrTooLarge
 	default:
@@ -102,17 +103,17 @@ func (t *Table) appendPin(ctx context.Context, c *version.Catalog, root *tableRo
 		c.Pages = append(c.Pages, version.Page{Last: uint64(root.Last), Data: change.after})
 		c.Tail = nil
 	}
+	prefix := last.Prefix
 	// Freeze long prefixes once. Subsequent pages store only deltas.
 	if seal && len(last.Segments) > version.PageSize/8 {
 		change.chunk, err = t.writeParts(ctx, version.ChunkTag, version.Chunk{Previous: last.Prefix, Segments: last.Segments})
 		if err != nil {
 			return err
 		}
-		last.Prefix = change.chunk
+		prefix = change.chunk
 	}
-	prefix := last.Prefix
 	if prefix.ID != "" {
-		names, err = t.withoutPrefix(ctx, prefix, names)
+		names, err = t.withoutPrefix(ctx, last, prefix, names)
 		if err != nil {
 			return err
 		}
@@ -124,12 +125,20 @@ func (t *Table) appendPin(ctx context.Context, c *version.Catalog, root *tableRo
 
 // A checkpoint cannot lose an uncovered segment without advancing the
 // root. Refuse to publish a snapshot missing part of its common prefix.
-func (t *Table) withoutPrefix(ctx context.Context, p checkpoint.Pointer, names []string) ([]string, error) {
+func (t *Table) withoutPrefix(ctx context.Context, last version.Generation, p checkpoint.Pointer, names []string) ([]string, error) {
 	cached := t.prefix
 	if cached.Head != p {
-		segments, err := t.readPrefix(ctx, p, nil)
-		if err != nil {
-			return nil, err
+		// A local seal already has the delta. Only a foreign prefix needs I/O.
+		segments := cached.Segments
+		if cached.Head != last.Prefix {
+			var err error
+			segments, err = t.readPrefix(ctx, last.Prefix, nil)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if p != last.Prefix {
+			segments = append(segments, last.Segments...)
 		}
 		slices.Sort(segments)
 		cached = snapshot{p, segments}

@@ -43,6 +43,13 @@ func New(location string, opts ...Option) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	var destination string
+	if config.WALDir != "" {
+		destination, err = objects.Destination()
+		if err != nil {
+			return nil, err
+		}
+	}
 	actor, err := identity.New()
 	if err != nil {
 		return nil, fmt.Errorf("table: create actor: %w", err)
@@ -51,6 +58,7 @@ func New(location string, opts ...Option) (*Store, error) {
 	refreshCtx, cancelRefresh := context.WithCancel(context.Background())
 	return &Store{
 		storage:       objects,
+		destination:   destination,
 		prefix:        prefix,
 		actor:         actor,
 		started:       time.Now(),
@@ -339,6 +347,8 @@ func (s *Store) Close(ctx context.Context) error {
 	return err
 }
 
+const maintenanceWorkers = 4
+
 // One ticker per store. Close cancels the poll before draining writes.
 func (s *Store) maintain() {
 	defer close(s.maintenance)
@@ -348,7 +358,7 @@ func (s *Store) maintain() {
 	// The storage gate already excludes overlapping polls of the same table.
 	var workers sync.WaitGroup
 	defer workers.Wait()
-	slots := make(chan struct{}, 4)
+	slots := make(chan struct{}, maintenanceWorkers)
 	ctx := s.refreshCtx
 	for {
 		select {

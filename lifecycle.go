@@ -73,7 +73,7 @@ func (t *Table) emptyView() *Table {
 
 func (t *Table) load(ctx context.Context) (loaded *Table, err error) {
 	candidate := t.emptyView()
-	candidate.wal, err = wal.Open(t.store.options.WALDir, t.store.prefix, t.id)
+	candidate.wal, err = wal.OpenFor(t.store.options.WALDir, t.store.destination, t.store.prefix, t.id)
 	if err != nil {
 		return nil, err
 	}
@@ -137,7 +137,7 @@ func (t *Table) activate(ctx context.Context) error {
 func (t *Table) install(candidate *Table) {
 	t.mu.Lock()
 	t.records, t.known, t.generation = candidate.records, candidate.known, candidate.generation
-	t.observeIndex(candidate.versioned, candidate.index)
+	t.observeHistory(candidate.versioned, candidate.released)
 	t.visible, t.cursors = candidate.visible, nil
 	t.clock, t.checkpoint, t.shards = candidate.clock, candidate.checkpoint, candidate.shards
 	t.pollDelay, t.skipPolls = 1, 0

@@ -79,6 +79,11 @@ func (t *Table) replay(pos wal.Position, payload []byte) error {
 	if err != nil || !changed {
 		return err
 	}
+	// Limits can change across restarts. Never install an upload queue
+	// that Flush and Close cannot drain.
+	if int64(len(payload))+batchOverhead > t.batchLimit() && !t.mutationFits(m) {
+		return fmt.Errorf("table: WAL mutation exceeds the configured segment limit: %w", ErrTooLarge)
+	}
 	size := int64(len(payload))
 	if err := t.store.reservePending(1, size); err != nil {
 		return err

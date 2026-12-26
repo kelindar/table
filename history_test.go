@@ -456,7 +456,8 @@ func TestVersionChunks(t *testing.T) {
 	}
 	a := open()
 	calls := new(objectCalls)
-	a.store.storage = countedStore{a.store.storage, calls}
+	monitor := &chunkReads{objectStore: countedStore{a.store.storage, calls}}
+	a.store.storage = monitor
 	const count = 3 * version.PageSize / 2
 	var id string
 	for i := 1; i <= count; i++ {
@@ -467,7 +468,19 @@ func TestVersionChunks(t *testing.T) {
 		}
 		require.EqualValues(t, i, pin(t, a))
 	}
+	require.Zero(t, monitor.reads, "local seals should not fetch the prefix chain")
+	a.store.storage = monitor.objectStore
 	checkChunkLayout(t, a, server, calls)
+	// Another writer loads the prefix once, then reuses it.
+	b := open()
+	remote := &chunkReads{objectStore: b.store.storage}
+	b.store.storage = remote
+	for range 2 {
+		v := pin(t, b)
+		require.NoError(t, b.Unpin(ctx, v))
+	}
+	require.Equal(t, 2, remote.reads)
+	b.store.storage = remote.objectStore
 	require.NoError(t, a.compact(ctx))
 	for v := Version(version.PageSize / 2); v > 0; v-- {
 		require.NoError(t, a.Unpin(ctx, v))
@@ -485,6 +498,19 @@ func TestVersionChunks(t *testing.T) {
 	require.Empty(t, server.ListObjects(a.key("segments/")))
 	require.Len(t, server.ListObjects(a.key("checkpoints/")), 1)
 	checkScores(t, ctx, open(), map[string]int64{id: count})
+}
+
+type chunkReads struct {
+	objectStore
+	reads int
+}
+
+func (c *chunkReads) Read(ctx context.Context, key string) ([]byte, error) {
+	data, err := c.objectStore.Read(ctx, key)
+	if err == nil && codec.Validate(version.ChunkTag, data) == nil {
+		c.reads++
+	}
+	return data, err
 }
 
 type interruptChunk struct {
@@ -549,4 +575,19 @@ func checkChunkDamage(t *testing.T, a *Table, server *mock.Server, tip checkpoin
 		require.ErrorIs(t, err, ErrInvalidSegment)
 		require.ErrorIs(t, a.compact(ctx), ErrInvalidSegment)
 	}
+}
+
+func TestRootUpgrade(t *testing.T) {
+	data, err := codec.Pack(objectLiveRoot, struct {
+		Head            checkpoint.Pointer
+		Last            Version
+		Index, Coverage checkpoint.Pointer
+	}{checkpoint.Pointer{ID: "head"}, 5, checkpoint.Pointer{ID: "index", Parts: 1}, checkpoint.Pointer{ID: "coverage", Parts: 2}})
+	require.NoError(t, err)
+	var root tableRoot
+	require.True(t, root.decode(data))
+	require.True(t, root.validIndex())
+	require.EqualValues(t, 5, root.Last)
+	require.EqualValues(t, 2, root.Coverage.Parts)
+	require.Zero(t, root.Released)
 }

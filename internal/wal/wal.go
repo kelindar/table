@@ -32,17 +32,44 @@ type Log struct {
 	writeErr error
 }
 
-// Open locks the stable directory derived from prefix and tableID until Close.
+// OpenFor scopes recovery to one destination. A legacy log has no bucket
+// identity, so only a drained one can be safely left behind.
+func OpenFor(root, destination, prefix, tableID string) (*Log, error) {
+	if root == "" {
+		return nil, nil
+	}
+	legacy := directory(root, prefix, tableID)
+	if _, err := os.Stat(legacy); !errors.Is(err, os.ErrNotExist) {
+		old, err := open(legacy)
+		if err != nil {
+			return nil, err
+		}
+		err = old.Replay(context.Background(), func(Position, []byte) error {
+			return fmt.Errorf("table: legacy WAL %q has no bucket identity, drain it with the previous release on the original bucket", legacy)
+		})
+		if err = errors.Join(err, old.Close()); err != nil {
+			return nil, err
+		}
+	}
+	key := sha256.Sum256(fmt.Appendf(nil, "%q %q %q", destination, prefix, tableID))
+	return open(filepath.Join(root, fmt.Sprintf("v2-%x", key)))
+}
+
+func directory(root, prefix, tableID string) string {
+	key := sha256.Sum256([]byte(prefix + "\x00" + tableID))
+	return filepath.Join(root, fmt.Sprintf("%x", key))
+}
+
+// Open opens a legacy, unscoped log.
 // An empty root disables persistence.
 func Open(root, prefix, tableID string) (*Log, error) {
 	if root == "" {
 		return nil, nil
 	}
-	if err := os.MkdirAll(root, 0o750); err != nil {
-		return nil, fmt.Errorf("table: create WAL directory: %w", err)
-	}
-	key := sha256.Sum256([]byte(prefix + "\x00" + tableID))
-	path := filepath.Join(root, fmt.Sprintf("%x", key[:]))
+	return open(directory(root, prefix, tableID))
+}
+
+func open(path string) (*Log, error) {
 	if err := os.MkdirAll(path, 0o750); err != nil {
 		return nil, fmt.Errorf("table: create WAL directory: %w", err)
 	}

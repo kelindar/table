@@ -6,38 +6,35 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/upload"
 )
 
-// maintenance is serialized by storageGate. A zero threshold requests a
-// sweep even if there are no new segments or the table is asleep.
+// Serialized by storageGate. History releases and periodic sweeps are
+// independent of the backlog of newly uploaded segments.
 type maintenance struct {
-	polled               int64 // lastUsed observed at the last maintenance poll
-	pollDelay, skipPolls int
-	versioned            bool
-	index                checkpoint.Pointer
-	compactAt            int
-	sweepAt              time.Time
-	budget               time.Duration
+	polled                       int64
+	pollDelay, skipPolls         int
+	held                         int // Segments left in the listing after the last prune.
+	versioned                    bool
+	released                     Version
+	sweepAt                      time.Time
+	refreshBudget, compactBudget time.Duration
 }
 
 func (m *maintenance) resetSchedule() {
-	m.compactAt = checkpointSegmentLimit
+	m.held = 0
 	m.sweepAt = time.Now().Add(time.Hour)
 }
 
-func (m *maintenance) observeIndex(versioned bool, index checkpoint.Pointer) {
-	if m.index.ID != "" && m.index != index {
-		m.compactAt = 0
+func (m *maintenance) observeHistory(versioned bool, released Version) {
+	if released != m.released {
+		m.sweepAt = time.Time{}
 	}
-	m.versioned, m.index = versioned, index
+	m.versioned, m.released = versioned, released
 }
 
-func (m *maintenance) forgetSegments(n int) {
-	if m.compactAt > checkpointSegmentLimit {
-		m.compactAt = max(checkpointSegmentLimit, m.compactAt-n)
-	}
+func (m *maintenance) due(segments int) bool {
+	return segments-m.held >= checkpointSegmentLimit || !time.Now().Before(m.sweepAt)
 }
 
 // tryPoll takes storageGate for a resident table or pending cleanup. Never wait while
@@ -50,7 +47,7 @@ func (t *Table) tryPoll() (segments int, ready bool) {
 	if !t.storageGate.TryLock() {
 		return 0, false
 	}
-	if t.records == nil && t.compactAt != 0 {
+	if t.records == nil && !t.sweepAt.IsZero() {
 		t.storageGate.Unlock()
 		return 0, false
 	}
@@ -82,9 +79,7 @@ func (t *Table) maintain(ctx context.Context) {
 	if !due {
 		return
 	}
-	refresh, cancel := context.WithTimeout(ctx, storageAttemptTimeout)
-	defer cancel()
-	err := t.refresh(refresh)
+	err := backgroundAttempt(ctx, &t.refreshBudget, storageAttemptTimeout, t.refresh)
 	t.recordRefresh(err)
 	if err != nil {
 		t.pollDelay = 1
@@ -93,25 +88,21 @@ func (t *Table) maintain(ctx context.Context) {
 	t.mu.RLock()
 	checkpoint := t.afterPoll(active, len(t.known))
 	t.mu.RUnlock()
-	if checkpoint && !t.backgroundCompact(ctx, t.compactBacklog) {
-		return
-	}
 	if evict {
 		t.hibernate(ctx)
+	} else if checkpoint {
+		t.backgroundCompact(ctx, t.compactBacklog)
 	}
 }
 
 func (t *Table) pollDue(segments int) (activeTable, evict, due bool) {
-	if time.Now().After(t.sweepAt) {
-		t.compactAt = 0
-	}
 	// Only back off unused tables. Local activity, a large segment
 	// backlog or the hibernation deadline always forces a poll.
 	used := t.lastUsed.Load()
 	idle := time.Since(t.store.started) - time.Duration(used)
 	interval := t.store.options.RefreshInterval
 	active := used != t.polled || idle < interval
-	if !active && t.skipPolls > 0 && segments < t.compactAt && idle < interval*idleIntervals {
+	if !active && t.skipPolls > 0 && !t.due(segments) && idle < interval*idleIntervals {
 		t.skipPolls--
 		return false, false, false
 	}
@@ -121,7 +112,7 @@ func (t *Table) pollDue(segments int) (activeTable, evict, due bool) {
 
 // Back off only when the latest refresh found no work on an idle table.
 func (m *maintenance) afterPoll(active bool, segments int) bool {
-	checkpoint := segments >= m.compactAt
+	checkpoint := m.due(segments)
 	if !active && !checkpoint && m.pollDelay > 0 {
 		m.pollDelay = min(2*m.pollDelay, 4)
 		m.skipPolls = m.pollDelay - 1
@@ -183,28 +174,38 @@ func (t *Table) hibernate(ctx context.Context) {
 	t.covered, t.prefix = snapshot{}, snapshot{}
 }
 
-// A checkpoint can take many round trips. Give it its own deadline and
-// grow the budget on timeouts. Store shutdown still cancels it immediately.
-func (t *Table) backgroundCompact(ctx context.Context, run func(context.Context) error) (ok bool) {
-	var err error
-	if t.budget == 0 {
-		t.budget = 30 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(ctx, t.budget)
+// Bound each background operation separately. Sharded reads can need
+// many round trips. Retain the learned budget across successful polls.
+func backgroundAttempt(ctx context.Context, budget *time.Duration, initial time.Duration, run func(context.Context) error) error {
+	*budget = max(initial, *budget)
+	attempt, cancel := context.WithTimeout(ctx, *budget)
 	defer cancel()
+	err := run(attempt)
+	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		*budget = min(*budget*2, 24*time.Hour)
+	}
+	return err
+}
+
+func (t *Table) backgroundCompact(ctx context.Context, run func(context.Context) error) (ok bool) {
+	// Keep one worker available for refresh. A deferred compaction
+	// remains due and can retry on the next poll.
+	busy := t.store.compacting.Add(1)
+	defer t.store.compacting.Add(-1)
+	if busy >= maintenanceWorkers {
+		return false
+	}
+	var err error
 	defer func() {
 		if v := recover(); v != nil {
 			err = fmt.Errorf("table: compaction panic: %v", v)
 		}
-		if errors.Is(err, context.DeadlineExceeded) {
-			t.budget = min(2*t.budget, 24*time.Hour)
-		}
 		if err != nil {
-			t.compactAt = 0
+			t.sweepAt = time.Time{}
 			t.recordCompaction(err)
 		}
 	}()
-	err = run(ctx)
+	err = backgroundAttempt(ctx, &t.compactBudget, 30*time.Second, run)
 	return err == nil
 }
 
@@ -218,21 +219,11 @@ func (t *Table) compact(ctx context.Context) error {
 	t.mu.RLock()
 	sleeping, hasSegments := t.records == nil, len(t.known) > 0
 	t.mu.RUnlock()
-	if sleeping && t.compactAt != 0 {
+	if sleeping && !t.sweepAt.IsZero() {
 		return nil
 	}
-	if !hasSegments && !t.versioned {
-		// An interrupted first pin may leave objects without a root.
-		// Only a fresh publication can fence concurrent proposals.
-		entries, err := t.list(ctx, "checkpoints")
-		if err != nil {
-			return err
-		}
-		if len(entries) == 0 {
-			t.resetSchedule()
-			t.recordCompaction(nil)
-			return nil
-		}
+	if !hasSegments && !t.versioned && time.Now().Before(t.sweepAt) {
+		return nil
 	}
 	plan, err := t.checkpointObjects(ctx)
 	if err != nil {
@@ -248,9 +239,9 @@ func (t *Table) compact(ctx context.Context) error {
 	// Pinned segments stay visible in listings. Wait for a fresh backlog
 	// instead of rebuilding the same checkpoint on every poll.
 	t.resetSchedule()
-	t.compactAt += len(plan.names) - len(names)
-	if len(names) >= checkpointSegmentLimit && len(names) == len(plan.names) {
-		t.compactAt = 0 // Retire the now-empty coverage list on the next poll.
+	t.held = len(plan.names) - len(names)
+	if t.versioned && len(names) >= checkpointSegmentLimit && t.held == 0 {
+		t.sweepAt = time.Time{} // Retire the now-empty coverage list on the next poll.
 	}
 	return nil
 }

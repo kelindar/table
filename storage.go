@@ -71,7 +71,7 @@ scan:
 		if err != nil {
 			return err
 		}
-		t.observeIndex(root.Last != 0, root.Index)
+		t.observeHistory(root.Last != 0, root.Released)
 		if root.Coverage != t.covered.Head {
 			t.covered = snapshot{}
 		}
@@ -117,7 +117,7 @@ scan:
 		t.mu.Lock()
 		before := len(t.known)
 		maps.DeleteFunc(t.known, func(_ string, g uint64) bool { return g != t.generation })
-		t.forgetSegments(before - len(t.known))
+		t.held = max(0, t.held-(before-len(t.known)))
 		t.mu.Unlock()
 		return ctx.Err()
 	}

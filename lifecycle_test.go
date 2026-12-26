@@ -134,7 +134,7 @@ func TestWakeClosing(t *testing.T) {
 	hibernateTable(ctx, t, table)
 
 	// Leave a recovered mutation in the sleeping table's log.
-	log, err := wal.Open(store.options.WALDir, store.prefix, table.id)
+	log, err := wal.OpenFor(store.options.WALDir, store.destination, store.prefix, table.id)
 	require.NoError(t, err)
 	payload, err := codec.Pack(objectMutation, mutation{ID: "recovered", Stamp: stamp{Physical: 1, Actor: "writer"}, Existence: existenceVisible})
 	require.NoError(t, err)

@@ -417,7 +417,7 @@ func BenchmarkRecovery(b *testing.B) {
 	defer func() { assert.NoError(b, store.Close(ctx)) }()
 	schema := testSchema()
 	table := &Table{store: store, id: "items", fields: mustFields(schema), hash: schemaHash(schema), maxRowBytes: column.RowSizeLimit(schema, store.options.MaxValueBytes)}
-	log, err := wal.Open(store.options.WALDir, store.prefix, table.id)
+	log, err := wal.OpenFor(store.options.WALDir, store.destination, store.prefix, table.id)
 	require.NoError(b, err)
 	value := cell{Type: column.Text, Text: strings.Repeat("x", 15<<10)}
 	for i := range maxPending {
@@ -894,4 +894,33 @@ func runCrashWriter(t *testing.T, dir string) {
 		})
 	}
 	wg.Wait()
+}
+
+func TestWALDestination(t *testing.T) {
+	ctx := t.Context()
+	server, bucket := testBucket(t)
+	dir := t.TempDir()
+	opts := []Option{WithBucket(bucket), WithWAL(dir), WithFlushInterval(time.Hour)}
+	const location = "s3://table-test/recovery"
+	writer := mustStore(t, location, opts...)
+	items := mustOpen(ctx, t, writer, "items", testSchema())
+	row, r := writeValues(t, items, ctx, "", map[string]any{nameField: strings.Repeat("x", 512)})
+	require.NoError(t, r.err)
+	// Simulate a restart with a durable local write but no upload.
+	writer.cancelRefresh()
+	require.NoError(t, writer.stopUploads())
+	_, other := testBucket(t)
+	peer := mustStore(t, location, WithBucket(other), WithWAL(dir))
+	assert.Zero(t, mustOpen(ctx, t, peer, "items", testSchema()).Stats().Rows)
+	require.NoError(t, peer.Close(ctx))
+	for _, limit := range []Option{WithMaxBatchBytes(256), WithMaxObjectBytes(256)} {
+		small := mustStore(t, location, append(opts, limit)...)
+		_, err := small.Open(ctx, "items", nil)
+		require.ErrorIs(t, err, ErrTooLarge)
+		require.NoError(t, small.Close(ctx))
+	}
+	restored := mustStore(t, location, WithBucket(testBucketAt(server.URL())), WithWAL(dir))
+	recovered := mustOpen(ctx, t, restored, "items", nil)
+	mustRead(ctx, t, historical(t, recovered, pin(t, recovered)), row.ID())
+	require.NoError(t, restored.Close(ctx))
 }

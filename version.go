@@ -3,6 +3,7 @@ package table
 import (
 	"context"
 	"slices"
+	"time"
 
 	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/codec"
@@ -28,10 +29,11 @@ type tableRoot struct {
 	Last     Version
 	Index    checkpoint.Pointer
 	Coverage checkpoint.Pointer // Live-only, never retained by a pin.
+	Released Version            // Count of successful releases, including those between polls.
 }
 
 func (root tableRoot) validIndex() bool {
-	return root.Last != 0 && version.ValidParts(root.Index) && version.ValidParts(root.Coverage) && (root.Coverage.ID == "" || root.Head.ID != "")
+	return root.Last != 0 && root.Released <= root.Last && version.ValidParts(root.Index) && version.ValidParts(root.Coverage) && (root.Coverage.ID == "" || root.Head.ID != "")
 }
 
 type snapshot struct {
@@ -95,9 +97,6 @@ func (t *Table) Unpin(ctx context.Context, v Version) error {
 	}
 	return t.run(ctx, func(ctx context.Context) error {
 		_, err := t.changeVersion(ctx, v)
-		if err == nil {
-			t.compactAt = 0
-		}
 		return err
 	})
 }
@@ -116,7 +115,7 @@ func (t *Table) changeVersion(ctx context.Context, remove Version) (Version, err
 		if err != nil {
 			return 0, err
 		}
-		t.observeIndex(root.Last != 0, root.Index)
+		t.observeHistory(root.Last != 0, root.Released)
 		previous := root.Index
 		var change pageChange
 		err = t.updateIndex(ctx, &root, remove, &change)
@@ -133,10 +132,10 @@ func (t *Table) changeVersion(ctx context.Context, remove Version) (Version, err
 		ok, err := t.publishRoot(ctx, etag, root)
 		switch {
 		case err != nil:
-			t.compactAt = 0 // Publication may have left an unreachable proposal.
+			t.sweepAt = time.Time{} // Publication may have left an unreachable proposal.
 			return 0, err
 		case ok:
-			t.versioned, t.index = true, root.Index
+			t.observeHistory(true, root.Released)
 			t.discardParts(ctx, previous)
 			t.discardParts(ctx, change.before)
 			return root.Last, nil

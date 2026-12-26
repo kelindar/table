@@ -259,8 +259,10 @@ If a price looks stale, check `books.Stats().LastRefresh` and
 
 The store automatically checkpoints durable writes and prunes the segments
 covered by each published checkpoint unless a pinned version needs them.
-Background checkpoints run independently of the refresh deadline. The
-store allows more time on the next attempt if a checkpoint times out.
+Background refresh and checkpointing have separate deadlines. If either
+times out, the store allows more time for that operation on its next attempt.
+Releasing a version schedules cleanup. Creating a version leaves the normal
+checkpoint threshold unchanged.
 Check `books.Stats().CompactionError` for cleanup failures. Active tables
 periodically check for objects left behind by interrupted publications.
 Closing the store drains pending writes and attempts a final cleanup.
@@ -341,6 +343,14 @@ Wait for `store.Flush(ctx)` to succeed before retrying the rejected write.
 By default, a crash can lose writes that haven't reached S3. Pass
 `table.WithWAL(dir)` to `table.New` to save accepted writes in a local
 write-ahead log. Give each writer its own directory and reuse it on
-restart to recover pending writes.
+restart to recover pending writes. Recovery uses the S3 endpoint, bucket,
+prefix and table name. Changing destinations leaves the original log in
+place. If a smaller batch or object limit prevents recovery, restore the
+previous limits and reopen the store.
+
+When upgrading with WAL enabled, flush and close each writer on its original
+bucket before upgrading. Older logs do not identify the bucket. If an older
+log still contains records, open it with the previous release on the original
+destination and drain it before retrying the upgrade.
 
 [Go reference](https://pkg.go.dev/github.com/kelindar/table) · [Store options](options.go) · [Apache 2.0 license](LICENSE)
