@@ -174,7 +174,6 @@ type execution struct {
 	binding binder
 	reader  table.RowReader
 	group   *aggregate.Plan
-	order   orderBuffer
 	entries map[ast.Expr]cachedExpr
 	text    []*parameter
 }
@@ -185,19 +184,6 @@ func (b *binder) rowReader() *table.RowReader {
 		b.reader = new(table.RowReader)
 	}
 	return b.reader
-}
-
-// Only the backing arrays survive an execution. Bound expressions and
-// rows can refer to arguments and snapshots, so release them on every exit.
-func (o *orderBuffer) release(e *execution) {
-	if cap(o.hits) > 65 || cap(o.keys) > 1024 {
-		e.order = orderBuffer{}
-		return
-	}
-	clear(o.hits)
-	clear(o.terms)
-	clear(o.keys[:cap(o.keys)])
-	e.order = orderBuffer{hits: o.hits[:0], ranks: o.ranks[:0], terms: o.terms, keys: o.keys[:0]}
 }
 
 func (e *execution) reset() {

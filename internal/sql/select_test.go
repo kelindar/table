@@ -84,15 +84,17 @@ func TestOrderAllocations(t *testing.T) {
 	assert.Len(t, m.keys, 4)
 	assert.Len(t, m.ranks, 1)
 
-	// Reuse small buffers after clearing values. Drop either oversized array.
-	var e execution
-	m.release(&e)
-	assert.Zero(t, m.keys[0])
-	assert.Equal(t, cap(m.keys), cap(e.order.keys))
-	for _, large := range []orderBuffer{{hits: make([]hit, 66)}, {keys: make([]record.Value, 1025)}} {
-		e.order = large
-		large.release(&e)
-		assert.Zero(t, e.order)
+	// Pooled arrays must not retain sort keys, bound readers or rows.
+	keys, terms, hits := m.keys, m.terms, m.hits
+	m.hits[0].catalogRow = 5
+	require.True(t, m.reset())
+	assert.Zero(t, keys[0])
+	assert.Zero(t, terms[0])
+	assert.Zero(t, hits[0])
+	assert.Equal(t, cap(keys), cap(m.keys))
+	assert.Empty(t, m.ranks)
+	for _, large := range []ranking{{hits: make([]hit, 1281)}, {keys: make([]record.Value, 4097)}, {terms: make(record.Order, 65)}} {
+		assert.False(t, large.reset())
 	}
 }
 
@@ -154,4 +156,23 @@ func TestRankBudget(t *testing.T) {
 	key = "aaaaa"
 	require.ErrorContains(t, r.add(&b, &row, nil), "buffer exceeds")
 	require.Equal(t, "bbb", r.keys[2*r.ranks[0]+1].Text)
+}
+
+// A bounded heap must choose the same IDs as a full sort, even when
+// the cutoff falls inside a run of NULLs or equal scores.
+func TestRankCutoff(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE scores (score REAL, tag TEXT)")
+	mustRun(t, e, "INSERT INTO scores(score) VALUES (3),(-2),(3),(3),(1)")
+	mustRun(t, e, "INSERT INTO scores(tag) VALUES ('a'),('b'),('c')")
+	for _, order := range []string{"ASC NULLS LAST", "ASC NULLS FIRST", "DESC NULLS FIRST", "DESC NULLS LAST"} {
+		t.Run(order, func(t *testing.T) {
+			query := "SELECT _id, score FROM scores ORDER BY score " + order
+			all := mustRun(t, e, query).Values
+			require.Len(t, all, 16)
+			assert.Equal(t, all[:2], mustRun(t, e, query+" LIMIT 1").Values)
+			assert.Equal(t, all[2:6], mustRun(t, e, query+" LIMIT 2 OFFSET 1").Values)
+			assert.Equal(t, all[4:12], mustRun(t, e, query+" LIMIT 4 OFFSET 2").Values)
+		})
+	}
 }

@@ -8,6 +8,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kelindar/table"
@@ -80,16 +81,34 @@ type hit struct {
 // Both the heap and the final sort move positions, leaving rows and keys
 // in place. Once full, reuse the last evicted slot for the next candidate.
 type ranking struct {
-	orderBuffer
 	keep, index int
 	next        int
+	hits        []hit
+	ranks       []int
+	terms       record.Order
+	keys        []record.Value
 }
 
-type orderBuffer struct {
-	hits  []hit
-	ranks []int
-	terms record.Order
-	keys  []record.Value
+// Only scratch arrays are shared between queries. Drop large sorts and
+// clear every bound expression and borrowed row before returning to the pool.
+var rankings sync.Pool
+
+func acquireRanking() *ranking {
+	if r, ok := rankings.Get().(*ranking); ok {
+		return r
+	}
+	return new(ranking)
+}
+
+func (r *ranking) reset() bool {
+	if cap(r.hits) > 1280 || cap(r.keys) > 4096 || cap(r.terms) > 64 {
+		return false
+	}
+	clear(r.hits)
+	clear(r.terms)
+	clear(r.keys)
+	*r = ranking{hits: r.hits[:0], ranks: r.ranks[:0], terms: r.terms[:0], keys: r.keys[:0]}
+	return true
 }
 
 func (r *ranking) compare(a, b int) int {
@@ -110,7 +129,7 @@ type selection struct {
 	out                 Result
 	fields              []record.Expression
 	groups              *aggregate.Plan
-	ranked              ranking
+	ranked              *ranking
 	counting, distinct  bool
 	count               int64
 	limit, offset, keep int
@@ -119,9 +138,13 @@ type selection struct {
 func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectStatement, stmt *Statement) (Result, error) {
 	b.shareDistance = b.mode == writeCandidates || n.WhereExpr != nil || len(n.Columns) > 1 || len(n.OrderingTerms) > 1
 	var s selection
-	if len(n.OrderingTerms) > 0 && b.execution != nil {
-		s.ranked.orderBuffer = b.execution.order
-		defer s.ranked.release(b.execution)
+	if len(n.OrderingTerms) > 0 {
+		s.ranked = acquireRanking()
+		defer func() {
+			if s.ranked.reset() {
+				rankings.Put(s.ranked)
+			}
+		}()
 	}
 	ids, err := s.bind(ctx, b, n, stmt, new([1]string))
 	if err != nil {
@@ -145,7 +168,7 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 		stream := rowStream{reader: reader, binder: b, fields: s.fields, limit: s.limit, offset: s.offset}
 		return stream.open(ctx, t, s.out, stmt.projection, s.keep)
 	}
-	if s.groups == nil && len(n.OrderingTerms) > 0 {
+	if s.groups == nil && s.ranked != nil {
 		if err := s.ranked.init(ctx, b, t, ids != nil, s.keep); err != nil {
 			return s.out, err
 		}
@@ -275,7 +298,7 @@ func (s *selection) add(b *binder, row *table.Row, reader *table.RowReader) erro
 		return b.meter.Buffer(s.groups.Rows)
 	case s.counting:
 		s.count++
-	case s.ranked.keep > 0:
+	case s.ranked != nil:
 		return s.ranked.add(b, row, reader)
 	case s.offset > 0:
 		s.offset--
@@ -298,7 +321,7 @@ func (s *selection) finish(ctx context.Context, b *binder, reader *table.RowRead
 		return s.groups.Finish(ctx, s.out, s.offset, s.limit)
 	case s.counting && s.offset == 0:
 		s.out.Values = []any{s.count}
-	case len(s.ranked.ranks) > s.offset:
+	case s.ranked != nil && len(s.ranked.ranks) > s.offset:
 		return s.sorted(ctx, b, reader)
 	}
 	return s.out, ctx.Err()
@@ -337,7 +360,7 @@ func (s *selection) sorted(ctx context.Context, b *binder, reader *table.RowRead
 }
 
 func (s *selection) bindOrder(ctx context.Context, b *binder, terms []*ast.OrderingTerm) error {
-	r := &s.ranked
+	r := s.ranked
 	r.terms = slices.Grow(r.terms[:0], len(terms))[:len(terms)]
 	r.index = -1
 	for i, term := range terms {
@@ -409,35 +432,50 @@ func (r *ranking) init(ctx context.Context, b *binder, t *table.Table, lookup bo
 	return nil
 }
 
-func (r *ranking) read(reader *table.RowReader) []record.Value {
+func (r *ranking) slot() []record.Value {
 	i := r.next
 	if i == len(r.hits) {
 		r.hits = append(r.hits, hit{})
 		r.keys = slices.Grow(r.keys, len(r.terms))[:len(r.keys)+len(r.terms)]
 	}
 	base := i * len(r.terms)
+	return r.keys[base : base+len(r.terms)]
+}
+
+func (r *ranking) read(reader *table.RowReader) []record.Value {
+	keys := r.slot()
 	for j := range r.terms {
 		f := &r.terms[j]
-		key := &r.keys[base+j]
-		switch {
-		case f.Number != nil:
-			key.Real, key.Valid = f.Number(reader)
-		case f.DirectText():
-			key.Text, key.Valid = reader.BorrowText(f.Name)
-		default:
-			*key = record.ReadValue(f.Expression, reader)
+		if f.DirectText() {
+			keys[j].Text, keys[j].Valid = reader.BorrowText(f.Name)
+		} else {
+			keys[j] = record.ReadValue(f.Expression, reader)
 		}
 	}
-	return r.keys[base : base+len(r.terms)]
+	return keys
 }
 
 // Borrow text for comparisons. Only winners need to own it beyond Reset.
 func (r *ranking) add(b *binder, row *table.Row, reader *table.RowReader) error {
 	i := r.next
-	keys := r.read(reader)
 	full := len(r.ranks) == r.keep
-	if full && r.compareKey(i, row.ID(), r.ranks[0]) >= 0 {
-		return nil
+	var keys []record.Value
+	// Most rows miss a small numeric LIMIT. Check the cutoff before
+	// touching the scratch slot, using the same NULL and tie rules.
+	if full && len(r.terms) == 1 && r.terms[0].Number != nil {
+		var key record.Value
+		key.Real, key.Valid = r.terms[0].Number(reader)
+		top := r.ranks[0]
+		if c := r.terms[0].Compare(&key, &r.keys[top]); c > 0 || c == 0 && row.ID() >= r.hits[top].row.ID() {
+			return nil
+		}
+		keys = r.slot()
+		keys[0] = key
+	} else {
+		keys = r.read(reader)
+		if full && r.compareKey(i, row.ID(), r.ranks[0]) >= 0 {
+			return nil
+		}
 	}
 	if err := r.reserve(b.meter, i); err != nil {
 		return err
