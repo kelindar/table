@@ -246,8 +246,7 @@ func (t *Table) retryCheckpoint(ctx context.Context, etag string, err error) (bo
 	}
 }
 
-// Only a refresh retains decoded small rows. Compaction can copy the
-// existing frames of unchanged records directly to the new checkpoint.
+// Compaction retains durable frames. Readers can cache small unpacked rows.
 type checkpointMode uint8
 
 const (
@@ -259,6 +258,9 @@ func (t *Table) readCheckpointObject(ctx context.Context, id string, mode checkp
 	data, err := t.store.storage.Read(ctx, t.key(path.Join("checkpoints", id+".bin")))
 	if err != nil {
 		return diskCheckpoint{}, fmt.Errorf("table: read checkpoint object: %w", err)
+	}
+	if len(data) > 5 && data[5] == objectColumns {
+		return t.unpackColumns(data)
 	}
 	var checkpoint diskCheckpoint
 	if err := codec.Unpack(objectCheckpoint, data, &checkpoint); err != nil {
@@ -280,10 +282,15 @@ func (t *Table) mergeCheckpoint(checkpoint diskCheckpoint) error {
 		t.records = checkpoint.Records
 		t.cursors = nil // Existing cursors still own their empty map.
 		t.visible = 0
+		indexed := len(t.records) >= blockRows
 		for _, r := range t.records {
+			indexed = indexed || r.Base != nil
 			if r.Exists {
 				t.visible++
 			}
+		}
+		if indexed {
+			t.initColumns()
 		}
 		if t.records == nil {
 			t.records = make(map[string]recordState)
@@ -294,6 +301,7 @@ func (t *Table) mergeCheckpoint(checkpoint diskCheckpoint) error {
 			if !found {
 				t.track(id, current, record.Exists)
 				t.records[id] = record
+				t.indexRow(id, nil, record)
 				continue
 			}
 			merged, err := mergeRecord(current, record, t.fields)
@@ -302,6 +310,7 @@ func (t *Table) mergeCheckpoint(checkpoint diskCheckpoint) error {
 			}
 			t.track(id, current, merged.Exists)
 			t.records[id] = merged
+			t.indexRow(id, current.Base, merged)
 		}
 	}
 	for _, name := range checkpoint.Coverage {
@@ -345,8 +354,11 @@ func (t *Table) validateCheckpoint(checkpoint diskCheckpoint, mode checkpointMod
 	var buf rowBuffer
 	for id, record := range checkpoint.Records {
 		switch {
-		case validateID(id) != nil, !validStamp(record.Existence), newer(record.Existence, checkpoint.MaxClock):
+		case !validRecord(id, record, checkpoint.MaxClock):
 			return ErrInvalidSegment
+		case record.Base != nil:
+			// Already validated on load. Field edits detach the immutable slot.
+			continue
 		case len(record.Payload) == 0 && len(record.Fields) == 0:
 			continue
 		}
@@ -362,6 +374,10 @@ func (t *Table) validateCheckpoint(checkpoint diskCheckpoint, mode checkpointMod
 		}
 	}
 	return nil
+}
+
+func validRecord(id string, r recordState, clock stamp) bool {
+	return validateID(id) == nil && validStamp(r.Existence) && !newer(r.Existence, clock)
 }
 
 func (t *Table) validateHeader(checkpoint diskCheckpoint) error {
@@ -428,38 +444,30 @@ func (t *Table) validFields(raw rowPayload, fields map[string]stamp, maxClock st
 // immutable; current field stamps change only after the replacement is prepared.
 func mergeRecord(current, incoming recordState, defs fields) (recordState, error) {
 	var raw rowPayload
-	source := Row{payload: incoming.Payload}
+	source := Row{payload: incoming.Payload, base: incoming.Base}
+	var buf rowBuffer
 	for field, marker := range incoming.Fields {
 		if old, ok := current.Fields[field]; ok && !newer(marker, old) {
 			continue
 		}
-		doc, err := source.decode()
-		if err != nil {
-			return recordState{}, err
+		d := defs[field]
+		if source.base == nil && !d.Kind.Binary() {
+			d.Kind = column.JSON // Preserve legacy literals.
 		}
-		if err := raw.load(current.Payload, 0); err != nil {
-			return recordState{}, err
-		}
-		input := codec.Lookup(doc, field)
-		if !input.Exists() {
+		value, _, err := source.lookup(field, d, &buf)
+		if err != nil || value.Type == 0 {
 			return recordState{}, ErrInvalidSegment
 		}
-		// Preserve the stored literal, including dictionary indices.
-		// Binary offsets must be relocated into the destination.
-		value := cell{Type: column.JSON, Text: input.Raw}
-		if d := defs[field]; d.Kind.Binary() {
-			var ok bool
-			value, ok = storedCell(input, d, source.data)
-			if !ok {
-				return recordState{}, ErrInvalidSegment
-			}
+		if err := raw.loadRecord(current, defs); err != nil {
+			return recordState{}, err
 		}
 		if err := raw.patch(field, value, defs); err != nil {
 			return recordState{}, err
 		}
 	}
 	if raw.json != nil {
-		current.Payload = raw.freeze(cacheRows)
+		current.Payload = raw.freeze(keepFrames)
+		current.Base = nil
 		if current.Fields == nil {
 			current.Fields = make(map[string]stamp, len(incoming.Fields))
 		}

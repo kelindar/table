@@ -10,6 +10,7 @@ import (
 	"path"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/codec"
@@ -337,6 +338,9 @@ func (t *Table) validateValue(id string, value cell) error {
 			return ErrInvalidSegment
 		}
 	case column.Text, column.Blob, column.JSON, column.Vector8, column.Vector16, column.Vector32:
+		if value.Type == column.Text && !utf8.ValidString(value.Text) {
+			return ErrInvalidSegment
+		}
 		if value.Type == column.JSON {
 			normalized, ok := codec.NormalizeJSON(value.Text)
 			if !ok || normalized != value.Text {

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/kelindar/table/internal/column"
 	"github.com/kelindar/table/internal/heap"
 )
 
@@ -55,8 +56,9 @@ func wildcard(pattern, many, one string) (func(string) bool, error) {
 	return matcher("(?s)^" + quoted + "$")
 }
 
-// Hit keeps the immutable compressed payload, never the decoded vector.
+// Hit keeps the immutable block reference or delta payload, never the decoded vector.
 type Hit struct {
+	Base     *column.Ref
 	ID       string
 	Payload  []byte
 	Distance float64

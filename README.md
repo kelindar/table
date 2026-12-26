@@ -270,6 +270,25 @@ without reloading their rows. The store reserves one worker for ordinary
 polls when checkpoints or extended refresh retries are running.
 Closing the store drains pending writes and attempts a final cleanup.
 
+### Column storage
+
+The table groups rows into immutable blocks. Each field has a presence
+bitmap, and a separate visibility bitmap tracks deletes and restores.
+Numbers and vectors use fixed-width packed values. Text and blobs use
+byte offsets. The internal `_row` column holds residual JSON fields and
+does not reserve a name in your schema. Recent edits stay in a small
+batch of rows until the next block fills.
+
+Vector search scores the packed column directly and checks recent edits
+in the same scan. It remains an exact scan over the stored vectors.
+Versions reuse unchanged checkpoint shards. Changing one field can
+rewrite its shard at compaction.
+
+This release reads existing row checkpoints and writes column blocks
+when a shard fits the format. Small or oversized shards keep the row
+encoding. Older readers cannot open column checkpoints. Upgrade all
+clients sharing a prefix together before allowing automatic checkpoints.
+
 ### Keeping a table version
 
 Pin a catalog before changing prices. Save the returned number to reopen
@@ -305,7 +324,7 @@ Only `Pin` creates a version. Uploads, receipt waits, flushes and checkpoints
 do not. This release reads older versions and writes a compact format
 that older clients cannot read. Upgrade clients sharing a versioned table
 together, before any writes or automatic checkpoints. Tables that never
-use versioning keep their original format.
+use versioning need no version index.
 
 `Version` loads a read-only table into memory. Reads, scans and vector
 searches stay on that version. Writes and `Refresh` return `table.ErrReadOnly`.

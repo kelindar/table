@@ -166,7 +166,7 @@ func (t *Table) writeManifest(ctx context.Context, m checkpoint.Manifest) (check
 	if err != nil {
 		return head, err
 	}
-	data, err := codec.Pack(objectCheckpoint, m.Meta)
+	data, err := t.packCheckpoint(m.Meta)
 	if err != nil {
 		return head, err
 	}
@@ -247,7 +247,7 @@ func (t *Table) publishShard(ctx context.Context, m *checkpoint.Manifest, end ui
 	if err := t.validateCheckpoint(c, keepFrames); err != nil {
 		return err
 	}
-	data, err := codec.Pack(objectCheckpoint, c)
+	data, err := t.packCheckpoint(c)
 	if err != nil {
 		return err
 	}

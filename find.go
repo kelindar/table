@@ -4,7 +4,6 @@ import (
 	"context"
 	"iter"
 
-	"github.com/kelindar/table/internal/codec"
 	column "github.com/kelindar/table/internal/schema"
 	"github.com/kelindar/table/internal/search"
 	"github.com/kelindar/table/internal/simd"
@@ -58,45 +57,36 @@ func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Mat
 				yield(Match{}, err)
 				return
 			}
-			if len(row.payload) == 0 {
-				continue
-			}
 			view := row
-			raw, err := view.unpack(&buf)
+			value, packed, err := view.lookup(field, d, &buf)
 			if err != nil {
 				yield(Match{}, err)
 				return
 			}
-			input := codec.Lookup(raw, field)
-			if !input.Exists() {
-				continue
-			}
 			if match != nil {
-				value, valid := storedCell(input, d, view.data)
-				if !valid {
-					yield(Match{}, invalidField(field))
-					return
-				}
-				if match(value) && !yield(Match{Row: row}, nil) {
+				if value.Type != 0 && match(value) && !yield(Match{Row: row}, nil) {
 					return
 				}
 				continue
 			}
-			packed, valid := binaryField(input, d, view.data)
+			if len(packed) == 0 {
+				continue
+			}
+			distance, valid := vector.DistancePacked(d.Kind.VectorWidth().Packed(packed))
 			if !valid {
-				yield(Match{}, invalidField(field))
-				return
+				continue
 			}
-			if distance, valid := vector.DistancePacked(d.Kind.VectorWidth().Packed(packed)); valid {
-				hits = append(hits, search.Hit{ID: row.id, Payload: row.payload, Distance: distance})
+			if hits == nil && row.base != nil {
+				hits = make([]search.Hit, 0, t.columns.count(field))
 			}
+			hits = append(hits, search.Hit{ID: row.id, Payload: row.payload, Base: row.base, Distance: distance})
 		}
 		for hit := range search.Nearest(hits) {
 			if err := ctx.Err(); err != nil {
 				yield(Match{}, err)
 				return
 			}
-			if !yield(Match{Row: t.row(hit.ID, hit.Payload), Distance: hit.Distance}, nil) {
+			if !yield(Match{Row: t.recordRow(hit.ID, hit.Payload, hit.Base), Distance: hit.Distance}, nil) {
 				return
 			}
 		}

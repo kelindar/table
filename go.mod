@@ -4,6 +4,7 @@ go 1.27.0
 
 require (
 	github.com/kelindar/binary v1.2.3
+	github.com/kelindar/bitmap v1.6.1
 	github.com/kelindar/s3 v0.4.3
 	github.com/klauspost/compress v1.21.0
 	github.com/rqlite/sql v0.0.0-20261016220845-5c0832fea6e1
@@ -18,6 +19,8 @@ require (
 )
 
 require (
+	github.com/kelindar/simd v1.2.0 // indirect
+	github.com/klauspost/cpuid/v2 v2.3.0 // indirect
 	github.com/molecule-man/go-brrr v1.3.2-0.20261101111244-7f3bd1ff320b // indirect
 	github.com/tidwall/match v1.2.2 // indirect
 	github.com/tidwall/pretty v1.3.2 // indirect

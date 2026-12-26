@@ -1,0 +1,317 @@
+package table
+
+import (
+	"context"
+	"fmt"
+	"math/rand/v2"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/kelindar/table/internal/codec"
+	"github.com/kelindar/table/internal/simd"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const (
+	vector768    = "VECTOR32(768)"
+	vec8Pair     = "VECTOR8(2)"
+	residualName = "_row"
+)
+
+func TestColumnVersions(t *testing.T) {
+	ctx := t.Context()
+	srv, bucket := testBucket(t)
+	srv.SetRequestLogging(false)
+	schema := Schema{"n": integerType, priceField: realType, "ok": booleanType, "at": dateTimeType, residualName: textType, "tag": "TEXT IN ('a','b')", "doc": jsonType, "raw": blobType, "v": vec32Pair, "v16": vec16Pair, "v8": vec8Pair}
+	open := func() *Table {
+		s := mustStore(t, "s3://table-test/columns", WithBucket(bucket), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
+		t.Cleanup(func() { assert.NoError(t, s.Close(context.Background())) })
+		return mustOpen(ctx, t, s, "items", schema)
+	}
+	a := open()
+	id, want := fillColumnTable(t, a)
+	require.NoError(t, a.store.Flush(ctx))
+	require.NoError(t, a.compact(ctx))
+	v := pin(t, a)
+	b := open()
+	require.NotEmpty(t, b.columns.pages)
+	check := func(tbl *Table) { checkColumnRow(t, tbl, id, want) }
+	check(b)
+	editColumnTable(t, a, b, id)
+	require.NoError(t, b.store.Flush(ctx))
+	require.NoError(t, b.compact(ctx))
+	latest := pin(t, b)
+	c := open()
+	check(historical(t, c, v))
+	live := historical(t, c, latest)
+	r := mustRead(ctx, t, live, id)
+	n, _ := r.Get[int64]("n")
+	price, _ := r.Get[float64](priceField)
+	require.EqualValues(t, -3, n)
+	require.Equal(t, 4.5, price)
+	require.NoError(t, c.Unpin(ctx, v))
+	require.NoError(t, c.compact(ctx))
+}
+
+func TestColumnChurn(t *testing.T) {
+	ctx := t.Context()
+	tbl := benchmarkReadTable()
+	tbl.visible = len(tbl.records)
+	tbl.initColumns()
+	require.Len(t, tbl.columns.pages, 1)
+	for i := range blockRows + 20 {
+		id := fmt.Sprintf("row-%04d", i%blockRows)
+		require.NoError(t, tbl.apply(mutation{ID: id, Field: scoreField, Value: cell{Type: tbl.fields[scoreField].Kind, Number: float64(i + 1)}, Stamp: stamp{Physical: int64(i + 2), Actor: "edit"}}))
+	}
+	seen := map[string]bool{}
+	for r, err := range tbl.Each(ctx) {
+		require.NoError(t, err)
+		require.False(t, seen[r.ID()])
+		seen[r.ID()] = true
+	}
+	require.Len(t, seen, blockRows)
+	require.Len(t, tbl.columns.pages, 1)
+}
+
+func BenchmarkColumnFind(b *testing.B) {
+	const dims = 768
+	for _, n := range []int{1024, 16384} {
+		tbl := &Table{store: &Store{started: time.Now()}, fields: mustFields(Schema{"v": vector768}), records: make(map[string]recordState, n)}
+		v := make([]float32, dims)
+		for i := range n {
+			for j := range v {
+				v[j] = float32((i*137+j*37)%997) / 997
+			}
+			data := make([]byte, dims*4)
+			simd.Pack(data, v, 32)
+			tbl.records[strconv.Itoa(i)] = recordState{Exists: true, Payload: codec.Compress(codec.JoinRow([]byte(`{"v":0}`), data))}
+		}
+		for _, mode := range []string{"rows", "columns"} {
+			if mode == "columns" {
+				tbl.initColumns()
+			}
+			b.Run(fmt.Sprintf("%s/%d", mode, n), func(b *testing.B) {
+				benchmarkVectorScan(b, tbl, v)
+			})
+		}
+	}
+}
+
+func checkColumnRow(t *testing.T, tbl *Table, id string, want []byte) {
+	t.Helper()
+	ctx := t.Context()
+	r := mustRead(ctx, t, tbl, id)
+	raw, e := r.MarshalJSON()
+	require.NoError(t, e)
+	assert.JSONEq(t, string(want), string(raw))
+	n, ok := r.Get[int64]("n")
+	require.True(t, ok)
+	require.Equal(t, int64(9007199254740993), n)
+	var rr RowReader
+	rr.Reset(r)
+	txt, key, ok := rr.BorrowTextKey("tag")
+	require.True(t, ok)
+	require.EqualValues(t, 2, key)
+	require.Equal(t, "b", txt)
+	dst := make([]any, 2)
+	rr.Project(map[string]int{"n": 0, residualName: 1}, dst)
+	require.Equal(t, []any{n, "雪"}, dst)
+	for _, field := range []string{"v", "v8", "v16"} {
+		p, ok := rr.Get[simd.Packed](field)
+		require.True(t, ok)
+		require.NotEmpty(t, p.Data)
+		xs, ok := rr.Get[[]float32](field)
+		require.True(t, ok)
+		require.InDelta(t, 1, xs[0], 0.01)
+		found := false
+		for m, err := range tbl.Find(ctx, field, []float32{1, 0}) {
+			require.NoError(t, err)
+			require.Equal(t, id, m.ID())
+			title, _ := m.Get[string](residualName)
+			require.Equal(t, "雪", title)
+			found = true
+			break
+		}
+		require.True(t, found)
+	}
+	count := 0
+	for m, err := range tbl.Find(ctx, residualName, "雪") {
+		require.NoError(t, err)
+		require.Equal(t, id, m.ID())
+		count++
+	}
+	require.Equal(t, 1, count)
+}
+
+func benchmarkVectorScan(b *testing.B, tbl *Table, v []float32) {
+	b.ReportAllocs()
+	for b.Loop() {
+		hits := 0
+		for _, err := range tbl.Find(b.Context(), "v", v) {
+			if err != nil {
+				b.Fatal(err)
+			}
+			hits++
+			if hits == 10 {
+				break
+			}
+		}
+		if hits != 10 {
+			b.Fatal(hits)
+		}
+	}
+}
+
+func fillColumnTable(t *testing.T, a *Table) (string, []byte) {
+	t.Helper()
+	ctx := t.Context()
+	now := time.Unix(123, 999).UTC()
+	vector := []float32{1, 0}
+	values := map[string]any{"n": int64(9007199254740993), priceField: 2.25, "ok": true, "at": now, residualName: "雪", "tag": "b", "doc": map[string]int{"k": 1}, "raw": []byte{1, 2, 0}, "v": vector, "v16": vector, "v8": vector}
+	row, _ := writeValues(t, a, ctx, "", values)
+	id := row.ID()
+	for i := range blockRows - 1 {
+		vals := map[string]any{"n": i}
+		if i%3 == 0 {
+			vals["v"] = []float32{0, 1}
+		}
+		if i%5 == 0 {
+			vals[residualName] = ""
+		}
+		writeValues(t, a, ctx, "", vals)
+	}
+	require.NotEmpty(t, a.columns.pages)
+	packed := mustRead(ctx, t, a, id)
+	require.NotNil(t, packed.base)
+	want, err := row.MarshalJSON()
+	require.NoError(t, err)
+	got, err := packed.MarshalJSON()
+	require.NoError(t, err)
+	require.JSONEq(t, string(want), string(got))
+	require.NoError(t, packed.UnmarshalJSON(want))
+	require.Empty(t, packed.editField)
+	require.Empty(t, packed.edits)
+
+	return id, want
+}
+
+func editColumnTable(t *testing.T, a, b *Table, id string) {
+	t.Helper()
+	ctx := t.Context()
+	next, release, err := b.Cursor(ctx)
+	require.NoError(t, err)
+	defer release()
+	snap, err := b.Snapshot(ctx, 0)
+	require.NoError(t, err)
+	require.NoError(t, b.Delete(ctx, id).err)
+	require.NoError(t, b.Restore(ctx, id).err)
+	writeValues(t, b, ctx, id, map[string]any{"n": -3})
+	writeValues(t, a, ctx, id, map[string]any{priceField: 4.5})
+	require.NoError(t, a.store.Flush(ctx))
+	require.NoError(t, a.compact(ctx))
+	require.NoError(t, b.Refresh(ctx))
+	for _, take := range []func() (Row, bool){next, snap} {
+		seen := false
+		for r, ok := take(); ok; r, ok = take() {
+			if r.ID() == id {
+				n, _ := r.Get[int64]("n")
+				require.Equal(t, int64(9007199254740993), n)
+				seen = true
+			}
+		}
+		require.True(t, seen)
+	}
+}
+
+func TestColumnScan(t *testing.T) {
+	tbl := benchmarkReadTable()
+	tbl.fields = mustFields(Schema{nameField: textType, scoreField: realType, "v": vec32Pair, "tag": "TEXT IN ('a','b')"})
+	tbl.initColumns()
+	r := mustRead(t.Context(), t, tbl, "row-0000")
+	var reader RowReader
+	reader.Reset(r)
+	_, _, ok := reader.BorrowTextKey("tag")
+	require.False(t, ok)
+	_, ok = reader.Get[[]float32]("v")
+	require.False(t, ok)
+	require.NoError(t, tbl.apply(mutation{ID: r.ID(), Field: scoreField, Value: cell{Type: tbl.fields[scoreField].Kind, Number: 42}, Stamp: stamp{Actor: "editor", Physical: 2}}))
+	for _, err := range tbl.Find(t.Context(), nameField, "*") {
+		require.NoError(t, err)
+		break
+	}
+	for _, err := range tbl.Each(t.Context()) {
+		require.NoError(t, err)
+		break
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var last error
+	for _, err := range tbl.Each(ctx) {
+		last = err
+		cancel()
+	}
+	require.ErrorIs(t, last, context.Canceled)
+	for m, err := range tbl.Find(t.Context(), nameField, "row-0000") {
+		require.NoError(t, err)
+		require.Equal(t, r.ID(), m.ID())
+		break
+	}
+	score, ok := r.Get[float64](scoreField)
+	require.True(t, ok)
+	require.Zero(t, score)
+}
+
+func TestColumnDelta(t *testing.T) {
+	tbl := benchmarkReadTable()
+	tbl.fields = mustFields(Schema{nameField: textType, scoreField: realType, "v": vec32Pair})
+	tbl.initColumns()
+	const id = "row-0001"
+	put := func(n int64, vec []float32) {
+		t.Helper()
+		v, ok := cellFrom(vec, tbl.fields["v"])
+		require.True(t, ok)
+		require.NoError(t, tbl.apply(mutation{ID: id, Field: "v", Value: v, Stamp: stamp{Actor: "delta-edit", Physical: n}}))
+	}
+	put(2, []float32{3, 4})
+	first := mustRead(t.Context(), t, tbl, id)
+	require.Equal(t, codec.BinaryRowTag, first.payload[0])
+	put(3, []float32{4, 3})
+	got, ok := first.Get[[]float32]("v")
+	require.True(t, ok)
+	require.Equal(t, []float32{3, 4}, got)
+	tbl.columns.limit = 1
+	tbl.sealDelta()
+	next := mustRead(t.Context(), t, tbl, id)
+	require.NotNil(t, next.base)
+	got, ok = next.Get[[]float32]("v")
+	require.True(t, ok)
+	require.Equal(t, []float32{4, 3}, got)
+}
+
+// Include full block seals while measuring admission of already packed writes.
+func BenchmarkColumnAdmission(b *testing.B) {
+	defs := mustFields(Schema{"v": vector768})
+	var ms []mutation
+	rnd := rand.New(rand.NewPCG(42, 32))
+	for i := range 8192 {
+		v := make([]float32, 768)
+		for j := range v {
+			v[j] = rnd.Float32()
+		}
+		value, ok := cellFrom(v, defs["v"])
+		require.True(b, ok)
+		ms = append(ms, mutation{Field: "v", ID: strconv.Itoa(i), Existence: existenceVisible, Value: value, Stamp: stamp{Physical: 1, Actor: "a"}})
+	}
+	b.ReportAllocs()
+	var tbl Table
+	for i := 0; b.Loop(); i++ {
+		if i%len(ms) == 0 {
+			tbl = Table{fields: defs, records: make(map[string]recordState, len(ms))}
+		}
+		if err := tbl.apply(ms[i%len(ms)]); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

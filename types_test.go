@@ -117,7 +117,7 @@ func TestTypedRows(t *testing.T) {
 	input[0] = 3
 	assertTypedRow(t, created)
 	row := mustRead(ctx, t, tbl, created.ID())
-	raw, err := row.decode()
+	raw, err := row.unpack(new(rowBuffer))
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"s":1,"v":0}`, string(raw))
 	assertTypedRow(t, row)
