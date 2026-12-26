@@ -16,7 +16,8 @@ import (
 
 const (
 	flagField    = "flag"
-	vector768    = "VECTOR32(768)"
+	vector768    = "VECTOR4(768)"
+	vec4Pair     = "VECTOR4(2)"
 	vec8Pair     = "VECTOR8(2)"
 	residualName = "_row"
 )
@@ -25,7 +26,7 @@ func TestColumnVersions(t *testing.T) {
 	ctx := t.Context()
 	srv, bucket := testBucket(t)
 	srv.SetRequestLogging(false)
-	schema := Schema{"n": integerType, priceField: realType, "ok": booleanType, "at": dateTimeType, residualName: textType, "tag": "TEXT IN ('a','b')", "doc": jsonType, "raw": blobType, "v": vec32Pair, "v16": vec16Pair, "v8": vec8Pair}
+	schema := Schema{"n": integerType, priceField: realType, "ok": booleanType, "at": dateTimeType, residualName: textType, "tag": "TEXT IN ('a','b')", "doc": jsonType, "raw": blobType, "v": vec4Pair, "v16": vec16Pair, "v8": vec8Pair}
 	open := func() *Table {
 		s := mustStore(t, "s3://table-test/columns", WithBucket(bucket), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
 		t.Cleanup(func() { assert.NoError(t, s.Close(context.Background())) })
@@ -78,25 +79,29 @@ func TestColumnChurn(t *testing.T) {
 
 func BenchmarkColumnFind(b *testing.B) {
 	const dims = 768
-	for _, n := range []int{1024, 16384} {
-		tbl := &Table{store: &Store{started: time.Now()}, fields: mustFields(Schema{"v": vector768}), records: make(map[string]recordState, n)}
-		stamps := map[string]stamp{"v": {Physical: 1, Actor: "vector-bench"}}
-		v := make([]float32, dims)
-		for i := range n {
-			for j := range v {
-				v[j] = float32((i*137+j*37)%997) / 997
+	for _, w := range []codec.Vector{4, 8, 16} {
+		decl := fmt.Sprintf("VECTOR%d(%d)", w, dims)
+		for _, n := range []int{1024, 16384} {
+			tbl := &Table{store: &Store{started: time.Now()}, fields: mustFields(Schema{"v": decl}), records: make(map[string]recordState, n)}
+			stamps := map[string]stamp{"v": {Physical: 1, Actor: "vector-bench"}}
+			v := make([]float32, dims)
+			for i := range n {
+				for j := range v {
+					v[j] = float32((i*137+j*37)%997) / 997
+				}
+				packed, ok := w.Encode(v, dims)
+				require.True(b, ok)
+				data := []byte(packed)
+				tbl.records[strconv.Itoa(i)] = recordState{Exists: true, Fields: stamps, Payload: codec.Compress(codec.JoinRow([]byte(`{"v":0}`), data))}
 			}
-			data := make([]byte, dims*4)
-			simd.Pack(data, v, 32)
-			tbl.records[strconv.Itoa(i)] = recordState{Exists: true, Fields: stamps, Payload: codec.Compress(codec.JoinRow([]byte(`{"v":0}`), data))}
-		}
-		for _, mode := range []string{"rows", "columns"} {
-			if mode == "columns" {
-				tbl.initColumns()
+			for _, mode := range []string{"rows", "columns"} {
+				if mode == "columns" {
+					tbl.initColumns()
+				}
+				b.Run(fmt.Sprintf("%s/%s/%d", decl, mode, n), func(b *testing.B) {
+					benchmarkVectorScan(b, tbl, v)
+				})
 			}
-			b.Run(fmt.Sprintf("%s/%d", mode, n), func(b *testing.B) {
-				benchmarkVectorScan(b, tbl, v)
-			})
 		}
 	}
 }
@@ -233,7 +238,7 @@ func editColumnTable(t *testing.T, a, b *Table, id string) {
 
 func TestColumnScan(t *testing.T) {
 	tbl := benchmarkReadTable()
-	tbl.fields = mustFields(Schema{nameField: textType, scoreField: realType, "v": vec32Pair, "tag": "TEXT IN ('a','b')"})
+	tbl.fields = mustFields(Schema{nameField: textType, scoreField: realType, "v": vec4Pair, "tag": "TEXT IN ('a','b')"})
 	tbl.initColumns()
 	r := mustRead(t.Context(), t, tbl, "row-0000")
 	var reader RowReader
@@ -271,7 +276,7 @@ func TestColumnScan(t *testing.T) {
 
 func TestColumnDelta(t *testing.T) {
 	tbl := benchmarkReadTable()
-	tbl.fields = mustFields(Schema{nameField: textType, scoreField: realType, "v": vec32Pair})
+	tbl.fields = mustFields(Schema{nameField: textType, scoreField: realType, "v": vec4Pair})
 	tbl.initColumns()
 	const id = "row-0001"
 	put := func(n int64, vec []float32) {
@@ -398,6 +403,38 @@ func BenchmarkBooleanFind(b *testing.B) {
 		}
 		if n != blockRows/8 {
 			b.Fatal(n)
+		}
+	}
+}
+
+func TestVectorBatches(t *testing.T) {
+	const dims = 33
+	for _, w := range []codec.Vector{4, 8, 16} {
+		fields := mustFields(Schema{"v": fmt.Sprintf("VECTOR%d(%d)", w, dims)})
+		tbl := &Table{store: &Store{started: time.Now()}, fields: fields, records: make(map[string]recordState)}
+		stamps := map[string]stamp{"v": {Physical: 1, Actor: "batch-test"}}
+		v := make([]float32, dims)
+		for i := range 519 {
+			v[dims-1] = float32(i%3 - 1)
+			packed, ok := w.Encode(v, dims)
+			require.True(t, ok)
+			row := codec.JoinRow([]byte(`{"v":0}`), []byte(packed))
+			tbl.records[strconv.Itoa(i)] = recordState{Exists: true, Fields: stamps, Payload: codec.Compress(row)}
+		}
+		for _, columns := range []bool{false, true} {
+			if columns {
+				tbl.initColumns()
+			}
+			count := 0
+			for hit, err := range tbl.Find(t.Context(), "v", v) {
+				require.NoError(t, err)
+				id, err := strconv.Atoi(hit.ID())
+				require.NoError(t, err)
+				require.NotEqual(t, 1, id%3)
+				require.InDelta(t, 2-id%3, hit.Distance, 1e-6)
+				count++
+			}
+			require.Equal(t, 346, count)
 		}
 	}
 }

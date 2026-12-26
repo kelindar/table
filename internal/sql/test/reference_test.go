@@ -170,7 +170,7 @@ func TestColumnBlocks(t *testing.T) {
 func TestColumnVectorSQL(t *testing.T) {
 	ctx := t.Context()
 	db, store := database(t)
-	docs, err := store.Open(ctx, "docs", table.Schema{"n": "INTEGER", "v": "VECTOR32(2)"})
+	docs, err := store.Open(ctx, "docs", table.Schema{"n": "INTEGER", "v": "VECTOR16(2)"})
 	require.NoError(t, err)
 	var winner string
 	for n := range 1025 {

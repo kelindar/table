@@ -10,10 +10,10 @@ import (
 )
 
 func TestVectorStorage(t *testing.T) {
-	for _, width := range []int{8, 16, 32} {
+	for _, width := range []int{4, 8, 16} {
 		s := vectorSamples(width)[0]
 		for _, format := range []string{"binary", "base64", "numbers"} {
-			row := vectorRow(s, width, format)
+			row := vectorRow(s, format)
 			if format == "binary" {
 				doc, _, ok := codec.SplitRow(row)
 				require.True(t, ok)
@@ -22,29 +22,29 @@ func TestVectorStorage(t *testing.T) {
 				require.True(t, json.Valid(row))
 			}
 			s.payload = codec.Compress(row)
-			require.Equal(t, s.packed, unpackVector(s, width, format))
+			require.Equal(t, s.packed, unpackVector(s, format))
 		}
 	}
 }
 
 func BenchmarkVectorStorage(b *testing.B) {
-	for _, width := range []int{8, 16, 32} {
+	for _, width := range []int{4, 8, 16} {
 		samples := vectorSamples(width)
 		for _, format := range []string{"binary", "base64", "numbers"} {
 			b.Run(fmt.Sprintf("vector%d/%s", width, format), func(b *testing.B) {
 				var before, after int
 				for i := range samples {
 					s := &samples[i]
-					row := vectorRow(*s, width, format)
+					row := vectorRow(*s, format)
 					s.payload = codec.Compress(row)
-					require.Equal(b, s.packed, unpackVector(*s, width, format))
+					require.Equal(b, s.packed, unpackVector(*s, format))
 					before += len(row)
 					after += len(s.payload)
 				}
 				b.Run("encode", func(b *testing.B) {
 					i := 0
 					for b.Loop() {
-						codec.Compress(vectorRow(samples[i%len(samples)], width, format))
+						codec.Compress(vectorRow(samples[i%len(samples)], format))
 						i++
 					}
 					b.ReportMetric(float64(before)/float64(len(samples)), "raw-B/row")
@@ -53,7 +53,7 @@ func BenchmarkVectorStorage(b *testing.B) {
 				b.Run("decode", func(b *testing.B) {
 					i := 0
 					for b.Loop() {
-						unpackVector(samples[i%len(samples)], width, format)
+						unpackVector(samples[i%len(samples)], format)
 						i++
 					}
 				})

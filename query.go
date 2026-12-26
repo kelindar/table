@@ -152,7 +152,7 @@ func (r *Row) UnmarshalJSON(data []byte) error {
 // JSON parses []byte or jsontext.Value and marshals other Go values.
 // For other fields a jsontext.Value must match the public row JSON format.
 // Vectors borrow []float32 for the call.
-// Values must be finite and match the declared size. VECTOR8 and VECTOR16
+// Values must be finite and match the declared size. All vector types
 // round on write. JSON vectors are base64 strings of packed bytes.
 // WithEmbedder also accepts a string on a vector field inside Insert or Write.
 // Embedding runs synchronously under the writer lock with the write context.
@@ -265,7 +265,7 @@ func (r *Row) convert[T any](field string, buf *rowBuffer) (zero T, ok bool) {
 	if !ok {
 		return zero, false
 	}
-	return value.As[T]()
+	return value.As[T](r.schema[field].Dims)
 }
 
 // Text results are owned. JSON is borrowed until the next use of buf.
@@ -336,10 +336,6 @@ func (r *Row) unpack(buf *rowBuffer) ([]byte, error) {
 }
 
 func binaryField(value gjson.Result, d definition, data []byte) ([]byte, bool) {
-	if d.Kind == column.Vector32 && d.Stored != "" && value.Type == gjson.String {
-		c, ok := binaryJSON(value.String(), d)
-		return []byte(c.Text), ok
-	}
 	span, ok := codec.BinaryRange(value, d.Size, data)
 	if !ok {
 		return nil, false
@@ -449,7 +445,7 @@ func cellFrom(input any, d definition) (cell, bool) {
 		if label, ok := input.(string); ok {
 			return d.TextCell(label)
 		}
-	case column.Vector8, column.Vector16, column.Vector32:
+	case column.Vector8, column.Vector16, column.Vector4:
 		text, ok := kind.VectorWidth().Encode(input, d.Dims)
 		return cell{Type: kind, Text: text}, ok
 	case column.Real:
@@ -686,16 +682,12 @@ func (r *RowReader) readVector[T any](field string, d definition) (zero T, ok bo
 	if err != nil || len(packed) == 0 {
 		return zero, false
 	}
-	v := d.Kind.VectorWidth().Packed(packed)
+	v := d.Kind.VectorWidth().Packed(packed, d.Dims)
 	if _, ok := any(zero).(simd.Packed); ok {
 		out, ok := any(v).(T)
 		return out, ok
 	}
-	if cap(r.vector) < d.Dims {
-		r.vector = make([]float32, d.Dims)
-	}
-	r.vector = r.vector[:d.Dims]
-	v.Unpack(r.vector)
+	r.vector = v.Decode(r.vector)
 	out, ok := any(r.vector).(T)
 	return out, ok
 }
@@ -753,7 +745,7 @@ func (r *RowReader) Project(columns map[string]int, dst []any) {
 			return true
 		}
 		if v, valid := readCell(row.schema[key.Str], val, row.data); valid {
-			dst[i] = v.Value()
+			dst[i], _ = v.As[any](row.schema[key.Str].Dims)
 		}
 		return true
 	})

@@ -39,7 +39,7 @@ func TestVersion(t *testing.T) {
 	open := func() *Table {
 		s := mustStore(t, "s3://table-test/versions", WithBucket(bucket), WithFlushInterval(time.Hour))
 		t.Cleanup(func() { assert.NoError(t, s.Close(context.Background())) })
-		return mustOpen(ctx, t, s, "items", Schema{scoreField: realType, "vec": vec32Pair})
+		return mustOpen(ctx, t, s, "items", Schema{scoreField: realType, "vec": vec16Pair})
 	}
 	items := open()
 	row, r := writeValues(t, items, ctx, "", map[string]any{scoreField: 1, "vec": []float32{1, 0}})

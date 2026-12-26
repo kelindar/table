@@ -66,7 +66,7 @@ store in each column. Here are a few fields you might want in a catalog.
 | Cover image | `BLOB` | `[]byte` |
 | Metadata | `JSON` | A Go struct or raw JSON as `[]byte` |
 | Format | `TEXT IN ('paperback', 'hardcover', 'ebook')` | `string` |
-| Embedding | `VECTOR32(384)` | `[]float32` |
+| Embedding | `VECTOR8(384)` | `[]float32` |
 
 A check applies only when you supply a value. For example, you can add
 a book before you know its price. Later, `row.Get[float64]("price")`
@@ -192,7 +192,7 @@ three numbers per book so you can try the search without a model.
 ```go
 descriptions, err := store.Open(ctx, "descriptions", table.Schema{
     "title":     "TEXT",
-    "embedding": "VECTOR32(3)",
+    "embedding": "VECTOR16(3)",
 })
 if err != nil {
     return err
@@ -224,9 +224,22 @@ for match, err := range descriptions.Find(ctx, "embedding", query) {
 }
 ```
 
-Choose the dimension to match your model. `VECTOR32` keeps the original
-`float32` values. `VECTOR16` and `VECTOR8` trade precision for smaller rows.
-All three take `[]float32` in Go.
+Choose the dimension to match your model. All three formats take and return
+`[]float32` in Go. Storage uses [kelindar/floats](https://github.com/kelindar/floats).
+
+| Column | Encoding | Bytes per 768 dimensions |
+| --- | --- | ---: |
+| `VECTOR16(n)` | IEEE FP16 | 1,536 |
+| `VECTOR8(n)` | GGML Q8_0 | 816 |
+| `VECTOR4(n)` | GGML Q4_0 | 432 |
+
+Q8 and Q4 store one FP16 scale per 32 components. The last block is
+zero-padded on disk. Reads and SQL functions see only the declared dimensions.
+Cosine search scores packed rows directly and skips zero vectors.
+
+**Upgrading** — Export older `VECTOR8`, `VECTOR32` and `VECTOR` columns with
+the previous version before upgrading. Reinsert the decoded vectors into a
+new table to encode them in the chosen format.
 
 If your model implements [`Embedder`](options.go), pass
 `table.WithEmbedder(model)` when opening the store. You can then search

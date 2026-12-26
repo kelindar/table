@@ -22,13 +22,13 @@ func TestRowSizeLimit(t *testing.T) {
 }
 
 func TestStoredColumns(t *testing.T) {
-	stored := map[string]string{"s": "ENUM('b','a')", "v": "VECTOR(2)", "n": "NUMBER", "d": "DATE"}
+	stored := map[string]string{"s": "ENUM('b','a')", "n": "NUMBER", "d": "DATE"}
 	data, err := codec.Pack(ObjectTag, stored)
 	require.NoError(t, err)
 	canonical, defs, err := Decode(data)
 	require.NoError(t, err)
-	assert.Equal(t, map[string]string{"s": "TEXT CHECK (s IN ('b','a'))", "v": "VECTOR32(2)", "n": "REAL", "d": "DATETIME"}, canonical)
-	assert.Equal(t, Hash(map[string]string{"d": "DATETIME", "n": "REAL", "s": stored["s"], "v": stored["v"]}, nil), Hash(canonical, defs))
+	assert.Equal(t, map[string]string{"s": "TEXT CHECK (s IN ('b','a'))", "n": "REAL", "d": "DATETIME"}, canonical)
+	assert.Equal(t, Hash(map[string]string{"d": "DATETIME", "n": "REAL", "s": stored["s"]}, nil), Hash(canonical, defs))
 	d := defs["s"]
 	value, ok := d.TextCell("a")
 	require.True(t, ok)
@@ -64,4 +64,17 @@ func TestDecode(t *testing.T) {
 	_, _, err = Compile(nil)
 	assert.ErrorIs(t, err, ErrInvalid)
 	assert.Positive(t, RowSizeLimit(map[string]string{"x": "TEXT"}, 32))
+}
+
+func TestVectorMigration(t *testing.T) {
+	for _, decl := range []string{"VECTOR8(30)", "VECTOR32(30)", "VECTOR(30)", "VECTOR16(30)", "TEXT"} {
+		data, err := codec.Pack(previousTag, map[string]string{"v": decl})
+		require.NoError(t, err)
+		_, _, err = Decode(data)
+		if decl == "TEXT" || decl == "VECTOR16(30)" {
+			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, ErrInvalid)
+		}
+	}
 }

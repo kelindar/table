@@ -868,7 +868,7 @@ func TestMissingInteger(t *testing.T) {
 func TestReaderFallback(t *testing.T) {
 	defs := mustFields(Schema{
 		"s": "TEXT IN ('red','blue')", "name": "TEXT", "doc": "JSON",
-		"x": "REAL", "n": "INTEGER", "v": "VECTOR32(5)",
+		"x": "REAL", "n": "INTEGER", "v": "VECTOR16(5)",
 	})
 	var reader RowReader
 	t.Run("projection", func(t *testing.T) {

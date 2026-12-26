@@ -7,7 +7,6 @@ require (
 	github.com/kelindar/s3 v0.4.3
 	github.com/kelindar/table v0.0.0
 	github.com/stretchr/testify v1.12.1
-	github.com/x448/float16 v0.8.4
 )
 
 require (
@@ -15,6 +14,7 @@ require (
 	github.com/go-ole/go-ole v1.3.0 // indirect
 	github.com/kelindar/binary v1.2.3 // indirect
 	github.com/kelindar/bitmap v1.6.1 // indirect
+	github.com/kelindar/floats v0.1.0 // indirect
 	github.com/kelindar/simd v1.2.0 // indirect
 	github.com/klauspost/compress v1.21.0 // indirect
 	github.com/klauspost/cpuid/v2 v2.3.0 // indirect

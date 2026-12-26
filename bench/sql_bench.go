@@ -31,7 +31,7 @@ func seedItems(ctx context.Context, store *table.Store) (*table.Table, string, e
 }
 
 func seedVectors(ctx context.Context, store *table.Store) (*table.Table, error) {
-	vectors, err := store.Open(ctx, "vectors", table.Schema{"embedding": "VECTOR32(64)"})
+	vectors, err := store.Open(ctx, "vectors", table.Schema{"embedding": "VECTOR16(64)"})
 	if err != nil {
 		return nil, err
 	}

@@ -21,6 +21,8 @@ github.com/kelindar/binary v1.2.3 h1:mgTKgZjQxbxwOKBBog+Re4WJ8glVX4ZNjyjiAyr4iNg
 github.com/kelindar/binary v1.2.3/go.mod h1:WeRDW1ZGXDsyx270wTg5OwBelrArAz7RUNqkldmu+HQ=
 github.com/kelindar/bitmap v1.6.1 h1:/BP5qfJ8Qz3FL+JDsiKkfeX5JA4nLXblGa7+pwHV6zE=
 github.com/kelindar/bitmap v1.6.1/go.mod h1:wZC/sgEF/d9mrgYpuQyUTtsqW7ig5m7RVhz0HwG4+sI=
+github.com/kelindar/floats v0.1.0 h1:Z5Jp9TVyQPq7v1xMeWlO5bQSYZd9FRPLw8Ehqlx4KNQ=
+github.com/kelindar/floats v0.1.0/go.mod h1:YZIQWiOY1H8VbruOvXUpKUMNcSaQ67OHwRvcfzJOXdM=
 github.com/kelindar/s3 v0.4.3 h1:Tq2g/dLIWrME4k3ia4EcaYlV18RwNcnCLMJjGToD7qU=
 github.com/kelindar/s3 v0.4.3/go.mod h1:TAEdBueE40MsmluJ9HTzfAqXP+Hju59XkYDlJ258as4=
 github.com/kelindar/simd v1.2.0 h1:1nSnINZRchuZwjnfqM01gV04RkJg0zz62ZC4hZQRYis=
@@ -71,8 +73,6 @@ github.com/valyala/bytebufferpool v1.0.0 h1:GqA5TC/0021Y/b9FG4Oi9Mr3q7XYx6Kllzaw
 github.com/valyala/bytebufferpool v1.0.0/go.mod h1:6bBcMArwyJ5K/AmCkWv1jt77kVWyCJ6HpOuEn7z0Csc=
 github.com/valyala/fasthttp v1.84.0 h1:+GAQnGlmI7E00qoE9H71dEPC2OZxjz7LLxCQPIxCeBo=
 github.com/valyala/fasthttp v1.84.0/go.mod h1:447gLsZvQhIKIZef6gCivezjC4aQg8z0K2g4DeZLYqc=
-github.com/x448/float16 v0.8.4 h1:qLwI1I70+NjRFUR3zs1JPUCgaCXSh3SW62uAKT1mSBM=
-github.com/x448/float16 v0.8.4/go.mod h1:14CWIYCyZA/cWjXOioeEpHeN/83MdbZDRQHoFcYsOfg=
 github.com/yusufpapurcu/wmi v1.2.4 h1:zFUKzehAFReQwLys1b/iSMl+JQGSCSjtVqQn9bBrPo0=
 github.com/yusufpapurcu/wmi v1.2.4/go.mod h1:SBZ9tNy3G9/m5Oi98Zks0QjeHVDvuK0qfxQmPyzfmi0=
 github.com/zeebo/xxh3 v1.2.1 h1:67W18w/+gLuaatnXntsbCnNXSPlVvsZ3IA1psG2Yea8=

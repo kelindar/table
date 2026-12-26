@@ -288,7 +288,6 @@ func (t *Table) validateSegment(seg segment) error {
 	return nil
 }
 
-// Normalize old Base64 cells in the owned segment or WAL entry before replay.
 func (t *Table) validateMutation(m *mutation) error {
 	switch {
 	case validateID(m.ID) != nil || !validStamp(m.Stamp) || m.Existence > existenceDeleted,
@@ -296,35 +295,14 @@ func (t *Table) validateMutation(m *mutation) error {
 		m.Field == "" && m.Value != (cell{}):
 		return ErrInvalidSegment
 	case m.Field != "":
-		if err := t.validateEdit(m.Field, &m.Value); err != nil {
-			return err
-		}
+		return t.validateValue(m.Field, m.Value)
 	}
 	for field, value := range m.Values {
-		legacy := value.Type == column.LegacyVector
-		if err := t.validateEdit(field, &value); err != nil {
+		if err := t.validateValue(field, value); err != nil {
 			return err
-		}
-		if legacy {
-			m.Values[field] = value
 		}
 	}
 	return nil
-}
-
-func (t *Table) validateEdit(id string, value *cell) error {
-	if value.Type == column.LegacyVector {
-		field := t.fields[id]
-		if field.Kind != column.Vector32 || field.Stored == "" || value.Number != 0 || value.Integer != 0 {
-			return ErrInvalidSegment
-		}
-		decoded, ok := binaryJSON(value.Text, field)
-		if !ok {
-			return ErrInvalidSegment
-		}
-		*value = decoded
-	}
-	return t.validateValue(id, *value)
 }
 
 func (t *Table) validateValue(id string, value cell) error {
@@ -337,7 +315,7 @@ func (t *Table) validateValue(id string, value cell) error {
 		if !field.ValidIndex(value.Number) || value.Text != "" || value.Integer != 0 {
 			return ErrInvalidSegment
 		}
-	case column.Text, column.Blob, column.JSON, column.Vector8, column.Vector16, column.Vector32:
+	case column.Text, column.Blob, column.JSON, column.Vector8, column.Vector16, column.Vector4:
 		if value.Type == column.Text && !utf8.ValidString(value.Text) {
 			return ErrInvalidSegment
 		}

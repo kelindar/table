@@ -23,8 +23,7 @@ const (
 	DateTime
 	// Dictionary stores a TEXT IN label index (wire type 4).
 	Dictionary
-	// LegacyVector identifies the original Base64 float32 mutation, read only.
-	LegacyVector
+	_ // Retired Base64 vector.
 	// Integer stores signed 64-bit integers.
 	Integer
 	// Boolean stores true and false.
@@ -38,14 +37,16 @@ const (
 const binaryType Type = 0x80
 
 const (
-	// Vector8 stores signed bytes and a per-vector float32 scale.
-	Vector8 Type = binaryType + iota
+	_ Type = binaryType + iota // Retired per-row INT8.
 	// Vector16 stores IEEE binary16 components.
 	Vector16
-	// Vector32 stores IEEE binary32 components.
-	Vector32
+	_ // Retired binary32.
 	// Blob stores variable-length byte strings.
 	Blob
+	// Vector4 stores GGML Q4_0 blocks.
+	Vector4
+	// Vector8 stores GGML Q8_0 blocks.
+	Vector8
 )
 
 // Binary reports whether the value uses a packed payload.
@@ -58,9 +59,9 @@ func (kind Type) VectorWidth() codec.Vector {
 		return 8
 	case Vector16:
 		return 16
-	case Vector32:
-		return 32
-	case Text, Real, DateTime, Dictionary, LegacyVector, Integer, Boolean, JSON, Blob:
+	case Vector4:
+		return 4
+	case Text, Real, DateTime, Dictionary, Integer, Boolean, JSON, Blob:
 	}
 	return 0
 }
@@ -98,12 +99,12 @@ func DateCell(t time.Time) (Cell, bool) {
 
 // As converts to the requested representation, including the native Go
 // value for interface destinations.
-func (value Cell) As[T any]() (out T, ok bool) {
+func (value Cell) As[T any](dims int) (out T, ok bool) {
 	switch _, raw := any(out).(jsontext.Value); {
 	case value.Type == JSON:
 		return codec.DecodeJSON[T](value.Text)
 	case value.Type.Binary():
-		return binaryAs[T](value)
+		return binaryAs[T](value, dims)
 	case raw:
 		data, err := jsonv2.Marshal(value.Value())
 		out, ok = any(jsontext.Value(data)).(T)
@@ -130,7 +131,7 @@ func (value Cell) As[T any]() (out T, ok bool) {
 }
 
 // Return packed bytes for JSON, decoded vectors for ordinary reads.
-func binaryAs[T any](value Cell) (out T, ok bool) {
+func binaryAs[T any](value Cell, dims int) (out T, ok bool) {
 	if _, raw := any(out).(jsontext.Value); raw {
 		out, ok = any(jsontext.Value(simd.Base64JSON(value.Text))).(T)
 		return out, ok
@@ -142,11 +143,14 @@ func binaryAs[T any](value Cell) (out T, ok bool) {
 		}
 		return out, ok
 	}
+	if dims <= 0 {
+		return out, false
+	}
 	switch any(out).(type) {
 	case simd.Packed:
-		out, ok = any(value.Type.VectorWidth().Packed([]byte(value.Text))).(T)
+		out, ok = any(value.Type.VectorWidth().Packed([]byte(value.Text), dims)).(T)
 	case []float32, nil:
-		out, ok = any(value.Type.VectorWidth().Decode(value.Text)).(T)
+		out, ok = any(value.Type.VectorWidth().Packed([]byte(value.Text), dims).Decode(nil)).(T)
 	}
 	return out, ok
 }
@@ -181,8 +185,8 @@ func unsignedNumber(value float64, bits int) (uint64, bool) {
 	return uint64(value), true
 }
 
-// Value returns the native Go value of a resolved Cell.
+// Value returns a resolved scalar or blob. Vector reads use As with the declared dimensions.
 func (value Cell) Value() any {
-	v, _ := value.As[any]()
+	v, _ := value.As[any](0)
 	return v
 }
