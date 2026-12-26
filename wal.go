@@ -7,6 +7,7 @@ import (
 	"path"
 
 	"github.com/kelindar/table/internal/codec"
+	segments "github.com/kelindar/table/internal/segment"
 	"github.com/kelindar/table/internal/wal"
 )
 
@@ -99,8 +100,8 @@ func (t *Table) replay(pos wal.Position, payload []byte) error {
 	if err := codec.Unpack(objectMutation, payload, &m); err != nil {
 		return fmt.Errorf("table: decode WAL record: %w", err)
 	}
-	if err := t.validateMutation(&m); err != nil {
-		return fmt.Errorf("table: validate WAL record: %w", err)
+	if !m.Valid(t.fields, t.maxValueBytes()) {
+		return fmt.Errorf("table: validate WAL record: %w", ErrInvalidSegment)
 	}
 	row, changed, err := m.Prepare(t.records[m.ID], t.fields, cacheRows)
 	if err != nil || !changed {
@@ -108,7 +109,7 @@ func (t *Table) replay(pos wal.Position, payload []byte) error {
 	}
 	// Limits can change across restarts. Never install an upload queue
 	// that Flush and Close cannot drain.
-	if int64(len(payload))+batchOverhead > t.batchLimit() && !t.mutationFits(m) {
+	if int64(len(payload))+batchOverhead > t.batchLimit() && !segments.Fits(m, t.hash, t.batchLimit()) {
 		return fmt.Errorf("table: WAL mutation exceeds the configured segment limit: %w", ErrTooLarge)
 	}
 	size := int64(len(payload))

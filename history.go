@@ -43,11 +43,7 @@ func (t *Table) readPage(ctx context.Context, c version.Catalog, i int) (version
 	if err != nil {
 		return nil, err
 	}
-	var prev uint64
-	if i > 0 {
-		prev = c.Pages[i-1].Last
-	}
-	if !pins.Valid(prev, c.Pages[i].Last) {
+	if !c.ValidPage(i, pins) {
 		return nil, ErrInvalidSegment
 	}
 	return pins, nil
@@ -80,7 +76,7 @@ func (t *Table) updateIndex(ctx context.Context, root *tableRoot, remove Version
 	}
 	root.Index = checkpoint.Pointer{}
 	if len(c.Pages)+len(c.Tail) > 0 {
-		root.Index, err = t.writeParts(ctx, objectHistory, c)
+		root.Index, err = t.writeParts(ctx, version.HistoryTag, c)
 	}
 	return err
 }
@@ -90,18 +86,14 @@ func (t *Table) appendPin(ctx context.Context, c *version.Catalog, root *tableRo
 	if err != nil {
 		return err
 	}
-	var last version.Generation
-	if n := len(c.Tail); n != 0 && c.Tail[n-1].Head == root.Head {
-		last = c.Tail[n-1]
-	}
+	last := c.Latest(root.Head)
 	seal := c.Full()
 	if seal {
-		change.after, err = t.writeParts(ctx, objectPage, c.Tail)
+		change.after, err = t.writeParts(ctx, version.PageTag, c.Tail)
 		if err != nil {
 			return err
 		}
-		c.Pages = append(c.Pages, version.Page{Last: uint64(root.Last), Data: change.after})
-		c.Tail = nil
+		c.Seal(uint64(root.Last), change.after)
 	}
 	prefix := last.Prefix
 	// Freeze long prefixes once. Subsequent pages store only deltas.
@@ -151,7 +143,7 @@ func (t *Table) withoutPrefix(ctx context.Context, last version.Generation, p ch
 			t.prefix = snapshot{}
 		}
 	}
-	rest := excludeNames(names, cached.Segments)
+	rest := version.ExcludeNames(names, cached.Segments)
 	if len(names)-len(rest) != len(cached.Segments) {
 		return nil, fmt.Errorf("table: missing segment from version prefix: %w", fs.ErrNotExist)
 	}
@@ -201,16 +193,12 @@ func (t *Table) releasePin(ctx context.Context, c *version.Catalog, v Version, c
 	if !ok {
 		return ErrNotFound
 	}
-	if i == len(c.Pages) {
-		c.Tail = pins
+	var rewrite bool
+	change.before, rewrite = c.Release(i, pins)
+	if !rewrite {
 		return nil
 	}
-	change.before = c.Pages[i].Data
-	if len(pins) == 0 {
-		c.Pages = slices.Delete(c.Pages, i, i+1)
-		return nil
-	}
-	change.after, err = t.writeParts(ctx, objectPage, pins)
+	change.after, err = t.writeParts(ctx, version.PageTag, pins)
 	c.Pages[i].Data = change.after
 	return err
 }

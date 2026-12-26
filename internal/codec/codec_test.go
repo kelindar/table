@@ -89,3 +89,30 @@ func TestObjectSize(t *testing.T) {
 		assert.Error(t, err)
 	})
 }
+
+func TestObjectDecodeErrors(t *testing.T) {
+	original, err := Pack(2, "segment")
+	require.NoError(t, err)
+
+	mutations := map[string]func([]byte){
+		"magic":    func(data []byte) { data[0] = 'X' },
+		"version":  func(data []byte) { data[4]++ },
+		"kind":     func(data []byte) { data[5]++ },
+		"length":   func(data []byte) { data[9]++ },
+		"checksum": func(data []byte) { data[10]++ },
+	}
+	for name, mutate := range mutations {
+		t.Run(name, func(t *testing.T) {
+			data := append([]byte(nil), original...)
+			mutate(data)
+			assert.Error(t, Unpack(2, data, new(string)))
+		})
+	}
+	assert.Error(t, Unpack(2, original[:5], new(string)))
+	assert.Error(t, Unpack(2, append(original, 1), new(string)))
+
+	_, err = Pack(2, func() {})
+	assert.Error(t, err)
+	assert.Error(t, Unpack(1, original, new(string)))
+
+}

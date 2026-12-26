@@ -5,6 +5,7 @@ import (
 	"iter"
 
 	"github.com/kelindar/table/internal/codec"
+	"github.com/kelindar/table/internal/identity"
 	"github.com/kelindar/table/internal/schema"
 )
 
@@ -26,6 +27,24 @@ type Mutation struct {
 	Field     string
 	Value     schema.Cell
 	Values    map[string]schema.Cell
+}
+
+// Valid checks a WAL or segment mutation before replay.
+func (m *Mutation) Valid(defs map[string]schema.Definition, maxBytes int) bool {
+	switch {
+	case !identity.Valid(m.ID), !m.Stamp.Valid(), m.Existence > Deleted:
+		return false
+	case m.Field != "":
+		return len(m.Values) == 0 && schema.ValidValue(defs[m.Field], m.Value, maxBytes)
+	case m.Value != (schema.Cell{}), m.Existence == Unchanged && len(m.Values) == 0:
+		return false
+	}
+	for field, value := range m.Values {
+		if !schema.ValidValue(defs[field], value, maxBytes) {
+			return false
+		}
+	}
+	return true
 }
 
 // Apply replays a durable mutation into a checkpoint.

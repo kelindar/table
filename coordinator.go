@@ -8,7 +8,28 @@ import (
 
 	"github.com/kelindar/table/internal/upload"
 	"github.com/kelindar/table/internal/wait"
+	"github.com/kelindar/table/internal/wal"
 )
+
+// Only Mutation is exported so segment encoding skips local queue metadata.
+type queued struct {
+	Mutation mutation
+	pos      wal.Position
+	done     chan struct{}
+	size     int64
+}
+
+type batch struct {
+	key     string // key and data are immutable after preparation.
+	data    []byte
+	items   []queued
+	size    int64 // total bytes reserved by the queued mutations
+	index   int
+	running bool
+	attempt int
+	budget  time.Duration
+	retryAt time.Time
+}
 
 func (t *Table) start() {
 	if t.commandMu == nil {

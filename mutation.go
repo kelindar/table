@@ -8,8 +8,27 @@ import (
 
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/identity"
+	"github.com/kelindar/table/internal/row"
+	segments "github.com/kelindar/table/internal/segment"
 	"github.com/kelindar/table/internal/wal"
 )
+
+const objectMutation = codec.MutationKind
+
+type recordState = codec.Record
+
+type mutation = row.Mutation
+type existence = row.Existence
+
+const (
+	existenceUnchanged = row.Unchanged
+	existenceVisible   = row.Visible
+	existenceDeleted   = row.Deleted
+	keepFrames         = row.KeepFrames
+	cacheRows          = row.CacheRows
+)
+
+type stamp = codec.Stamp
 
 func (t *Table) nextStamp() (stamp, error) {
 	switch now := time.Now().UnixNano(); {
@@ -264,7 +283,7 @@ func (t *Table) commit(ctx context.Context, m mutation) Receipt {
 	// The conservative batch allowance avoids re-encoding ordinary writes.
 	// Near the limit, check the exact segment size so small batches still fit.
 	switch {
-	case size+batchOverhead > t.batchLimit() && !t.mutationFits(m):
+	case size+batchOverhead > t.batchLimit() && !segments.Fits(m, t.hash, t.batchLimit()):
 		return Receipt{err: ErrTooLarge}
 	case size > t.store.options.MaxPendingBytes-t.pendingBytes:
 		return Receipt{err: ErrBackpressure}

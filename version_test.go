@@ -484,33 +484,12 @@ func TestVersionIndex(t *testing.T) {
 	for _, pins := range []map[Version]snapshot{
 		{0: {}}, {2: {}}, {1: {Head: checkpoint.Pointer{ID: ".."}}}, {1: {Segments: []string{"../escape.bin"}}},
 	} {
-		data, err := codec.Pack(objectVersions, pins)
+		data, err := codec.Pack(version.LegacyTag, pins)
 		require.NoError(t, err)
 		head := checkpoint.Pointer{ID: "bad", Parts: 1}
 		server.PutObject(items.key("checkpoints/"+head.Part(0)), data)
 		_, err = items.readCatalog(ctx, tableRoot{Index: head, Last: 1})
 		assert.ErrorIs(t, err, ErrInvalidSegment)
-	}
-}
-
-func TestVersionMultipart(t *testing.T) {
-	ctx := t.Context()
-	server, _ := testBucket(t)
-	server.SetRequestLogging(false)
-	items := openShards(t, server.URL())
-	for i := range 20 {
-		writeValues(t, items, ctx, "", map[string]any{scoreField: i})
-		require.EqualValues(t, i+1, pin(t, items))
-	}
-	root, _, err := items.readRoot(ctx)
-	require.NoError(t, err)
-	require.Greater(t, root.Index.Parts, uint32(1))
-	require.NoError(t, items.compact(ctx))
-	peer := openShards(t, server.URL())
-	for i := range 20 {
-		n, err := historical(t, peer, Version(i+1)).Count(ctx)
-		require.NoError(t, err)
-		require.Equal(t, i+1, n)
 	}
 }
 
@@ -583,7 +562,7 @@ func checkVersionCrash(t *testing.T, stage string, after bool) {
 	}
 	if stage == "collect" {
 		// Simulate an abandoned index part from a failed publication.
-		_, err := items.writeParts(ctx, objectHistory, version.Groups{})
+		_, err := items.writeParts(ctx, version.HistoryTag, version.Groups{})
 		require.NoError(t, err)
 	}
 	runVersionCrash(t, server.URL(), stage, after)
@@ -616,4 +595,27 @@ func checkVersionCrash(t *testing.T, stage string, after bool) {
 	again := openShards(t, server.URL())
 	checkScores(t, ctx, historical(t, again, 1), before)
 	mustRead(ctx, t, historical(t, again, next), row.ID())
+}
+
+func TestPinColumns(t *testing.T) {
+	ctx := t.Context()
+	_, bucket := testBucket(t)
+	s := mustStore(t, "s3://table-test/pin-columns", WithBucket(bucket), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
+	t.Cleanup(func() { require.NoError(t, s.Close(context.Background())) })
+	items := mustOpen(ctx, t, s, "items", testSchema())
+	var id string
+	for i := range 32 {
+		r, _ := writeValues(t, items, ctx, "", map[string]any{scoreField: i})
+		id = r.ID()
+	}
+	require.NoError(t, s.Flush(ctx))
+	require.NoError(t, items.compact(ctx))
+	writeValues(t, items, ctx, id, map[string]any{scoreField: 100})
+	v := pin(t, items)
+	writeValues(t, items, ctx, id, map[string]any{scoreField: 200})
+	view := historical(t, items, v)
+	r := mustRead(ctx, t, view, id)
+	score, ok := r.Get[int](scoreField)
+	require.True(t, ok)
+	assert.Equal(t, 100, score)
 }

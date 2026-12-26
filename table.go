@@ -5,10 +5,67 @@ import (
 	"context"
 	"iter"
 	"maps"
+	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/column"
+	"github.com/kelindar/table/internal/wait"
+	"github.com/kelindar/table/internal/wal"
 )
+
+// Table is a local view of an S3-backed table, obtained from [Store.Open].
+// Active tables pull changes automatically. Concurrent edits to different
+// fields merge. For the same field, the latest timestamp wins, with writer
+// ID breaking ties. A Table is safe for concurrent use. A [Row] is not.
+type Table struct {
+	store       *Store
+	historical  bool
+	id          string
+	hash        uint64
+	schema      Schema
+	fields      fields
+	maxRowBytes int64
+
+	mu            sync.RWMutex // protects the row view and refresh status
+	records       map[string]recordState
+	columns       columnIndex
+	visible       int
+	cursors       map[*rowView]struct{}
+	known         map[string]segmentState // last listing or local upload generation
+	generation    uint64
+	clock         stamp
+	lastUsed      atomic.Int64 // elapsed nanoseconds since store.started.
+	lastRefresh   time.Time
+	refreshErr    error
+	compactionErr error
+
+	commandMu   wait.Gate     // serializes mutations and queue changes; take before mu
+	waiting     atomic.Int32  // WAL writers waiting on commandMu
+	handoff     chan struct{} // Pass commandMu directly to a queued WAL writer.
+	storageGate wait.Gate     // serializes storage operations without a resident worker.
+
+	// Serialized by storageGate.
+	maintenance
+	prefix     snapshot // Cached segment prefix of the current version page.
+	covered    snapshot // Immutable segment coverage used by repeated pins.
+	checkpoint string
+	shards     []checkpoint.Shard
+
+	// commandMu protects this mutable state.
+	lastError    error
+	group        *writeGroup
+	staged       []stagedWrite
+	queue        []queued
+	queueBytes   int64
+	batches      []*batch
+	pending      int
+	pendingBytes int64
+	wal          *wal.Log
+	timer        *time.Timer
+	flushAt      time.Time
+}
 
 // ID returns the stable table ID.
 func (t *Table) ID() string { return t.id }

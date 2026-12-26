@@ -67,13 +67,13 @@ func TestVersionLegacy(t *testing.T) {
 		legacy[v] = snapshot{Segments: names}
 	}
 	// A valid frame containing a truncated map must fail before migration.
-	bad, err := items.writeParts(ctx, objectVersions, uint8(1))
+	bad, err := items.writeParts(ctx, version.LegacyTag, uint8(1))
 	require.NoError(t, err)
 	_, err = items.readCatalog(ctx, tableRoot{Last: 5, Index: bad})
 	require.Error(t, err)
-	index, err := items.writeParts(ctx, objectVersions, legacy)
+	index, err := items.writeParts(ctx, version.LegacyTag, legacy)
 	require.NoError(t, err)
-	data, err := codec.Pack(objectRoot, struct {
+	data, err := codec.Pack(8, struct {
 		Head  checkpoint.Pointer
 		Last  Version
 		Index checkpoint.Pointer
@@ -345,7 +345,7 @@ func checkPageDamage(t *testing.T, a *Table, server *mock.Server) string {
 	server.PutObject(key, []byte("broken"))
 	_, err = a.Version(ctx, 1)
 	assert.Error(t, err)
-	invalid, err := codec.Pack(objectPage, version.Groups{{Pins: []version.Boundary{{Number: p.Last + 1}}}})
+	invalid, err := codec.Pack(version.PageTag, version.Groups{{Pins: []version.Boundary{{Number: p.Last + 1}}}})
 	require.NoError(t, err)
 	server.PutObject(key, invalid)
 	assert.ErrorIs(t, a.compact(ctx), ErrInvalidSegment)
@@ -405,7 +405,7 @@ type failPart struct {
 }
 
 func (s failPart) Create(ctx context.Context, key string, data []byte) (string, bool, error) {
-	if s.directory && codec.Validate(objectHistory, data) == nil || !s.directory && strings.HasSuffix(key, ".1.bin") {
+	if s.directory && codec.Validate(version.HistoryTag, data) == nil || !s.directory && strings.HasSuffix(key, ".1.bin") {
 		return "", false, errInjectedCheckpointCrash
 	}
 	return s.objectStore.Create(ctx, key, data)
@@ -578,28 +578,4 @@ func checkChunkDamage(t *testing.T, a *Table, server *mock.Server, tip checkpoin
 		require.ErrorIs(t, err, ErrInvalidSegment)
 		require.ErrorIs(t, a.compact(ctx), ErrInvalidSegment)
 	}
-}
-
-func TestRootUpgrade(t *testing.T) {
-	data, err := codec.Pack(objectLiveRoot, struct {
-		Head            checkpoint.Pointer
-		Last            Version
-		Index, Coverage checkpoint.Pointer
-	}{checkpoint.Pointer{ID: "head"}, 5, checkpoint.Pointer{ID: "index", Parts: 1}, checkpoint.Pointer{ID: "coverage", Parts: 2}})
-	require.NoError(t, err)
-	var root tableRoot
-	require.True(t, root.decode(data))
-	require.True(t, root.validIndex())
-	require.EqualValues(t, 5, root.Last)
-	require.EqualValues(t, 2, root.Coverage.Parts)
-	require.Zero(t, root.Released)
-	data, err = codec.Pack(objectLiveRoot, struct {
-		Head            checkpoint.Pointer
-		Last            Version
-		Index, Coverage checkpoint.Pointer
-		Released        Version
-	}{root.Head, root.Last, root.Index, root.Coverage, 2})
-	require.NoError(t, err)
-	require.True(t, root.decode(data))
-	require.EqualValues(t, 2, root.pendingRelease())
 }

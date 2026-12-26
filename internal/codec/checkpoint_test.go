@@ -158,3 +158,11 @@ func TestStamp(t *testing.T) {
 		assert.False(t, base.Newer(next))
 	}
 }
+
+func TestStampOrder(t *testing.T) {
+	marker := Stamp{Physical: 1, Logical: 2, Actor: "a"}
+	assert.True(t, Stamp{Physical: 2}.Newer(marker))
+	assert.True(t, Stamp{Physical: 1, Logical: 2}.Newer(Stamp{Physical: 1, Logical: 1}))
+	assert.True(t, Stamp{Physical: 1, Logical: 2, Actor: "b"}.Newer(Stamp{Physical: 1, Logical: 2, Actor: "a"}))
+	assert.False(t, marker.Newer(marker))
+}

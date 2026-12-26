@@ -13,6 +13,7 @@ import (
 
 	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/codec"
+	"github.com/kelindar/table/internal/version"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -378,7 +379,7 @@ type concurrentPins struct {
 
 func (s *concurrentPins) Replace(ctx context.Context, key, etag string, data []byte) (string, bool, error) {
 	var root tableRoot
-	if err := codec.Unpack(objectLiveRoot, data, &root); err != nil {
+	if err := codec.Unpack(version.LiveRootTag, data, &root); err != nil {
 		return "", false, err
 	}
 	s.heads = append(s.heads, root.Head)

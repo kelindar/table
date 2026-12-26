@@ -13,63 +13,9 @@ import (
 // Version identifies an immutable snapshot within one table. Zero is invalid.
 type Version uint64
 
-const (
-	objectRoot     = 8
-	objectVersions = version.LegacyTag // Original index with a full segment list per pin.
-	objectHistory  = version.HistoryTag
-	objectLiveRoot = 11
-	objectCoverage = 12
-	objectPage     = version.PageTag
-)
-
-// checkpoint.bin is the single publication point for both compaction and
-// retention. Last survives removal of the final entry and prevents ABA.
-type tableRoot struct {
-	Head     checkpoint.Pointer
-	Last     Version
-	Index    checkpoint.Pointer
-	Coverage checkpoint.Pointer // Live-only, never retained by a pin.
-	Released Version            // Count of successful releases, including those between polls.
-	Swept    Version            // Last release covered by a completed cleanup.
-}
-
-func (root tableRoot) validIndex() bool {
-	return root.Last != 0 && root.Swept <= root.Released && root.Released <= root.Last && version.ValidParts(root.Index) && version.ValidParts(root.Coverage) && (root.Coverage.ID == "" || root.Head.ID != "")
-}
-
-func (root tableRoot) pendingRelease() Version {
-	if root.Swept == root.Released {
-		return 0
-	}
-	return root.Released
-}
-
 type snapshot struct {
 	Head     checkpoint.Pointer
 	Segments []string
-}
-
-func (t *Table) publishRoot(ctx context.Context, etag string, root tableRoot) (bool, error) {
-	var data []byte
-	var err error
-	switch {
-	case root.Last != 0:
-		data, err = codec.Pack(objectLiveRoot, root)
-	case root.Head.Parts != 0:
-		data, err = codec.Pack(checkpoint.ShardedPointerTag, root.Head)
-	default:
-		data, err = codec.Pack(objectCheckpointPointer, root.Head.ID)
-	}
-	if err != nil {
-		return false, err
-	}
-	var ok bool
-	if etag == "" {
-		_, ok, err = t.store.storage.Create(ctx, t.key("checkpoint.bin"), data)
-	} else {
-		_, ok, err = t.store.storage.Replace(ctx, t.key("checkpoint.bin"), etag, data)
-	}
-	return ok, err
 }
 
 // Pin flushes this table's pending writes and retains the durable snapshot
@@ -123,7 +69,7 @@ func (t *Table) changeVersion(ctx context.Context, remove Version) (Version, err
 		if err != nil {
 			return 0, err
 		}
-		t.observeHistory(root.Last != 0, root.pendingRelease())
+		t.observeHistory(root.Last != 0, root.PendingRelease())
 		previous := root.Index
 		var change pageChange
 		err = t.updateIndex(ctx, &root, remove, &change)
@@ -143,7 +89,7 @@ func (t *Table) changeVersion(ctx context.Context, remove Version) (Version, err
 			t.sweepAt = time.Time{} // Publication may have left an unreachable proposal.
 			return 0, err
 		case ok:
-			t.observeHistory(true, root.pendingRelease())
+			t.observeHistory(true, root.PendingRelease())
 			t.discardParts(ctx, previous)
 			t.discardParts(ctx, change.before)
 			return root.Last, nil
@@ -172,16 +118,7 @@ func (t *Table) uncovered(ctx context.Context, root tableRoot) ([]string, error)
 			t.covered = snapshot{root.Coverage, covered}
 		}
 	}
-	return excludeNames(names, covered), nil
-}
-
-func excludeNames(names, covered []string) []string {
-	return slices.DeleteFunc(names, func(name string) bool {
-		for len(covered) > 0 && covered[0] < name {
-			covered = covered[1:]
-		}
-		return len(covered) > 0 && covered[0] == name
-	})
+	return version.ExcludeNames(names, covered), nil
 }
 
 func (t *Table) coverage(ctx context.Context, root tableRoot) ([]string, error) {
@@ -191,7 +128,7 @@ func (t *Table) coverage(ctx context.Context, root tableRoot) ([]string, error) 
 			return nil, err
 		}
 		var names []string
-		if err := codec.Unpack(objectCoverage, data, &names); err != nil {
+		if err := codec.Unpack(version.CoverageTag, data, &names); err != nil {
 			return nil, err
 		}
 		return names, checkpoint.ValidateCoverage(names)
@@ -205,14 +142,7 @@ func (t *Table) coverage(ctx context.Context, root tableRoot) ([]string, error) 
 	if err != nil {
 		return nil, err
 	}
-	var header struct {
-		SchemaHash uint64
-		Coverage   []string
-	}
-	if err := codec.Unpack(objectCheckpoint, data, &header); err != nil {
-		return nil, err
-	}
-	return header.Coverage, checkpoint.ValidateCoverage(header.Coverage)
+	return checkpoint.InlineCoverage(data)
 }
 
 // Version loads v as a read-only table. A missing or released version

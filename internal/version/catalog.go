@@ -178,3 +178,50 @@ func ValidNames(names []string) bool {
 func ValidParts(p checkpoint.Pointer) bool {
 	return p == (checkpoint.Pointer{}) || p.Parts > 0 && identity.Valid(p.ID)
 }
+
+// ExcludeNames removes covered entries in place from a sorted listing.
+func ExcludeNames(names, covered []string) []string {
+	return slices.DeleteFunc(names, func(name string) bool {
+		for len(covered) > 0 && covered[0] < name {
+			covered = covered[1:]
+		}
+		return len(covered) > 0 && covered[0] == name
+	})
+}
+
+// Latest returns the tail generation that can share a prefix with head.
+func (c Catalog) Latest(head checkpoint.Pointer) Generation {
+	if n := len(c.Tail); n != 0 && c.Tail[n-1].Head == head {
+		return c.Tail[n-1]
+	}
+	return Generation{}
+}
+
+// Seal records the immutable tail and starts an empty one.
+func (c *Catalog) Seal(last uint64, data checkpoint.Pointer) {
+	c.Pages = append(c.Pages, Page{Last: last, Data: data})
+	c.Tail = nil
+}
+
+// Release applies the remaining pins and reports whether a sealed page needs replacement.
+func (c *Catalog) Release(i int, pins Groups) (checkpoint.Pointer, bool) {
+	if i == len(c.Pages) {
+		c.Tail = pins
+		return checkpoint.Pointer{}, false
+	}
+	before := c.Pages[i].Data
+	if len(pins) == 0 {
+		c.Pages = slices.Delete(c.Pages, i, i+1)
+		return before, false
+	}
+	return before, true
+}
+
+// ValidPage checks that the decoded pins fit the directory range.
+func (c Catalog) ValidPage(i int, pins Groups) bool {
+	var prev uint64
+	if i > 0 {
+		prev = c.Pages[i-1].Last
+	}
+	return pins.Valid(prev, c.Pages[i].Last)
+}

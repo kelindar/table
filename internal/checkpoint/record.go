@@ -2,7 +2,6 @@ package checkpoint
 
 import (
 	"encoding/json/jsontext"
-	"errors"
 	"slices"
 	"strings"
 
@@ -14,7 +13,7 @@ import (
 )
 
 // ErrInvalidSegment reports invalid checkpoint or segment contents.
-var ErrInvalidSegment = errors.New("table: invalid segment")
+var ErrInvalidSegment = row.ErrInvalidSegment
 
 // ValidateHeader checks schema identity, segment coverage and the clock bound.
 func ValidateHeader(c codec.Checkpoint, hash uint64) error {

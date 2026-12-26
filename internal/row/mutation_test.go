@@ -1,6 +1,7 @@
 package row
 
 import (
+	"math"
 	"testing"
 
 	"github.com/kelindar/table/internal/codec"
@@ -64,5 +65,36 @@ func TestFailedEdit(t *testing.T) {
 		records := map[string]codec.Record{"x": {Payload: payload}}
 		require.Error(t, m.Apply(records, nil))
 		assert.Equal(t, codec.Record{Payload: payload}, records["x"])
+	}
+}
+
+func TestValid(t *testing.T) {
+	const score = "score"
+	defs := map[string]schema.Definition{
+		"name": {Kind: schema.Text},
+		score:  {Kind: schema.Real},
+	}
+	valid := Mutation{ID: "row", Stamp: codec.Stamp{Physical: 1, Actor: "actor"}, Field: "name", Value: schema.Cell{Type: schema.Text, Text: "Alice"}}
+	require.True(t, valid.Valid(defs, 5))
+	cases := map[string]func(*Mutation){
+		"row ID":        func(m *Mutation) { m.ID = "bad/id" },
+		"field ID":      func(m *Mutation) { m.Field = "missing" },
+		"value type":    func(m *Mutation) { m.Value.Type = schema.Real },
+		"value payload": func(m *Mutation) { m.Value.Number = 3 },
+		"value length":  func(m *Mutation) { m.Value.Text = "longer" },
+		"zero clock":    func(m *Mutation) { m.Stamp.Physical = 0 },
+		"missing actor": func(m *Mutation) { m.Stamp.Actor = "" },
+		"non-finite":    func(m *Mutation) { m.Field = score; m.Value = schema.Cell{Type: schema.Real, Number: math.NaN()} },
+		"two forms": func(m *Mutation) {
+			m.Values = map[string]schema.Cell{score: {Type: schema.Real, Number: 1}}
+		},
+		"no operation": func(m *Mutation) { m.Existence = Unchanged; m.Field = ""; m.Value = schema.Cell{} },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			m := valid
+			mutate(&m)
+			assert.False(t, m.Valid(defs, 5))
+		})
 	}
 }

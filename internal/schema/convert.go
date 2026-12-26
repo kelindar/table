@@ -156,6 +156,9 @@ func cellFromJSON(raw jsontext.Value, d Definition) (Cell, bool) {
 	switch {
 	case !raw.IsValid() || raw.Kind() == 'n':
 		return Cell{}, false
+	case d.Kind == Real || d.Kind == Integer:
+		// Numeric cells retain only the parsed number, so the input can be borrowed.
+		return CellFromGJSON(gjson.Parse(codec.Borrow(raw)), d)
 	case d.Kind != DateTime:
 		return CellFromGJSON(gjson.ParseBytes(raw), d)
 	}

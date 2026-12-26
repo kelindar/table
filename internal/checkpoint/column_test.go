@@ -1,0 +1,104 @@
+package checkpoint
+
+import (
+	"encoding/hex"
+	"testing"
+
+	"github.com/kelindar/table/internal/codec"
+	"github.com/kelindar/table/internal/column"
+	"github.com/kelindar/table/internal/row"
+	"github.com/kelindar/table/internal/schema"
+	"github.com/stretchr/testify/require"
+)
+
+func TestColumnCorruption(t *testing.T) {
+	_, defs, err := schema.Compile(map[string]string{"b": "BLOB", "doc": "JSON", "s": "TEXT"})
+	require.NoError(t, err)
+	marker := codec.Stamp{Physical: 1, Actor: "column-actor"}
+	fresh := func() columnCheckpoint {
+		r := codec.Record{Exists: true, Existence: marker, Fields: map[string]codec.Stamp{"b": marker}, Payload: make([]byte, 8)}
+		c := codec.Checkpoint{MaxClock: marker, Records: map[string]codec.Record{"id": r}}
+		var col column.Values
+		col.Append(0, 0, make([]byte, 8))
+		return columnCheckpoint{Meta: c, Block: column.Block{Fields: map[string]*column.Values{"b": &col}}}
+	}
+	p := fresh()
+	require.NoError(t, bindColumns(&p, defs, 0, 0))
+	// A binary-only slot has no _row document. Reconstruct it for editing.
+	var raw row.Payload
+	require.NoError(t, raw.LoadRecord(p.Meta.Records["id"], defs))
+	blob, ok := schema.BinaryField(codec.Lookup(raw.JSON, "b"), defs["b"], raw.Data)
+	require.True(t, ok)
+	require.Equal(t, make([]byte, 8), blob)
+	for name, damage := range map[string]func(*columnCheckpoint){
+		"hash":           func(p *columnCheckpoint) { p.Meta.SchemaHash++ },
+		"unknown":        func(p *columnCheckpoint) { p.Block.Fields["x"] = new(column.Values) },
+		"size":           func(p *columnCheckpoint) { p.Block.Fields["b"].Data = nil },
+		"slot":           func(p *columnCheckpoint) { p.Meta.Records["id"].Payload[0]++ },
+		"duplicate":      func(p *columnCheckpoint) { p.Meta.Records["other"] = p.Meta.Records["id"] },
+		"record":         func(p *columnCheckpoint) { p.Meta.Records["id"] = codec.Record{} },
+		"clock":          func(p *columnCheckpoint) { p.Meta.Records["id"].Fields["b"] = codec.Stamp{} },
+		"missing column": func(p *columnCheckpoint) { delete(p.Block.Fields, "b") },
+		"extra":          func(p *columnCheckpoint) { delete(p.Meta.Records["id"].Fields, "b") },
+		"json":           func(p *columnCheckpoint) { p.Block.Row.Append(0, 0, []byte("{")) },
+		"residual":       func(p *columnCheckpoint) { p.Block.Row.Append(0, 0, []byte(`{"doc":1}`)) },
+		"scalar column":  func(p *columnCheckpoint) { p.Block.Fields["s"] = new(column.Values) },
+		"invalid UTF-8": func(p *columnCheckpoint) {
+			p.Meta.Records["id"].Fields["s"] = marker
+			p.Block.Row.Append(0, 0, []byte("{\"s\":\"\xff\"}"))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			page := fresh()
+			damage(&page)
+			require.ErrorIs(t, bindColumns(&page, defs, 0, 0), ErrInvalidSegment)
+		})
+	}
+	for _, raw := range [][]byte{nil, codec.Compress([]byte{0})} {
+		data, err := codec.Pack(ObjectColumns, raw)
+		require.NoError(t, err)
+		for _, b := range [][]byte{data, data[:len(data)-1]} {
+			_, err = UnpackColumns(b, defs, 0, 0)
+			require.ErrorIs(t, err, ErrInvalidSegment)
+		}
+	}
+}
+
+func TestColumnWire(t *testing.T) {
+	// Column object captured on main before moving the encoder.
+	want, err := hex.DecodeString("4b54424c09120000004c9f4a3d2cef33a6484b0128b52ffd0400ed01003403000002000c636f6c756d6e2d6163746f72" +
+		"0102006964016f6b08000000000b0000000101010b0b7b226f6b223a747275657d00021004d7e1e83501c7a0efe2")
+	require.NoError(t, err)
+	_, defs, err := schema.Compile(map[string]string{"ok": "BOOLEAN"})
+	require.NoError(t, err)
+	marker := codec.Stamp{Physical: 1, Actor: "column-actor"}
+	record := codec.Record{Exists: true, Existence: marker, Fields: map[string]codec.Stamp{"ok": marker}, Payload: []byte(`{"ok":true}`)}
+	c := codec.Checkpoint{MaxClock: marker, Records: map[string]codec.Record{"id": record}}
+	got, err := PackColumns(c, defs)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	loaded, err := UnpackColumns(want, defs, 0, 0)
+	require.NoError(t, err)
+	got, err = PackColumns(loaded, defs)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	_, err = UnpackColumns(want, defs, 1, 0)
+	require.ErrorIs(t, err, ErrInvalidSegment)
+	_, err = PackColumns(codec.Checkpoint{}, defs)
+	require.ErrorIs(t, err, ErrInvalidSegment)
+}
+
+func TestInlineCoverage(t *testing.T) {
+	c := codec.Checkpoint{SchemaHash: 42, Coverage: []string{"second-segment.bin", "first-segment.bin"}, Records: map[string]codec.Record{"id": {}}}
+	rows, err := codec.Pack(ObjectRows, c)
+	require.NoError(t, err)
+	columns, err := PackColumns(c, nil)
+	require.NoError(t, err)
+	for _, data := range [][]byte{rows, columns} {
+		names, err := InlineCoverage(data)
+		require.NoError(t, err)
+		require.Equal(t, []string{"first-segment.bin", "second-segment.bin"}, names)
+		_, err = InlineCoverage(data[:len(data)-1])
+		require.Error(t, err)
+	}
+}

@@ -15,7 +15,7 @@ func TestLegacyPages(t *testing.T) {
 		Segments []string
 		Pins     []Boundary
 	}
-	page := []group{{Segments: []string{"a.bin"}, Pins: []Boundary{{1, 1}}}}
+	page := []group{{Segments: []string{firstSegment}, Pins: []Boundary{{1, 1}}}}
 	data, err := codec.Pack(13, page)
 	require.NoError(t, err)
 	groups, err := DecodePage(data)
@@ -37,7 +37,7 @@ func TestLegacyPages(t *testing.T) {
 	require.Equal(t, 0, c.Locate(1))
 	require.Equal(t, 1, c.Locate(2))
 	require.Empty(t, c.Tail[0].Prefix)
-	for _, tag := range []byte{10, 13} {
+	for _, tag := range []byte{9, 10, 13} {
 		bad, err := codec.Pack(tag, uint8(1))
 		require.NoError(t, err)
 		_, err = DecodePage(bad)
@@ -45,4 +45,20 @@ func TestLegacyPages(t *testing.T) {
 		_, err = DecodeCatalog(bad)
 		require.Error(t, err)
 	}
+}
+
+func TestLegacyCatalog(t *testing.T) {
+	data, err := codec.Pack(9, map[uint64]struct {
+		Head     checkpoint.Pointer
+		Segments []string
+	}{
+		3: {Segments: []string{firstSegment, secondSegment}},
+		1: {Segments: []string{firstSegment}},
+	})
+	require.NoError(t, err)
+	catalog, err := DecodeCatalog(data)
+	require.NoError(t, err)
+	require.True(t, catalog.Valid(3))
+	require.Len(t, catalog.Tail, 1)
+	require.Equal(t, []Boundary{{1, 1}, {3, 2}}, catalog.Tail[0].Pins)
 }

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/kelindar/table/internal/codec"
+	"github.com/kelindar/table/internal/row"
 	"github.com/kelindar/table/internal/schema"
 	"github.com/kelindar/table/internal/simd"
 	"github.com/stretchr/testify/assert"
@@ -377,7 +378,7 @@ func TestBooleanIndex(t *testing.T) {
 func checkRepack(t *testing.T, tbl *Table, first, second string) {
 	t.Helper()
 	// Repack a mix of delta and sealed rows. The original block is immutable.
-	b, err := tbl.fields.buildBlock([]string{first, second}, tbl.records)
+	b, err := row.BuildBlock([]string{first, second}, tbl.records, tbl.fields)
 	require.NoError(t, err)
 	require.Equal(t, 2, b.Bools[flagField][0].Count())
 	require.Empty(t, b.Bools[flagField][1])

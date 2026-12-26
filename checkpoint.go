@@ -13,7 +13,12 @@ import (
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/row"
 	"github.com/kelindar/table/internal/upload"
+	"github.com/kelindar/table/internal/version"
 )
+
+const objectCheckpoint = checkpoint.ObjectRows
+
+type diskCheckpoint = codec.Checkpoint
 
 // A stale read and a rejected conditional write both mean another writer
 // advanced the root. Back off before rebuilding either kind of publication.
@@ -49,7 +54,7 @@ func (t *Table) checkpointObjects(ctx context.Context) (*compaction, error) {
 		if err != nil {
 			return nil, err
 		}
-		plan := compaction{released: root.pendingRelease()}
+		plan := compaction{Released: root.PendingRelease()}
 		next, err := t.buildCheckpoint(ctx, root, len(candidates), &plan)
 		retry, err := t.retryCheckpoint(ctx, etag, err)
 		switch {
@@ -60,7 +65,7 @@ func (t *Table) checkpointObjects(ctx context.Context) (*compaction, error) {
 		case next == nil:
 			return &plan, nil
 		}
-		if err := t.writeCurrent(ctx, &root, *next, plan.names); err != nil {
+		if err := t.writeCurrent(ctx, &root, *next, plan.Names); err != nil {
 			return nil, err
 		}
 		advanced, err := t.advance(ctx, etag, &root, *next, &plan)
@@ -68,7 +73,7 @@ func (t *Table) checkpointObjects(ctx context.Context) (*compaction, error) {
 		case err != nil:
 			return nil, fmt.Errorf("table: advance checkpoint pointer: %w", err)
 		case advanced:
-			return &plan, t.collect(ctx, candidates, plan.live, root.Head, next.Shards)
+			return &plan, t.collect(ctx, candidates, plan.Live, root.Head, next.Shards)
 		}
 	}
 }
@@ -106,7 +111,7 @@ func (t *Table) advance(ctx context.Context, etag string, root *tableRoot, next 
 func (t *Table) writeCurrent(ctx context.Context, root *tableRoot, next checkpoint.Manifest, names []string) error {
 	root.Coverage = checkpoint.Pointer{}
 	if len(next.Meta.Coverage) == 0 && len(names) > 0 {
-		p, err := t.writeParts(ctx, objectCoverage, names)
+		p, err := t.writeParts(ctx, version.CoverageTag, names)
 		if err != nil {
 			return err
 		}
@@ -126,27 +131,27 @@ func (t *Table) buildCheckpoint(ctx context.Context, root tableRoot, objects int
 	if err := t.retain(ctx, plan, root, previous); err != nil {
 		return nil, err
 	}
-	plan.names, err = t.segmentNames(ctx)
+	plan.Names, err = t.segmentNames(ctx)
 	if err != nil {
 		return nil, err
 	}
 	// An empty namespace has no abandoned proposals to fence.
-	if head.ID == "" && objects == 0 && len(plan.names) == 0 {
+	if head.ID == "" && objects == 0 && len(plan.Names) == 0 {
 		return nil, nil
 	}
-	objects -= int(root.Coverage.Parts) + plan.extra(head, previous.Shards)
+	objects -= int(root.Coverage.Parts) + plan.Extra(head, previous.Shards)
 	// Once pruning drains a long pinned backlog, the next sweep can
 	// retire its coverage even if nobody writes another row.
-	drained := root.Last != 0 && len(plan.names) == 0 && len(previous.Meta.Coverage) >= checkpointSegmentLimit
-	if !drained && head.Unchanged(previous, plan.names, objects) {
+	drained := root.Last != 0 && len(plan.Names) == 0 && len(previous.Meta.Coverage) >= checkpointSegmentLimit
+	if !drained && head.Unchanged(previous, plan.Names, objects) {
 		return nil, nil
 	}
 	next := checkpoint.Manifest{ParentID: head.ID, Meta: diskCheckpoint{SchemaHash: t.hash, MaxClock: previous.Meta.MaxClock}}
 	// Keep small lists inline to avoid another round trip on small tables.
-	if root.Index.ID == "" || len(plan.names) < checkpointSegmentLimit {
-		next.Meta.Coverage = plan.names
+	if root.Index.ID == "" || len(plan.Names) < checkpointSegmentLimit {
+		next.Meta.Coverage = plan.Names
 	}
-	return t.applySegments(ctx, previous, next, plan.names)
+	return t.applySegments(ctx, previous, next, plan.Names)
 }
 
 func (t *Table) applySegments(ctx context.Context, previous checkpoint.Manifest, next checkpoint.Manifest, names []string) (*checkpoint.Manifest, error) {
@@ -251,8 +256,8 @@ func (t *Table) readCheckpointObject(ctx context.Context, id string, mode row.Mo
 	if err != nil {
 		return diskCheckpoint{}, fmt.Errorf("table: read checkpoint object: %w", err)
 	}
-	if len(data) > 5 && data[5] == objectColumns {
-		return t.unpackColumns(data)
+	if len(data) > 5 && data[5] == checkpoint.ObjectColumns {
+		return checkpoint.UnpackColumns(data, t.fields, t.hash, t.maxValueBytes())
 	}
 	var checkpoint diskCheckpoint
 	if err := codec.Unpack(objectCheckpoint, data, &checkpoint); err != nil {

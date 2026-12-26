@@ -241,14 +241,14 @@ func (t *Table) compact(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	names := plan.prunable()
+	names := plan.Prunable()
 	if len(names) > 0 {
 		if err := t.pruneObjects(ctx, names); err != nil {
 			return err
 		}
 	}
-	if plan.released != 0 {
-		if err := t.finishSweep(ctx, plan.released); err != nil {
+	if plan.Released != 0 {
+		if err := t.finishSweep(ctx, plan.Released); err != nil {
 			return err
 		}
 	}
@@ -256,7 +256,7 @@ func (t *Table) compact(ctx context.Context) error {
 	// Pinned segments stay visible in listings. Wait for a fresh backlog
 	// instead of rebuilding the same checkpoint on every poll.
 	t.sweepAt = time.Now().Add(time.Hour)
-	t.held = len(plan.names) - len(names)
+	t.held = len(plan.Names) - len(names)
 	if t.versioned && len(names) >= checkpointSegmentLimit && t.held == 0 {
 		t.sweepAt = time.Time{} // Retire the now-empty coverage list on the next poll.
 	}
@@ -267,7 +267,7 @@ func (t *Table) compact(ctx context.Context) error {
 // A racing publication leaves cleanup pending for another poll.
 func (t *Table) finishSweep(ctx context.Context, released Version) error {
 	root, etag, err := t.readRoot(ctx)
-	if err != nil || root.pendingRelease() != released {
+	if err != nil || root.PendingRelease() != released {
 		return err
 	}
 	// Observe the pending release again if a concurrent pin wins the CAS.

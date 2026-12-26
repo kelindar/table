@@ -14,6 +14,7 @@ import (
 	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/codec"
 	column "github.com/kelindar/table/internal/schema"
+	"github.com/kelindar/table/internal/version"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -54,9 +55,9 @@ func (t *Table) readCheckpointVersion(ctx context.Context) (checkpoint.Manifest,
 	if err != nil {
 		return checkpoint.Manifest{}, false, err
 	}
-	plan := compaction{names: m.Meta.Coverage}
+	plan := compaction{Names: m.Meta.Coverage}
 	err = t.retain(ctx, &plan, root, m)
-	m.Meta.Coverage = plan.prunable()
+	m.Meta.Coverage = plan.Prunable()
 	return m, true, err
 }
 
@@ -82,7 +83,7 @@ func (*movingCheckpoint) List(context.Context, string) ([]fs.DirEntry, error) {
 func (s *movingCheckpoint) ReadVersion(context.Context, string) ([]byte, string, error) {
 	s.version++
 	id := fmt.Sprint(s.version)
-	data, err := codec.Pack(objectLiveRoot, tableRoot{
+	data, err := codec.Pack(version.LiveRootTag, tableRoot{
 		Head: checkpoint.Pointer{ID: id}, Last: 1, Index: checkpoint.Pointer{ID: "index" + id, Parts: 1},
 	})
 	return data, id, err

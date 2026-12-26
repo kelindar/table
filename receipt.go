@@ -6,6 +6,15 @@ import (
 	"github.com/kelindar/table/internal/wait"
 )
 
+// Receipt reports a mutation's admission error or waits for its S3 durability.
+// An admitted mutation is already visible locally. A Receipt can be copied and
+// waited on concurrently. The zero value succeeds immediately.
+type Receipt struct {
+	done chan struct{}
+	ctx  context.Context // the caller's context bounds Wait, not background uploads
+	err  error
+}
+
 func newReceipt() Receipt {
 	return Receipt{done: make(chan struct{}), ctx: context.Background()}
 }

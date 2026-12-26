@@ -3,10 +3,10 @@ package table
 import (
 	"context"
 	"encoding/json/jsontext"
-	"errors"
 	"fmt"
 	"math"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,28 +16,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-func TestIsNotFound(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{name: "nil"},
-		{name: "missing", err: ErrNotFound, want: true},
-		{name: "wrapped", err: fmt.Errorf("read: %w", ErrNotFound), want: true},
-		{name: "joined", err: errors.Join(ErrClosed, ErrNotFound), want: true},
-		{name: "same message", err: errors.New(ErrNotFound.Error())},
-		{name: "invalid ID", err: ErrInvalidID},
-		{name: "closed", err: ErrClosed},
-		{name: "canceled", err: context.Canceled},
-		{name: "deadline", err: context.DeadlineExceeded},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			assert.Equal(t, test.want, IsNotFound(test.err))
-		})
-	}
-}
 
 func TestStableFieldTypes(t *testing.T) {
 	const path = "github.com/kelindar/table"
@@ -166,10 +144,9 @@ func TestTypedValidation(t *testing.T) {
 	require.NoError(t, r.UnmarshalJSON([]byte(`{"s":"A","v":"ADw="}`)))
 	r.maxValueBytes = 1
 	assert.ErrorIs(t, r.Set("v", []float32{1}), ErrTooLarge)
-	tbl := Table{fields: defs}
-	assert.ErrorIs(t, tbl.validateValue("v", cell{Type: column.Vector16, Text: "bad"}), ErrInvalidSegment)
+	assert.False(t, column.ValidValue(defs["v"], cell{Type: column.Vector16, Text: "bad"}, 0))
 	for _, n := range []float64{-1, 0.5, 2, math.NaN()} {
-		assert.ErrorIs(t, tbl.validateValue("s", cell{Type: column.Dictionary, Number: n}), ErrInvalidSegment)
+		assert.False(t, column.ValidValue(defs["s"], cell{Type: column.Dictionary, Number: n}, 0))
 	}
 	r = Row{schema: defs, payload: []byte(`{"s":-1}`)}
 	_, err := r.MarshalJSON()
@@ -227,10 +204,10 @@ func TestColumnChecks(t *testing.T) {
 			r := Row{schema: defs}
 			require.NoError(t, r.Set("x", tc.yes))
 			assert.ErrorIs(t, r.Set("x", tc.no), ErrInvalidValue)
-			tbl := Table{fields: defs}
+
 			v, ok := column.CellFrom(tc.no, defs["x"])
 			require.True(t, ok)
-			assert.ErrorIs(t, tbl.validateValue("x", v), ErrInvalidSegment)
+			assert.False(t, column.ValidValue(defs["x"], v, 0))
 			raw, err := r.MarshalJSON()
 			require.NoError(t, err)
 			decoded := Row{schema: defs}
@@ -321,3 +298,98 @@ func BenchmarkColumnCheck(b *testing.B) {
 
 func schemaHash(s Schema) uint64                             { return column.Hash(s, nil) }
 func decodeSchemaObject(data []byte) (Schema, fields, error) { return column.Decode(data) }
+
+func TestSchemaHash(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		schema Schema
+		hash   uint64
+	}{
+		{name: "no fields", hash: 0xc44bdff4074eecdb},
+		{name: "scalar", schema: Schema{"a": textType}, hash: 0x7a513a99e57d087e},
+		{name: "mixed", schema: Schema{"z": realType, "a": dateTimeType}, hash: 0x82bf67602b1d2cd},
+		{name: "long", schema: Schema{strings.Repeat("field", 512): "ENUM('a')"}, hash: 0x30f1510dae66bc9a},
+	} {
+		t.Run(tc.name, func(t *testing.T) { assert.Equal(t, tc.hash, schemaHash(tc.schema)) })
+	}
+}
+
+func TestSchemaRoundTrip(t *testing.T) {
+	server, bucket := testBucket(t)
+	ctx := context.Background()
+	schema := testSchema()
+	store := mustStore(t, "s3://table-test/schema-round-trip", WithBucket(bucket))
+	table := mustOpen(ctx, t, store, "items", schema)
+	object, found := server.GetObject("schema-round-trip/tables/items/schema.bin")
+	require.True(t, found)
+	var persisted Schema
+	require.NoError(t, codec.Unpack(objectSchema, object.Content, &persisted))
+	assert.Equal(t, schema, persisted)
+	assert.Equal(t, schemaHash(persisted), table.hash)
+	delete(schema, nameField)
+	assert.Contains(t, table.Schema(), nameField)
+	require.NoError(t, store.Close(ctx))
+	store = mustStore(t, "s3://table-test/schema-round-trip", WithBucket(bucket))
+	table = mustOpen(ctx, t, store, "items", nil)
+	assert.Equal(t, persisted, table.Schema())
+	require.NoError(t, store.Close(ctx))
+}
+
+func TestSchemaVersion(t *testing.T) {
+	data, err := codec.Pack(objectSchema, testSchema())
+	require.NoError(t, err)
+	data[4] = 8
+	_, _, err = decodeSchemaObject(data)
+	assert.Error(t, err, "obsolete schemas must be rejected")
+}
+
+func BenchmarkSchemaHash(b *testing.B) {
+	for _, width := range []int{2, 16, 64} {
+		b.Run(fmt.Sprintf("fields-%d", width), func(b *testing.B) {
+			schema := make(Schema, width)
+			for i := range width {
+				id := fmt.Sprintf("field-%d", i)
+				schema[id] = textType
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				schemaHash(schema)
+			}
+		})
+	}
+}
+
+func TestSchemaValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		schema Schema
+	}{
+		{name: "no columns", schema: Schema{}},
+		{name: "empty ID", schema: Schema{"": textType}},
+		{name: "unknown type", schema: Schema{"x": ""}},
+		{name: "unsupported type", schema: Schema{"x": "SELECT"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) { _, _, err := tc.schema.compile(); assert.Error(t, err) })
+	}
+	_, _, compileErr := testSchema().compile()
+	assert.NoError(t, compileErr)
+}
+
+func TestSchemaCorruption(t *testing.T) {
+	badVersion, err := codec.Pack(objectSchema, testSchema())
+	require.NoError(t, err)
+	badVersion[4]++
+	_, _, err = decodeSchemaObject(badVersion)
+	assert.Error(t, err)
+
+	badHash, err := codec.Pack(objectSchema, testSchema())
+	require.NoError(t, err)
+	badHash[10]++
+	_, _, err = decodeSchemaObject(badHash)
+	assert.Error(t, err)
+
+	invalidSchema, err := codec.Pack(objectSchema, Schema{})
+	require.NoError(t, err)
+	_, _, err = decodeSchemaObject(invalidSchema)
+	assert.ErrorIs(t, err, ErrInvalidSchema)
+}

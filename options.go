@@ -10,6 +10,18 @@ import (
 	"github.com/kelindar/s3"
 )
 
+const (
+	batchWindow            = 10 * time.Millisecond
+	maxPending             = 4096
+	maxUploads             = 4
+	uploadBacklog          = 256 // Absorb multi-table Flush bursts without scheduling a retry per table.
+	defaultMaxObjectBytes  = 64 << 20
+	storageAttemptTimeout  = 5 * time.Second
+	defaultRefreshInterval = 5 * time.Second
+	checkpointSegmentLimit = 64
+	idleIntervals          = 12
+)
+
 // Option configures a store. New applies options in order, so the last value
 // wins. Numeric zero values use the documented defaults.
 // Options can be reused across stores; New does not retain the option slice.

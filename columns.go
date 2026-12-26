@@ -4,132 +4,9 @@ import (
 	"errors"
 
 	"github.com/kelindar/bitmap"
-	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/column"
 	"github.com/kelindar/table/internal/row"
-	"github.com/kelindar/table/internal/schema"
-	"github.com/tidwall/gjson"
 )
-
-// Write the scalar object directly into _row. Binary offsets are local
-// to the input frame, so only their referenced bytes survive the split.
-// Input is validated on admission or load. Check the field count against
-// the stamps without parsing the finished document a second time.
-func (defs fields) appendColumns(b *column.Block, slot uint32, raw row.Payload, remaining int) error {
-	sep := byte('{')
-	var err error
-	gjson.Parse(codec.Borrow(raw.JSON)).ForEach(func(k, v gjson.Result) bool {
-		remaining--
-		name := k.String()
-		d := defs[name]
-		if d.Kind.Binary() {
-			data, ok := schema.BinaryField(v, d, raw.Data)
-			if !ok {
-				err = ErrInvalidSegment
-				return false
-			}
-			b.AppendBinary(name, slot, d.Size, data)
-			return true
-		}
-		value, ok := schema.StoredCell(v, d, nil)
-		if !ok {
-			err = ErrInvalidSegment
-			return false
-		}
-		if d.Kind == schema.Boolean {
-			b.IndexBool(name, slot, value.Integer)
-		}
-		if b.Row.Data == nil {
-			b.Row.Data = make([]byte, 0, min(len(raw.JSON), row.InlineLimit)*blockRows)
-		}
-		b.Row.Data = append(b.Row.Data, sep)
-		sep = ','
-		b.Row.Data = append(b.Row.Data, k.Raw...)
-		b.Row.Data = append(b.Row.Data, ':')
-		b.Row.Data = append(b.Row.Data, v.Raw...)
-		return true
-	})
-	if sep == ',' {
-		b.Row.Append(slot, 0, []byte{'}'})
-	}
-	if remaining != 0 {
-		return ErrInvalidSegment
-	}
-	return err
-}
-
-func (defs fields) seal(b *column.Block, n int) bool {
-	if n == 0 || n > 1<<16 {
-		return false
-	}
-	for name, c := range b.Fields {
-		d := defs[name]
-		if !d.Kind.Binary() || c == nil || !c.Seal(n, d.Size) {
-			return false
-		}
-	}
-	return b.SealRows(n)
-}
-
-// Reserve space for packed vectors only where a field stamp is present.
-func (defs fields) newBlock(ids []string, records map[string]recordState) *column.Block {
-	b := &column.Block{Fields: make(map[string]*column.Values)}
-	budget := maxBlockBytes
-	for name, d := range defs {
-		if d.Dims == 0 {
-			continue
-		}
-		n := 0
-		for _, id := range ids {
-			if _, ok := records[id].Fields[name]; ok {
-				n++
-			}
-		}
-		if n > 0 && d.Size <= budget/n {
-			b.Fields[name] = &column.Values{Data: make([]byte, 0, n*d.Size)}
-			budget -= n * d.Size
-		}
-	}
-	return b
-}
-
-func (defs fields) buildBlock(ids []string, records map[string]recordState) (*column.Block, error) {
-	b := defs.newBlock(ids, records)
-	var buf row.Buffer
-	size := 0
-	for i, id := range ids {
-		r := records[id]
-		var raw row.Payload
-		var err error
-		switch {
-		case r.Base != nil:
-			size += b.Copy(uint32(i), r.Base)
-		case len(r.Payload) == 0:
-			continue
-		case r.Payload[0] == '{':
-			raw.JSON = r.Payload
-		default:
-			raw, err = buf.Cached(r.Payload)
-		}
-		if err != nil {
-			return nil, err
-		}
-		size += len(raw.JSON) + len(raw.Data)
-		if size > maxBlockBytes {
-			return nil, ErrTooLarge
-		}
-		if r.Base != nil {
-			continue
-		}
-		if err := defs.appendColumns(b, uint32(i), raw, len(r.Fields)); err != nil {
-			return nil, err
-		}
-	}
-	if !defs.seal(b, len(ids)) {
-		return nil, ErrInvalidSegment
-	}
-	return b, nil
-}
 
 // Pages are immutable. The table owns the visibility masks separately,
 // so old rows and cursors need no locks to read a superseded slot.
@@ -156,7 +33,7 @@ func (x *columnIndex) count(field string) int {
 	return n
 }
 
-const blockRows = 1024
+const blockRows = row.BlockRows
 
 func (t *Table) initColumns() {
 	t.columns = columnIndex{pages: make(map[*column.Block]*liveBlock), delta: make(map[string]struct{}), limit: blockRows}
@@ -239,7 +116,7 @@ func (t *Table) sealDelta() {
 				break
 			}
 		}
-		b, err := t.fields.buildBlock(ids, t.records)
+		b, err := row.BuildBlock(ids, t.records, t.fields)
 		if err != nil {
 			// Large variable-width fields can exceed the estimate. Retry a
 			// smaller page, keeping the original rows intact until it fits.

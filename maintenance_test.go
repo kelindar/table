@@ -393,7 +393,7 @@ func TestSweepPublication(t *testing.T) {
 	require.NoError(t, a.finishSweep(ctx, 1))
 	root, _, err := a.readRoot(ctx)
 	require.NoError(t, err)
-	require.EqualValues(t, 2, root.pendingRelease())
+	require.EqualValues(t, 2, root.PendingRelease())
 	a.store.storage = &failCheckpointReplace{objectStore: a.store.storage, fail: true}
 	require.ErrorIs(t, a.compact(ctx), errInjectedCheckpointCrash)
 	peer := openShards(t, server.URL())
@@ -401,7 +401,7 @@ func TestSweepPublication(t *testing.T) {
 	require.NoError(t, peer.compact(ctx))
 	root, _, err = peer.readRoot(ctx)
 	require.NoError(t, err)
-	require.Zero(t, root.pendingRelease())
+	require.Zero(t, root.PendingRelease())
 }
 
 func TestCleanReopen(t *testing.T) {

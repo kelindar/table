@@ -1,0 +1,149 @@
+package table
+
+import (
+	"strings"
+
+	"github.com/kelindar/table/internal/codec"
+	"github.com/kelindar/table/internal/row"
+	column "github.com/kelindar/table/internal/schema"
+	"github.com/kelindar/table/internal/simd"
+	"github.com/tidwall/gjson"
+)
+
+// RowReader reuses decompression and vector buffers across rows in a scan.
+// The zero value is ready for use. Do not copy a reader after first use or
+// share it between goroutines.
+type RowReader struct {
+	row    Row
+	buf    row.Buffer
+	vector []float32
+	doc    *jsonField
+}
+
+type jsonField struct {
+	name  string
+	value gjson.Result
+}
+
+// Reset borrows row until the next Reset or the end of the row's lifetime,
+// whichever comes first. It invalidates any vector returned by Get.
+func (r *RowReader) Reset(row Row) {
+	r.row = row
+	if r.doc != nil {
+		*r.doc = jsonField{}
+	}
+}
+
+// ID returns the current row ID.
+func (r *RowReader) ID() string { return r.row.id }
+
+// BorrowText returns a text field valid until the next Reset. Use Get[string]
+// to keep the string beyond the current row.
+func (r *RowReader) BorrowText(field string) (string, bool) {
+	s, _, ok := r.BorrowTextKey(field)
+	return s, ok
+}
+
+// BorrowTextKey also returns a one-based dictionary key, or zero for
+// plain text. Keys are local to a column. Text is borrowed until Reset.
+func (r *RowReader) BorrowTextKey(field string) (string, int64, bool) {
+	row := &r.row
+	d := row.schema[field]
+	if row.hasEdits() || d.Kind != column.Text && d.Kind != column.Dictionary {
+		s, ok := row.Get[string](field)
+		return s, 0, ok
+	}
+	v, _, err := row.lookup(field, d, &r.buf)
+	if err != nil || v.Type == 0 {
+		return "", 0, false
+	}
+	if v.Type == column.Dictionary {
+		return d.Labels[int(v.Number)], int64(v.Number) + 1, true
+	}
+	return v.Text, 0, true
+}
+
+// TextEqual compares dictionary-backed text by key. The second result
+// distinguishes a missing column from a different label.
+func (r *RowReader) TextEqual(field, target string) (bool, bool) {
+	text, key, ok := r.BorrowTextKey(field)
+	if key == 0 {
+		return text == target && ok, ok
+	}
+	id, found := r.row.schema[field].IDs[target]
+	return found && int64(id+1) == key, true
+}
+
+func (r *RowReader) readVector[T any](field string, d definition) (zero T, ok bool) {
+	_, packed, err := r.row.lookup(field, d, &r.buf)
+	if err != nil || len(packed) == 0 {
+		return zero, false
+	}
+	v := d.Kind.VectorWidth().Packed(packed, d.Dims)
+	if _, ok := any(zero).(simd.Packed); ok {
+		out, ok := any(v).(T)
+		return out, ok
+	}
+	r.vector = v.Decode(r.vector)
+	out, ok := any(r.vector).(T)
+	return out, ok
+}
+
+// Get reads a field like Row.Get. A returned []float32 is read-only and
+// valid only until the next Get or Reset. Other results are owned.
+// Get[gjson.Result] shares the last parsed JSON column until Reset.
+func (r *RowReader) Get[T any](field string) (T, bool) {
+	var zero T
+	row := &r.row
+	switch any(zero).(type) {
+	case []float32, simd.Packed:
+		d := row.schema[field]
+		if d.Dims > 0 && !row.hasEdits() {
+			return r.readVector[T](field, d)
+		}
+	case gjson.Result:
+		if r.doc == nil || r.doc.name != field || field == "" {
+			c, ok := row.field(field, &r.buf)
+			switch {
+			case !ok || c.Type != column.JSON:
+				return zero, false
+			case r.doc == nil:
+				r.doc = new(jsonField)
+			}
+			*r.doc = jsonField{field, gjson.Parse(strings.Clone(c.Text))}
+		}
+		v, ok := any(r.doc.value).(T)
+		return v, ok
+	}
+	return row.read[T](field, &r.buf)
+}
+
+// Project reads a wide projection in one pass over the current row. Columns
+// maps field names to distinct positions in dst. Both arguments are borrowed
+// for the call. Missing fields are nil and returned values are owned, with
+// the same types as Get[any]. Positions outside dst are ignored.
+func (r *RowReader) Project(columns map[string]int, dst []any) {
+	clear(dst)
+	row := &r.row
+	if !row.stored() {
+		for name, i := range columns {
+			if i >= 0 && i < len(dst) {
+				dst[i], _ = row.Get[any](name)
+			}
+		}
+		return
+	}
+	if _, err := row.unpack(&r.buf); err != nil {
+		return
+	}
+	gjson.Parse(codec.Borrow(row.payload)).ForEach(func(key, val gjson.Result) bool {
+		i, ok := columns[key.Str]
+		if !ok || i < 0 || i >= len(dst) {
+			return true
+		}
+		if v, valid := column.ReadCell(row.schema[key.Str], val, row.data); valid {
+			dst[i], _ = v.As[any](row.schema[key.Str].Dims)
+		}
+		return true
+	})
+}

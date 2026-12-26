@@ -5,12 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,7 +21,6 @@ import (
 	"github.com/kelindar/s3/mock"
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/identity"
-	column "github.com/kelindar/table/internal/schema"
 	"github.com/kelindar/table/internal/wait"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -270,31 +267,6 @@ func TestPendingLimit(t *testing.T) {
 	assert.ErrorIs(t, rejected.Wait(), ErrBackpressure)
 	server.DisableErrorSimulation()
 	require.NoError(t, store.Flush(ctx))
-}
-
-func TestStorageSchemaObjects(t *testing.T) {
-	server, bucket := testBucket(t)
-	ctx := context.Background()
-	schema := testSchema()
-	valid, err := codec.Pack(objectSchema, schema)
-	require.NoError(t, err)
-	server.PutObject("legacy/tables/items/schema.bin", valid)
-	store := mustStore(t, "s3://table-test/legacy", WithBucket(bucket))
-	table := mustOpen(ctx, t, store, "items", nil)
-	assert.Equal(t, "items", table.ID())
-
-	bad, err := codec.Pack(objectSchema, schema)
-	require.NoError(t, err)
-	bad[10]++
-	server.PutObject("bad/tables/items/schema.bin", bad)
-	badStore := mustStore(t, "s3://table-test/bad", WithBucket(bucket))
-	_, err = badStore.Open(ctx, "items", schema)
-	assert.Error(t, err)
-	data, err := badStore.storage.Read(ctx, badStore.key("items", "schema.bin"))
-	require.NoError(t, err)
-	assert.Equal(t, bad, data)
-
-	assert.NoError(t, store.Close(ctx))
 }
 
 func TestOpenAtomic(t *testing.T) {
@@ -602,142 +574,6 @@ func TestStorageContext(t *testing.T) {
 	require.NoError(t, store.Close(ctx))
 }
 
-func TestSegmentAtomic(t *testing.T) {
-	server, bucket := testBucket(t)
-	ctx := context.Background()
-	store := mustStore(t, "s3://table-test/segment-atomic", WithBucket(bucket))
-	table := mustOpen(ctx, t, store, "items", testSchema())
-	first := mutation{
-		ID: "valid-row", Stamp: stamp{Physical: 1, Actor: "a"}, Existence: existenceVisible,
-		Field: nameField, Value: cell{Type: column.Text, Text: validName},
-	}
-	second := mutation{
-		ID: "bad/row", Stamp: stamp{Physical: 2, Actor: "b"}, Existence: existenceVisible,
-		Field: scoreField, Value: cell{Type: column.Real, Number: 2},
-	}
-	key := "segment-atomic/tables/items/segments/atomic.bin"
-	data, err := codec.Pack(objectSegment, segment{ID: "atomic", SchemaHash: table.hash, Mutations: []mutation{first, second}})
-	require.NoError(t, err)
-	server.PutObject(key, data)
-
-	assert.Error(t, table.Refresh(ctx))
-	_, err = table.Read(ctx, "valid-row")
-	assert.ErrorIs(t, err, ErrNotFound)
-	assert.NotContains(t, table.known, "atomic.bin")
-
-	second.ID = "valid-row"
-	data, err = codec.Pack(objectSegment, segment{ID: "atomic", SchemaHash: table.hash, Mutations: []mutation{first, second}})
-	require.NoError(t, err)
-	server.PutObject(key, data)
-	require.NoError(t, table.Refresh(ctx))
-	mustRead(ctx, t, table, "valid-row")
-	assert.Contains(t, table.known, "atomic.bin")
-	require.NoError(t, store.Close(ctx))
-}
-
-func TestSegmentFields(t *testing.T) {
-	table := &Table{store: &Store{options: options{MaxValueBytes: 5}}, hash: 1, fields: mustFields(Schema{
-		"name":  "TEXT",
-		"score": "REAL",
-	})}
-	marker := stamp{Physical: 1, Actor: "actor"}
-	valid := mutation{
-		ID: "row", Stamp: marker, Field: "name",
-		Value: cell{Type: column.Text, Text: validName},
-	}
-	segmentFor := func(m mutation) segment {
-		return segment{ID: "segment", SchemaHash: table.hash, Mutations: []mutation{m}}
-	}
-	require.NoError(t, table.validateSegment(segmentFor(valid)))
-
-	cases := map[string]func(*mutation){
-		"row ID":        func(m *mutation) { m.ID = "bad/id" },
-		"field ID":      func(m *mutation) { m.Field = "missing" },
-		"value type":    func(m *mutation) { m.Value.Type = column.Real },
-		"value payload": func(m *mutation) { m.Value.Number = 3 },
-		"value length":  func(m *mutation) { m.Value.Text = "longer" },
-		"zero clock":    func(m *mutation) { m.Stamp.Physical = 0 },
-		"missing actor": func(m *mutation) { m.Stamp.Actor = "" },
-		"non-finite":    func(m *mutation) { m.Field = scoreField; m.Value = cell{Type: column.Real, Number: math.NaN()} },
-		"two forms": func(m *mutation) {
-			m.Values = map[string]cell{scoreField: {Type: column.Real, Number: 1}}
-		},
-		"no operation": func(m *mutation) { m.Existence = existenceUnchanged; m.Field = ""; m.Value = cell{} },
-	}
-	for name, mutate := range cases {
-		t.Run(name, func(t *testing.T) {
-			m := valid
-			mutate(&m)
-			assert.ErrorIs(t, table.validateSegment(segmentFor(m)), ErrInvalidSegment)
-		})
-	}
-}
-
-func TestResourceLimits(t *testing.T) {
-	server, bucket := testBucket(t)
-	ctx := context.Background()
-	opts := []Option{
-		WithBucket(bucket), WithFlushInterval(time.Hour), WithMaxBatchBytes(200),
-		WithPending(16, 8192), WithStorePending(20, 16384),
-		WithMaxValueBytes(4), WithMaxObjectBytes(512),
-	}
-	store := mustStore(t, "s3://table-test/resource-limits", opts...)
-	table := mustOpen(ctx, t, store, "items", Schema{"name": "TEXT"})
-	_, rejected := table.Write(ctx, "", func(row *Row) error { return row.Set("name", "12345") })
-	assert.ErrorIs(t, rejected.Wait(), ErrTooLarge)
-	assert.Empty(t, table.records)
-
-	var receipts []Receipt
-	for i := range 8 {
-		_, receipt := table.Write(ctx, "", func(row *Row) error {
-			return row.Set("name", fmt.Sprintf("r%d", i))
-		})
-		require.NoError(t, receipt.err)
-		receipts = append(receipts, receipt)
-	}
-	require.NoError(t, store.Flush(ctx))
-	for _, receipt := range receipts {
-		require.NoError(t, receipt.Wait())
-	}
-	segments := server.ListObjects("resource-limits/tables/items/segments/")
-	assert.Greater(t, len(segments), 1)
-	for _, key := range segments {
-		object, ok := server.GetObject(key)
-		require.True(t, ok)
-		assert.LessOrEqual(t, int64(len(object.Content)), store.options.MaxBatchBytes)
-	}
-
-	server.PutObject("resource-limits/tables/items/segments/oversized.bin", make([]byte, store.options.MaxObjectBytes+1))
-	_, err := store.storage.Read(ctx, "resource-limits/tables/items/segments/oversized.bin")
-	assert.ErrorIs(t, err, ErrTooLarge)
-	require.NoError(t, store.Close(ctx))
-}
-
-func TestBatchSizeFlush(t *testing.T) {
-	server, bucket := testBucket(t)
-	ctx := context.Background()
-	store := mustStore(t, "s3://table-test/batch-size", WithBucket(bucket), WithFlushInterval(time.Hour))
-	table := mustOpen(ctx, t, store, "items", testSchema())
-	_, first := table.Write(ctx, "", func(*Row) error { return nil })
-	require.NoError(t, first.err)
-	table.mu.Lock()
-	firstBytes := table.queue[0].size
-	table.store.options.MaxBatchBytes = 2*firstBytes + 128
-	table.mu.Unlock()
-	_, second := table.Write(ctx, "", func(*Row) error { return nil })
-	require.NoError(t, second.err)
-	waitCtx, cancel := context.WithTimeout(ctx, time.Second)
-	err := wait.For(waitCtx, second.done)
-	cancel()
-	if err != nil {
-		require.NoError(t, store.Close(ctx))
-		t.Fatalf("size threshold did not flush the batch: %v", err)
-	}
-	require.NoError(t, first.Wait())
-	assert.NotEmpty(t, server.ListObjects("batch-size/tables/items/segments/"))
-	require.NoError(t, store.Close(ctx))
-}
-
 func BenchmarkBatchIntervals(b *testing.B) {
 	for _, interval := range []time.Duration{time.Millisecond, 10 * time.Millisecond, 50 * time.Millisecond} {
 		b.Run(interval.String(), func(b *testing.B) {
@@ -869,103 +705,6 @@ func TestWriteNoop(t *testing.T) {
 
 var errInjectedRefresh = errors.New("injected refresh failure")
 
-type countRefreshList struct {
-	objectStore
-	mu           sync.Mutex
-	segmentLists int
-	fail         bool
-}
-
-func (s *countRefreshList) List(ctx context.Context, key string) ([]fs.DirEntry, error) {
-	if strings.HasSuffix(key, "/segments") {
-		s.mu.Lock()
-		s.segmentLists++
-		fail := s.fail
-		s.mu.Unlock()
-		if fail {
-			return nil, errInjectedRefresh
-		}
-	}
-	return s.objectStore.List(ctx, key)
-}
-
-func (s *countRefreshList) count() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.segmentLists
-}
-
-func TestFlushRefresh(t *testing.T) {
-	_, bucket := testBucket(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	open := func() (*Store, *Table) {
-		store := mustStore(t, "s3://table-test/directions", WithBucket(bucket),
-			WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
-		t.Cleanup(func() { assert.NoError(t, store.Close(context.Background())) })
-		items := mustOpen(ctx, t, store, "items", testSchema())
-		return store, items
-	}
-	writerStore, writer := open()
-	readerStore, reader := open()
-	row, receipt := writeValues(t, writer, ctx, "", nil)
-
-	require.NoError(t, writer.Refresh(ctx))
-	require.Equal(t, 1, writer.Stats().PendingWrites)
-	require.NoError(t, writerStore.Flush(ctx))
-	require.NoError(t, receipt.Wait())
-
-	require.NoError(t, readerStore.Flush(ctx))
-	_, err := reader.Read(ctx, row.ID())
-	require.ErrorIs(t, err, ErrNotFound)
-	require.NoError(t, reader.Refresh(ctx))
-	mustRead(ctx, t, reader, row.ID())
-}
-
-func TestPeriodicRefreshStats(t *testing.T) {
-	_, bucket := testBucket(t)
-	ctx := context.Background()
-	writerStore := mustStore(t, "s3://table-test/periodic-refresh", WithBucket(bucket))
-	writer := mustOpen(ctx, t, writerStore, "items", testSchema())
-	readerStore := mustStore(t, "s3://table-test/periodic-refresh", WithBucket(bucket), WithRefreshInterval(15*time.Millisecond))
-	counting := &countRefreshList{objectStore: readerStore.storage}
-	readerStore.storage = counting
-	reader := mustOpen(ctx, t, readerStore, "items", nil)
-	row, receipt := writeValues(t, writer, ctx, "", map[string]any{"name": "remote"})
-	require.NoError(t, receipt.Wait())
-
-	require.EventuallyWithT(t, func(check *assert.CollectT) {
-		_, err := reader.Read(ctx, row.ID())
-		assert.NoError(check, err)
-	}, 3*time.Second, 5*time.Millisecond)
-	stats := reader.Stats()
-	assert.False(t, stats.LastRefresh.IsZero())
-	assert.NoError(t, stats.RefreshError)
-	assert.Positive(t, counting.count())
-
-	counting.mu.Lock()
-	counting.fail = true
-	counting.mu.Unlock()
-	assert.ErrorIs(t, reader.Refresh(ctx), errInjectedRefresh)
-	failed := reader.Stats()
-	assert.False(t, failed.LastRefresh.Before(stats.LastRefresh))
-	assert.ErrorIs(t, failed.RefreshError, errInjectedRefresh)
-	counting.mu.Lock()
-	counting.fail = false
-	counting.mu.Unlock()
-	require.NoError(t, reader.Refresh(ctx))
-	stats = reader.Stats()
-	assert.NoError(t, stats.RefreshError)
-
-	require.NoError(t, readerStore.Close(ctx))
-	reader.recordRefresh(context.Canceled) // Simulate the last worker exiting during shutdown.
-	assert.NoError(t, reader.Stats().RefreshError)
-	listCount := counting.count()
-	time.Sleep(50 * time.Millisecond)
-	assert.Equal(t, listCount, counting.count())
-	require.NoError(t, writerStore.Close(ctx))
-}
-
 func testFaultBucket(t testing.TB, hook func(*mock.Server, http.ResponseWriter, *http.Request) bool) (*mock.Server, *s3.Bucket) {
 	t.Helper()
 	server := mock.New("table-test", "us-east-1")
@@ -1071,77 +810,6 @@ func (b *createBarrier) handle(_ *mock.Server, _ http.ResponseWriter, req *http.
 		}
 	}
 	return false
-}
-
-func TestStorageRefreshErrors(t *testing.T) {
-	server, bucket := testBucket(t)
-	ctx := context.Background()
-	store := mustStore(t, "s3://table-test/refresh-errors", WithBucket(bucket))
-	table := mustOpen(ctx, t, store, "items", testSchema())
-	assert.NoError(t, table.Refresh(ctx))
-
-	server.PutObject("refresh-errors/tables/items/segments/ignore.txt", []byte("ignore"))
-	server.PutObject("refresh-errors/tables/items/segments/nested/file.bin", []byte("ignore"))
-	assert.NoError(t, table.Refresh(ctx))
-
-	wrong := segment{ID: "wrong", SchemaHash: table.hash}
-	data, err := codec.Pack(objectSegment, wrong)
-	require.NoError(t, err)
-	data[4]++
-	server.PutObject("refresh-errors/tables/items/segments/wrong.bin", data)
-	assert.Error(t, table.Refresh(ctx))
-	server.DeleteObject("refresh-errors/tables/items/segments/wrong.bin")
-
-	wrong = segment{ID: "wrong", SchemaHash: table.hash + 1}
-	data, err = codec.Pack(objectSegment, wrong)
-	require.NoError(t, err)
-	server.PutObject("refresh-errors/tables/items/segments/wrong.bin", data)
-	assert.Error(t, table.Refresh(ctx))
-	server.DeleteObject("refresh-errors/tables/items/segments/wrong.bin")
-
-	wrong = segment{ID: "other", SchemaHash: table.hash}
-	data, err = codec.Pack(objectSegment, wrong)
-	require.NoError(t, err)
-	server.PutObject("refresh-errors/tables/items/segments/wrong.bin", data)
-	assert.Error(t, table.Refresh(ctx))
-	server.DeleteObject("refresh-errors/tables/items/segments/wrong.bin")
-
-	server.PutObject("refresh-errors/tables/items/segments/bad.bin", []byte("bad"))
-	assert.Error(t, table.Refresh(ctx))
-
-	canceled, cancel := context.WithCancel(ctx)
-	cancel()
-	assert.ErrorIs(t, table.Refresh(canceled), context.Canceled)
-	assert.NoError(t, store.Close(ctx))
-}
-
-func TestStorageQueue(t *testing.T) {
-	_, bucket := testBucket(t)
-	ctx := context.Background()
-	store := mustStore(t, "s3://table-test/queue", WithBucket(bucket))
-	table := mustOpen(ctx, t, store, "items", testSchema())
-
-	canceled, cancel := context.WithCancel(ctx)
-	cancel()
-	assert.ErrorIs(t, store.Flush(canceled), context.Canceled)
-
-	require.NoError(t, store.reservePending(1, 0))
-	receipt := newReceipt()
-	b := &batch{key: table.key("segments/finished.bin"), items: []queued{{done: receipt.done}}}
-	var pending int
-	require.NoError(t, table.call(ctx, func() error {
-		table.pending = 1
-		table.batches = append(table.batches, b)
-		table.finish(b, nil)
-		pending = table.pending
-		return nil
-	}))
-	assert.Zero(t, pending)
-	assert.NoError(t, receipt.Wait())
-
-	assert.NoError(t, table.loadSchema(ctx))
-	assert.NoError(t, store.Flush(ctx))
-	assert.NoError(t, store.Close(ctx))
 }
 
 func TestStorageFailureBranches(t *testing.T) {
@@ -1338,27 +1006,6 @@ func (c *countContext) Err() error {
 		return context.Canceled
 	}
 	return nil
-}
-
-func TestStorageSchemaPath(t *testing.T) {
-	server, bucket := testBucket(t)
-	ctx := context.Background()
-	schema := testSchema()
-	data, err := codec.Pack(objectSchema, schema)
-	require.NoError(t, err)
-	server.PutObject("listing/tables/items/schemas/schema.bin", data)
-	server.PutObject("listing/tables/items/schemas/nested/file.bin", data)
-	store := mustStore(t, "s3://table-test/listing", WithBucket(bucket))
-	_, err = store.Open(ctx, "items", nil)
-	assert.ErrorIs(t, err, ErrNotFound)
-	server.PutObject("listing/tables/items/schema.bin", data)
-	table := mustOpen(ctx, t, store, "items", nil)
-	assert.Equal(t, schema, table.Schema())
-
-	entries, err := fs.ReadDir(bucket, path.Join("listing", "tables", "items", "schemas"))
-	require.NoError(t, err)
-	assert.NotEmpty(t, entries)
-	assert.NoError(t, store.Close(ctx))
 }
 
 func TestStorageTimeout(t *testing.T) {
@@ -1635,93 +1282,4 @@ func TestCloseDuringWrite(t *testing.T) {
 	receipt := <-written
 	require.NoError(t, store.Close(ctx))
 	require.NoError(t, receipt.Wait())
-}
-
-func TestSplitRetry(t *testing.T) {
-	opts, err := (options{}).defaults()
-	require.NoError(t, err)
-	store := &Store{options: opts}
-	previous := &batch{running: true}
-	items := &Table{store: store, batches: make([]*batch, 1, 2)}
-	items.batches[0] = previous
-	for i := range 7 {
-		items.enqueue(queued{Mutation: mutation{ID: strconv.Itoa(i)}, size: int64(i + 1)})
-	}
-	original := items.queue
-	// Split twice, then fail after growing the slice of prepared batches.
-	fail := true
-	store.encodeSegment = func(seg segmentOf[queued]) ([]byte, error) {
-		switch {
-		case len(seg.Mutations) > 2:
-			return nil, ErrTooLarge
-		case fail && seg.Mutations[0].Mutation.ID == "2":
-			return nil, fs.ErrPermission
-		}
-		return []byte{1}, nil
-	}
-	require.ErrorIs(t, items.prepareBatches(), fs.ErrPermission)
-	assert.Equal(t, []*batch{previous}, items.batches)
-	assert.Nil(t, items.batches[:2][1])
-	assert.Equal(t, original, items.queue)
-	assert.Equal(t, int64(28), items.queueBytes)
-
-	fail = false
-	require.NoError(t, items.prepareBatches())
-	assert.Empty(t, items.queue)
-	assert.Zero(t, items.queueBytes)
-	var recovered []queued
-	var size int64
-	for i, b := range items.batches[1:] {
-		assert.Equal(t, i+1, b.index)
-		recovered = append(recovered, b.items...)
-		size += b.size
-	}
-	assert.Equal(t, original, recovered)
-	assert.Equal(t, items.pendingBytes, size)
-}
-
-func TestRefreshUpload(t *testing.T) {
-	for mode, publish := range map[string]bool{"segment only": false, "peer checkpoint": true} {
-		t.Run(mode, func(t *testing.T) {
-			server, bucket := testBucket(t)
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			store := mustStore(t, "s3://table-test/overlap", WithBucket(bucket), WithRefreshInterval(time.Hour))
-			defer func() { assert.NoError(t, store.Close(context.Background())) }()
-			items := mustOpen(ctx, t, store, "items", testSchema())
-
-			// Pause after the listing is captured, then finish a local upload.
-			barrier := &checkpointListBarrier{objectStore: store.storage, entered: make(chan struct{}), release: make(chan struct{})}
-			store.storage = barrier
-			refreshed := make(chan error, 1)
-			go func() { refreshed <- items.Refresh(ctx) }()
-			select {
-			case <-barrier.entered:
-			case <-ctx.Done():
-				t.Fatal(ctx.Err())
-			}
-			_, receipt := writeValues(t, items, ctx, "", map[string]any{"name": "new"})
-			require.NoError(t, store.Flush(ctx))
-			require.NoError(t, receipt.Wait())
-			if publish {
-				// A peer can publish the new segment in a checkpoint before
-				// our refresh reads the head that follows the older listing.
-				peer := mustStore(t, "s3://table-test/overlap", WithBucket(bucket), WithRefreshInterval(time.Hour))
-				defer func() { assert.NoError(t, peer.Close(context.Background())) }()
-				other := mustOpen(ctx, t, peer, "items", nil)
-				require.NoError(t, other.writeCheckpoint(ctx))
-			}
-			close(barrier.release)
-			require.NoError(t, <-refreshed)
-
-			// The next refresh must not download the writer's own segment.
-			start := len(server.GetRequestLog())
-			require.NoError(t, items.Refresh(ctx))
-			for _, req := range server.GetRequestLog()[start:] {
-				if req.Method == "GET" {
-					assert.NotContains(t, req.Path, "/segments/")
-				}
-			}
-		})
-	}
 }
