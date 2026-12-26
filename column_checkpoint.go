@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	objectColumns = 17
+	objectColumns = 18
 	maxBlockBytes = 32 << 20
 )
 
@@ -140,13 +140,13 @@ func (t *Table) bindColumns(page *columnCheckpoint) error {
 
 // Every field stamp must have one value, and no unstamped value may exist.
 func (t *Table) checkSlot(ref *column.Ref, stamps map[string]stamp, clock stamp) (int, error) {
-	residual := 0
+	scalars := 0
 	if doc, ok := ref.Block.Row.At(ref.Slot); ok {
 		if jsontext.Value(doc).Kind() != '{' || !jsontext.Value(doc).IsValid() {
 			return 0, ErrInvalidSegment
 		}
 		gjson.Parse(codec.Borrow(doc)).ForEach(func(_, _ gjson.Result) bool {
-			residual++
+			scalars++
 			return true
 		})
 	}
@@ -157,13 +157,16 @@ func (t *Table) checkSlot(ref *column.Ref, stamps map[string]stamp, clock stamp)
 		if v.Type == 0 || !validStamp(s) || newer(s, clock) || t.validateValue(name, v) != nil {
 			return 0, ErrInvalidSegment
 		}
-		if d.Kind == schema.JSON {
-			residual--
+		if d.Kind == schema.Boolean {
+			ref.Block.IndexBool(name, ref.Slot, v.Integer)
+		}
+		if !d.Kind.Binary() {
+			scalars--
 		} else {
 			count++
 		}
 	}
-	if residual != 0 {
+	if scalars != 0 {
 		return 0, ErrInvalidSegment
 	}
 	return count, nil

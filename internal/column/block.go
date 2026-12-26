@@ -4,16 +4,33 @@ package column
 
 import (
 	"math/bits"
+	"strings"
 
 	"github.com/kelindar/bitmap"
 )
 
-// Block contains one physical column per extracted field. Row is the built-in
-// _row column. Keeping it separate allows a user column with the same name.
+// Block stores scalars in the built-in _row column and extracts blobs and
+// vectors into Fields. A user field called _row remains unambiguous.
 type Block struct {
 	rows   int
 	Row    Values
 	Fields map[string]*Values
+
+	// Derived from Row. Missing booleans belong to neither mask.
+	Bools map[string]*[2]bitmap.Bitmap `binary:"-"`
+}
+
+// IndexBool records a validated zero or one in its corresponding mask.
+func (b *Block) IndexBool(name string, slot uint32, value int64) {
+	masks := b.Bools[name]
+	if masks == nil {
+		if b.Bools == nil {
+			b.Bools = make(map[string]*[2]bitmap.Bitmap)
+		}
+		masks = new([2]bitmap.Bitmap)
+		b.Bools[strings.Clone(name)] = masks
+	}
+	masks[value].Set(slot)
 }
 
 // Ref identifies one row in an immutable block.
@@ -27,7 +44,7 @@ type Ref struct {
 // Len is the number of logical slots, including empty and deleted rows.
 func (b *Block) Len() int { return b.rows }
 
-// SealRows validates the built-in residual column.
+// SealRows validates the built-in scalar column.
 func (b *Block) SealRows(n int) bool {
 	b.rows = n
 	return b.Row.Seal(n, 0)
@@ -40,20 +57,33 @@ func (b *Block) Copy(slot uint32, from *Ref) int {
 		b.Row.Append(slot, 0, doc)
 		size += len(doc)
 	}
+	for name, masks := range from.Block.Bools {
+		for i := range masks {
+			if masks[i].Contains(from.Slot) {
+				b.IndexBool(name, slot, int64(i))
+			}
+		}
+	}
 	for name, col := range from.Block.Fields {
 		data, ok := col.At(from.Slot)
 		if !ok {
 			continue
 		}
-		dst := b.Fields[name]
-		if dst == nil {
-			dst = new(Values)
-			b.Fields[name] = dst
-		}
-		dst.Append(slot, col.width, data)
+		b.AppendBinary(name, slot, col.width, data)
 		size += len(data)
 	}
 	return size
+}
+
+// AppendBinary copies a blob or vector, borrowing the input key and bytes
+// only for the duration of the call.
+func (b *Block) AppendBinary(name string, slot uint32, width int, data []byte) {
+	c := b.Fields[name]
+	if c == nil {
+		c = new(Values)
+		b.Fields[strings.Clone(name)] = c
+	}
+	c.Append(slot, width, data)
 }
 
 // Values stores only present values. Ends contains exclusive byte offsets

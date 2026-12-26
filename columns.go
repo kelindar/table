@@ -1,11 +1,8 @@
 package table
 
 import (
-	"encoding/binary"
 	"errors"
-	"math"
 	"slices"
-	"strings"
 
 	"github.com/kelindar/bitmap"
 	"github.com/kelindar/table/internal/codec"
@@ -14,22 +11,9 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// Zero denotes variable width. JSON documents share the residual _row
-// column, so field names (including a user field named _row) stay unambiguous.
-func columnWidth(d definition) int {
-	switch {
-	case d.Kind.Binary(), d.Kind == schema.Text, d.Kind == schema.JSON:
-		return d.Size
-	case d.Kind == schema.Boolean:
-		return 1
-	default:
-		return 8
-	}
-}
-
 // Cells retain the stored dictionary index and original packed vector bytes.
 func columnCell(ref *column.Ref, name string, d definition) (cell, []byte) {
-	if d.Kind == schema.JSON {
+	if !d.Kind.Binary() {
 		doc, _ := ref.Block.Row.At(ref.Slot)
 		if v, ok := storedCell(codec.Lookup(doc, name), d, nil); ok {
 			return v, nil
@@ -40,21 +24,10 @@ func columnCell(ref *column.Ref, name string, d definition) (cell, []byte) {
 	if !ok {
 		return cell{}, nil
 	}
-	c := cell{Type: d.Kind}
-	switch d.Kind {
-	case schema.Real, schema.Dictionary:
-		c.Number = math.Float64frombits(binary.LittleEndian.Uint64(data))
-	case schema.Integer, schema.DateTime:
-		c.Integer = int64(binary.LittleEndian.Uint64(data))
-	case schema.Boolean:
-		c.Integer = int64(data[0])
-	case schema.Text, schema.JSON, schema.LegacyVector, schema.Vector8, schema.Vector16, schema.Vector32, schema.Blob:
-		c.Text = codec.Borrow(data)
-	}
-	return c, data
+	return cell{Type: d.Kind, Text: codec.Borrow(data)}, data
 }
 
-// Materialize one private row only for mutation, JSON export or legacy encoding.
+// Materialize one private row for mutation, JSON export or row checkpoints.
 func (raw *rowPayload) loadRecord(r recordState, defs fields) error {
 	ref := r.Base
 	switch {
@@ -78,54 +51,51 @@ func (raw *rowPayload) loadRecord(r recordState, defs fields) error {
 	return nil
 }
 
-// Pack a row into its block once. Variable-width values are copied from
-// borrowed decompression scratch before the next row is visited.
-func (defs fields) appendColumns(b *column.Block, slot uint32, raw rowPayload) error {
-	var rest []byte
+// Write the scalar object directly into _row. Binary offsets are local
+// to the input frame, so only their referenced bytes survive the split.
+// Input is validated on admission or load. Check the field count against
+// the stamps without parsing the finished document a second time.
+func (defs fields) appendColumns(b *column.Block, slot uint32, raw rowPayload, remaining int) error {
+	sep := byte('{')
 	var err error
 	gjson.Parse(codec.Borrow(raw.json)).ForEach(func(k, v gjson.Result) bool {
+		remaining--
 		name := k.String()
 		d := defs[name]
-		if d.Kind == schema.JSON {
-			if rest == nil {
-				rest = []byte("{}")
+		if d.Kind.Binary() {
+			data, ok := binaryField(v, d, raw.data)
+			if !ok {
+				err = ErrInvalidSegment
+				return false
 			}
-			rest, err = patchRowJSON(rest, name, cell{Type: schema.JSON, Text: v.Raw})
-			return err == nil
+			b.AppendBinary(name, slot, d.Size, data)
+			return true
 		}
-		c := b.Fields[name]
-		if c == nil {
-			c = new(column.Values)
-			b.Fields[strings.Clone(name)] = c
-		}
-		var buf [8]byte
-		data, ok := columnBytes(v, d, raw.data, buf[:0])
+		value, ok := storedCell(v, d, nil)
 		if !ok {
 			err = ErrInvalidSegment
 			return false
 		}
-		c.Append(slot, columnWidth(d), data)
+		if d.Kind == schema.Boolean {
+			b.IndexBool(name, slot, value.Integer)
+		}
+		if b.Row.Data == nil {
+			b.Row.Data = make([]byte, 0, min(len(raw.json), inlineLimit)*blockRows)
+		}
+		b.Row.Data = append(b.Row.Data, sep)
+		sep = ','
+		b.Row.Data = append(b.Row.Data, k.Raw...)
+		b.Row.Data = append(b.Row.Data, ':')
+		b.Row.Data = append(b.Row.Data, v.Raw...)
 		return true
 	})
-	if rest != nil {
-		b.Row.Append(slot, 0, rest)
+	if sep == ',' {
+		b.Row.Append(slot, 0, []byte{'}'})
+	}
+	if remaining != 0 {
+		return ErrInvalidSegment
 	}
 	return err
-}
-
-func columnBytes(v gjson.Result, d definition, data, buf []byte) ([]byte, bool) {
-	if d.Kind.Binary() {
-		return binaryField(v, d, data)
-	}
-	value, ok := storedCell(v, d, nil)
-	if d.Kind == schema.Text {
-		return []byte(value.Text), ok
-	}
-	bits := uint64(value.Integer)
-	if d.Kind == schema.Real || d.Kind == schema.Dictionary {
-		bits = math.Float64bits(value.Number)
-	}
-	return binary.LittleEndian.AppendUint64(buf, bits)[:columnWidth(d)], ok
 }
 
 func (defs fields) seal(b *column.Block, n int) bool {
@@ -133,8 +103,8 @@ func (defs fields) seal(b *column.Block, n int) bool {
 		return false
 	}
 	for name, c := range b.Fields {
-		d, ok := defs[name]
-		if !ok || d.Kind == schema.JSON || c == nil || !c.Seal(n, columnWidth(d)) {
+		d := defs[name]
+		if !d.Kind.Binary() || c == nil || !c.Seal(n, d.Size) {
 			return false
 		}
 	}
@@ -191,7 +161,7 @@ func (defs fields) buildBlock(ids []string, records map[string]recordState) (*co
 		if r.Base != nil {
 			continue
 		}
-		if err := defs.appendColumns(b, uint32(i), raw); err != nil {
+		if err := defs.appendColumns(b, uint32(i), raw, len(r.Fields)); err != nil {
 			return nil, err
 		}
 	}
@@ -233,7 +203,7 @@ func (t *Table) initColumns() {
 	// Bound large vector pages even when the original frames compress well.
 	width := 0
 	for _, d := range t.fields {
-		width += columnWidth(d)
+		width += d.Size
 	}
 	if width > 0 {
 		t.columns.limit = max(1, min(blockRows, (4<<20)/width))
