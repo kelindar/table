@@ -304,10 +304,17 @@ A version shares immutable objects with the live table and other versions
 until you call `Unpin`. Cleanup can then reclaim unshared objects. New opens
 of a released version return `table.ErrNotFound`. Existing views keep working.
 
-Within each index page, pins on the same checkpoint share a list of
-segments. Each pin records how far to read in that list. New pins reuse
-older pages. Releasing a pin rewrites at most one older page. Storage grows with
-the number of pins and the distinct segments and checkpoint shards they need.
+Pins on the same checkpoint can share a segment list within an index
+page. Each pin records how far to read in that list. New pins reuse older
+pages. Releasing a pin rewrites at most one older page.
+
+There is no automatic expiry. Storage grows with the number of pins and
+the distinct segments and checkpoint shards they keep alive. Each pin
+lists the table's segments, including those held by older versions. Each
+pin or release also updates the page directory. Keeping more history can
+therefore increase request counts and bytes transferred per operation.
+Call `Unpin` when you no longer need to reopen a version.
+
 If S3 bucket versioning is enabled, configure a lifecycle rule for
 noncurrent objects. S3 can keep those even after the table deletes them.
 
