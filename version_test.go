@@ -436,14 +436,14 @@ func TestVersionDamage(t *testing.T) {
 	v := pin(t, items)
 	root, _, err := items.readRoot(ctx)
 	require.NoError(t, err)
-	pins, err := items.readVersions(ctx, root, map[string]int{})
+	c, err := items.readCatalog(ctx, root)
 	require.NoError(t, err)
-	require.Len(t, pins[0].Segments, 1)
+	require.Len(t, c.Tail[0].Segments, 1)
 	for stage, key := range map[string]string{
 		"root":     items.key("checkpoint.bin"),
 		"versions": items.key("checkpoints/" + root.Index.Part(0)),
 		"base":     items.key("checkpoints/" + root.Head.ID + ".bin"),
-		deltaStage: items.key("segments/" + pins[0].Segments[0]),
+		deltaStage: items.key("segments/" + c.Tail[0].Segments[0]),
 	} {
 		t.Run(stage, func(t *testing.T) {
 			data, err := items.store.storage.Read(ctx, key)

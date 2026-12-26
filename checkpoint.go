@@ -121,21 +121,15 @@ func (t *Table) writeCurrent(ctx context.Context, root *tableRoot, next checkpoi
 // One listing and one version index serve both checkpointing and cleanup.
 type compaction struct {
 	live  map[string]int
-	pins  versions
+	held  map[string]bool
 	names []string
 }
 
 func (plan compaction) prunable() []string {
-	if len(plan.pins) == 0 {
+	if len(plan.held) == 0 {
 		return plan.names
 	}
-	held := make(map[string]bool)
-	for _, p := range plan.pins {
-		for _, name := range p.Segments {
-			held[name] = true
-		}
-	}
-	return slices.DeleteFunc(plan.names, func(name string) bool { return held[name] })
+	return slices.DeleteFunc(plan.names, func(name string) bool { return plan.held[name] })
 }
 
 // Count retained objects outside the current generation.
@@ -158,17 +152,35 @@ func (plan compaction) extra(head checkpoint.Pointer, shards []checkpoint.Shard)
 // sweep as the live checkpoint. Count multipart objects only once.
 func (t *Table) retain(ctx context.Context, plan *compaction, root tableRoot, previous checkpoint.Manifest) error {
 	plan.live = make(map[string]int)
-	plan.pins = nil
+	plan.held = nil
 	if root.Index.ID == "" {
 		return nil
 	}
-	pins, err := t.readVersions(ctx, root, plan.live)
+	c, err := t.readCatalog(ctx, root)
 	if err != nil {
 		return err
 	}
-	plan.pins = pins
+	plan.held = make(map[string]bool)
 	plan.live[root.Index.ID] = int(root.Index.Parts)
+	// Keep only distinct object names after marking each page.
+	for i, p := range c.Pages {
+		plan.live[p.Data.ID] = int(p.Data.Parts)
+		block, err := t.readPage(ctx, c, i)
+		if err != nil {
+			return err
+		}
+		if err := t.markVersions(ctx, plan, root.Head, previous, block); err != nil {
+			return err
+		}
+	}
+	return t.markVersions(ctx, plan, root.Head, previous, c.Tail)
+}
+
+func (t *Table) markVersions(ctx context.Context, plan *compaction, head checkpoint.Pointer, previous checkpoint.Manifest, pins versions) error {
 	for _, p := range pins {
+		for _, name := range p.Segments {
+			plan.held[name] = true
+		}
 		h := p.Head
 		if h.ID == "" || plan.live[h.ID] != 0 {
 			continue
@@ -178,7 +190,8 @@ func (t *Table) retain(ctx context.Context, plan *compaction, root tableRoot, pr
 			continue
 		}
 		m := previous
-		if h != root.Head {
+		if h != head {
+			var err error
 			m, err = t.readManifest(ctx, h, keepFrames)
 			if err != nil {
 				return err
@@ -540,21 +553,4 @@ func maxStamp(a, b stamp) stamp {
 		return b
 	}
 	return a
-}
-
-func (t *Table) readVersions(ctx context.Context, root tableRoot, live map[string]int) (versions, error) {
-	c, err := t.readCatalog(ctx, root)
-	if err != nil {
-		return nil, err
-	}
-	var pins versions
-	for i, p := range c.Pages {
-		live[p.Data.ID] = int(p.Data.Parts)
-		block, err := t.readPage(ctx, c, i)
-		if err != nil {
-			return nil, err
-		}
-		pins = append(pins, block...)
-	}
-	return append(pins, c.Tail...), nil
 }

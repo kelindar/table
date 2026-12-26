@@ -56,8 +56,9 @@ func (t *Table) readCheckpointVersion(ctx context.Context) (checkpoint.Manifest,
 	if err != nil {
 		return checkpoint.Manifest{}, false, err
 	}
-	pins, err := t.readVersions(ctx, root, map[string]int{})
-	m.Meta.Coverage = compaction{names: m.Meta.Coverage, pins: pins}.prunable()
+	plan := compaction{names: m.Meta.Coverage}
+	err = t.retain(ctx, &plan, root, m)
+	m.Meta.Coverage = plan.prunable()
 	return m, true, err
 }
 
