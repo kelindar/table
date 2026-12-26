@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/kelindar/table"
-	"github.com/kelindar/table/internal/heap"
 	"github.com/kelindar/table/internal/sql/limit"
 	"github.com/kelindar/table/internal/sql/record"
 	"github.com/stretchr/testify/assert"
@@ -19,18 +18,18 @@ func TestRanking(t *testing.T) {
 		r := &ranking{}
 		r.terms = record.Order{{Direction: record.Direction{Desc: desc, NullsLast: desc}}}
 		for _, v := range []any{1.0, 3.0, nil, 2.0} {
-			r.ranks = append(r.ranks, len(r.hits))
+			r.Ranks = append(r.Ranks, len(r.hits))
 			r.hits = append(r.hits, hit{})
 			r.keys = append(r.keys, record.ScalarValue(v))
 		}
 		var got []any
-		for h := range heap.Ordered(r.ranks, r.worse) {
+		for _, h := range r.Page(nil, 0, 4, r.compare) {
 			got = append(got, r.keys[h].Result("scalar"))
 		}
 		if desc {
-			assert.Equal(t, []any{nil, 1.0, 2.0, 3.0}, got)
-		} else {
 			assert.Equal(t, []any{3.0, 2.0, 1.0, nil}, got)
+		} else {
+			assert.Equal(t, []any{nil, 1.0, 2.0, 3.0}, got)
 		}
 	}
 }
@@ -66,14 +65,14 @@ func TestOrderAllocations(t *testing.T) {
 		{Expression: record.Expression{Number: func(*table.RowReader) (float64, bool) { return 900.5, true }}},
 		{Expression: record.Expression{Integer: func(*table.RowReader) (int64, bool) { return 1 << 60, true }}},
 	}
-	m.keep = 1
+	m.Limit = 1
 	var b binder
 	var row table.Row
 	require.NoError(t, m.add(&b, &row, nil))
 	allocs := testing.AllocsPerRun(100, func() {
 		for i := range 1000 {
 			if i%2 == 0 {
-				m.keys[2*m.ranks[0]].Real++
+				m.keys[2*m.Ranks[0]].Real++
 			}
 			if err := m.add(&b, &row, nil); err != nil {
 				t.Fatal(err)
@@ -82,7 +81,7 @@ func TestOrderAllocations(t *testing.T) {
 	})
 	assert.Zero(t, allocs)
 	assert.Len(t, m.keys, 4)
-	assert.Len(t, m.ranks, 1)
+	assert.Len(t, m.Ranks, 1)
 
 	// Pooled arrays must not retain sort keys, bound readers or rows.
 	keys, terms, hits := m.keys, m.terms, m.hits
@@ -92,7 +91,7 @@ func TestOrderAllocations(t *testing.T) {
 	assert.Zero(t, terms[0])
 	assert.Zero(t, hits[0])
 	assert.Equal(t, cap(keys), cap(m.keys))
-	assert.Empty(t, m.ranks)
+	assert.Empty(t, m.Ranks)
 	for _, large := range []ranking{{hits: make([]hit, 1281)}, {keys: make([]record.Value, 4097)}, {terms: make(record.Order, 65)}} {
 		assert.False(t, large.reset())
 	}
@@ -137,7 +136,7 @@ func TestRankBudget(t *testing.T) {
 	var r ranking
 	var row table.Row
 	var key string
-	r.keep = 1
+	r.Limit = 1
 	r.terms = record.Order{
 		{Expression: record.Expression{Integer: func(*table.RowReader) (int64, bool) { return 1, true }}},
 		{Expression: record.Expression{Read: func(*table.RowReader) any { return key }}},
@@ -155,7 +154,7 @@ func TestRankBudget(t *testing.T) {
 	}
 	key = "aaaaa"
 	require.ErrorContains(t, r.add(&b, &row, nil), "buffer exceeds")
-	require.Equal(t, "bbb", r.keys[2*r.ranks[0]+1].Text)
+	require.Equal(t, "bbb", r.keys[2*r.Ranks[0]+1].Text)
 }
 
 // A bounded heap must choose the same IDs as a full sort, even when
@@ -173,6 +172,35 @@ func TestRankCutoff(t *testing.T) {
 			assert.Equal(t, all[:2], mustRun(t, e, query+" LIMIT 1").Values)
 			assert.Equal(t, all[2:6], mustRun(t, e, query+" LIMIT 2 OFFSET 1").Values)
 			assert.Equal(t, all[4:12], mustRun(t, e, query+" LIMIT 4 OFFSET 2").Values)
+		})
+	}
+}
+
+func TestOrderedPages(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE page (n INTEGER, tag TEXT)")
+	mustRun(t, e, "INSERT INTO page(n,tag) VALUES(2,'d'),(1,'b'),(1,'A'),(1,'c')")
+	mustRun(t, e, "INSERT INTO page(n) VALUES(2)")
+	for _, tc := range []struct {
+		query string
+		want  []any
+	}{
+		{"SELECT tag AS label,n FROM page ORDER BY 2,label COLLATE NOCASE NULLS LAST", []any{"A", int64(1), "b", int64(1), "c", int64(1), "d", int64(2), nil, int64(2)}},
+		{"SELECT n,tag FROM page ORDER BY tag COLLATE NOCASE NULLS LAST,-n", []any{int64(1), "A", int64(1), "b", int64(1), "c", int64(2), "d", int64(2), nil}},
+		{"SELECT n,count(*) AS size FROM page GROUP BY n ORDER BY size DESC,1", []any{int64(1), int64(3), int64(2), int64(2)}},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			stmt := mustPrepare(t, tc.query+" LIMIT ? OFFSET ?")
+			for _, page := range [][2]int{{1, 1}, {10, 0}, {2, 5}, {1, 0}, {2, 3}} {
+				limit, offset := page[0], page[1]
+				got, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: int64(limit)}, {Value: int64(offset)}}, true)
+				require.NoError(t, err)
+				start, end := min(len(tc.want), offset*2), min(len(tc.want), (offset+limit)*2)
+				require.Len(t, got.Values, end-start)
+				if start < end {
+					require.Equal(t, tc.want[start:end], got.Values)
+				}
+			}
 		})
 	}
 }

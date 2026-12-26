@@ -44,12 +44,10 @@ func (w *Engine) order(ctx context.Context, d *ast.WindowDefinition) error {
 	}
 	w.spec = spec
 	w.parts = len(d.Partitions)
-	fields, err := aggregate.SortFields(ctx, w.Binder, d.Partitions, d.OrderingTerms)
-	if err != nil {
+	if _, err := w.fields.Bind(ctx, w.Binder, d, &record.Result{}, nil); err != nil {
 		return err
 	}
-	w.fields = fields
-	width := len(fields)
+	width := len(w.fields)
 	if err := w.Meter.Reserve(int64(w.Size) * int64(8+40*width)); err != nil {
 		return err
 	}

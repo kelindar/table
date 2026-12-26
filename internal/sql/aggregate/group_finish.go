@@ -3,9 +3,9 @@ package aggregate
 import (
 	"cmp"
 	"context"
+	"slices"
 
 	"github.com/kelindar/table/internal/expr"
-	"github.com/kelindar/table/internal/heap"
 	"github.com/kelindar/table/internal/sql/record"
 )
 
@@ -17,15 +17,19 @@ func (p *Plan) Finish(ctx context.Context, out record.Result, offset, limit int)
 		return out, ctx.Err()
 	}
 	size := min(limit, max(0, p.Rows-offset))
-	ranks := groupRanks{plan: p}
+	top := &p.ranks
 	if len(p.order) > 0 {
 		keep := min(p.Rows, offset) + size
 		keys := (keep + 1) * len(p.sortReads)
 		if err := p.meter.Reserve(16*int64(keep) + 40*int64(keys)); err != nil {
 			return record.Result{}, err
 		}
-		ranks.hits = make([]groupRank, 0, keep)
-		ranks.keys = make([]record.Value, keys)
+		top.Ranks = slices.Grow(top.Ranks[:0], keep)
+		top.Limit, top.Next = keep, groupRank{}
+		if keep == p.Rows {
+			top.Limit++ // Sort once when every group fits.
+		}
+		p.sortKeys = slices.Grow(p.sortKeys[:0], keys)[:keys]
 	}
 	if p.distinct {
 		// Scanning is complete. Group keys now live in keyData, so reuse
@@ -44,33 +48,29 @@ func (p *Plan) Finish(ctx context.Context, out record.Result, offset, limit int)
 			return record.Result{}, err
 		case !include:
 			continue
-		case ranks.hits != nil:
-			ranks.add()
-			if p.err != nil {
-				return record.Result{}, p.err
-			}
+		case len(p.order) > 0:
+			p.rank()
+			err = p.err
 		case offset > 0:
 			offset--
 		default:
-			if err := p.emit(&out); err != nil {
-				return record.Result{}, err
-			}
+			err = p.emit(&out)
 			limit--
-			if limit == 0 {
-				return out, ctx.Err()
-			}
+		}
+		if err != nil {
+			return record.Result{}, err
+		}
+		if limit == 0 {
+			return out, ctx.Err()
 		}
 	}
-	if len(ranks.hits) > offset {
-		record.Sort(p.meter, ranks.hits, ranks.compare)
-		for _, hit := range ranks.hits[offset:] {
-			if err := ctx.Err(); err != nil {
-				return record.Result{}, err
-			}
-			p.current = hit.group
-			if err := p.emit(&out); err != nil {
-				return record.Result{}, err
-			}
+	for _, hit := range top.Page(p.meter, offset, limit, p.compare) {
+		if err := ctx.Err(); err != nil {
+			return record.Result{}, err
+		}
+		p.current = hit.group
+		if err := p.emit(&out); err != nil {
+			return record.Result{}, err
 		}
 	}
 	return out, ctx.Err()
@@ -80,16 +80,10 @@ func (p *Plan) Finish(ctx context.Context, out record.Result, offset, limit int)
 // that survive. Projection collations can differ from the grouping keys.
 func (p *Plan) include(i int) (bool, error) {
 	p.current = i
-	if len(p.orders) > 0 {
-		for j := range p.aggregates {
-			a := &p.aggregates[j]
-			if a.order == 0 {
-				continue
-			}
-			state := &p.states[i*len(p.aggregates)+j]
-			if err := state.flush(a, p.orders[a.order-1], p.meter); err != nil {
-				return false, err
-			}
+	for _, order := range p.orders {
+		state := &p.states[i*len(p.aggregates)+order.slot]
+		if err := state.flush(&p.aggregates[order.slot], order.keys, p.meter); err != nil {
+			return false, err
 		}
 	}
 	if p.having.Read != nil && p.having.Read() != true {
@@ -128,37 +122,22 @@ type groupRank struct {
 	group, base int
 }
 
-type groupRanks struct {
-	plan *Plan
-	hits []groupRank
-	keys []record.Value
-	next int
-}
-
-func (r *groupRanks) add() {
-	p := r.plan
-	hit := groupRank{group: p.current, base: r.next}
+func (p *Plan) rank() {
+	r := &p.ranks
+	r.Next.group = p.current
 	for i, read := range p.sortReads {
-		r.keys[hit.base+i] = record.ScalarValue(read())
+		p.sortKeys[r.Next.base+i] = record.ScalarValue(read())
 	}
-	if len(r.hits) < cap(r.hits) {
-		r.hits = append(r.hits, hit)
-		r.next += len(p.sortReads)
-		if len(r.hits) == cap(r.hits) && len(r.hits) < p.Rows {
-			heap.Init(r.hits, r.worse)
-		}
-	} else if r.compare(hit, r.hits[0]) < 0 {
-		r.next, r.hits[0] = r.hits[0].base, hit
-		heap.Down(r.hits, 0, r.worse)
+	if len(r.Ranks) < r.Limit || p.compare(r.Next, r.Ranks[0]) < 0 {
+		r.Push(groupRank{base: r.Next.base + len(p.sortReads)}, p.compare)
 	}
 }
 
-func (r *groupRanks) compare(a, b groupRank) int {
-	p := r.plan
+func (p *Plan) compare(a, b groupRank) int {
 	for _, term := range p.order {
 		keys, x, y := p.keyData, a.group*len(p.keys), b.group*len(p.keys)
 		if term.computed {
-			keys, x, y = r.keys, a.base, b.base
+			keys, x, y = p.sortKeys, a.base, b.base
 		}
 		if c := term.Compare(&keys[x+term.key], &keys[y+term.key]); c != 0 {
 			return c
@@ -166,5 +145,3 @@ func (r *groupRanks) compare(a, b groupRank) int {
 	}
 	return cmp.Compare(a.group, b.group)
 }
-
-func (r *groupRanks) worse(i, j int) bool { return r.compare(r.hits[i], r.hits[j]) > 0 }

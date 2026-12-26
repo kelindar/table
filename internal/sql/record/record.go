@@ -2,6 +2,7 @@ package record
 
 import (
 	"cmp"
+	"context"
 	"database/sql/driver"
 	"encoding/binary"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/kelindar/table"
 	"github.com/kelindar/table/internal/expr"
+	"github.com/kelindar/table/internal/heap"
 	"github.com/kelindar/table/internal/simd"
 	"github.com/kelindar/table/internal/sql/limit"
 	ast "github.com/rqlite/sql"
@@ -297,22 +299,21 @@ type Direction struct {
 	Desc, NullsLast, NoCase bool
 }
 
-func Ordering(term *ast.OrderingTerm) Direction {
-	desc := term.Desc.IsValid()
-	return Direction{Desc: desc, NullsLast: term.NullsLast.IsValid() || desc && !term.NullsFirst.IsValid()}
-}
-
 // Resolve binds the direction, collation and optional output position of
-// a SELECT ordering term before resolving aliases or compiling expressions.
+// an ordering term. Only SELECT supplies output columns for aliases and positions.
 func (d *Direction) Resolve(term *ast.OrderingTerm, columns []string, collations Collations, source *Result) (ast.Expr, int, error) {
-	*d = Ordering(term)
+	d.Desc = term.Desc.IsValid()
+	d.NullsLast = term.NullsLast.IsValid() || d.Desc && !term.NullsFirst.IsValid()
 	x, fold, err := SortExpr(term.X, nil)
 	if err != nil {
 		return nil, -1, err
 	}
-	pos, err := Position(x, len(columns))
-	if id, ok := x.(*ast.Ident); ok {
-		pos = slices.Index(columns, id.Name)
+	pos := -1
+	if columns != nil {
+		pos, err = Position(x, len(columns))
+		if id, ok := x.(*ast.Ident); ok {
+			pos = slices.Index(columns, id.Name)
+		}
 	}
 	switch {
 	case fold == 0 && pos >= 0:
@@ -369,6 +370,50 @@ type SortField struct {
 // Order stores each tuple contiguously so sorting only moves row indices.
 type Order []SortField
 
+// Binder resolves expressions against one source relation.
+type Binder interface {
+	Source() *Result
+	Expr(context.Context, ast.Expr) (Expression, error)
+}
+
+// Bind uses the same key layout for SELECT, windows and ordered aggregates.
+// Only SELECT resolves output aliases and positions. Return the output
+// position of the last sort key so SELECT can reuse its computed value.
+func (o *Order) Bind(ctx context.Context, b Binder, spec *ast.WindowDefinition, out *Result, fields []Expression) (int, error) {
+	parts := len(spec.Partitions)
+	width := parts + len(spec.OrderingTerms)
+	*o = slices.Grow((*o)[:0], width)[:width]
+	index := -1
+	for i := range *o {
+		var term ast.OrderingTerm
+		if i < parts {
+			term.X = spec.Partitions[i]
+		} else {
+			term = *spec.OrderingTerms[i-parts]
+		}
+		f := &(*o)[i]
+		x, pos, err := f.Resolve(&term, out.Columns, out.Collations, b.Source())
+		if err != nil {
+			return -1, err
+		}
+		index = pos
+		if pos >= 0 {
+			f.Expression = fields[pos]
+		} else if f.Expression, err = b.Expr(ctx, x); err != nil {
+			return -1, err
+		}
+		switch {
+		case f.Kind == vectorKind && fields == nil:
+			return -1, fmt.Errorf("cannot order vectors")
+		case fields != nil && f.NoCase && f.Kind != textKind:
+			return -1, fmt.Errorf("NOCASE requires text")
+		case f.Kind == vectorKind:
+			return -1, fmt.Errorf("cannot sort vectors directly")
+		}
+	}
+	return index, nil
+}
+
 // Append evaluates one row into the flat key buffer.
 func (o Order) Append(keys []Value, row *table.RowReader) []Value {
 	keys = slices.Grow(keys, len(o))
@@ -386,6 +431,39 @@ func (o Order) Compare(keys []Value, a, b int) int {
 		}
 	}
 	return 0
+}
+
+// Top keeps up to Limit winners and one scratch slot. The caller fills
+// Next and compares it with Ranks[0] when full, before retaining the row.
+type Top[T any] struct {
+	Ranks []T
+	Next  T
+	Limit int
+}
+
+// Push accepts Next. While filling, use spare for the next candidate.
+// Once full, the displaced root supplies that slot instead.
+func (t *Top[T]) Push(spare T, compare func(T, T) int) {
+	worse := func(i, j int) bool { return compare(t.Ranks[i], t.Ranks[j]) > 0 }
+	if len(t.Ranks) == t.Limit {
+		t.Next, t.Ranks[0] = t.Ranks[0], t.Next
+		heap.Down(t.Ranks, 0, worse)
+		return
+	}
+	t.Ranks = append(t.Ranks, t.Next)
+	t.Next = spare
+	if len(t.Ranks) == t.Limit {
+		heap.Init(t.Ranks, worse)
+	}
+}
+
+// Page orders only retained candidates and skips sorting empty pages.
+func (t *Top[T]) Page(m *limit.Meter, offset, limit int, compare func(T, T) int) []T {
+	if offset >= len(t.Ranks) {
+		return nil
+	}
+	Sort(m, t.Ranks, compare)
+	return t.Ranks[offset : offset+min(limit, len(t.Ranks)-offset)]
 }
 
 // Sort accumulates the cost of every ordering stage in a verbose plan.

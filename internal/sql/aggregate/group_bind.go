@@ -153,7 +153,7 @@ func (p *Plan) output(ctx context.Context, b Binder, x ast.Expr, aliases bool) (
 
 // The syntax pass represents an aggregate ORDER BY as a trailing window call.
 // Bind its ordering terms only after the ordinary arguments have consumed their parameters.
-func (a *aggregate) bindCall(ctx context.Context, b Binder, p *Plan, c *ast.Call) ([]*ast.OrderingTerm, error) {
+func (a *aggregate) bindCall(ctx context.Context, b Binder, p *Plan, c *ast.Call) (*ast.WindowDefinition, error) {
 	switch {
 	case c.Schema != nil || c.Over != nil:
 		return nil, fmt.Errorf("unsupported aggregate clause")
@@ -164,30 +164,36 @@ func (a *aggregate) bindCall(ctx context.Context, b Binder, p *Plan, c *ast.Call
 		return nil, nil
 	}
 	args := c.Args
-	var terms []*ast.OrderingTerm
+	var order *ast.WindowDefinition
 	if n := len(args); n > 0 {
 		if marker, ok := args[n-1].(*ast.Call); ok && marker.Name.Name == "__table_order" && marker.Over != nil && marker.Over.Definition != nil {
-			args, terms = args[:n-1], marker.Over.Definition.OrderingTerms
+			args, order = args[:n-1], marker.Over.Definition
 		}
 	}
-	return terms, a.bind(ctx, b, p, args)
+	return order, a.bind(ctx, b, p, args)
+}
+
+// Record the accumulator slot so finishing a group visits only ordered reducers.
+type orderedAggregate struct {
+	slot int
+	keys record.Order
 }
 
 func (p *Plan) aggregate(ctx context.Context, b Binder, c *ast.Call) (groupField, error) {
 	a := aggregate{reducer: reducers.Lookup(c.Name.Name), kind: kindInteger, input: -1, key: -1, distinct: c.Distinct.IsValid()}
-	terms, err := a.bindCall(ctx, b, p, c)
+	order, err := a.bindCall(ctx, b, p, c)
 	if err != nil {
 		return groupField{}, err
 	}
-	if len(terms) > 0 {
+	if order != nil && len(order.OrderingTerms) > 0 {
 		if a.reducer.input != concatInput && a.reducer.input != jsonInput {
 			return groupField{}, fmt.Errorf("unsupported ordered aggregate %s", a.op)
 		}
-		fields, err := SortFields(ctx, b, nil, terms)
-		if err != nil {
+		var fields record.Order
+		if _, err := fields.Bind(ctx, b, order, &record.Result{}, nil); err != nil {
 			return groupField{}, err
 		}
-		p.orders = append(p.orders, fields)
+		p.orders = append(p.orders, orderedAggregate{slot: len(p.aggregates), keys: fields})
 		a.order = len(p.orders)
 	}
 	if c.Filter != nil {
@@ -216,35 +222,6 @@ func (p *Plan) accumulator(slot aggregate) int {
 	return i
 }
 
-// SortFields binds partition keys first, then ordering terms. The returned
-// fields belong to one execution and share its row cursor.
-func SortFields(ctx context.Context, b Binder, partitions []ast.Expr, terms []*ast.OrderingTerm) ([]record.SortField, error) {
-	fields := make([]record.SortField, len(partitions)+len(terms))
-	for i := range fields {
-		var x ast.Expr
-		if i < len(partitions) {
-			x = partitions[i]
-		} else {
-			term := terms[i-len(partitions)]
-			x = term.X
-			fields[i].Direction = record.Ordering(term)
-		}
-		x, fold, err := record.SortExpr(x, b.Source())
-		if err != nil {
-			return nil, err
-		}
-		fields[i].NoCase = fold == expr.NoCase
-		fields[i].Expression, err = b.Expr(ctx, x)
-		if err != nil {
-			return nil, err
-		}
-		if fields[i].Kind == vectorKind {
-			return nil, fmt.Errorf("cannot order vectors")
-		}
-	}
-	return fields, nil
-}
-
 // Only named inputs without placeholders can share a reader. Keys of
 // two-argument reducers always bind independently in SQL argument order.
 func (p *Plan) slot(ctx context.Context, b Binder, x ast.Expr, name string) (int, error) {
@@ -263,62 +240,51 @@ func (p *Plan) slot(ctx context.Context, b Binder, x ast.Expr, name string) (int
 }
 
 func (a *aggregate) bind(ctx context.Context, b Binder, p *Plan, args []ast.Expr) error {
-	if err := a.arguments(len(args)); err != nil {
-		return err
-	}
-	if a.op == objectOp {
-		key, err := p.slot(ctx, b, args[0], "")
-		if err != nil {
-			return err
-		}
-		if p.inputs[key].Kind != textKind {
-			return fmt.Errorf("json_group_object expects text keys")
-		}
-		a.key = key
-		args = args[1:]
-	}
-	arg, fold, err := record.SortExpr(args[0], b.Source())
+	key, err := a.arguments(len(args))
 	if err != nil {
 		return err
 	}
-	a.nocase = fold == expr.NoCase
-	a.input, err = p.slot(ctx, b, arg, arg.String())
-	if err != nil {
-		return err
+	// A separator or percentile is constant across all rows.
+	var option ast.Expr
+	if len(args) == 2 && key < 0 {
+		args, option = args[:1], args[1]
 	}
-	a.source = p.inputs[a.input].Kind
 	var keyKind string
-	if a.reducer.input == pairInput {
-		// Paired reducers compare the second argument, never the payload.
-		key, collation, err := record.SortExpr(args[1], b.Source())
+	for i, x := range args {
+		arg, fold, err := record.SortExpr(x, b.Source())
 		if err != nil {
 			return err
 		}
-		a.nocase = collation == expr.NoCase
-		a.key, err = p.slot(ctx, b, key, "")
+		var name string
+		if i != key {
+			name = arg.String()
+		}
+		slot, err := p.slot(ctx, b, arg, name)
 		if err != nil {
 			return err
 		}
-		keyKind = p.inputs[a.key].Kind
+		// The comparison collation always comes from the last input.
+		a.nocase = fold == expr.NoCase
+		if i == key {
+			a.key, keyKind = slot, p.inputs[slot].Kind
+			if a.op == objectOp && keyKind != textKind {
+				return fmt.Errorf("json_group_object expects text keys")
+			}
+		} else {
+			a.input, a.source = slot, p.inputs[slot].Kind
+		}
 	}
 	a.kind, err = a.resultKind(a.source, keyKind)
-	if err != nil {
-		return err
+	if a.op == "median" {
+		a.quantile = 0.5
+	} else if err == nil && option != nil {
+		err = a.option(b, option)
 	}
-	if a.reducer.input == quantileInput || a.reducer.input == concatInput {
-		return a.option(b, args)
-	}
-	return nil
+	return err
 }
 
-func (a *aggregate) option(b Binder, args []ast.Expr) error {
-	if len(args) == 1 {
-		if a.reducer.input == quantileInput {
-			a.quantile = 0.5
-		}
-		return nil
-	}
-	v, err := b.Value(args[1])
+func (a *aggregate) option(b Binder, x ast.Expr) error {
+	v, err := b.Value(x)
 	if err != nil {
 		return err
 	}

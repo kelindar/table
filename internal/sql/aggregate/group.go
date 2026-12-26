@@ -24,13 +24,15 @@ type Plan struct {
 	keyRefs        []groupRef
 	inputNames     []string
 	aggregates     []aggregate
-	orders         [][]record.SortField
+	orders         []orderedAggregate
 	filters        []record.Predicate
 	loaded         []bool
 	fields         []groupField
 	having         groupField
 	order          []groupOrder
 	sortReads      []func() any
+	ranks          record.Top[groupRank]
+	sortKeys       []record.Value
 	distinct       bool
 
 	fold    record.Collations
@@ -266,7 +268,7 @@ func (p *Plan) Add(row *table.RowReader) error {
 		case a.reducer.input == pairInput:
 			err = state.pair(a, v.Value, args[a.key])
 		case a.order > 0:
-			err = state.enqueue(row, p.orders[a.order-1], v, p.meter)
+			err = state.enqueue(row, p.orders[a.order-1].keys, v, p.meter)
 		default:
 			err = state.add(a, v, p.meter)
 		}
@@ -287,6 +289,7 @@ func (p *Plan) Reset() {
 	p.meter = nil
 	p.current = 0
 	p.index.stored.Reset()
+	clear(p.sortKeys)
 	clear(p.scratch)
 	if len(p.keys) == 0 {
 		for i := range p.states {
@@ -306,7 +309,9 @@ func (p *Plan) Reset() {
 		}
 		return
 	}
-	if p.Rows > 4096 || cap(p.states) > 8192 || cap(p.keyData) > 8192 || cap(p.index.buf) > 65536 {
+	if p.Rows > 4096 || cap(p.states) > 8192 || cap(p.keyData) > 8192 || cap(p.index.buf) > 65536 || cap(p.sortKeys) > 4096 {
+		p.ranks = record.Top[groupRank]{}
+		p.sortKeys = nil
 		p.index = groupIndex{}
 		p.states = nil
 		p.keyData = nil
@@ -325,9 +330,8 @@ func (p *Plan) Reset() {
 // Binder resolves row expressions in SQL argument order. Plans own the
 // resulting readers, never the binder or the caller's context.
 type Binder interface {
-	Source() *record.Result
+	record.Binder
 	Has(string) bool
-	Expr(context.Context, ast.Expr) (record.Expression, error)
 	Project(context.Context, []*ast.ResultColumn, *record.Result) ([]record.Expression, error)
 	Value(ast.Expr) (any, error)
 	Where(context.Context, ast.Expr) (record.Predicate, error)
