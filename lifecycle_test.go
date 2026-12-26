@@ -170,20 +170,14 @@ type failedDrain struct{ objectStore }
 
 func (failedDrain) Write(context.Context, string, []byte) error { return errInjectedCheckpointCrash }
 
-func TestReplayBudget(t *testing.T) {
-	const aliasID = "peer-row"
-	_, bucket := testBucket(t)
+// Simulate two pre-upgrade writers using different root spellings.
+func seedRootLogs(t *testing.T, writer *Store, aliasID string) string {
+	t.Helper()
 	ctx := t.Context()
-	dir := t.TempDir()
-	open := func() *Store {
-		return mustStore(t, "s3://table-test", WithBucket(bucket), WithWAL(dir), WithStorePending(1, 1<<20), WithFlushInterval(time.Hour))
-	}
-	writer := open()
 	items := mustOpen(ctx, t, writer, "items", testSchema())
 	row, r := writeValues(t, items, ctx, "", map[string]any{scoreField: 1})
 	require.NoError(t, r.err)
-	// Simulate a second, pre-upgrade writer using the other root spelling.
-	alias, err := wal.OpenFor(dir, writer.destination, ".", "items")
+	alias, err := wal.OpenFor(writer.options.WALDir, writer.destination, ".", "items")
 	require.NoError(t, err)
 	data, err := codec.Pack(objectMutation, mutation{ID: aliasID, Stamp: stamp{Physical: 1, Actor: "peer"}, Existence: existenceVisible})
 	require.NoError(t, err)
@@ -193,9 +187,21 @@ func TestReplayBudget(t *testing.T) {
 	writer.cancelRefresh()
 	require.NoError(t, writer.stopUploads())
 
+	return row.ID()
+}
+
+func TestReplayBudget(t *testing.T) {
+	const aliasID = "peer-row"
+	_, bucket := testBucket(t)
+	ctx := t.Context()
+	dir := t.TempDir()
+	open := func() *Store {
+		return mustStore(t, "s3://table-test", WithBucket(bucket), WithWAL(dir), WithStorePending(1, 1<<20), WithFlushInterval(time.Hour))
+	}
+	rowID := seedRootLogs(t, open(), aliasID)
 	reader := open()
 	reader.newSegmentID = func() (string, error) { return "", errInjectedCheckpointCrash }
-	_, err = reader.Open(ctx, "items", nil)
+	_, err := reader.Open(ctx, "items", nil)
 	require.ErrorIs(t, err, errInjectedCheckpointCrash)
 	require.Zero(t, reader.pending)
 	reader.newSegmentID = nil
@@ -210,12 +216,12 @@ func TestReplayBudget(t *testing.T) {
 	// The per-table limit alone must also trigger a drain.
 	reader = mustStore(t, "s3://table-test", WithBucket(bucket), WithWAL(dir), WithPending(1, 1<<20))
 	recovered := mustOpen(ctx, t, reader, "items", nil)
-	mustRead(ctx, t, recovered, row.ID())
+	mustRead(ctx, t, recovered, rowID)
 	mustRead(ctx, t, recovered, aliasID)
 	require.NoError(t, reader.Close(ctx))
 	peer := open()
 	reopened := mustOpen(ctx, t, peer, "items", nil)
-	mustRead(ctx, t, reopened, row.ID())
+	mustRead(ctx, t, reopened, rowID)
 	mustRead(ctx, t, reopened, aliasID)
 	require.NoError(t, peer.Close(ctx))
 }
