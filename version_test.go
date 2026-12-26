@@ -111,7 +111,7 @@ func TestVersionShards(t *testing.T) {
 	before := seedShards(t, items)
 	after := maps.Clone(before)
 	v, delta, old := pinShardEdit(t, items, after)
-	prefix := items.key("checkpoints/")
+	oldKey := items.key("checkpoints/" + old + ".bin")
 	last := pin(t, items)
 	require.NoError(t, items.compact(ctx))
 	peer := openShards(t, server.URL())
@@ -121,9 +121,11 @@ func TestVersionShards(t *testing.T) {
 	require.NoError(t, peer.Unpin(ctx, v))
 	require.NoError(t, peer.compact(ctx))
 	checkScores(t, ctx, historical(t, peer, delta), after)
+	_, held := server.GetObject(oldKey)
+	require.True(t, held)
 	require.NoError(t, peer.Unpin(ctx, delta))
 	require.NoError(t, peer.compact(ctx))
-	_, ok := server.GetObject(prefix + old + ".bin")
+	_, ok := server.GetObject(oldKey)
 	assert.False(t, ok)
 	assert.Empty(t, server.ListObjects(items.key("segments/")))
 	checkScores(t, ctx, view, after)
@@ -1056,4 +1058,36 @@ func (s failSecondPart) Create(ctx context.Context, key string, data []byte) (st
 		return "", false, errInjectedCheckpointCrash
 	}
 	return s.objectStore.Create(ctx, key, data)
+}
+
+// Without an archived manifest the collector cannot know which shards to keep.
+func TestVersionMissingManifest(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	items := openShards(t, server.URL())
+	before := seedShards(t, items)
+	base, _, err := items.readCheckpointPointer(ctx)
+	require.NoError(t, err)
+	require.Greater(t, base.Parts, uint32(1))
+	for range pageSize {
+		pin(t, items)
+	}
+	row, _ := writeValues(t, items, ctx, "", map[string]any{scoreField: 99})
+	require.NoError(t, items.store.Flush(ctx))
+	require.NoError(t, items.compact(ctx))
+	last := pin(t, items)
+	prefix := items.key("checkpoints/")
+	key := items.key("checkpoints/" + base.Part(1))
+	part, err := items.store.storage.Read(ctx, key)
+	require.NoError(t, err)
+	require.True(t, server.DeleteObject(key))
+	reachable := server.ListObjects(prefix)
+	require.ErrorIs(t, items.compact(ctx), fs.ErrNotExist)
+	require.ElementsMatch(t, reachable, server.ListObjects(prefix))
+	peer := openShards(t, server.URL())
+	mustRead(ctx, t, historical(t, peer, last), row.ID())
+	server.PutObject(key, part)
+	require.NoError(t, peer.compact(ctx))
+	checkScores(t, ctx, historical(t, peer, 1), before)
 }

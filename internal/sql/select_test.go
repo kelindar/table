@@ -8,6 +8,7 @@ import (
 
 	"github.com/kelindar/table"
 	"github.com/kelindar/table/internal/heap"
+	"github.com/kelindar/table/internal/sql/limit"
 	"github.com/kelindar/table/internal/sql/record"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -126,4 +127,31 @@ func TestRankReuse(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Replacing a winner charges the difference in retained key lengths. Losing
+// candidates may be larger than the entire budget without consuming it.
+func TestRankBudget(t *testing.T) {
+	var r ranking
+	var row table.Row
+	var key string
+	r.keep = 1
+	r.terms = record.Order{
+		{Expression: record.Expression{Integer: func(*table.RowReader) (int64, bool) { return 1, true }}},
+		{Expression: record.Expression{Read: func(*table.RowReader) any { return key }}},
+	}
+	b := binder{meter: &limit.Meter{Options: Options{MaxBufferedBytes: 244}}}
+	for _, tc := range []struct {
+		text     string
+		retained int64
+	}{
+		{"dddd", 244}, {"zzz-ignored", 244}, {"c", 241}, {"bbb", 243},
+	} {
+		key = tc.text
+		require.NoError(t, r.add(&b, &row, nil))
+		require.Equal(t, tc.retained, b.meter.Memory)
+	}
+	key = "aaaaa"
+	require.ErrorContains(t, r.add(&b, &row, nil), "buffer exceeds")
+	require.Equal(t, "bbb", r.keys[2*r.ranks[0]+1].Text)
 }
