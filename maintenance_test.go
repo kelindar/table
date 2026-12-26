@@ -395,7 +395,7 @@ func TestSweepPublication(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 2, root.pendingRelease())
 	a.store.storage = &failCheckpointReplace{objectStore: a.store.storage, fail: true}
-	require.ErrorIs(t, a.finishSweep(ctx, 2), errInjectedCheckpointCrash)
+	require.ErrorIs(t, a.compact(ctx), errInjectedCheckpointCrash)
 	peer := openShards(t, server.URL())
 	require.True(t, peer.sweepAt.IsZero())
 	require.NoError(t, peer.compact(ctx))

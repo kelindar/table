@@ -129,6 +129,7 @@ func (b *numbers) plan(t *testing.T, query string) (*Plan, error) {
 
 func TestReductions(t *testing.T) {
 	for query, want := range map[string][]any{
+		"n+1 GROUP BY n ORDER BY n":                                          {int64(2), int64(3), int64(4)},
 		"sum(n)+1,abs(min(n)-3)":                                             {int64(7), int64(2)},
 		"percentile_cont(n,1)":                                               {3.0},
 		"n AS k,count(*) GROUP BY 1,1 ORDER BY k":                            {int64(1), int64(1), int64(2), int64(1), int64(3), int64(1)},
@@ -199,6 +200,7 @@ func TestGroupErrors(t *testing.T) {
 		"corr(n)":                             "two arguments",
 		"corr(n,missing)":                     unknownColumn,
 		"corr(n,label)":                       "numbers",
+		"arg_min(n,label COLLATE unknown)":    badCollation,
 		"arg_min(n,v)":                        vectorOrder,
 		"max(v)":                              vectorOrder,
 		"max(n COLLATE unknown)":              badCollation,

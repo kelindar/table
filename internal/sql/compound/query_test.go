@@ -1,11 +1,14 @@
 package compound_test
 
 import (
+	"context"
 	"database/sql/driver"
 	"strconv"
 	"testing"
 
 	"github.com/kelindar/table/internal/sql"
+	"github.com/kelindar/table/internal/sql/compound"
+	ast "github.com/rqlite/sql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -16,6 +19,22 @@ func mustPrepare(t *testing.T, query string) sql.Statement {
 	require.NoError(t, err, "parsing %s", query)
 	stmt.Prepare()
 	return stmt
+}
+
+func TestPredicateBindings(t *testing.T) {
+	stmt := mustPrepare(t, "DELETE FROM jobs WHERE n=(SELECT ?)")
+	q := compound.Query{Select: func(_ context.Context, _ *ast.SelectStatement, _ *compound.Result, args []driver.NamedValue) (compound.Result, error) {
+		return compound.Result{Columns: []string{"n"}, Values: []any{args[0].Value}}, nil
+	}}
+	for _, v := range []int64{3, 9} {
+		args := []driver.NamedValue{{Value: v}, {Value: "unrelated"}}
+		where, params, err := q.Predicate(t.Context(), stmt.Predicate, args[:1])
+		require.NoError(t, err)
+		require.Len(t, params, 2)
+		require.Equal(t, v, params[1].Value)
+		require.Equal(t, "unrelated", args[1].Value)
+		require.NotSame(t, stmt.Predicate, where)
+	}
 }
 
 func TestStageBindings(t *testing.T) {

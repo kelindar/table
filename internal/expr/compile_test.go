@@ -12,6 +12,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestGroupCollation(t *testing.T) {
+	resolve := func(x sql.Expr) (Input, error) {
+		if _, ok := x.(*sql.Ident); ok {
+			return Input{Kind: kindText, Collation: NoCase, Read: func() any { return "a" }}, nil
+		}
+		return Input{}, nil
+	}
+	for query, want := range map[string]bool{"x='A'": true, "x='A' COLLATE BINARY": false} {
+		p, err := CompileGroup(sql.MustParseExprString(query), nil, resolve)
+		require.NoError(t, err)
+		v, err := p.Runner()(nil)
+		require.NoError(t, err)
+		require.Equal(t, want, v, query)
+	}
+}
+
 func TestCompile(t *testing.T) {
 	for _, tc := range []struct {
 		source string
