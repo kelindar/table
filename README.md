@@ -259,8 +259,9 @@ If a price looks stale, check `books.Stats().LastRefresh` and
 
 The store automatically checkpoints durable writes and prunes the segments
 covered by each published checkpoint unless a pinned version needs them.
-Background refresh and checkpointing have separate deadlines. If either
-times out, the store allows more time for that operation on its next attempt.
+Uploads, background refreshes and checkpoints have separate deadlines.
+After a timeout the store allows more time on the next attempt. Extended
+upload retries leave one worker available for new batches.
 Releasing a version schedules cleanup. Creating a version leaves the normal
 checkpoint threshold unchanged.
 Check `books.Stats().CompactionError` for cleanup failures. Even idle tables
@@ -348,8 +349,9 @@ write-ahead log. Give each writer its own directory and reuse it on
 restart to recover pending writes. Recovery uses the S3 endpoint, bucket,
 prefix and table name. Changing destinations leaves the original log in
 place. Bucket roots written as `s3://bucket` and `s3://bucket/.` share a log.
-If a smaller batch or object limit prevents recovery, restore the
-previous limits and reopen the store.
+When recovered writes exceed the pending queue, opening the table uploads
+the queued batches before continuing replay. If a smaller batch or object
+limit prevents recovery, restore the previous limits and reopen the store.
 
 When upgrading with WAL enabled, flush and close each writer on its original
 bucket before upgrading. Older logs do not identify the bucket. If an older

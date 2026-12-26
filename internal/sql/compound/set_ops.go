@@ -30,7 +30,7 @@ func setCollations(out *Result, next *ast.SelectStatement) error {
 			if out.Collations.At(i) != 0 {
 				continue
 			}
-			_, c, err := record.SortExpr(col.Expr)
+			_, c, err := record.SortExpr(col.Expr, nil)
 			if err != nil {
 				return err
 			}

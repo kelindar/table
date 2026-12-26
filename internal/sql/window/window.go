@@ -62,6 +62,13 @@ func (w *Engine) order(ctx context.Context, d *ast.WindowDefinition) error {
 		*w.Current = i
 		w.ids[i] = i
 		w.keys = w.fields.Append(w.keys, &w.reader)
+		if w.Meter != nil {
+			for _, key := range w.keys[i*width:] {
+				if err := w.Meter.Reserve(int64(len(key.Text))); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	if width > 0 {
 		// Preserve input order for peers without changing their rank.
@@ -137,6 +144,7 @@ type function struct {
 	shift           int
 	agg             *aggregate.Plan
 	frame           frame
+	frameBytes      int64
 }
 
 func (f *function) bind(ctx context.Context, c *ast.Call) error {
@@ -219,7 +227,11 @@ func (w *Engine) Eval(ctx context.Context, c *ast.Call, d *ast.WindowDefinition)
 	}
 	out.Kinds = []string{f.kind}
 	out.Values = make([]any, w.Size)
-	return out, f.evaluate(ctx, out.Values)
+	err = f.evaluate(ctx, out.Values)
+	if f.Meter != nil {
+		f.Meter.Memory -= f.frameBytes
+	}
+	return out, err
 }
 
 // Partition offsets refer to the shared ordering. Starting a partition
@@ -316,8 +328,20 @@ func (f *function) reduce(ctx context.Context, lo, hi int) (any, error) {
 	if lo == f.left && hi == f.right {
 		return f.result, nil
 	}
+	// Only the current aggregate frame is live. Retain the charges for
+	// result cells and shared sort keys across frame resets.
+	var before int64
+	if f.Meter != nil {
+		before = f.Meter.Memory - f.frameBytes
+	}
 	if lo != f.left {
 		f.agg.Reset()
+		if f.Meter != nil {
+			f.Meter.Memory = before
+			if err := f.agg.Init(f.Meter); err != nil {
+				return nil, err
+			}
+		}
 		f.left, f.right = lo, lo
 	}
 	for j := f.right; j < hi; j++ {
@@ -328,6 +352,9 @@ func (f *function) reduce(ctx context.Context, lo, hi int) (any, error) {
 		if err := f.agg.Add(&f.reader); err != nil {
 			return nil, err
 		}
+	}
+	if f.Meter != nil {
+		f.frameBytes = f.Meter.Memory - before
 	}
 	f.right = max(lo, hi)
 	f.result = f.agg.FrameValue()

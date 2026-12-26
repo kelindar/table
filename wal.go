@@ -2,7 +2,9 @@ package table
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"path"
 
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/wal"
@@ -66,6 +68,31 @@ func (t *Table) commitGroup() {
 	close(g.done)
 }
 
+// A merged log can exceed the pending budget even when each original
+// writer respected it. Drain a full queue before admitting the next record.
+// The candidate has no workers yet. Leave the WAL untouched until the whole
+// replay succeeds so a failed open can retry against the durable stamps.
+func (t *Table) replayWAL(ctx context.Context) error {
+	return t.wal.Replay(ctx, func(pos wal.Position, payload []byte) error {
+		err := t.replay(pos, payload)
+		if t.pending == 0 || !errors.Is(err, ErrBackpressure) {
+			return err
+		}
+		if err := t.prepareBatches(); err != nil {
+			return err
+		}
+		for _, b := range t.batches {
+			if err := t.store.storage.Write(ctx, b.key, b.data); err != nil {
+				return fmt.Errorf("table: drain WAL: %w", err)
+			}
+			t.known[path.Base(b.key)] = segmentState{generation: t.generation}
+		}
+		t.store.releasePending(t.pending, t.pendingBytes)
+		t.batches, t.pending, t.pendingBytes = nil, 0, 0
+		return t.replay(pos, payload)
+	})
+}
+
 // replay applies one persisted mutation before the table is registered.
 func (t *Table) replay(pos wal.Position, payload []byte) error {
 	var m mutation
@@ -85,6 +112,10 @@ func (t *Table) replay(pos wal.Position, payload []byte) error {
 		return fmt.Errorf("table: WAL mutation exceeds the configured segment limit: %w", ErrTooLarge)
 	}
 	size := int64(len(payload))
+	opts := &t.store.options
+	if t.pending > 0 && (t.pending >= opts.MaxPendingWrites || size > opts.MaxPendingBytes-t.pendingBytes) {
+		return ErrBackpressure
+	}
 	if err := t.store.reservePending(1, size); err != nil {
 		return err
 	}

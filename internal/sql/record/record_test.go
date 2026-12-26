@@ -91,7 +91,7 @@ func TestOrdering(t *testing.T) {
 		x, err := ast.ParseExprString("x COLLATE " + name)
 		require.NoError(t, err)
 		var dir Direction
-		_, pos, err := dir.Resolve(&ast.OrderingTerm{X: x, Desc: ast.Pos{Line: 1, Column: 1}}, []string{"a", "b"}, nil)
+		_, pos, err := dir.Resolve(&ast.OrderingTerm{X: x, Desc: ast.Pos{Line: 1, Column: 1}}, []string{"a", "b"}, nil, nil)
 		assert.Equal(t, name == "unknown", err != nil)
 		assert.Equal(t, -1, pos)
 		assert.Equal(t, name == "nocase", dir.NoCase)
@@ -178,9 +178,21 @@ func TestSortCollation(t *testing.T) {
 	for query, fold := range map[string]bool{"1": false, "2": true, "tag": true, "(tag COLLATE BINARY)": false} {
 		term := &ast.OrderingTerm{X: ast.MustParseExprString(query)}
 		var d Direction
-		_, pos, err := d.Resolve(term, []string{"id", "tag"}, c)
+		_, pos, err := d.Resolve(term, []string{"id", "tag"}, c, nil)
 		require.NoError(t, err)
 		assert.GreaterOrEqual(t, pos, 0)
+		assert.Equal(t, fold, d.NoCase, query)
+	}
+}
+
+func TestInheritedCollation(t *testing.T) {
+	source := &Result{Columns: []string{"tag"}, Collations: Collations{expr.NoCase}}
+	for query, fold := range map[string]bool{"(tag)": true, "tag COLLATE BINARY": false, "other": false, "tag||''": false} {
+		term := &ast.OrderingTerm{X: ast.MustParseExprString(query)}
+		var d Direction
+		_, pos, err := d.Resolve(term, []string{"id"}, nil, source)
+		require.NoError(t, err)
+		assert.Equal(t, -1, pos)
 		assert.Equal(t, fold, d.NoCase, query)
 	}
 }

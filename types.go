@@ -144,6 +144,7 @@ type Store struct {
 	pending       int
 	pendingBytes  int64
 	uploads       *upload.Pool
+	longUploads   atomic.Int32
 	state         atomic.Uint32
 	newSegmentID  func() (string, error)
 	encodeSegment func(segmentOf[queued]) ([]byte, error)
@@ -222,6 +223,7 @@ type batch struct {
 	index   int
 	running bool
 	attempt int
+	budget  time.Duration
 	retryAt time.Time
 }
 

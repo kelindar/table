@@ -561,3 +561,42 @@ func TestCancelQueued(t *testing.T) {
 		})
 	}
 }
+
+type slowUpload struct {
+	objectStore
+	attempts atomic.Int32
+}
+
+func (s *slowUpload) Write(ctx context.Context, _ string, _ []byte) error {
+	s.attempts.Add(1)
+	select {
+	case <-time.After(storageAttemptTimeout + time.Second):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestSlowUpload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		items := groupTable(t)
+		sink := new(slowUpload)
+		items.store.storage = sink
+		_, r := writeValues(t, items, t.Context(), "", map[string]any{scoreField: 5})
+		require.NoError(t, r.err)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		// Other retries occupy the extended slots. The first attempt can
+		// still run, but its longer retry must yield until a slot opens.
+		items.store.longUploads.Store(maxUploads - 1)
+		require.NoError(t, items.call(ctx, items.flushQueued))
+		time.Sleep(2 * storageAttemptTimeout)
+		synctest.Wait()
+		require.EqualValues(t, 1, sink.attempts.Load())
+		items.store.longUploads.Store(0)
+		require.NoError(t, items.store.Flush(ctx))
+		require.NoError(t, r.Wait())
+		require.EqualValues(t, 2, sink.attempts.Load())
+		require.Zero(t, items.store.longUploads.Load())
+	})
+}

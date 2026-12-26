@@ -41,6 +41,21 @@ Use `exec: true` for writes without RETURNING. Include a suite-level `verify`
 query and a `restore` statement for each mutation that undoes its effect.
 A benchmark operation labeled `/cycle` times the restore and the write together.
 
+## Reproducing a mismatch
+
+The `frames`, `pipelines` and `nullable` suites vary window boundaries,
+set operations, prepared arguments and NULL handling with fixed seeds.
+The `collations`, `precision` and `mutations` suites cover specific edge cases.
+To rerun one generated query, copy its test path from the failure output.
+
+```sh
+go test -count=1 -run '^TestSQLite$/^frames$/^311$/^001$/^12$'
+```
+
+Keep existing templates in order. The generator uses the template position
+and seed. For writes, run the entire suite because later statements use
+the state left by earlier ones.
+
 ## Measuring a subset
 
 ```sh

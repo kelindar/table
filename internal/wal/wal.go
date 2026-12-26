@@ -84,14 +84,21 @@ func (w *Log) importAlias(path string) (err error) {
 	}
 	defer func() { err = errors.Join(err, old.Close()) }()
 	err = old.Replay(context.Background(), func(_ Position, data []byte) error {
-		_, err := w.Stage(data)
-		return err
+		if _, err := w.Stage(data); err != nil {
+			return err
+		}
+		if w.staged >= 1<<20 {
+			return w.Commit()
+		}
+		return nil
 	})
-	if err != nil || w.staged == 0 {
+	if err != nil || w.next == 0 {
 		return err
 	}
-	if err := w.Commit(); err != nil {
-		return err
+	if w.staged > 0 {
+		if err := w.Commit(); err != nil {
+			return err
+		}
 	}
 	return old.Trim(Position{}, 0)
 }

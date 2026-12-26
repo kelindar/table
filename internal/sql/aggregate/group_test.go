@@ -71,6 +71,8 @@ type numbers struct {
 	n int64
 }
 
+func (*numbers) Source() *record.Result { return nil }
+
 func (b *numbers) Expr(_ context.Context, x ast.Expr) (record.Expression, error) {
 	if c, ok := x.(*ast.CollateExpr); ok {
 		x = c.X

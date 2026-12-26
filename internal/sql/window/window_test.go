@@ -48,9 +48,13 @@ type series struct {
 	current int
 }
 
+func (*series) Source() *record.Result { return nil }
+
 func (s *series) Expr(_ context.Context, x ast.Expr) (record.Expression, error) {
 	if id, ok := x.(*ast.Ident); ok {
 		switch id.Name {
+		case "label":
+			return record.Expression{Kind: "text", Read: func(*table.RowReader) any { return "value" }}, nil
 		case "missing":
 			return record.Expression{}, errors.New("unknown column")
 		case "v":
@@ -67,6 +71,23 @@ func (s *series) Expr(_ context.Context, x ast.Expr) (record.Expression, error) 
 
 func (s *series) Value(x ast.Expr) (any, error) {
 	return strconv.ParseInt(x.String(), 10, 64)
+}
+
+func TestWindowMemory(t *testing.T) {
+	for query, budget := range map[string]int64{
+		"rank() OVER (ORDER BY label)": 3 * 48,
+		"sum(n) OVER ()":               3 * (8 + 16),
+	} {
+		t.Run(query, func(t *testing.T) {
+			call, ok := ast.MustParseExprString(query).(*ast.Call)
+			require.True(t, ok)
+			s := new(series)
+			m := &limit.Meter{Options: limit.Options{MaxBufferedBytes: budget}}
+			w := Engine{Current: &s.current, Size: 3, Binder: s, Meter: m}
+			_, err := w.Eval(t.Context(), call, call.Over.Definition)
+			require.ErrorContains(t, err, "buffer exceeds")
+		})
+	}
 }
 
 func TestFrames(t *testing.T) {

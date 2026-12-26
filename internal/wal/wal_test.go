@@ -783,6 +783,9 @@ func TestAliasRecovery(t *testing.T) {
 	require.NoError(t, current.Close())
 	alias, err := open(scopedDir(dir, bucket, ".", id))
 	require.NoError(t, err)
+	large := bytes.Repeat([]byte("a"), 1<<20)
+	_, err = alias.Append(large)
+	require.NoError(t, err)
 	_, err = alias.Append([]byte("alias"))
 	require.NoError(t, err)
 	_, err = load()
@@ -796,7 +799,7 @@ func TestAliasRecovery(t *testing.T) {
 			records = append(records, string(data))
 			return nil
 		}))
-		require.Equal(t, []string{"canonical", "alias"}, records)
+		require.Equal(t, []string{"canonical", string(large), "alias"}, records)
 		require.NoError(t, log.Close())
 	}
 }
