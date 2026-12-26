@@ -30,7 +30,7 @@ func (t *Table) readRoot(ctx context.Context) (tableRoot, string, error) {
 		return root, "", fmt.Errorf("table: read checkpoint: %w", err)
 	case codec.Unpack(objectCheckpointPointer, data, &root.Head.ID) == nil:
 	case codec.Unpack(checkpoint.ShardedPointerTag, data, &root.Head) == nil && root.Head.Parts > 0:
-	case codec.Unpack(objectRoot, data, &root) == nil && root.validIndex():
+	case root.decode(data) && root.validIndex():
 		if root.Head == (checkpoint.Pointer{}) {
 			return root, etag, nil
 		}
@@ -41,6 +41,30 @@ func (t *Table) readRoot(ctx context.Context) (tableRoot, string, error) {
 		return tableRoot{}, "", ErrInvalidSegment
 	}
 	return root, etag, nil
+}
+
+func (root *tableRoot) decode(data []byte) bool {
+	if codec.Unpack(objectLiveRoot, data, root) == nil {
+		return true
+	}
+	var old struct {
+		Head  checkpoint.Pointer
+		Last  Version
+		Index checkpoint.Pointer
+	}
+	if codec.Unpack(objectRoot, data, &old) != nil {
+		return false
+	}
+	root.Head, root.Last, root.Index = old.Head, old.Last, old.Index
+	return true
+}
+
+func (t *Table) readCurrent(ctx context.Context, root tableRoot, mode checkpointMode) (checkpoint.Manifest, error) {
+	m, err := t.readManifest(ctx, root.Head, mode)
+	if err == nil && root.Coverage.ID != "" {
+		m.Meta.Coverage, err = t.coverage(ctx, root)
+	}
+	return m, err
 }
 
 func (t *Table) readManifest(ctx context.Context, head checkpoint.Pointer, mode checkpointMode) (checkpoint.Manifest, error) {
@@ -141,11 +165,23 @@ func (t *Table) writeParts(ctx context.Context, tag byte, value any) (checkpoint
 	}
 	for part := range slices.Chunk(data, int(min(int64(len(data)), t.store.options.MaxObjectBytes))) {
 		if err := t.createPart(ctx, head.Part(head.Parts), part); err != nil {
-			return head, err
+			t.discardParts(ctx, head)
+			return checkpoint.Pointer{}, err
 		}
 		head.Parts++
 	}
 	return head, nil
+}
+
+// Remove only confirmed uploads that cannot become reachable. Readers
+// racing a replaced index retry from the new root. Ambiguous publication
+// and interrupted cleanup are left to the next checkpoint.
+func (t *Table) discardParts(ctx context.Context, head checkpoint.Pointer) {
+	for i := range head.Parts {
+		if err := t.store.storage.Delete(ctx, t.key("checkpoints/"+head.Part(i))); err != nil {
+			return
+		}
+	}
 }
 
 // Split only overflowing ranges.

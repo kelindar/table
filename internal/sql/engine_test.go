@@ -337,3 +337,26 @@ func TestFilterFailure(t *testing.T) {
 		}
 	}
 }
+
+// Invalid arguments must fail before opening a table, even for a write
+// that matches no rows or a statement with RETURNING.
+func TestBindingCount(t *testing.T) {
+	for _, tc := range []struct {
+		query string
+		n     int
+	}{
+		{"SELECT n FROM t WHERE n > ? LIMIT ?", 1},
+		{"UPDATE t SET n = ? WHERE FALSE RETURNING n + ?", 1},
+		{"INSERT INTO t (n) VALUES (?)", 2},
+		{"DELETE FROM t WHERE TRUE", 1},
+		{"SELECT ? UNION SELECT ?", 3},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			s := mustParse(t, tc.query)
+			_, err := s.Run(t.Context(), &Engine{}, make([]driver.NamedValue, tc.n), s.Query)
+			var failure *Error
+			require.ErrorAs(t, err, &failure)
+			assert.Equal(t, "parameter", failure.Code)
+		})
+	}
+}

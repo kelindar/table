@@ -287,20 +287,36 @@ return books.Unpin(ctx, v)
 and the additional segments visible to its listing, including previously
 acknowledged writes under the usual field and deletion rules. Concurrent
 uploads may be included. Writers publish pins and checkpoints through the
-same conditional write. Version numbers start at 1 per table and are never
-reused. If the response is lost after publication, a retry can create
-another version.
+same conditional write. Calls back off on conflicts and can return an error
+under sustained contention. Set a context deadline to bound the wait.
+Version numbers start at 1 per table and are never reused. If the response
+is lost after publication, a retry can create another version.
 
 Only `Pin` creates a version. Uploads, receipt waits, flushes and checkpoints
-do not. Upgrade all clients sharing a table before its first pin, which
-extends the stored checkpoint pointer. Tables without pins keep their
-original format until first use.
+do not. This release reads older versions and writes a compact format
+that older clients cannot read. Upgrade clients sharing a versioned table
+together, before any writes or automatic checkpoints. Tables that never
+use versioning keep their original format.
 
 `Version` loads a read-only table into memory. Reads, scans and vector
 searches stay on that version. Writes and `Refresh` return `table.ErrReadOnly`.
 A version shares immutable objects with the live table and other versions
 until you call `Unpin`. Cleanup can then reclaim unshared objects. New opens
 of a released version return `table.ErrNotFound`. Existing views keep working.
+
+Pins on the same checkpoint can share a segment list within an index
+page. Each pin records how far to read in that list. New pins reuse older
+pages. Releasing a pin rewrites at most one older page.
+
+There is no automatic expiry. Storage grows with the number of pins and
+the distinct segments and checkpoint shards they keep alive. Each pin
+lists the table's segments, including those held by older versions. Each
+pin or release also updates the page directory. Keeping more history can
+therefore increase request counts and bytes transferred per operation.
+Call `Unpin` when you no longer need to reopen a version.
+
+If S3 bucket versioning is enabled, configure a lifecycle rule for
+noncurrent objects. S3 can keep those even after the table deletes them.
 
 ### Pending writes and recovery
 

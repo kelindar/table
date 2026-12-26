@@ -1475,8 +1475,7 @@ func BenchmarkReplication(b *testing.B) {
 		})
 		measure("idle", func() { require.NoError(b, tables[0].Refresh(ctx)) })
 		measure("checkpoint", func() {
-			require.NoError(b, tables[0].writeCheckpoint(ctx))
-			require.NoError(b, tables[0].prune(ctx))
+			require.NoError(b, tables[0].runActive(ctx, tables[0].compact))
 		})
 		var reader *Table
 		measure("cold", func() {
@@ -1493,8 +1492,7 @@ func BenchmarkReplication(b *testing.B) {
 		_, receipt := tables[0].Write(ctx, id, func(row *Row) error { return row.Set("i", -1) })
 		require.NoError(b, receipt.Wait())
 		measure("incremental", func() {
-			require.NoError(b, tables[0].writeCheckpoint(ctx))
-			require.NoError(b, tables[0].prune(ctx))
+			require.NoError(b, tables[0].runActive(ctx, tables[0].compact))
 		})
 		measure("refresh", func() { require.NoError(b, reader.Refresh(ctx)) })
 		row, err := reader.Read(ctx, id)

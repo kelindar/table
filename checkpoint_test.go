@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 	"testing/fstest"
+	"testing/synctest"
 	"time"
 
 	"github.com/kelindar/table/internal/checkpoint"
@@ -22,24 +23,70 @@ import (
 // Tests can pause between publishing a checkpoint and deleting the segments
 // it covers. Production performs both steps automatically.
 func (t *Table) writeCheckpoint(ctx context.Context) error {
-	return t.runActive(ctx, t.checkpointObjects)
+	return t.runActive(ctx, func(ctx context.Context) error {
+		_, err := t.checkpointObjects(ctx)
+		return err
+	})
 }
 
 func (t *Table) prune(ctx context.Context) error {
-	return t.runActive(ctx, t.pruneObjects)
+	return t.runActive(ctx, func(ctx context.Context) error {
+		m, found, err := t.readCheckpointVersion(ctx)
+		if err != nil || !found {
+			return err
+		}
+		names, err := t.segmentNames(ctx)
+		if err != nil {
+			return err
+		}
+		covered := slices.DeleteFunc(names, func(name string) bool {
+			_, ok := slices.BinarySearch(m.Meta.Coverage, name)
+			return !ok
+		})
+		return t.pruneObjects(ctx, covered)
+	})
+}
+
+func (t *Table) readCheckpointVersion(ctx context.Context) (checkpoint.Manifest, bool, error) {
+	root, _, err := t.readRoot(ctx)
+	if err != nil || root.Head.ID == "" {
+		return checkpoint.Manifest{}, false, err
+	}
+	m, err := t.readCurrent(ctx, root, keepFrames)
+	if err != nil {
+		return checkpoint.Manifest{}, false, err
+	}
+	plan := compaction{names: m.Meta.Coverage}
+	err = t.retain(ctx, &plan, root, m)
+	m.Meta.Coverage = plan.prunable()
+	return m, true, err
 }
 
 // Simulate a peer replacing the pointer and collecting its previous
 // checkpoint before each read of the referenced object.
 type movingCheckpoint struct {
 	objectStore
+	schema  []byte
 	version int
+}
+
+func (s *movingCheckpoint) Read(_ context.Context, key string) ([]byte, error) {
+	if strings.HasSuffix(key, "/schema.bin") {
+		return s.schema, nil
+	}
+	return nil, fs.ErrNotExist
+}
+
+func (*movingCheckpoint) List(context.Context, string) ([]fs.DirEntry, error) {
+	return nil, nil
 }
 
 func (s *movingCheckpoint) ReadVersion(context.Context, string) ([]byte, string, error) {
 	s.version++
 	id := fmt.Sprint(s.version)
-	data, err := codec.Pack(objectCheckpointPointer, id)
+	data, err := codec.Pack(objectLiveRoot, tableRoot{
+		Head: checkpoint.Pointer{ID: id}, Last: 1, Index: checkpoint.Pointer{ID: "index" + id, Parts: 1},
+	})
 	return data, id, err
 }
 
@@ -52,10 +99,27 @@ func TestCheckpointContention(t *testing.T) {
 	require.NoError(t, receipt.Wait())
 
 	original := store.storage
-	store.storage = &movingCheckpoint{objectStore: original}
-	err := items.runActive(ctx, items.compact)
+	schema, err := original.Read(ctx, items.key("schema.bin"))
+	require.NoError(t, err)
+	store.storage = &movingCheckpoint{schema: schema}
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		_, err := items.checkpointObjects(t.Context())
+		require.ErrorIs(t, err, errCheckpointConflict)
+		assert.Positive(t, time.Since(start))
+		// A continuously changing root must yield to cancellation between reads.
+		for _, publish := range []bool{false, true} {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+			if publish {
+				_, err = items.changeVersion(ctx, 0)
+			} else {
+				_, err = items.checkpointObjects(ctx)
+			}
+			cancel()
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+		}
+	})
 	store.storage = original
-	require.ErrorIs(t, err, errCheckpointConflict)
 	const path = "contention/tables/items/segments/"
 	require.NotEmpty(t, server.ListObjects(path))
 	require.NoError(t, store.Close(ctx))
@@ -682,7 +746,7 @@ func TestCheckpointCoverage(t *testing.T) {
 
 	base := store.storage
 	store.storage = &failCheckpointDelete{objectStore: base, deleteBeforeFailure: 1, fail: true}
-	assert.ErrorIs(t, table.prune(ctx), errInjectedCheckpointCrash)
+	assert.ErrorIs(t, table.runActive(ctx, table.compact), errInjectedCheckpointCrash)
 	store.storage = base
 	partial := server.ListObjects("checkpoint-coverage/tables/items/segments/")
 	require.Len(t, partial, 1)
@@ -977,7 +1041,7 @@ func TestCheckpointLists(t *testing.T) {
 	defer func() { items.store.storage = original }()
 	items.store.storage = checkpointListing{objectStore: original, err: fs.ErrPermission}
 	assert.ErrorIs(t, items.writeCheckpoint(ctx), fs.ErrPermission)
-	_, err := items.buildCheckpoint(ctx, checkpoint.Pointer{}, 0, nil)
+	_, err := items.buildCheckpoint(ctx, tableRoot{}, 0, &compaction{})
 	assert.ErrorIs(t, err, fs.ErrPermission)
 	assert.ErrorIs(t, items.prune(ctx), fs.ErrPermission)
 	items.store.storage = checkpointListing{objectStore: original, err: fs.ErrNotExist}
@@ -991,7 +1055,8 @@ func TestCheckpointLists(t *testing.T) {
 	cancel()
 	_, err = items.segmentNames(canceled)
 	assert.ErrorIs(t, err, context.Canceled)
-	assert.ErrorIs(t, items.checkpointObjects(canceled), context.Canceled)
+	_, err = items.checkpointObjects(canceled)
+	assert.ErrorIs(t, err, context.Canceled)
 }
 
 func TestMergePayload(t *testing.T) {
@@ -1009,4 +1074,152 @@ func TestMergePayload(t *testing.T) {
 	restored.Payload = codec.Compress([]byte(`{"name":"valid"}`))
 	_, err = mergeRecord(recordState{Payload: []byte{0xff}}, restored, nil)
 	assert.Error(t, err)
+}
+
+// BenchmarkCompact measures an incremental checkpoint including cleanup.
+// Retaining a version keeps the original segment and checkpoint alive.
+func BenchmarkCompact(b *testing.B) {
+	for _, pinned := range []bool{false, true} {
+		b.Run(fmt.Sprintf("pinned=%t", pinned), func(b *testing.B) {
+			ctx := b.Context()
+			server, bucket := testBucket(b)
+			server.SetRequestLogging(false)
+			store := mustStore(b, "s3://table-test/compaction", WithBucket(bucket), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
+			b.Cleanup(func() { require.NoError(b, store.Close(context.Background())) })
+			items := mustOpen(ctx, b, store, "items", testSchema())
+			var id string
+			for i := range 1000 {
+				row, r := items.Insert(ctx, func(r *Row) error { return r.Set(scoreField, i) })
+				require.NoError(b, r.err)
+				id = row.ID()
+			}
+			require.NoError(b, store.Flush(ctx))
+			require.NoError(b, items.compact(ctx))
+			if pinned {
+				_, r := items.Write(ctx, id, func(r *Row) error { return r.Set(scoreField, -1) })
+				require.NoError(b, r.err)
+				_, err := items.Pin(ctx)
+				require.NoError(b, err)
+			}
+			calls := new(objectCalls)
+			store.storage = countedStore{store.storage, calls}
+			var requests, read int64
+			b.ReportAllocs()
+			for i := 0; b.Loop(); i++ {
+				b.StopTimer()
+				_, r := items.Write(ctx, id, func(r *Row) error { return r.Set(scoreField, i) })
+				require.NoError(b, r.err)
+				require.NoError(b, store.Flush(ctx))
+				calls.requests.Store(0)
+				calls.read.Store(0)
+				b.StartTimer()
+				if err := items.compact(ctx); err != nil {
+					b.Fatal(err)
+				}
+				requests += calls.requests.Load()
+				read += calls.read.Load()
+			}
+			b.ReportMetric(float64(requests)/float64(b.N), "calls/op")
+			b.ReportMetric(float64(read)/float64(b.N), "read-B/op")
+		})
+	}
+}
+
+// Change the pin set immediately before the first publication attempt.
+// Both attempts should publish the same immutable checkpoint.
+type concurrentPins struct {
+	objectStore
+	change        func()
+	before, after func()
+	heads         []checkpoint.Pointer
+}
+
+func (s *concurrentPins) Replace(ctx context.Context, key, etag string, data []byte) (string, bool, error) {
+	var root tableRoot
+	if err := codec.Unpack(objectLiveRoot, data, &root); err != nil {
+		return "", false, err
+	}
+	s.heads = append(s.heads, root.Head)
+	switch len(s.heads) {
+	case 1:
+		s.change()
+	case 2:
+		if s.before != nil {
+			s.before()
+		}
+	}
+	tag, ok, err := s.objectStore.Replace(ctx, key, etag, data)
+	if len(s.heads) == 2 && ok && s.after != nil {
+		s.after()
+	}
+	return tag, ok, err
+}
+
+func TestCheckpointPins(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	a := openShards(t, server.URL())
+	empty := pin(t, a)
+	b := openShards(t, server.URL())
+	compact := func(change func()) {
+		t.Helper()
+		storage := &concurrentPins{objectStore: a.store.storage, change: change}
+		a.store.storage = storage
+		defer func() { a.store.storage = storage.objectStore }()
+		require.NoError(t, a.compact(ctx))
+		require.Len(t, storage.heads, 2)
+		require.Equal(t, storage.heads[0], storage.heads[1])
+	}
+	row, _ := writeValues(t, a, ctx, "", map[string]any{scoreField: 1})
+	require.NoError(t, a.store.Flush(ctx))
+	var v Version
+	compact(func() { v = pin(t, b) })
+	require.Len(t, server.ListObjects(a.key("segments/")), 1)
+	checkScores(t, ctx, historical(t, a, v), map[string]int64{row.ID(): 1})
+	require.NoError(t, b.Unpin(ctx, empty))
+	writeValues(t, a, ctx, row.ID(), map[string]any{scoreField: 2})
+	require.NoError(t, a.store.Flush(ctx))
+	compact(func() { require.NoError(t, b.Unpin(ctx, v)) })
+	require.Empty(t, server.ListObjects(a.key("segments/")))
+	peer := openShards(t, server.URL())
+	checkScores(t, ctx, peer, map[string]int64{row.ID(): 2})
+	require.Equal(t, v+1, pin(t, peer))
+}
+
+// A second competing pin can win either side of the retried CAS. The
+// collector must not delete from a stale directory in either case.
+func TestCheckpointIndexRace(t *testing.T) {
+	for _, when := range []string{"before", "after"} {
+		t.Run(when, func(t *testing.T) {
+			ctx := t.Context()
+			server, _ := testBucket(t)
+			server.SetRequestLogging(false)
+			a := openShards(t, server.URL())
+			pin(t, a)
+			b := openShards(t, server.URL())
+			row, _ := writeValues(t, a, ctx, "", map[string]any{scoreField: 1})
+			require.NoError(t, a.store.Flush(ctx))
+			change := func() { pin(t, b) }
+			storage := &concurrentPins{objectStore: a.store.storage, change: change}
+			if when == "before" {
+				storage.before = change
+			} else {
+				storage.after = change
+			}
+			a.store.storage = storage
+			defer func() { a.store.storage = storage.objectStore }()
+			require.NoError(t, a.compact(ctx))
+			require.GreaterOrEqual(t, len(storage.heads), 2)
+			require.Equal(t, storage.heads[0], storage.heads[1])
+			peer := openShards(t, server.URL())
+			checkScores(t, ctx, historical(t, peer, 1), nil)
+			for _, v := range []Version{2, 3} {
+				checkScores(t, ctx, historical(t, peer, v), map[string]int64{row.ID(): 1})
+				require.NoError(t, peer.Unpin(ctx, v))
+			}
+			require.NoError(t, peer.compact(ctx))
+			require.Empty(t, server.ListObjects(a.key("segments/")))
+		})
+	}
 }

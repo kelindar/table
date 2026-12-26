@@ -61,8 +61,17 @@ func TestArguments(t *testing.T) {
 			assert.ErrorContains(t, err, message)
 		})
 	}
-	_, err = (&Statement{}).Arguments([]driver.NamedValue{n})
-	assert.ErrorContains(t, err, "unexpected named argument")
+	positional := mustParse(t, "SELECT ?")
+	for message, args := range map[string][]driver.NamedValue{
+		"unexpected named argument": {n},
+		"too many SQL arguments":    {p, p},
+		"expected 1 parameters":     nil,
+	} {
+		t.Run(message, func(t *testing.T) {
+			_, err := positional.Arguments(args)
+			assert.ErrorContains(t, err, message)
+		})
+	}
 }
 
 func TestUpdateBindings(t *testing.T) {

@@ -428,7 +428,7 @@ func TestManifestCorruption(t *testing.T) {
 		})
 	}
 	head := checkpoint.Pointer{ID: "partial", Parts: 1}
-	_, err := items.buildCheckpoint(ctx, head, 1, nil)
+	_, err := items.buildCheckpoint(ctx, tableRoot{Head: head}, 1, &compaction{})
 	assert.ErrorIs(t, err, fs.ErrNotExist)
 	require.NoError(t, items.createPart(ctx, head.Part(0), []byte("truncated")))
 	assert.ErrorIs(t, items.createPart(ctx, head.Part(0), []byte("again")), errCheckpointConflict)
@@ -463,11 +463,11 @@ func TestShardBounds(t *testing.T) {
 	m.Shards[0].ID = empty.ID
 	head, err = items.writeManifest(ctx, m)
 	require.NoError(t, err)
-	require.NoError(t, items.refreshCheckpoint(ctx, head))
+	require.NoError(t, items.refreshCheckpoint(ctx, tableRoot{Head: head}))
 	m.Shards[0].End = ^uint64(0) - 1
 	head, err = items.writeManifest(ctx, m)
 	require.NoError(t, err)
-	require.ErrorIs(t, items.refreshCheckpoint(ctx, head), ErrInvalidSegment)
+	require.ErrorIs(t, items.refreshCheckpoint(ctx, tableRoot{Head: head}), ErrInvalidSegment)
 	m.Shards[0].End = 0
 
 	m.Shards[0].ID, m.Shards[1].ID = m.Shards[1].ID, m.Shards[0].ID

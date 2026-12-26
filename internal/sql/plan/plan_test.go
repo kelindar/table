@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"slices"
 	"testing"
 
 	ast "github.com/rqlite/sql"
@@ -113,10 +114,22 @@ func TestStagedOffsets(t *testing.T) {
 		t.Run(tc.query, func(t *testing.T) {
 			s := mustParse(t, tc.query)
 			require.True(t, s.Complex)
-			require.Len(t, s.Offsets, tc.count)
-			for i := 1; i < len(s.Offsets); i++ {
-				assert.Less(t, s.Offsets[i-1], s.Offsets[i])
+			require.Equal(t, tc.count, max(s.inputs, len(s.names)))
+			columns := make([]int, tc.count)
+			_, err := ast.Walk(ast.VisitFunc(func(n ast.Node) (ast.Node, error) {
+				if b, ok := n.(*ast.BindExpr); ok {
+					i := -b.NamePos.Offset - 1
+					require.GreaterOrEqual(t, i, 0)
+					require.Less(t, i, len(columns))
+					columns[i] = b.NamePos.Column
+				}
+				return n, nil
+			}), s.Node)
+			require.NoError(t, err)
+			for _, column := range columns {
+				assert.Positive(t, column)
 			}
+			assert.True(t, slices.IsSorted(columns))
 		})
 	}
 	_, err := Parse("SELECT ?1 UNION SELECT 2")

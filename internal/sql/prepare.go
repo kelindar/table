@@ -168,34 +168,12 @@ func rows(ctx context.Context, t *table.Table, c *catalog, ids []string) iter.Se
 	}
 }
 
-// A buffered SELECT and an unordered write scan the same way. Keep the
-// reader positioned on the match so projection can reuse the decoded row.
-func (b *binder) scan(reader *table.RowReader, source iter.Seq2[table.Row, error], visit func(table.Row) (bool, error)) error {
-	for row, err := range source {
-		if err != nil {
-			return err
-		}
-		reader.Reset(row)
-		keep, err := b.accept(reader)
-		if err != nil {
-			return err
-		}
-		if keep {
-			if more, err := visit(row); !more || err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
 // A pool entry is exclusive to one execution, through Rows.Close for a
 // stream. Bound readers and runner scratch are not safe to share.
 type execution struct {
 	binding binder
 	reader  table.RowReader
 	group   *aggregate.Plan
-	order   orderBuffer
 	entries map[ast.Expr]cachedExpr
 	text    []*parameter
 }
@@ -206,19 +184,6 @@ func (b *binder) rowReader() *table.RowReader {
 		b.reader = new(table.RowReader)
 	}
 	return b.reader
-}
-
-// Only the backing arrays survive an execution. Bound expressions and
-// rows can refer to arguments and snapshots, so release them on every exit.
-func (o *orderBuffer) release(e *execution) {
-	if cap(o.hits) > 64 || cap(o.keys) > 1024 {
-		e.order = orderBuffer{}
-		return
-	}
-	clear(o.hits)
-	clear(o.tail)
-	clear(o.keys[:cap(o.keys)])
-	e.order = orderBuffer{hits: o.hits[:0], tail: o.tail, keys: o.keys[:0]}
 }
 
 func (e *execution) reset() {

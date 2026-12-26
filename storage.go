@@ -28,6 +28,14 @@ type objectStore interface {
 	Delete(context.Context, string) error
 }
 
+func (t *Table) list(ctx context.Context, dir string) ([]fs.DirEntry, error) {
+	entries, err := t.store.storage.List(ctx, t.key(dir))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("table: list %s: %w", dir, err)
+	}
+	return entries, nil
+}
+
 // Refresh pulls changes from S3 into this table without waiting for uploads.
 // Active tables normally poll every five seconds. Call Refresh to read
 // another writer's changes sooner after its upload succeeds.
@@ -55,20 +63,23 @@ scan:
 
 		// List before reading the pointer: a segment already pruned from this
 		// listing must be represented by the snapshot we are about to read.
-		entries, err := t.store.storage.List(ctx, t.key("segments"))
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("table: list segments: %w", err)
+		entries, err := t.list(ctx, "segments")
+		if err != nil {
+			return err
 		}
 		root, etag, err := t.readRoot(ctx)
 		if err != nil {
 			return err
 		}
 		t.versioned = root.Last != 0
+		if root.Coverage != t.covered.Head {
+			t.covered = snapshot{}
+		}
 		head := root.Head
 		changed := head.ID != "" && head.ID != t.checkpoint
 		if changed {
 			t.pollDelay = 0
-			retry, err := t.retryCheckpoint(ctx, etag, t.refreshCheckpoint(ctx, head))
+			retry, err := t.retryCheckpoint(ctx, etag, t.refreshCheckpoint(ctx, root))
 			if retry {
 				continue
 			}
@@ -103,7 +114,11 @@ scan:
 			}
 		}
 		t.mu.Lock()
+		before := len(t.known)
 		maps.DeleteFunc(t.known, func(_ string, g uint64) bool { return g != t.generation })
+		if t.compactAt > checkpointSegmentLimit {
+			t.compactAt = max(checkpointSegmentLimit, t.compactAt-(before-len(t.known)))
+		}
 		t.mu.Unlock()
 		return ctx.Err()
 	}
@@ -141,8 +156,8 @@ func (t *Table) readSegment(ctx context.Context, name string) (segment, error) {
 	return seg, nil
 }
 
-func (t *Table) refreshCheckpoint(ctx context.Context, head checkpoint.Pointer) error {
-	m, err := t.readManifest(ctx, head, cacheRows)
+func (t *Table) refreshCheckpoint(ctx context.Context, root tableRoot) error {
+	m, err := t.readCurrent(ctx, root, cacheRows)
 	if err != nil {
 		return err
 	}
@@ -155,7 +170,7 @@ func (t *Table) refreshCheckpoint(ctx context.Context, head checkpoint.Pointer) 
 		return err
 	}
 	// Serialized by the storage gate. Only cache a fully merged generation.
-	t.checkpoint, t.shards = head.ID, m.Shards
+	t.checkpoint, t.shards = root.Head.ID, m.Shards
 	return nil
 }
 
