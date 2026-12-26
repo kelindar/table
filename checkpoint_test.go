@@ -703,7 +703,7 @@ func TestCheckpointPruneCoverage(t *testing.T) {
 	}
 	base := store.storage
 	store.storage = &failCheckpointDelete{objectStore: base, deleteBeforeFailure: 1, fail: true}
-	assert.ErrorIs(t, table.runActive(ctx, table.compact), errInjectedCheckpointCrash)
+	assert.ErrorIs(t, table.prune(ctx), errInjectedCheckpointCrash)
 	store.storage = base
 	partial := server.ListObjects("checkpoint-prune/tables/items/segments/")
 	assert.Greater(t, len(partial), 1)
@@ -746,7 +746,7 @@ func TestCheckpointCoverage(t *testing.T) {
 
 	base := store.storage
 	store.storage = &failCheckpointDelete{objectStore: base, deleteBeforeFailure: 1, fail: true}
-	assert.ErrorIs(t, table.prune(ctx), errInjectedCheckpointCrash)
+	assert.ErrorIs(t, table.runActive(ctx, table.compact), errInjectedCheckpointCrash)
 	store.storage = base
 	partial := server.ListObjects("checkpoint-coverage/tables/items/segments/")
 	require.Len(t, partial, 1)
