@@ -324,23 +324,12 @@ func (t *Table) changeVersion(ctx context.Context, remove Version) (Version, err
 		case err != nil:
 			return 0, err
 		case ok:
-			t.discardIndex(ctx, previous)
-			t.discardIndex(ctx, change.before)
+			t.discardParts(ctx, previous)
+			t.discardParts(ctx, change.before)
 			return root.Last, nil
 		}
-		t.discardIndex(ctx, root.Index)
-		t.discardIndex(ctx, change.after)
-	}
-}
-
-// After a definitive CAS result, one index can never become reachable
-// again. A reader racing deletion retries from the new root. Ambiguous
-// writes and interrupted cleanup are left for checkpoint collection.
-func (t *Table) discardIndex(ctx context.Context, head checkpoint.Pointer) {
-	for i := range head.Parts {
-		if err := t.store.storage.Delete(ctx, t.key("checkpoints/"+head.Part(i))); err != nil {
-			return
-		}
+		t.discardParts(ctx, root.Index)
+		t.discardParts(ctx, change.after)
 	}
 }
 
@@ -362,7 +351,7 @@ func (t *Table) updateIndex(ctx context.Context, root *tableRoot, remove Version
 		if err != nil {
 			return err
 		}
-		if c.Tail.full(root.Head) {
+		if c.full(root.Head) {
 			change.after, err = t.writeParts(ctx, objectPage, c.Tail)
 			if err != nil {
 				return err
@@ -379,17 +368,15 @@ func (t *Table) updateIndex(ctx context.Context, root *tableRoot, remove Version
 	root.Index = checkpoint.Pointer{}
 	if len(c.Pages)+len(c.Tail) > 0 {
 		root.Index, err = t.writeParts(ctx, objectHistory, c)
+		if err != nil {
+			t.discardParts(ctx, change.after)
+		}
 	}
 	return err
 }
 
 func (t *Table) releasePin(ctx context.Context, c *catalog, v Version, change *pageChange) error {
 	i := c.locate(v)
-	if i == len(c.Pages) {
-		var err error
-		c.Tail, err = c.Tail.remove(v)
-		return err
-	}
 	pins, err := t.readPage(ctx, *c, i)
 	if err != nil {
 		return err
@@ -397,6 +384,10 @@ func (t *Table) releasePin(ctx context.Context, c *catalog, v Version, change *p
 	pins, err = pins.remove(v)
 	if err != nil {
 		return err
+	}
+	if i == len(c.Pages) {
+		c.Tail = pins
+		return nil
 	}
 	change.before = c.Pages[i].Data
 	if len(pins) == 0 {
@@ -410,18 +401,21 @@ func (t *Table) releasePin(ctx context.Context, c *catalog, v Version, change *p
 
 const pageSize = 256
 
-func (pins versions) full(head checkpoint.Pointer) bool {
-	n := 0
-	for _, g := range pins {
+func (c catalog) full(head checkpoint.Pointer) bool {
+	n, refs := 0, len(c.Tail)
+	for _, g := range c.Tail {
 		n += len(g.Pins)
+		refs += len(g.Segments)
 	}
-	if n < pageSize {
+	// Balance the bytes rewritten in the directory and the growing tail.
+	// A page pointer costs roughly one object name or eight pin offsets.
+	if n < pageSize || refs+n/8 < len(c.Pages) {
 		return false
 	}
 	// A new page on the same checkpoint repeats its segment prefix.
 	// Charge at most one repeated name per eight pins, even after a
 	// large burst of writes followed by a long run of identical pins.
-	last := pins[len(pins)-1]
+	last := c.Tail[len(c.Tail)-1]
 	return last.Head != head || len(last.Segments) <= n/8
 }
 

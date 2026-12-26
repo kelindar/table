@@ -165,11 +165,23 @@ func (t *Table) writeParts(ctx context.Context, tag byte, value any) (checkpoint
 	}
 	for part := range slices.Chunk(data, int(min(int64(len(data)), t.store.options.MaxObjectBytes))) {
 		if err := t.createPart(ctx, head.Part(head.Parts), part); err != nil {
-			return head, err
+			t.discardParts(ctx, head)
+			return checkpoint.Pointer{}, err
 		}
 		head.Parts++
 	}
 	return head, nil
+}
+
+// Remove only confirmed uploads that cannot become reachable. Readers
+// racing a replaced index retry from the new root. Ambiguous publication
+// and interrupted cleanup are left to the next checkpoint.
+func (t *Table) discardParts(ctx context.Context, head checkpoint.Pointer) {
+	for i := range head.Parts {
+		if err := t.store.storage.Delete(ctx, t.key("checkpoints/"+head.Part(i))); err != nil {
+			return
+		}
+	}
 }
 
 // Split only overflowing ranges.

@@ -858,7 +858,7 @@ func TestVersionCoverage(t *testing.T) {
 	}
 	v := pin(t, items)
 	original := items.store.storage
-	items.store.storage = failSecondPart{original}
+	items.store.storage = failPart{objectStore: original}
 	err := items.compact(ctx)
 	items.store.storage = original
 	require.ErrorIs(t, err, errInjectedCheckpointCrash)
@@ -1002,12 +1002,17 @@ func TestVersionDirectory(t *testing.T) {
 func TestVersionPageSize(t *testing.T) {
 	head := checkpoint.Pointer{ID: "same-generation"}
 	pins := versions{{Head: head, Pins: make([]boundary, pageSize), Segments: make([]string, pageSize/8+1)}}
-	assert.False(t, pins.full(head))
-	assert.True(t, pins.full(checkpoint.Pointer{ID: "next"}))
+	c := catalog{Tail: pins}
+	assert.False(t, c.full(head))
+	assert.True(t, c.full(checkpoint.Pointer{ID: "next"}))
 	pins[0].Pins = append(pins[0].Pins, make([]boundary, 8)...)
-	assert.True(t, pins.full(head))
+	assert.True(t, c.full(head))
 	pins[0].Segments = nil
-	assert.True(t, pins.full(head))
+	assert.True(t, c.full(head))
+	c.Pages = make([]page, pageSize/4)
+	assert.False(t, c.full(head))
+	pins[0].Pins = make([]boundary, 2*pageSize)
+	assert.True(t, c.full(head))
 }
 
 // Leave a partial second page, then retry the same pin from another store.
@@ -1028,11 +1033,15 @@ func TestVersionPageRecovery(t *testing.T) {
 		_, err := peer.Version(ctx, 2*pageSize+1)
 		require.ErrorIs(t, err, ErrNotFound)
 	}
+	before := server.ListObjects(items.key("checkpoints/"))
 	original := items.store.storage
-	items.store.storage = failSecondPart{original}
-	_, err := items.Pin(ctx)
-	items.store.storage = original
-	require.ErrorIs(t, err, errInjectedCheckpointCrash)
+	for _, directory := range []bool{false, true} {
+		items.store.storage = failPart{original, directory}
+		_, err := items.Pin(ctx)
+		items.store.storage = original
+		require.ErrorIs(t, err, errInjectedCheckpointCrash)
+		require.ElementsMatch(t, before, server.ListObjects(items.key("checkpoints/")))
+	}
 	require.EqualValues(t, 2*pageSize+1, pin(t, items))
 	require.NoError(t, items.compact(ctx))
 	peer := openShards(t, server.URL())
@@ -1051,10 +1060,13 @@ func TestVersionPageRecovery(t *testing.T) {
 	}
 }
 
-type failSecondPart struct{ objectStore }
+type failPart struct {
+	objectStore
+	directory bool
+}
 
-func (s failSecondPart) Create(ctx context.Context, key string, data []byte) (string, bool, error) {
-	if strings.HasSuffix(key, ".1.bin") {
+func (s failPart) Create(ctx context.Context, key string, data []byte) (string, bool, error) {
+	if s.directory && codec.Validate(objectHistory, data) == nil || !s.directory && strings.HasSuffix(key, ".1.bin") {
 		return "", false, errInjectedCheckpointCrash
 	}
 	return s.objectStore.Create(ctx, key, data)
