@@ -703,7 +703,7 @@ func TestCheckpointPruneCoverage(t *testing.T) {
 	}
 	base := store.storage
 	store.storage = &failCheckpointDelete{objectStore: base, deleteBeforeFailure: 1, fail: true}
-	assert.ErrorIs(t, table.prune(ctx), errInjectedCheckpointCrash)
+	assert.ErrorIs(t, table.runActive(ctx, table.compact), errInjectedCheckpointCrash)
 	store.storage = base
 	partial := server.ListObjects("checkpoint-prune/tables/items/segments/")
 	assert.Greater(t, len(partial), 1)
@@ -1129,8 +1129,9 @@ func BenchmarkCompact(b *testing.B) {
 // Both attempts should publish the same immutable checkpoint.
 type concurrentPins struct {
 	objectStore
-	change func()
-	heads  []checkpoint.Pointer
+	change        func()
+	before, after func()
+	heads         []checkpoint.Pointer
 }
 
 func (s *concurrentPins) Replace(ctx context.Context, key, etag string, data []byte) (string, bool, error) {
@@ -1139,10 +1140,19 @@ func (s *concurrentPins) Replace(ctx context.Context, key, etag string, data []b
 		return "", false, err
 	}
 	s.heads = append(s.heads, root.Head)
-	if len(s.heads) == 1 {
+	switch len(s.heads) {
+	case 1:
 		s.change()
+	case 2:
+		if s.before != nil {
+			s.before()
+		}
 	}
-	return s.objectStore.Replace(ctx, key, etag, data)
+	tag, ok, err := s.objectStore.Replace(ctx, key, etag, data)
+	if len(s.heads) == 2 && ok && s.after != nil {
+		s.after()
+	}
+	return tag, ok, err
 }
 
 func TestCheckpointPins(t *testing.T) {
@@ -1175,4 +1185,41 @@ func TestCheckpointPins(t *testing.T) {
 	peer := openShards(t, server.URL())
 	checkScores(t, ctx, peer, map[string]int64{row.ID(): 2})
 	require.Equal(t, v+1, pin(t, peer))
+}
+
+// A second competing pin can win either side of the retried CAS. The
+// collector must not delete from a stale directory in either case.
+func TestCheckpointIndexRace(t *testing.T) {
+	for _, when := range []string{"before", "after"} {
+		t.Run(when, func(t *testing.T) {
+			ctx := t.Context()
+			server, _ := testBucket(t)
+			server.SetRequestLogging(false)
+			a := openShards(t, server.URL())
+			pin(t, a)
+			b := openShards(t, server.URL())
+			row, _ := writeValues(t, a, ctx, "", map[string]any{scoreField: 1})
+			require.NoError(t, a.store.Flush(ctx))
+			change := func() { pin(t, b) }
+			storage := &concurrentPins{objectStore: a.store.storage, change: change}
+			if when == "before" {
+				storage.before = change
+			} else {
+				storage.after = change
+			}
+			a.store.storage = storage
+			defer func() { a.store.storage = storage.objectStore }()
+			require.NoError(t, a.compact(ctx))
+			require.GreaterOrEqual(t, len(storage.heads), 2)
+			require.Equal(t, storage.heads[0], storage.heads[1])
+			peer := openShards(t, server.URL())
+			checkScores(t, ctx, historical(t, peer, 1), nil)
+			for _, v := range []Version{2, 3} {
+				checkScores(t, ctx, historical(t, peer, v), map[string]int64{row.ID(): 1})
+				require.NoError(t, peer.Unpin(ctx, v))
+			}
+			require.NoError(t, peer.compact(ctx))
+			require.Empty(t, server.ListObjects(a.key("segments/")))
+		})
+	}
 }

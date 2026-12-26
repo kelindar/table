@@ -667,6 +667,11 @@ func TestVersionLegacy(t *testing.T) {
 		require.NoError(t, err)
 		legacy[v] = snapshot{Segments: names}
 	}
+	// A valid frame containing a truncated map must fail before migration.
+	bad, err := items.writeParts(ctx, objectVersions, uint8(1))
+	require.NoError(t, err)
+	_, err = items.readCatalog(ctx, tableRoot{Last: 5, Index: bad})
+	require.Error(t, err)
 	index, err := items.writeParts(ctx, objectVersions, legacy)
 	require.NoError(t, err)
 	data, err := codec.Pack(objectRoot, struct {
@@ -850,14 +855,16 @@ func TestVersionCoverage(t *testing.T) {
 		require.NoError(t, items.store.Flush(ctx))
 	}
 	v := pin(t, items)
+	original := items.store.storage
+	items.store.storage = failSecondPart{original}
+	err := items.compact(ctx)
+	items.store.storage = original
+	require.ErrorIs(t, err, errInjectedCheckpointCrash)
+	checkScores(t, ctx, historical(t, items, v), map[string]int64{id: checkpointSegmentLimit - 1})
 	require.NoError(t, items.compact(ctx))
 	root, _, err := items.readRoot(ctx)
 	require.NoError(t, err)
-	require.Greater(t, root.Coverage.Parts, uint32(1))
 	checkCoverageDamage(t, items, server, root, v)
-	m, err := items.readManifest(ctx, root.Head, keepFrames)
-	require.NoError(t, err)
-	assert.Empty(t, m.Meta.Coverage)
 	peer := openShards(t, server.URL())
 	checkScores(t, ctx, peer, map[string]int64{id: checkpointSegmentLimit - 1})
 	writeValues(t, peer, ctx, id, map[string]any{scoreField: 123})
@@ -924,6 +931,10 @@ func TestVersionPages(t *testing.T) {
 func checkCoverageDamage(t *testing.T, items *Table, server *mock.Server, root tableRoot, v Version) {
 	t.Helper()
 	ctx := t.Context()
+	require.Greater(t, root.Coverage.Parts, uint32(1))
+	m, err := items.readManifest(ctx, root.Head, keepFrames)
+	require.NoError(t, err)
+	assert.Empty(t, m.Meta.Coverage)
 	key := items.key("checkpoints/" + root.Coverage.Part(1))
 	part, err := items.store.storage.Read(ctx, key)
 	require.NoError(t, err)
@@ -1016,7 +1027,7 @@ func TestVersionPageRecovery(t *testing.T) {
 		require.ErrorIs(t, err, ErrNotFound)
 	}
 	original := items.store.storage
-	items.store.storage = failedPage{original}
+	items.store.storage = failSecondPart{original}
 	_, err := items.Pin(ctx)
 	items.store.storage = original
 	require.ErrorIs(t, err, errInjectedCheckpointCrash)
@@ -1038,9 +1049,9 @@ func TestVersionPageRecovery(t *testing.T) {
 	}
 }
 
-type failedPage struct{ objectStore }
+type failSecondPart struct{ objectStore }
 
-func (s failedPage) Create(ctx context.Context, key string, data []byte) (string, bool, error) {
+func (s failSecondPart) Create(ctx context.Context, key string, data []byte) (string, bool, error) {
 	if strings.HasSuffix(key, ".1.bin") {
 		return "", false, errInjectedCheckpointCrash
 	}
