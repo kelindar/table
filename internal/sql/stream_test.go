@@ -72,3 +72,31 @@ func TestStreamErrors(t *testing.T) {
 	require.NoError(t, next.Next(row))
 	require.Equal(t, int64(4), row[0])
 }
+
+func TestProjectionIsolation(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE readings(n INTEGER)")
+	mustRun(t, e, "INSERT INTO readings(n) VALUES (1),(2),(3)")
+	stmt := mustPrepare(t, "SELECT n,n*10 AS scaled FROM readings WHERE n=?")
+	require.True(t, stmt.CacheProjection)
+	// Keep multiple streams open on the same statement and consume them in reverse order.
+	for range 3 {
+		t.Run("read", func(t *testing.T) {
+			t.Parallel()
+			var cursors []Result
+			for i := int64(1); i <= 3; i++ {
+				out, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: i}}, true)
+				require.NoError(t, err)
+				cursors = append(cursors, out)
+			}
+			for i := len(cursors) - 1; i >= 0; i-- {
+				out := cursors[i]
+				dst := make([]driver.Value, 2)
+				require.NoError(t, out.Next(dst))
+				require.Equal(t, []driver.Value{int64(i + 1), int64(i+1) * 10}, dst)
+				require.ErrorIs(t, out.Next(dst), io.EOF)
+				out.Release()
+			}
+		})
+	}
+}

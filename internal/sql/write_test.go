@@ -130,7 +130,7 @@ func TestVectorRecheck(t *testing.T) {
 	require.NoError(t, r.Wait())
 	stmt := mustParse(t, "DELETE FROM items WHERE cosine_distance(vec,?) < 0.5 ORDER BY cosine_distance(vec,?),CURRENT_TIMESTAMP LIMIT 1")
 	b := binder{schema: items.Schema(), engine: e, args: []driver.NamedValue{{Value: query}, {Value: query}}}
-	ids, err := b.writeIDs(ctx, items, stmt.Access, stmt.Window, new([1]string))
+	ids, err := b.writeIDs(ctx, items, stmt.Access, stmt.Window, nil)
 	require.NoError(t, err)
 	require.Equal(t, []string{first.ID()}, ids)
 	require.False(t, b.now.IsZero())
@@ -156,8 +156,9 @@ func TestCanceledWriteScan(t *testing.T) {
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	w := batch{b: &binder{engine: e}, reader: new(table.RowReader)}
-	_, err = w.change(ctx, jobs, nil, nil)
+	b := binder{engine: e, schema: jobs.Schema()}
+	stmt := mustParse(t, "DELETE FROM jobs WHERE TRUE")
+	_, err = b.writeIDs(ctx, jobs, stmt.Access, stmt.Window, nil)
 	require.ErrorIs(t, err, context.Canceled)
 }
 
@@ -171,6 +172,7 @@ func TestWriteBudgets(t *testing.T) {
 		message string
 	}{
 		{"INSERT INTO jobs(n) VALUES (4),(5)", Options{MaxAffectedRows: 1}, "candidate rows"},
+		{"DELETE FROM jobs WHERE _id IN ('a','a','b')", Options{MaxAffectedRows: 1}, "candidate rows"},
 		{"UPDATE jobs SET n=0 WHERE TRUE", Options{MaxAffectedRows: 2}, "candidate rows"},
 		{"DELETE FROM jobs WHERE TRUE ORDER BY n LIMIT 3 RETURNING n", Options{MaxReturningRows: 2}, "RETURNING exceeds"},
 		{"DELETE FROM jobs WHERE TRUE RETURNING n", Options{MaxReturningRows: 1}, "RETURNING exceeds"},
@@ -181,4 +183,40 @@ func TestWriteBudgets(t *testing.T) {
 		rows := mustRun(t, engine, "SELECT n FROM jobs ORDER BY n")
 		require.Equal(t, []any{int64(1), int64(2), int64(3)}, rows.Values)
 	}
+}
+
+func TestCandidateBindings(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE picks(n INTEGER)")
+	ids := mustRun(t, e, "INSERT INTO picks(n) VALUES(1),(2),(3) RETURNING _id").Values
+	stmt := mustPrepare(t, "UPDATE picks SET n=n+? WHERE n>? AND (_id=? OR _id=?) AND _id IN (?,?) AND n<? ORDER BY n DESC LIMIT ? RETURNING n+?")
+	var args []driver.NamedValue
+	for _, v := range []any{int64(10), int64(0), ids[0], ids[2], ids[1], ids[2], int64(4), int64(1), int64(100)} {
+		args = append(args, driver.NamedValue{Value: v})
+	}
+	out, err := stmt.Run(t.Context(), e, args, true)
+	require.NoError(t, err)
+	require.Equal(t, []any{int64(113)}, out.Values)
+	// The second execution has an empty intersection. It must still bind
+	// the trailing predicate and must never fall back to a full scan.
+	args[5].Value = ids[1]
+	out, err = stmt.Run(t.Context(), e, args, true)
+	require.NoError(t, err)
+	require.Zero(t, out.Affected)
+	args[6].Value = "bad"
+	_, err = stmt.Run(t.Context(), e, args, true)
+	require.Error(t, err)
+	require.Equal(t, []any{int64(1), int64(2), int64(13)}, mustRun(t, e, "SELECT n FROM picks ORDER BY n").Values)
+	// A repeated ID counts once against the limit. Recheck the residual
+	// filter even on the direct path, without ORDER BY or LIMIT.
+	e.Options = Options{MaxAffectedRows: 1}
+	point := mustPrepare(t, "DELETE FROM picks WHERE _id IN (?,?) AND n=? RETURNING n")
+	args = []driver.NamedValue{{Value: ids[2]}, {Value: ids[2]}, {Value: int64(3)}}
+	out, err = point.Run(t.Context(), e, args, true)
+	require.NoError(t, err)
+	require.Zero(t, out.Affected)
+	args[2].Value = int64(13)
+	out, err = point.Run(t.Context(), e, args, true)
+	require.NoError(t, err)
+	require.Equal(t, []any{int64(13)}, out.Values)
 }

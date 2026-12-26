@@ -58,7 +58,9 @@ func TestCells(t *testing.T) {
 	var row table.RowReader
 	assert.True(t, Expression{Kind: "text", Name: "tag"}.Missing(&row))
 	assert.True(t, Expression{Kind: "vector", Name: "v"}.Missing(&row))
-	assert.False(t, ReadValue(Expression{Kind: "text", Name: "tag"}, &row).Valid)
+	field := Expression{Kind: "text", Name: "tag"}
+	assert.False(t, ReadValue(field, &row).Valid)
+	assert.Equal(t, ReadValue(field, &row), field.Borrow(&row))
 
 	for _, ok := range []bool{false, true} {
 		integer := Expression{Integer: func(*table.RowReader) (int64, bool) { return 1, ok }}

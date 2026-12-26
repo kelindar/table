@@ -21,12 +21,7 @@ type rowStream struct {
 	values        []any
 }
 
-func (s *rowStream) open(ctx context.Context, t *table.Table, out Result, p *projection, size int) (Result, error) {
-	if p != nil {
-		s.wide = p.wide
-	} else {
-		s.wide = planWide(s.fields)
-	}
+func (s *rowStream) open(ctx context.Context, t *table.Table, out Result, size int) (Result, error) {
 	var err error
 	if s.match == nil && size > 0 && size <= 64 {
 		s.next, err = t.Snapshot(ctx, size)

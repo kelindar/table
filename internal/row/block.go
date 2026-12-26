@@ -80,8 +80,8 @@ func SealBlock(b *column.Block, n int, defs map[string]schema.Definition) bool {
 	return b.SealRows(n)
 }
 
-// NewBlock reserves space for packed vectors only where a field stamp is present.
-func NewBlock(ids []string, records map[string]codec.Record, defs map[string]schema.Definition) *column.Block {
+// newBlock reserves space for packed vectors only where a field stamp is present.
+func newBlock(count int, at func(int) codec.Record, defs map[string]schema.Definition) *column.Block {
 	b := &column.Block{Fields: make(map[string]*column.Values)}
 	budget := MaxBlockBytes
 	for name, d := range defs {
@@ -89,8 +89,8 @@ func NewBlock(ids []string, records map[string]codec.Record, defs map[string]sch
 			continue
 		}
 		n := 0
-		for _, id := range ids {
-			if _, ok := records[id].Fields[name]; ok {
+		for i := range count {
+			if _, ok := at(i).Fields[name]; ok {
 				n++
 			}
 		}
@@ -104,22 +104,22 @@ func NewBlock(ids []string, records map[string]codec.Record, defs map[string]sch
 
 // BuildBlock packs records into an immutable block in the given ID order.
 func BuildBlock(ids []string, records map[string]codec.Record, defs map[string]schema.Definition) (*column.Block, error) {
-	b := NewBlock(ids, records, defs)
-	return b, FillBlock(b, defs, len(ids), func(i int) BlockInput { return InputOf(records[ids[i]]) })
+	at := func(i int) codec.Record { return records[ids[i]] }
+	b := newBlock(len(ids), at, defs)
+	return b, fillBlock(b, defs, len(ids), func(i int) blockInput { return inputOf(at(i)) })
 }
 
-// BlockInput borrows immutable data without retaining the mutable stamp map.
-type BlockInput struct {
+// blockInput borrows immutable data without retaining the mutable stamp map.
+type blockInput struct {
 	Base    *column.Ref
 	Payload []byte
 	Fields  int
 }
 
-// InputOf captures the record data needed to build a block after the writer resumes.
-func InputOf(r codec.Record) BlockInput { return BlockInput{r.Base, r.Payload, len(r.Fields)} }
+func inputOf(r codec.Record) blockInput { return blockInput{r.Base, r.Payload, len(r.Fields)} }
 
-// FillBlock packs a checkpoint or frozen batch in slot order.
-func FillBlock(b *column.Block, defs map[string]schema.Definition, n int, at func(int) BlockInput) error {
+// fillBlock packs a checkpoint or frozen batch in slot order.
+func fillBlock(b *column.Block, defs map[string]schema.Definition, n int, at func(int) blockInput) error {
 	var buf Buffer
 	size := 0
 	for i := range n {

@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/kelindar/table/internal/row"
 	"github.com/kelindar/table/internal/upload"
 )
 
@@ -157,10 +158,8 @@ func (t *Table) hibernate(ctx context.Context) {
 		t.lastError = err
 	}
 	t.wal = nil
-	t.records, t.known = nil, nil
-	t.columns = columnIndex{}
-	t.visible = 0
-	t.view.Store(nil)
+	t.replaceRows(nil, row.Index{})
+	t.known = nil
 	t.checkpoint, t.clock, t.shards = "", stamp{}, nil
 	t.held = 0
 	t.covered = snapshot{}

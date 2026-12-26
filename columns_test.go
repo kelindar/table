@@ -41,7 +41,7 @@ func TestColumnVersions(t *testing.T) {
 	require.NoError(t, a.compact(ctx))
 	v := pin(t, a)
 	b := open()
-	require.NotEmpty(t, b.columns.pages)
+	require.NotEmpty(t, b.columns.Pages)
 	check := func(tbl *Table) { checkColumnRow(t, tbl, id, want) }
 	check(b)
 	editColumnTable(t, a, b, id)
@@ -63,9 +63,8 @@ func TestColumnVersions(t *testing.T) {
 func TestColumnChurn(t *testing.T) {
 	ctx := t.Context()
 	tbl := benchmarkReadTable()
-	tbl.visible = len(tbl.records)
 	tbl.initColumns()
-	require.Len(t, tbl.columns.pages, 1)
+	require.Len(t, tbl.columns.Pages, 1)
 	for i := range blockRows + 20 {
 		id := fmt.Sprintf("row-%04d", i%blockRows)
 		require.NoError(t, tbl.apply(mutation{ID: id, Field: scoreField, Value: cell{Type: tbl.fields[scoreField].Kind, Number: float64(i + 1)}, Stamp: stamp{Physical: int64(i + 2), Actor: "edit"}}))
@@ -77,7 +76,7 @@ func TestColumnChurn(t *testing.T) {
 		seen[r.ID()] = true
 	}
 	require.Len(t, seen, blockRows)
-	require.Len(t, tbl.columns.pages, 1)
+	require.Len(t, tbl.columns.Pages, 1)
 }
 
 func BenchmarkColumnFind(b *testing.B) {
@@ -197,12 +196,12 @@ func fillColumnTable(t *testing.T, a *Table) (string, []byte) {
 		writeValues(t, a, ctx, "", vals)
 	}
 	a.commandMu.Lock()
-	if j := a.columns.pending; j != nil {
+	if j := a.sealing; j != nil {
 		<-j.done
 		a.installBlock(j)
 	}
 	a.commandMu.Unlock()
-	require.NotEmpty(t, a.columns.pages)
+	require.NotEmpty(t, a.columns.Pages)
 	packed := mustRead(ctx, t, a, id)
 	require.NotNil(t, packed.base)
 	want, err := row.MarshalJSON()
@@ -301,7 +300,7 @@ func TestColumnDelta(t *testing.T) {
 	got, ok := first.Get[[]float32]("v")
 	require.True(t, ok)
 	require.Equal(t, []float32{3, 4}, got)
-	tbl.columns.limit = 1
+	tbl.columns.Limit = 1
 	tbl.sealDelta()
 	next := mustRead(t.Context(), t, tbl, id)
 	require.NotNil(t, next.base)
@@ -457,10 +456,10 @@ func TestFrozenDelta(t *testing.T) {
 	defer tbl.commandMu.Unlock()
 	tbl.initColumns()
 	tbl.sealDelta()
-	j := tbl.columns.pending
+	j := tbl.sealing
 	require.NotNil(t, j)
-	id := j.block.Refs[0].ID
-	other := j.block.Refs[1].ID
+	id := j.Block.Refs[0].ID
+	other := j.Block.Refs[1].ID
 	old := mustRead(t.Context(), t, tbl, id)
 	tbl.mu.Lock()
 	err := tbl.apply(mutation{ID: id, Field: nameField, Value: cell{Type: tbl.fields[nameField].Kind, Text: "edited"}, Stamp: stamp{Actor: "editor", Physical: 4}})
@@ -473,7 +472,7 @@ func TestFrozenDelta(t *testing.T) {
 	defer stop()
 	<-j.done
 	require.True(t, tbl.installBlock(j))
-	require.Contains(t, tbl.columns.delta, id)
+	require.Contains(t, tbl.columns.Delta, id)
 	require.NotNil(t, tbl.records[other].Base)
 	name, _ := old.Get[string](nameField)
 	require.Equal(t, id, name)
@@ -540,17 +539,17 @@ func TestSealPressure(t *testing.T) {
 	for i := range blockRows {
 		id := fmt.Sprint(i)
 		tbl.records[id] = tbl.records["row-0000"]
-		tbl.columns.delta[id] = struct{}{}
+		tbl.columns.Delta[id] = struct{}{}
 	}
 	tbl.sealDelta()
-	require.Len(t, tbl.columns.pages, 1)
-	require.Len(t, tbl.columns.delta, blockRows)
-	j := tbl.columns.pending
+	require.Len(t, tbl.columns.Pages, 1)
+	require.Len(t, tbl.columns.Delta, blockRows)
+	j := tbl.sealing
 	require.NotNil(t, j)
 	<-j.done
 	require.True(t, tbl.installBlock(j))
-	require.Len(t, tbl.columns.pages, 2)
-	require.Empty(t, tbl.columns.delta)
+	require.Len(t, tbl.columns.Pages, 2)
+	require.Empty(t, tbl.columns.Delta)
 }
 
 // Measure the writer critical path while a reader continuously scans the table.
@@ -564,7 +563,7 @@ func BenchmarkScanWriter(b *testing.B) {
 }
 
 func benchmarkWriter(b *testing.B, n int) {
-	tbl := &Table{store: &Store{started: time.Now()}, records: make(map[string]recordState, n), visible: n, fields: mustFields(testSchema())}
+	tbl := &Table{store: &Store{started: time.Now()}, records: make(map[string]recordState, n), fields: mustFields(testSchema())}
 	r := recordState{Exists: true, Fields: map[string]stamp{scoreField: {Physical: 1}}, Payload: []byte(`{"score":1}`)}
 	for i := range n {
 		tbl.records[strconv.Itoa(i)] = r
@@ -648,9 +647,9 @@ func TestSealRetry(t *testing.T) {
 	tbl := benchmarkReadTable()
 	tbl.initColumns()
 	require.True(t, tbl.installBlock(&sealJob{err: ErrTooLarge}))
-	require.Equal(t, blockRows/2, tbl.columns.limit)
+	require.Equal(t, blockRows/2, tbl.columns.Limit)
 	require.False(t, tbl.installBlock(&sealJob{err: ErrInvalidSegment}))
-	tbl.columns.limit = 1
+	tbl.columns.Limit = 1
 	require.False(t, tbl.installBlock(&sealJob{err: ErrTooLarge}))
 	bad := recordState{Payload: []byte("broken")}
 	_, err := row.BuildBlock([]string{"bad"}, map[string]recordState{"bad": bad}, tbl.fields)

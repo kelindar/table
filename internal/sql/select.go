@@ -89,11 +89,10 @@ type ranking struct {
 // clear every bound expression and borrowed row before returning to the pool.
 var rankings sync.Pool
 
-func acquireRanking() *ranking {
-	if r, ok := rankings.Get().(*ranking); ok {
-		return r
+func (r *ranking) release() {
+	if r.reset() {
+		rankings.Put(r)
 	}
-	return new(ranking)
 }
 
 func (r *ranking) reset() bool {
@@ -121,67 +120,52 @@ func (r *ranking) breakTie(order int, id string, other int) int {
 
 func (r *ranking) worse(i, j int) bool { return r.compare(r.ranks[i], r.ranks[j]) > 0 }
 
-// One execution owns its output, counters and page bounds.
+// A pool entry owns its bound readers until the stream closes. Cache only
+// the projection and empty result metadata, never row data or page bounds.
+type projection struct {
+	out              Result
+	fields           []record.Expression
+	groups           *aggregate.Plan
+	counting, stream bool
+	wide             *widePlan
+}
+
 type selection struct {
-	out                 Result
-	fields              []record.Expression
-	groups              *aggregate.Plan
+	candidates []string
+	returning  *ast.ReturningClause
+	projection
 	ranked              *ranking
-	counting, distinct  bool
+	distinct            bool
 	count               int64
 	limit, offset, keep int
 }
 
 func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectStatement, stmt *Statement) (Result, error) {
-	b.shareDistance = b.mode == writeCandidates || n.WhereExpr != nil || len(n.Columns) > 1 || len(n.OrderingTerms) > 1
 	var s selection
-	if len(n.OrderingTerms) > 0 {
-		s.ranked = acquireRanking()
-		defer func() {
-			if s.ranked.reset() {
-				rankings.Put(s.ranked)
-			}
-		}()
-	}
+	return s.run(ctx, b, t, n, stmt)
+}
+
+func (s *selection) run(ctx context.Context, b *binder, t *table.Table, n *ast.SelectStatement, stmt *Statement) (Result, error) {
 	ids, err := s.bind(ctx, b, n, stmt, new([1]string))
-	if err != nil {
+	if s.ranked != nil {
+		defer s.ranked.release()
+	}
+	if err != nil || b.validate || s.limit == 0 {
 		return s.out, err
 	}
-	if err = s.page(b, n); err != nil || b.validate || s.limit == 0 {
-		return s.out, err
-	}
-	if s.counting && t != nil && ids == nil && b.match == nil {
-		total, err := t.Count(ctx)
-		if s.offset == 0 {
-			s.out.Values = []any{int64(total)}
-		}
-		return s.out, err
-	}
-	if t != nil && ids == nil && b.meter == nil && n.WhereExpr != nil {
-		var filters []column.Filter
-		b.bitmapFilters(n.WhereExpr, &filters)
-		if len(filters) > 0 {
-			ctx = context.WithValue(ctx, column.Filters{}, filters)
-		}
+	if len(b.filters) > 0 {
+		ctx = context.WithValue(ctx, column.Filters{}, b.filters)
 	}
 	reader := b.rowReader()
-	if t != nil && ids == nil && s.fields != nil && len(n.OrderingTerms) == 0 && b.mode == directSelect {
+	if s.stream {
 		// The driver owns the bound readers until Close. Release the input
 		// arguments and vector search cache once binding is complete.
 		b.args, b.distance = nil, nil
-		stream := rowStream{reader: reader, binder: b, fields: s.fields, limit: s.limit, offset: s.offset}
-		return stream.open(ctx, t, s.out, stmt.projection, s.keep)
-	}
-	if s.groups == nil && s.ranked != nil {
-		if err := s.ranked.init(ctx, b, t, ids != nil, s.keep); err != nil {
-			return s.out, err
-		}
+		stream := rowStream{wide: s.wide, reader: reader, binder: b, fields: s.fields, limit: s.limit, offset: s.offset}
+		return stream.open(ctx, t, s.out, s.keep)
 	}
 	err = s.scan(ctx, b, t, reader, ids)
-	if canceled := ctx.Err(); canceled != nil {
-		return s.out, canceled
-	}
-	if err != nil {
+	if err = cmp.Or(ctx.Err(), err); err != nil {
 		return Result{}, err
 	}
 	return s.finish(ctx, b, reader)
@@ -189,6 +173,16 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 
 // Use the same decoded row for filtering, ordering and projection.
 func (s *selection) scan(ctx context.Context, b *binder, t *table.Table, reader *table.RowReader, ids []string) error {
+	if s.counting && t != nil && ids == nil && b.match == nil {
+		total, err := t.Count(ctx)
+		s.count = int64(total)
+		return err
+	}
+	if s.ranked != nil {
+		if err := s.ranked.init(ctx, b, t, ids != nil, s.keep); err != nil {
+			return err
+		}
+	}
 	if start := b.meter.Start(); !start.IsZero() {
 		defer func() { b.meter.ScanTime += time.Since(start) }()
 	}
@@ -217,43 +211,53 @@ func (s *selection) scan(ctx context.Context, b *binder, t *table.Table, reader 
 
 // Keep parameter binding in SQL order: projection, filter, grouping and order.
 func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement, stmt *Statement, scratch *[1]string) ([]string, error) {
-	var cache *execution
-	if stmt.CacheGroup && b.catalog == nil {
-		cache = b.execution
+	b.shareDistance = b.mode == writeCandidates || n.WhereExpr != nil || len(n.Columns) > 1 || len(n.OrderingTerms) > 1
+	cache := b.execution
+	if !stmt.CacheProjection || b.catalog != nil {
+		cache = nil
 	}
-	if err := s.project(ctx, b, n, stmt, cache); err != nil {
+	reuse := cache != nil && cache.projection.out.Columns != nil
+	if reuse {
+		s.projection = cache.projection
+	} else if err := s.project(ctx, b, n, stmt); err != nil {
 		return nil, err
 	}
+	b.filters = nil
+	b.push = stmt.Access.IDs == nil && b.meter == nil && b.catalog == nil
 	ids, err := b.bindAccess(ctx, stmt.Access, scratch)
+	b.push = false
 	if err != nil {
 		return nil, err
 	}
-	if s.groups == nil {
-		if len(n.OrderingTerms) > 0 {
-			err = s.bindOrder(ctx, b, n.OrderingTerms)
-		}
-		return ids, err
-	}
-	s.distinct = !stmt.Grouped && len(n.OrderingTerms) == 0
-	s.out.Columns, s.out.Kinds, s.out.Collations = s.groups.Columns, s.groups.Kinds, s.groups.Collations
-	if cache == nil || cache.group == nil {
+	if !reuse && s.groups != nil {
 		if err := s.groups.Bind(ctx, b, n); err != nil {
 			return nil, err
 		}
-		if cache != nil {
-			cache.group = s.groups
-		}
+		s.out.Columns, s.out.Kinds, s.out.Collations = s.groups.Columns, s.groups.Kinds, s.groups.Collations
 	}
-	return ids, s.groups.Init(b.meter)
+	if !reuse && cache != nil {
+		cache.projection = s.projection
+	}
+	switch {
+	case s.groups != nil:
+		s.distinct = !stmt.Grouped && len(n.OrderingTerms) == 0
+		err = s.groups.Init(b.meter)
+	case len(n.OrderingTerms) > 0:
+		err = s.bindOrder(ctx, b, n.OrderingTerms)
+	}
+	if err == nil {
+		err = s.page(b, n)
+	}
+	return ids, err
 }
 
-func (s *selection) project(ctx context.Context, b *binder, n *ast.SelectStatement, stmt *Statement, cache *execution) error {
+func (s *selection) project(ctx context.Context, b *binder, n *ast.SelectStatement, stmt *Statement) error {
 	var err error
 	switch {
-	case cache != nil && cache.group != nil:
-		s.groups = cache.group
 	case stmt.Grouped || n.Distinct.IsValid():
 		s.groups, err = aggregate.New(ctx, b, n, stmt.Grouped)
+	case b.mode == writeCandidates && len(n.OrderingTerms) == 0:
+		// Only ORDER BY can refer to the implicit _id projection.
 	case plan.CountAll(n):
 		s.counting = true
 		// Set operators can widen the result type. Keep both slices local.
@@ -263,7 +267,11 @@ func (s *selection) project(ctx context.Context, b *binder, n *ast.SelectStateme
 			s.out.Columns[0] = alias.Name
 		}
 	default:
-		s.fields, err = stmt.projection.bind(ctx, b, n, &s.out)
+		s.fields, err = b.Project(ctx, n.Columns, &s.out)
+		if b.schema != nil && b.mode == directSelect && len(n.OrderingTerms) == 0 && stmt.Access.IDs == nil {
+			s.stream = true
+			s.wide = planWide(s.fields)
+		}
 	}
 	return err
 }
@@ -306,6 +314,12 @@ func (s *selection) add(b *binder, row *table.Row, reader *table.RowReader) erro
 		return s.ranked.add(b, row, reader)
 	case s.offset > 0:
 		s.offset--
+	case b.mode == writeCandidates:
+		if err := b.checkWrites(len(s.candidates)+1, s.returning); err != nil {
+			return err
+		}
+		s.candidates = append(s.candidates, row.ID())
+		s.limit--
 	default:
 		if b.meter != nil {
 			if err := b.meter.Buffer(len(s.out.Values)/len(s.fields) + 1); err != nil {
@@ -335,6 +349,19 @@ func (s *selection) sorted(ctx context.Context, b *binder, reader *table.RowRead
 	record.Sort(b.meter, s.ranked.ranks, s.ranked.compare)
 	hits := s.ranked.ranks[s.offset:]
 	hits = hits[:min(s.limit, len(hits))]
+	if b.mode == writeCandidates {
+		if err := b.checkWrites(len(hits), s.returning); err != nil {
+			return Result{}, err
+		}
+		s.candidates = make([]string, len(hits))
+		for i, slot := range hits {
+			if err := ctx.Err(); err != nil {
+				return Result{}, err
+			}
+			s.candidates[i] = s.ranked.hits[slot].row.ID()
+		}
+		return s.out, ctx.Err()
+	}
 	s.out.Values = make([]any, 0, len(hits)*len(s.fields))
 	for _, slot := range hits {
 		h := &s.ranked.hits[slot]
@@ -364,7 +391,11 @@ func (s *selection) sorted(ctx context.Context, b *binder, reader *table.RowRead
 }
 
 func (s *selection) bindOrder(ctx context.Context, b *binder, terms []*ast.OrderingTerm) error {
-	r := s.ranked
+	r, ok := rankings.Get().(*ranking)
+	if !ok {
+		r = new(ranking)
+	}
+	s.ranked = r
 	r.terms = slices.Grow(r.terms[:0], len(terms))[:len(terms)]
 	r.index = -1
 	for i, term := range terms {
@@ -446,49 +477,37 @@ func (r *ranking) slot() []record.Value {
 	return r.keys[base : base+len(r.terms)]
 }
 
-func (r *ranking) read(reader *table.RowReader) []record.Value {
+// Compare single distance keys on the stack. Wider keys borrow the
+// spare slot until the candidate wins a place in the heap.
+func (r *ranking) candidate(id string, reader *table.RowReader) []record.Value {
+	full := len(r.ranks) == r.keep
+	if full && len(r.terms) == 1 && r.terms[0].Number != nil {
+		var key record.Value
+		key.Real, key.Valid = r.terms[0].Number(reader)
+		top := r.ranks[0]
+		if r.breakTie(r.terms[0].Compare(&key, &r.keys[top]), id, top) >= 0 {
+			return nil
+		}
+		keys := r.slot()
+		keys[0] = key
+		return keys
+	}
 	keys := r.slot()
 	for j := range r.terms {
-		f := &r.terms[j]
-		if f.DirectText() {
-			keys[j].Text, keys[j].Valid = reader.BorrowText(f.Name)
-		} else {
-			keys[j] = record.ReadValue(f.Expression, reader)
+		keys[j] = r.terms[j].Borrow(reader)
+	}
+	if full {
+		top := r.ranks[0]
+		order := r.terms.Compare(r.keys, r.next*len(keys), top*len(keys))
+		if r.breakTie(order, id, top) >= 0 {
+			return nil
 		}
 	}
 	return keys
 }
 
-// Compare against the heap cutoff before retaining the row. A single
-// numeric key can stay on the stack until it wins a slot.
-func (r *ranking) candidate(row *table.Row, reader *table.RowReader) []record.Value {
-	if len(r.ranks) < r.keep {
-		return r.read(reader)
-	}
-	top := r.ranks[0]
-	var key record.Value
-	var keys []record.Value
-	var order int
-	if len(r.terms) == 1 && r.terms[0].Number != nil {
-		key.Real, key.Valid = r.terms[0].Number(reader)
-		order = r.terms[0].Compare(&key, &r.keys[top])
-	} else {
-		keys = r.read(reader)
-		order = r.terms.Compare(r.keys, r.next*len(keys), top*len(keys))
-	}
-	if r.breakTie(order, row.ID(), top) >= 0 {
-		return nil
-	}
-	if keys == nil {
-		keys = r.slot()
-		keys[0] = key
-	}
-	return keys
-}
-
-// Only winners need to own borrowed text beyond Reset.
 func (r *ranking) add(b *binder, row *table.Row, reader *table.RowReader) error {
-	keys := r.candidate(row, reader)
+	keys := r.candidate(row.ID(), reader)
 	if keys == nil {
 		return nil
 	}

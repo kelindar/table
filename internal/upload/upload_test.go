@@ -62,3 +62,18 @@ func TestWait(t *testing.T) {
 		assert.False(t, Wait(ctx, time.Hour))
 	})
 }
+
+func TestWorkerLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var total atomic.Int32
+		release := make(chan struct{})
+		p := Start(2, 0, func(n int32) { <-release; total.Add(n) })
+		p.Jobs <- 1
+		p.Jobs <- 2
+		synctest.Wait()
+		assert.False(t, p.TryEnqueue(4))
+		close(release)
+		p.Stop()
+		assert.Equal(t, int32(3), total.Load())
+	})
+}

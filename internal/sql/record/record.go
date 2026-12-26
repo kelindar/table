@@ -124,6 +124,16 @@ func (f Expression) DirectText() bool {
 }
 
 func ReadValue(f Expression, r *table.RowReader) Value {
+	if f.DirectText() {
+		s, ok := r.Get[string](f.Name)
+		return Value{Text: s, Valid: ok}
+	}
+	return f.Borrow(r)
+}
+
+// Borrow keeps direct text valid until the next reader reset. Sorting and
+// grouping only need to own strings that survive their cutoff or lookup.
+func (f *Expression) Borrow(r *table.RowReader) Value {
 	switch {
 	case f.Number != nil:
 		n, ok := f.Number(r)
@@ -132,7 +142,7 @@ func ReadValue(f Expression, r *table.RowReader) Value {
 		n, ok := f.Integer(r)
 		return Value{Int: n, Valid: ok}
 	case f.DirectText():
-		s, ok := r.Get[string](f.Name)
+		s, ok := r.BorrowText(f.Name)
 		return Value{Text: s, Valid: ok}
 	}
 	return ScalarValue(f.Read(r))

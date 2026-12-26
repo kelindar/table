@@ -9,32 +9,28 @@ import (
 	ast "github.com/rqlite/sql"
 )
 
-// Split one ID constraint out of a conjunction. Keep both sides in source
-// order so positional bindings and embedded vectors are consumed exactly once.
+// Access keeps filters on either side of an ID lookup in SQL parameter order.
 type Access struct {
 	Before, After ast.Expr
 	IDs           []ast.Expr
 	Intersect     [][]ast.Expr
 }
 
-// AccessFor separates ID lookups from residual filters.
+// AccessFor extracts the first contiguous run of ID constraints. Keep
+// untouched subtrees intact, including the common case of a plain filter.
 func AccessFor(x ast.Expr) Access {
-	if p, ok := x.(*ast.ParenExpr); ok {
-		return AccessFor(p.X)
+	if n, ok := x.(*ast.ParenExpr); ok {
+		return AccessFor(n.X)
 	}
 	n, ok := x.(*ast.BinaryExpr)
-	if !ok {
-		return Access{Before: x}
-	}
-	if n.Op != ast.AND {
-		if ids := collectIDs(nil, n); ids != nil {
+	if !ok || n.Op != ast.AND {
+		if ids := collectIDs(nil, x); ids != nil {
 			return Access{IDs: ids}
 		}
 		return Access{Before: x}
 	}
 	left := AccessFor(n.X)
 	if left.After != nil {
-		// A residual predicate separates this lookup from any further IDs.
 		left.After = &ast.BinaryExpr{X: left.After, Op: ast.AND, Y: n.Y}
 		return left
 	}
@@ -43,10 +39,10 @@ func AccessFor(x ast.Expr) Access {
 	case left.IDs == nil && right.IDs == nil:
 		return Access{Before: x}
 	case left.IDs == nil:
-		if right.Before == nil {
-			right.Before = n.X
-		} else {
+		if right.Before != nil {
 			right.Before = &ast.BinaryExpr{X: n.X, Op: ast.AND, Y: right.Before}
+		} else {
+			right.Before = n.X
 		}
 		return right
 	case right.Before != nil:
@@ -81,9 +77,6 @@ func collectIDs(ids []ast.Expr, x ast.Expr) []ast.Expr {
 		}
 		if !isID(column) || !IsValue(key) {
 			return nil
-		}
-		if ids == nil {
-			return []ast.Expr{key}
 		}
 		return append(ids, key)
 	case ast.IN:

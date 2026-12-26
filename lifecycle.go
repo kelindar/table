@@ -136,12 +136,10 @@ func (t *Table) activate(ctx context.Context) error {
 // install transfers ownership of an unpublished candidate to the table.
 func (t *Table) install(candidate *Table) {
 	t.mu.Lock()
-	t.records, t.known, t.generation = candidate.records, candidate.known, candidate.generation
-	t.columns = candidate.columns
+	t.replaceRows(candidate.records, candidate.columns)
+	t.known, t.generation = candidate.known, candidate.generation
 	t.held = candidate.held
 	t.observeHistory(candidate.versioned, candidate.released)
-	t.visible = candidate.visible
-	t.view.Store(nil)
 	t.clock, t.checkpoint, t.shards = candidate.clock, candidate.checkpoint, candidate.shards
 	t.pollDelay, t.skipPolls = 1, 0
 	t.lastRefresh, t.refreshErr = candidate.lastRefresh, candidate.refreshErr

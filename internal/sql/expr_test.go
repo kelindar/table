@@ -1,10 +1,12 @@
 package sql
 
 import (
+	"database/sql/driver"
 	"testing"
 	"time"
 
 	"github.com/kelindar/table"
+	"github.com/kelindar/table/internal/column"
 	ast "github.com/rqlite/sql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -84,5 +86,54 @@ func TestTimeLiterals(t *testing.T) {
 		f, err := b.Expr(t.Context(), ast.MustParseExprString(q))
 		require.NoError(t, err)
 		assert.Equal(t, want, f.Value(nil))
+	}
+}
+
+func TestFilterPrefix(t *testing.T) {
+	active := column.Filter{Name: activeField, Bit: 1}
+	visible := column.Filter{Name: hiddenField}
+	for _, tc := range []struct {
+		query string
+		want  []column.Filter
+	}{
+		{"active AND (hidden = ?)", []column.Filter{active, visible}},
+		{"active AND (hidden OR active)", []column.Filter{active}},
+		{"active OR hidden", nil},
+		{"n > 0 AND active", nil},
+		{"hidden IS NULL AND active", nil},
+		{"active AND n ISNULL AND hidden", []column.Filter{active}},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			b := binder{schema: table.Schema{activeField: booleanType, hiddenField: booleanType, "n": integerType}, push: true, args: []driver.NamedValue{{Value: false}}}
+			match, err := b.Where(t.Context(), ast.MustParseExprString(tc.query))
+			require.NoError(t, err)
+			require.Equal(t, tc.want, b.filters)
+			require.False(t, match(&table.RowReader{}))
+		})
+	}
+}
+
+func TestScalarRebind(t *testing.T) {
+	b := binder{execution: &execution{entries: make(map[ast.Expr]cachedExpr)}}
+	x := ast.MustParseExprString("?")
+	for _, tc := range []struct {
+		args []driver.NamedValue
+		want any
+	}{
+		{[]driver.NamedValue{{Value: "first"}}, "first"},
+		{nil, nil},
+		{[]driver.NamedValue{{Value: []float32{1}}}, nil},
+		{[]driver.NamedValue{{Value: "second"}}, "second"},
+		{[]driver.NamedValue{{Value: int64(7)}}, int64(7)},
+	} {
+		b.args = tc.args
+		field, err := b.Expr(t.Context(), x)
+		if tc.want == nil {
+			require.Error(t, err)
+			continue
+		}
+		require.NoError(t, err)
+		require.Equal(t, tc.want, field.Value(nil))
+		b.execution.reset()
 	}
 }

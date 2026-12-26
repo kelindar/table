@@ -8,29 +8,34 @@ import (
 	"time"
 )
 
-// Pool runs uploads on a fixed number of workers. Stop owns their lifetime.
-type Pool struct {
-	tasks   chan func()
+// Pool runs a bounded queue of jobs. Only the producer closes the queue.
+type Pool[T any] struct {
+	Jobs    chan T
 	workers sync.WaitGroup
 }
 
-// New starts a fixed number of workers with a bounded waiting queue.
-func New(workers, backlog int) *Pool {
-	p := &Pool{tasks: make(chan func(), backlog)}
+// Start runs a fixed number of workers until Stop drains the queue.
+func Start[T any](workers, backlog int, run func(T)) *Pool[T] {
+	p := &Pool[T]{Jobs: make(chan T, backlog)}
 	for range workers {
 		p.workers.Go(func() {
-			for upload := range p.tasks {
-				upload()
+			for job := range p.Jobs {
+				run(job)
 			}
 		})
 	}
 	return p
 }
 
+// New creates the nonblocking upload queue.
+func New(workers, backlog int) *Pool[func()] {
+	return Start(workers, backlog, func(upload func()) { upload() })
+}
+
 // TryEnqueue must not block while the caller holds the table's command lock.
-func (p *Pool) TryEnqueue(upload func()) bool {
+func (p *Pool[T]) TryEnqueue(job T) bool {
 	select {
-	case p.tasks <- upload:
+	case p.Jobs <- job:
 		return true
 	default:
 		return false
@@ -38,8 +43,8 @@ func (p *Pool) TryEnqueue(upload func()) bool {
 }
 
 // Stop drains accepted uploads. Call once after all producers have stopped.
-func (p *Pool) Stop() {
-	close(p.tasks)
+func (p *Pool[T]) Stop() {
+	close(p.Jobs)
 	p.workers.Wait()
 }
 

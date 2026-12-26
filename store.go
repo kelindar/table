@@ -42,7 +42,7 @@ type Store struct {
 	opened        []*Table
 	pending       int
 	pendingBytes  int64
-	uploads       *upload.Pool
+	uploads       *upload.Pool[func()]
 	longUploads   atomic.Int32
 	state         atomic.Uint32
 	newSegmentID  func() (string, error)
@@ -245,12 +245,10 @@ func (s *Store) maintain() {
 	defer close(s.maintenance)
 	ticker := time.NewTicker(s.options.RefreshInterval)
 	defer ticker.Stop()
-	// One long checkpoint must not stall refreshes on unrelated tables.
-	// The storage gate already excludes overlapping polls of the same table.
-	var workers sync.WaitGroup
-	defer workers.Wait()
-	slots := make(chan struct{}, maintenanceWorkers)
+	// Use a separate queue so slow checkpoints cannot block uploads.
 	ctx := s.refreshCtx
+	pool := upload.Start(maintenanceWorkers, 0, func(t *Table) { t.maintain(ctx) })
+	defer pool.Stop()
 	// Rotate priority so the same retries cannot claim every long attempt.
 	for start := 0; ; start++ {
 		select {
@@ -263,16 +261,11 @@ func (s *Store) maintain() {
 			return
 		}
 		for i := range tables {
-			table := tables[(start+i)%len(tables)]
 			select {
 			case <-ctx.Done():
 				return
-			case slots <- struct{}{}:
+			case pool.Jobs <- tables[(start+i)%len(tables)]:
 			}
-			workers.Go(func() {
-				defer func() { <-slots }()
-				table.maintain(ctx)
-			})
 		}
 	}
 }
