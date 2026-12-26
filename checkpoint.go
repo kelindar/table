@@ -452,8 +452,8 @@ func mergeRecord(current, incoming recordState, defs fields) (recordState, error
 		}
 		d := defs[field]
 		if source.base == nil && !d.Kind.Binary() {
-			d.Kind = column.JSON
-		} // Preserve legacy literals.
+			d.Kind = column.JSON // Preserve legacy literals.
+		}
 		value, _, err := source.lookup(field, d, &buf)
 		if err != nil || value.Type == 0 {
 			return recordState{}, ErrInvalidSegment
@@ -466,7 +466,7 @@ func mergeRecord(current, incoming recordState, defs fields) (recordState, error
 		}
 	}
 	if raw.json != nil {
-		current.Payload = raw.freeze(cacheRows)
+		current.Payload = raw.freeze(keepFrames)
 		current.Base = nil
 		if current.Fields == nil {
 			current.Fields = make(map[string]stamp, len(incoming.Fields))
