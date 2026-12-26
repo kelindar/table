@@ -18,7 +18,7 @@ require (
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/kelindar/binary v1.2.3 // indirect
 	github.com/kelindar/bitmap v1.6.1 // indirect
-	github.com/kelindar/floats v0.1.0 // indirect
+	github.com/kelindar/floats v0.1.1 // indirect
 	github.com/kelindar/simd v1.2.0 // indirect
 	github.com/klauspost/compress v1.21.0 // indirect
 	github.com/klauspost/cpuid/v2 v2.3.0 // indirect
