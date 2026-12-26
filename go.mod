@@ -5,7 +5,7 @@ go 1.27.0
 require (
 	github.com/kelindar/binary v1.2.3
 	github.com/kelindar/bitmap v1.6.1
-	github.com/kelindar/floats v0.2.0
+	github.com/kelindar/floats v0.2.1
 	github.com/kelindar/s3 v0.4.3
 	github.com/klauspost/compress v1.21.0
 	github.com/rqlite/sql v0.0.0-20261016220845-5c0832fea6e1
