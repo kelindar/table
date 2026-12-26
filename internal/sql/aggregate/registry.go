@@ -96,31 +96,33 @@ const (
 	textKind   = "text"
 )
 
-// Set defaults and validate arity before binding any argument.
-func (a *aggregate) arguments(n int) error {
+// Validate arity and return the key argument index, or -1 for unkeyed inputs.
+func (a *aggregate) arguments(n int) (key int, err error) {
 	pair := n == 2 && !a.distinct
 	switch {
 	case a.reducer.input == concatInput:
 		a.separator = ","
 		if n != 1 && !pair {
-			return fmt.Errorf("invalid group_concat arguments")
+			return -1, fmt.Errorf("invalid group_concat arguments")
 		}
 	case a.reducer.input == pairInput:
 		if !pair {
-			return fmt.Errorf("%s expects two arguments", a.op)
+			return -1, fmt.Errorf("%s expects two arguments", a.op)
 		}
+		return 1, nil
 	case a.op == objectOp:
 		if !pair {
-			return fmt.Errorf("json_group_object expects key and value")
+			return -1, fmt.Errorf("json_group_object expects key and value")
 		}
+		return 0, nil
 	case strings.HasPrefix(a.op, "percentile"):
 		if n != 2 {
-			return fmt.Errorf("%s expects a value and percentile", a.op)
+			return -1, fmt.Errorf("%s expects a value and percentile", a.op)
 		}
 	case n != 1:
-		return fmt.Errorf("%s expects one argument", a.op)
+		return -1, fmt.Errorf("%s expects one argument", a.op)
 	}
-	return nil
+	return -1, nil
 }
 
 // Resolve the registry signature against the bound argument types.

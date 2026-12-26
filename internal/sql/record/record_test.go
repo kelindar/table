@@ -2,8 +2,12 @@ package record
 
 import (
 	"bytes"
+	"cmp"
+	"context"
 	"encoding/json"
+	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -206,4 +210,85 @@ func TestMixedKeys(t *testing.T) {
 		assert.Positive(t, Direction{Desc: true}.Compare(&a, &b))
 	}
 	assert.Equal(t, []byte{0}, Value{}.AppendKey(nil, false))
+}
+
+type orderSource map[string]string
+
+func (orderSource) Source() *Result { return nil }
+func (s orderSource) Expr(_ context.Context, x ast.Expr) (Expression, error) {
+	name := x.String()
+	if id, ok := x.(*ast.Ident); ok {
+		name = id.Name
+	}
+	if kind, ok := s[name]; ok {
+		return Expression{Name: name, Kind: kind}, nil
+	}
+	return Expression{}, fmt.Errorf("unknown input %s", name)
+}
+
+func TestOrderBinding(t *testing.T) {
+	src := orderSource{"n": integerKind, "v": vectorKind, "1": integerKind}
+	out := Result{Columns: []string{"alias"}, Collations: Collations{expr.NoCase}}
+	fields := []Expression{{Name: "projected", Kind: textKind}}
+	term := func(x string) *ast.OrderingTerm { return &ast.OrderingTerm{X: ast.MustParseExprString(x)} }
+	spec := ast.WindowDefinition{OrderingTerms: []*ast.OrderingTerm{term("n"), term("1")}}
+	var order Order
+	pos, err := order.Bind(t.Context(), src, &spec, &out, fields)
+	require.NoError(t, err)
+	require.Zero(t, pos)
+	require.Equal(t, "projected", order[1].Name)
+	require.True(t, order[1].NoCase)
+	// Rebinding a window must treat the same numeric token as a constant
+	// and must not inherit the previous output column's collation.
+	spec.Partitions = []ast.Expr{ast.MustParseExprString("n")}
+	spec.OrderingTerms = spec.OrderingTerms[1:]
+	pos, err = order.Bind(t.Context(), src, &spec, &Result{}, nil)
+	require.NoError(t, err)
+	require.Equal(t, -1, pos)
+	require.Equal(t, "1", order[1].Name)
+	require.False(t, order[1].NoCase)
+	for _, tc := range []struct {
+		x      string
+		window bool
+		want   string
+	}{
+		{"2", false, "outside"}, {"missing", false, "unknown input"}, {"n COLLATE NOCASE", false, "requires text"}, {"v", false, "sort vectors"}, {"v", true, "order vectors"},
+	} {
+		t.Run(tc.x, func(t *testing.T) {
+			spec := ast.WindowDefinition{OrderingTerms: []*ast.OrderingTerm{term(tc.x)}}
+			result, projection := out, fields
+			if tc.window {
+				result, projection = Result{}, nil
+			}
+			_, err := order.Bind(t.Context(), src, &spec, &result, projection)
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
+func TestTopPages(t *testing.T) {
+	values := []int{9, 2, 8, 2, 0, 3, 7, 1, 5}
+	want := slices.Clone(values)
+	slices.Sort(want)
+	for k := 1; k <= len(values)+1; k++ {
+		top := Top[int]{Limit: k}
+		slots := make([]int, k+1)
+		compare := func(i, j int) int { return cmp.Compare(slots[i], slots[j]) }
+		for _, v := range values {
+			slots[top.Next] = v
+			if len(top.Ranks) < k || compare(top.Next, top.Ranks[0]) < 0 {
+				top.Push(top.Next+1, compare)
+			}
+			require.NotContains(t, top.Ranks, top.Next)
+		}
+		m := &limit.Meter{Verbose: true}
+		require.Empty(t, top.Page(m, k, 1, compare))
+		require.Zero(t, m.Sorted)
+		got := make([]int, 0, k)
+		for _, i := range top.Page(m, 0, math.MaxInt, compare) {
+			got = append(got, slots[i])
+		}
+		require.Equal(t, want[:min(k, len(want))], got)
+		require.Equal(t, len(got), m.Sorted)
+	}
 }

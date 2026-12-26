@@ -129,6 +129,7 @@ func (b *numbers) plan(t *testing.T, query string) (*Plan, error) {
 
 func TestReductions(t *testing.T) {
 	for query, want := range map[string][]any{
+		"sum(n),sum(n)," + orderedConcat + ",count(*),group_concat(n,__table_order() OVER (ORDER BY n DESC)) FILTER (WHERE n>1)": {int64(6), int64(6), "1,2,3", int64(3), "3,2"},
 		"n+1 GROUP BY n ORDER BY n":                                          {int64(2), int64(3), int64(4)},
 		"sum(n)+1,abs(min(n)-3)":                                             {int64(7), int64(2)},
 		"percentile_cont(n,1)":                                               {3.0},
@@ -281,7 +282,7 @@ func TestGroupReset(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []any{nil, nil, nil, nil}, out.Values)
 
-	p, err = b.plan(t, "n GROUP BY n")
+	p, err = b.plan(t, "n GROUP BY n ORDER BY count(*)")
 	require.NoError(t, err)
 	for b.n = 0; b.n <= 4096; b.n++ {
 		require.NoError(t, p.Add(nil))
@@ -292,6 +293,8 @@ func TestGroupReset(t *testing.T) {
 	p.Reset()
 	assert.Empty(t, p.keyData)
 	assert.Empty(t, p.index.numeric)
+	assert.Nil(t, p.ranks.Ranks)
+	assert.Nil(t, p.sortKeys)
 }
 
 // Later groups displace early winners. Ties without a secondary term
@@ -315,7 +318,12 @@ func TestGroupRanks(t *testing.T) {
 				out, err := p.Finish(t.Context(), record.Result{}, 1, 3)
 				require.NoError(t, err)
 				assert.Equal(t, want, out.Values)
+				keys := p.sortKeys
 				p.Reset()
+				for _, v := range keys {
+					require.Zero(t, v)
+				}
+
 			}
 		})
 	}

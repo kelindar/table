@@ -109,13 +109,13 @@ func (r *ranking) reserve(meter *limit.Meter, slot int) error {
 	if meter == nil {
 		return nil
 	}
-	if len(r.ranks) == r.keep {
-		return meter.Reserve(r.cost(slot) - r.cost(r.ranks[0]))
+	if len(r.Ranks) == r.Limit {
+		return meter.Reserve(r.cost(slot) - r.cost(r.Ranks[0]))
 	}
 	if err := meter.Reserve(r.cost(slot)); err != nil {
 		return err
 	}
-	return meter.Buffer(len(r.ranks) + 1)
+	return meter.Buffer(len(r.Ranks) + 1)
 }
 
 func (r *ranking) cost(slot int) int64 {
