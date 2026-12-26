@@ -171,6 +171,7 @@ type failedDrain struct{ objectStore }
 func (failedDrain) Write(context.Context, string, []byte) error { return errInjectedCheckpointCrash }
 
 func TestReplayBudget(t *testing.T) {
+	const aliasID = "peer-row"
 	_, bucket := testBucket(t)
 	ctx := t.Context()
 	dir := t.TempDir()
@@ -184,7 +185,7 @@ func TestReplayBudget(t *testing.T) {
 	// Simulate a second, pre-upgrade writer using the other root spelling.
 	alias, err := wal.OpenFor(dir, writer.destination, ".", "items")
 	require.NoError(t, err)
-	data, err := codec.Pack(objectMutation, mutation{ID: "other", Stamp: stamp{Physical: 1, Actor: "peer"}, Existence: existenceVisible})
+	data, err := codec.Pack(objectMutation, mutation{ID: aliasID, Stamp: stamp{Physical: 1, Actor: "peer"}, Existence: existenceVisible})
 	require.NoError(t, err)
 	_, err = alias.Append(data)
 	require.NoError(t, err)
@@ -193,6 +194,11 @@ func TestReplayBudget(t *testing.T) {
 	require.NoError(t, writer.stopUploads())
 
 	reader := open()
+	reader.newSegmentID = func() (string, error) { return "", errInjectedCheckpointCrash }
+	_, err = reader.Open(ctx, "items", nil)
+	require.ErrorIs(t, err, errInjectedCheckpointCrash)
+	require.Zero(t, reader.pending)
+	reader.newSegmentID = nil
 	original := reader.storage
 	reader.storage = failedDrain{original}
 	_, err = reader.Open(ctx, "items", nil)
@@ -200,13 +206,16 @@ func TestReplayBudget(t *testing.T) {
 	require.Zero(t, reader.pending)
 	require.Zero(t, reader.pendingBytes)
 	reader.storage = original
+	require.NoError(t, reader.Close(ctx))
+	// The per-table limit alone must also trigger a drain.
+	reader = mustStore(t, "s3://table-test", WithBucket(bucket), WithWAL(dir), WithPending(1, 1<<20))
 	recovered := mustOpen(ctx, t, reader, "items", nil)
 	mustRead(ctx, t, recovered, row.ID())
-	mustRead(ctx, t, recovered, "other")
+	mustRead(ctx, t, recovered, aliasID)
 	require.NoError(t, reader.Close(ctx))
 	peer := open()
 	reopened := mustOpen(ctx, t, peer, "items", nil)
 	mustRead(ctx, t, reopened, row.ID())
-	mustRead(ctx, t, reopened, "other")
+	mustRead(ctx, t, reopened, aliasID)
 	require.NoError(t, peer.Close(ctx))
 }

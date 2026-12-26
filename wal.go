@@ -2,6 +2,7 @@ package table
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 
@@ -74,7 +75,7 @@ func (t *Table) commitGroup() {
 func (t *Table) replayWAL(ctx context.Context) error {
 	return t.wal.Replay(ctx, func(pos wal.Position, payload []byte) error {
 		err := t.replay(pos, payload)
-		if err != ErrBackpressure || t.pending == 0 {
+		if t.pending == 0 || !errors.Is(err, ErrBackpressure) {
 			return err
 		}
 		if err := t.prepareBatches(); err != nil {
