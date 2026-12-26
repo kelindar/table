@@ -15,7 +15,7 @@ func (t *Table) start() {
 		t.commandMu = wait.NewGate()
 	}
 	t.storageGate = wait.NewGate()
-	t.resetSchedule()
+	t.sweepAt = time.Now().Add(time.Hour)
 	if t.store.options.WALDir != "" {
 		t.handoff = make(chan struct{})
 	}
@@ -145,7 +145,7 @@ func (t *Table) finish(b *batch, err error) {
 		return
 	}
 	t.mu.Lock()
-	t.known[path.Base(b.key)] = t.generation
+	t.known[path.Base(b.key)] = segmentState{generation: t.generation}
 	t.mu.Unlock()
 	t.pending -= len(b.items)
 	t.pendingBytes -= b.size

@@ -19,6 +19,7 @@ func TestConnection(t *testing.T) {
 		}{
 			{"s3://table-test", ""},
 			{"s3://table-test/", ""},
+			{"s3://table-test/.", ""},
 			{"s3://table-test/inventory/items/", "inventory/items"},
 		} {
 			connected, prefix, err := Open(tc.location, bucket, 1024)

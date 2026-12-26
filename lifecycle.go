@@ -67,7 +67,7 @@ func (t *Table) emptyView() *Table {
 	return &Table{commandMu: wait.NewGate(),
 		store: t.store, id: t.id, hash: t.hash, schema: t.schema, fields: t.fields,
 		maxRowBytes: t.maxRowBytes,
-		records:     make(map[string]recordState), known: make(map[string]uint64),
+		records:     make(map[string]recordState), known: make(map[string]segmentState),
 	}
 }
 
@@ -137,6 +137,7 @@ func (t *Table) activate(ctx context.Context) error {
 func (t *Table) install(candidate *Table) {
 	t.mu.Lock()
 	t.records, t.known, t.generation = candidate.records, candidate.known, candidate.generation
+	t.held = candidate.held
 	t.observeHistory(candidate.versioned, candidate.released)
 	t.visible, t.cursors = candidate.visible, nil
 	t.clock, t.checkpoint, t.shards = candidate.clock, candidate.checkpoint, candidate.shards

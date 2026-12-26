@@ -152,7 +152,7 @@ type Store struct {
 	refreshCtx    context.Context
 	cancelRefresh context.CancelFunc
 	maintenance   chan struct{}
-	compacting    atomic.Int32
+	longRunning   atomic.Int32
 }
 
 // Table is a local view of an S3-backed table, obtained from [Store.Open].
@@ -172,7 +172,7 @@ type Table struct {
 	records       map[string]recordState
 	visible       int
 	cursors       map[*rowView]struct{}
-	known         map[string]uint64 // last listing or local upload generation
+	known         map[string]segmentState // last listing or local upload generation
 	generation    uint64
 	clock         stamp
 	lastUsed      atomic.Int64 // elapsed nanoseconds since store.started.

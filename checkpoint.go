@@ -306,9 +306,9 @@ func (t *Table) mergeCheckpoint(checkpoint diskCheckpoint) error {
 	for _, name := range checkpoint.Coverage {
 		// Covered names can already be pruned. Preserve the generation
 		// of uploads that completed after the listing was captured.
-		if _, known := t.known[name]; !known {
-			t.known[name] = 0
-		}
+		state := t.known[name]
+		state.covered = true
+		t.known[name] = state
 	}
 	t.observe(checkpoint.MaxClock)
 	return nil

@@ -78,7 +78,7 @@ func groupTable(t *testing.T) *Table {
 	t.Cleanup(func() { assert.NoError(t, log.Close()) })
 	store := &Store{ctx: t.Context(), actor: "writer", options: opts, storage: discardedUploads{}, uploads: upload.New(1, 1)}
 	t.Cleanup(store.uploads.Stop)
-	items := &Table{store: store, wal: log, id: "items", fields: mustFields(testSchema()), records: make(map[string]recordState), known: make(map[string]uint64)}
+	items := &Table{store: store, wal: log, id: "items", fields: mustFields(testSchema()), records: make(map[string]recordState), known: make(map[string]segmentState)}
 	store.opened = []*Table{items}
 	items.start()
 	t.Cleanup(items.stopFlush)
@@ -923,4 +923,25 @@ func TestWALDestination(t *testing.T) {
 	recovered := mustOpen(ctx, t, restored, "items", nil)
 	mustRead(ctx, t, historical(t, recovered, pin(t, recovered)), row.ID())
 	require.NoError(t, restored.Close(ctx))
+}
+
+func TestWALAlias(t *testing.T) {
+	ctx := t.Context()
+	_, bucket := testBucket(t)
+	opts := []Option{WithBucket(bucket), WithWAL(t.TempDir()), WithFlushInterval(time.Hour)}
+	a := mustStore(t, "s3://table-test", opts...)
+	x := mustOpen(ctx, t, a, "items", testSchema())
+	row, r := writeValues(t, x, ctx, "", map[string]any{scoreField: 42})
+	require.NoError(t, r.err)
+	a.cancelRefresh()
+	require.NoError(t, a.stopUploads())
+	b := mustStore(t, "s3://table-test/.", opts...)
+	y := mustOpen(ctx, t, b, "items", nil)
+	mustRead(ctx, t, y, row.ID())
+	c := mustStore(t, "s3://table-test/", opts...)
+	_, err := c.Open(ctx, "items", nil)
+	require.ErrorContains(t, err, "already open")
+	require.NoError(t, b.Close(ctx))
+	mustRead(ctx, t, mustOpen(ctx, t, c, "items", nil), row.ID())
+	require.NoError(t, c.Close(ctx))
 }

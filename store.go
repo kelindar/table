@@ -360,7 +360,8 @@ func (s *Store) maintain() {
 	defer workers.Wait()
 	slots := make(chan struct{}, maintenanceWorkers)
 	ctx := s.refreshCtx
-	for {
+	// Rotate priority so the same retries cannot claim every long attempt.
+	for start := 0; ; start++ {
 		select {
 		case <-ctx.Done():
 			return
@@ -370,7 +371,8 @@ func (s *Store) maintain() {
 		if err != nil {
 			return
 		}
-		for _, table := range tables {
+		for i := range tables {
+			table := tables[(start+i)%len(tables)]
 			select {
 			case <-ctx.Done():
 				return

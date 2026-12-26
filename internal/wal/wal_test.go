@@ -765,3 +765,38 @@ func TestLegacyOwnership(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, fresh.Close())
 }
+
+func TestAliasRecovery(t *testing.T) {
+	dir := t.TempDir()
+	const bucket = "bucket"
+	const id = "items"
+	load := func() (*Log, error) { return OpenFor(dir, bucket, "", id) }
+	legacy, err := Open(dir, ".", id)
+	require.NoError(t, err)
+	_, err = load()
+	require.ErrorIs(t, err, errWALLocked)
+	require.NoError(t, legacy.Close())
+	current, err := load()
+	require.NoError(t, err)
+	_, err = current.Append([]byte("canonical"))
+	require.NoError(t, err)
+	require.NoError(t, current.Close())
+	alias, err := open(scopedDir(dir, bucket, ".", id))
+	require.NoError(t, err)
+	_, err = alias.Append([]byte("alias"))
+	require.NoError(t, err)
+	_, err = load()
+	require.ErrorIs(t, err, errWALLocked)
+	require.NoError(t, alias.Close())
+	for range 2 {
+		log, err := load()
+		require.NoError(t, err)
+		var records []string
+		require.NoError(t, log.Replay(t.Context(), func(_ Position, data []byte) error {
+			records = append(records, string(data))
+			return nil
+		}))
+		require.Equal(t, []string{"canonical", "alias"}, records)
+		require.NoError(t, log.Close())
+	}
+}

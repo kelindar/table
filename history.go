@@ -123,6 +123,9 @@ func (t *Table) appendPin(ctx context.Context, c *version.Catalog, root *tableRo
 	return nil
 }
 
+// Keep a bounded metadata cache even when Pin runs without resident rows.
+const idlePrefixLimit = 4096
+
 // A checkpoint cannot lose an uncovered segment without advancing the
 // root. Refuse to publish a snapshot missing part of its common prefix.
 func (t *Table) withoutPrefix(ctx context.Context, last version.Generation, p checkpoint.Pointer, names []string) ([]string, error) {
@@ -142,8 +145,10 @@ func (t *Table) withoutPrefix(ctx context.Context, last version.Generation, p ch
 		}
 		slices.Sort(segments)
 		cached = snapshot{p, segments}
-		if t.isActive() {
+		if len(segments) <= idlePrefixLimit || t.isActive() {
 			t.prefix = cached
+		} else {
+			t.prefix = snapshot{}
 		}
 	}
 	rest := excludeNames(names, cached.Segments)

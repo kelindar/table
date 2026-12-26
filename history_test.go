@@ -454,7 +454,8 @@ func TestVersionChunks(t *testing.T) {
 		t.Cleanup(func() { assert.NoError(t, store.Close(context.Background())) })
 		return mustOpen(ctx, t, store, "items", testSchema())
 	}
-	a := open()
+	a, b := open(), open()
+	hibernateTable(ctx, t, b)
 	calls := new(objectCalls)
 	monitor := &chunkReads{objectStore: countedStore{a.store.storage, calls}}
 	a.store.storage = monitor
@@ -471,15 +472,17 @@ func TestVersionChunks(t *testing.T) {
 	require.Zero(t, monitor.reads, "local seals should not fetch the prefix chain")
 	a.store.storage = monitor.objectStore
 	checkChunkLayout(t, a, server, calls)
-	// Another writer loads the prefix once, then reuses it.
-	b := open()
+	// A sleeping writer loads the prefix once and reuses it without loading rows.
 	remote := &chunkReads{objectStore: b.store.storage}
 	b.store.storage = remote
-	for range 2 {
-		v := pin(t, b)
+	for i := range 3 {
+		require.EqualValues(t, count+i+1, pin(t, b))
+	}
+	require.False(t, b.isActive())
+	require.Equal(t, 2, remote.reads)
+	for v := Version(count + 3); v > count; v-- {
 		require.NoError(t, b.Unpin(ctx, v))
 	}
-	require.Equal(t, 2, remote.reads)
 	b.store.storage = remote.objectStore
 	require.NoError(t, a.compact(ctx))
 	for v := Version(version.PageSize / 2); v > 0; v-- {

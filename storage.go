@@ -18,6 +18,11 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+type segmentState struct {
+	generation uint64
+	covered    bool
+}
+
 type objectStore interface {
 	Read(context.Context, string) ([]byte, error)
 	ReadVersion(context.Context, string) ([]byte, string, error)
@@ -115,9 +120,15 @@ scan:
 			}
 		}
 		t.mu.Lock()
-		before := len(t.known)
-		maps.DeleteFunc(t.known, func(_ string, g uint64) bool { return g != t.generation })
-		t.held = max(0, t.held-(before-len(t.known)))
+		t.held = 0
+		for name, state := range t.known {
+			switch {
+			case state.generation != t.generation:
+				delete(t.known, name)
+			case state.covered && t.versioned:
+				t.held++
+			}
+		}
 		t.mu.Unlock()
 		return ctx.Err()
 	}
@@ -130,7 +141,7 @@ func (t *Table) mergeSegment(name string, seg segment) error {
 		}
 		t.observe(m.Stamp)
 	}
-	t.known[name] = t.generation
+	t.known[name] = segmentState{generation: t.generation}
 	return nil
 }
 
@@ -254,8 +265,9 @@ func (t *Table) unseen(entries []fs.DirEntry) []string {
 		if entry.IsDir() || !strings.HasSuffix(name, ".bin") {
 			continue
 		}
-		if _, ok := t.known[name]; ok {
-			t.known[name] = t.generation
+		if state, ok := t.known[name]; ok {
+			state.generation = t.generation
+			t.known[name] = state
 		} else {
 			names = append(names, name)
 		}

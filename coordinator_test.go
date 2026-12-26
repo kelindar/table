@@ -49,7 +49,7 @@ func TestUploadFairness(t *testing.T) {
 		defer store.uploads.Stop()
 		flush := func(id string) Receipt {
 			t.Helper()
-			table := &Table{store: store, id: id, fields: mustFields(testSchema()), records: make(map[string]recordState), known: make(map[string]uint64)}
+			table := &Table{store: store, id: id, fields: mustFields(testSchema()), records: make(map[string]recordState), known: make(map[string]segmentState)}
 			table.start()
 			store.opened = append(store.opened, table)
 			_, receipt := table.Insert(ctx, func(*Row) error { return nil })
@@ -85,7 +85,7 @@ func BenchmarkUpload(b *testing.B) {
 	require.NoError(b, err)
 	ctx, cancel := context.WithCancel(context.Background())
 	store := &Store{ctx: ctx, options: options, storage: discardedUploads{}, uploads: upload.New(1, 1)}
-	table := &Table{store: store, known: make(map[string]uint64)}
+	table := &Table{store: store, known: make(map[string]segmentState)}
 	table.start()
 	defer func() {
 		store.uploads.Stop()
