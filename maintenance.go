@@ -14,16 +14,11 @@ import (
 type maintenance struct {
 	polled                       int64
 	pollDelay, skipPolls         int
-	held                         int // Segments left in the listing after the last prune.
+	held                         int // Listed segments already covered by the checkpoint.
 	versioned                    bool
 	released                     Version
 	sweepAt                      time.Time
 	refreshBudget, compactBudget time.Duration
-}
-
-func (m *maintenance) resetSchedule() {
-	m.held = 0
-	m.sweepAt = time.Now().Add(time.Hour)
 }
 
 func (m *maintenance) observeHistory(versioned bool, released Version) {
@@ -47,7 +42,7 @@ func (t *Table) tryPoll() (segments int, ready bool) {
 	if !t.storageGate.TryLock() {
 		return 0, false
 	}
-	if t.records == nil && !t.sweepAt.IsZero() {
+	if t.records == nil && time.Now().Before(t.sweepAt) {
 		t.storageGate.Unlock()
 		return 0, false
 	}
@@ -76,13 +71,7 @@ func (t *Table) maintain(ctx context.Context) {
 		return
 	}
 	active, evict, due := t.pollDue(segments)
-	if !due {
-		return
-	}
-	err := backgroundAttempt(ctx, &t.refreshBudget, storageAttemptTimeout, t.refresh)
-	t.recordRefresh(err)
-	if err != nil {
-		t.pollDelay = 1
+	if !due || !t.backgroundRefresh(ctx) {
 		return
 	}
 	t.mu.RLock()
@@ -170,8 +159,11 @@ func (t *Table) hibernate(ctx context.Context) {
 	t.records, t.known = nil, nil
 	t.visible, t.cursors = 0, nil
 	t.checkpoint, t.clock, t.shards = "", stamp{}, nil
-	t.resetSchedule()
-	t.covered, t.prefix = snapshot{}, snapshot{}
+	t.held = 0
+	t.covered = snapshot{}
+	if len(t.prefix.Segments) > idlePrefixLimit {
+		t.prefix = snapshot{}
+	}
 }
 
 // Bound each background operation separately. Sharded reads can need
@@ -187,14 +179,35 @@ func backgroundAttempt(ctx context.Context, budget *time.Duration, initial time.
 	return err
 }
 
+// Reserve one worker for ordinary polls even when retries have grown to hours.
+func (s *Store) tryLong() bool {
+	if s.longRunning.Add(1) < maintenanceWorkers {
+		return true
+	}
+	s.longRunning.Add(-1)
+	return false
+}
+
+func (t *Table) backgroundRefresh(ctx context.Context) bool {
+	if t.refreshBudget > storageAttemptTimeout {
+		if !t.store.tryLong() {
+			return false
+		}
+		defer t.store.longRunning.Add(-1)
+	}
+	err := backgroundAttempt(ctx, &t.refreshBudget, storageAttemptTimeout, t.refresh)
+	t.recordRefresh(err)
+	if err != nil {
+		t.pollDelay = 1
+	}
+	return err == nil
+}
+
 func (t *Table) backgroundCompact(ctx context.Context, run func(context.Context) error) (ok bool) {
-	// Keep one worker available for refresh. A deferred compaction
-	// remains due and can retry on the next poll.
-	busy := t.store.compacting.Add(1)
-	defer t.store.compacting.Add(-1)
-	if busy >= maintenanceWorkers {
+	if !t.store.tryLong() {
 		return false
 	}
+	defer t.store.longRunning.Add(-1)
 	var err error
 	defer func() {
 		if v := recover(); v != nil {
@@ -219,10 +232,7 @@ func (t *Table) compact(ctx context.Context) error {
 	t.mu.RLock()
 	sleeping, hasSegments := t.records == nil, len(t.known) > 0
 	t.mu.RUnlock()
-	if sleeping && !t.sweepAt.IsZero() {
-		return nil
-	}
-	if !hasSegments && !t.versioned && time.Now().Before(t.sweepAt) {
+	if (sleeping || !hasSegments && !t.versioned) && time.Now().Before(t.sweepAt) {
 		return nil
 	}
 	plan, err := t.checkpointObjects(ctx)
@@ -238,7 +248,7 @@ func (t *Table) compact(ctx context.Context) error {
 	t.recordCompaction(nil)
 	// Pinned segments stay visible in listings. Wait for a fresh backlog
 	// instead of rebuilding the same checkpoint on every poll.
-	t.resetSchedule()
+	t.sweepAt = time.Now().Add(time.Hour)
 	t.held = len(plan.names) - len(names)
 	if t.versioned && len(names) >= checkpointSegmentLimit && t.held == 0 {
 		t.sweepAt = time.Time{} // Retire the now-empty coverage list on the next poll.

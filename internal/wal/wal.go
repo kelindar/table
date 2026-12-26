@@ -38,21 +38,67 @@ func OpenFor(root, destination, prefix, tableID string) (*Log, error) {
 	if root == "" {
 		return nil, nil
 	}
-	legacy := directory(root, prefix, tableID)
-	if _, err := os.Stat(legacy); !errors.Is(err, os.ErrNotExist) {
-		old, err := open(legacy)
-		if err != nil {
-			return nil, err
-		}
-		err = old.Replay(context.Background(), func(Position, []byte) error {
-			return fmt.Errorf("table: legacy WAL %q has no bucket identity, drain it with the previous release on the original bucket", legacy)
-		})
-		if err = errors.Join(err, old.Close()); err != nil {
-			return nil, err
-		}
+	if err := checkLegacy(directory(root, prefix, tableID)); err != nil {
+		return nil, err
 	}
+	if prefix != "" {
+		return open(scopedDir(root, destination, prefix, tableID))
+	}
+	// Older clients accepted both spellings for the bucket root.
+	if err := checkLegacy(directory(root, ".", tableID)); err != nil {
+		return nil, err
+	}
+	current, err := open(scopedDir(root, destination, "", tableID))
+	if err != nil {
+		return nil, err
+	}
+	if err := current.importAlias(scopedDir(root, destination, ".", tableID)); err != nil {
+		return nil, errors.Join(err, current.Close())
+	}
+	return current, nil
+}
+
+func checkLegacy(path string) error {
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	old, err := open(path)
+	if err != nil {
+		return err
+	}
+	err = old.Replay(context.Background(), func(Position, []byte) error {
+		return fmt.Errorf("table: legacy WAL %q has no bucket identity, drain it with the previous release on the original bucket", path)
+	})
+	return errors.Join(err, old.Close())
+}
+
+// Hold both locks until the canonical log is synced. A crash before
+// trimming can replay a stamp twice, which mutation replay ignores.
+func (w *Log) importAlias(path string) (err error) {
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	old, err := open(path)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, old.Close()) }()
+	err = old.Replay(context.Background(), func(_ Position, data []byte) error {
+		_, err := w.Stage(data)
+		return err
+	})
+	if err != nil || w.staged == 0 {
+		return err
+	}
+	if err := w.Commit(); err != nil {
+		return err
+	}
+	return old.Trim(Position{}, 0)
+}
+
+func scopedDir(root, destination, prefix, tableID string) string {
 	key := sha256.Sum256(fmt.Appendf(nil, "%q %q %q", destination, prefix, tableID))
-	return open(filepath.Join(root, fmt.Sprintf("v2-%x", key)))
+	return filepath.Join(root, fmt.Sprintf("v2-%x", key))
 }
 
 func directory(root, prefix, tableID string) string {

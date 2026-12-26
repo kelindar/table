@@ -34,6 +34,9 @@ func Open(location string, bucket *s3.Bucket, maxObjectBytes int64) (*Store, str
 		return nil, "", errors.New("table: expected s3://bucket/prefix")
 	}
 	prefix := strings.Trim(uri.Path, "/")
+	if prefix == "." {
+		prefix = ""
+	} // path.Join resolves both spellings to the bucket root.
 	if prefix != "" && !fs.ValidPath(prefix) {
 		return nil, "", errors.New("table: invalid S3 prefix")
 	}

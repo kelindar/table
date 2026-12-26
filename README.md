@@ -263,8 +263,10 @@ Background refresh and checkpointing have separate deadlines. If either
 times out, the store allows more time for that operation on its next attempt.
 Releasing a version schedules cleanup. Creating a version leaves the normal
 checkpoint threshold unchanged.
-Check `books.Stats().CompactionError` for cleanup failures. Active tables
-periodically check for objects left behind by interrupted publications.
+Check `books.Stats().CompactionError` for cleanup failures. Even idle tables
+periodically check for objects left behind by interrupted publications
+without reloading their rows. The store reserves one worker for ordinary
+polls when checkpoints or extended refresh retries are running.
 Closing the store drains pending writes and attempts a final cleanup.
 
 ### Keeping a table version
@@ -345,7 +347,8 @@ By default, a crash can lose writes that haven't reached S3. Pass
 write-ahead log. Give each writer its own directory and reuse it on
 restart to recover pending writes. Recovery uses the S3 endpoint, bucket,
 prefix and table name. Changing destinations leaves the original log in
-place. If a smaller batch or object limit prevents recovery, restore the
+place. Bucket roots written as `s3://bucket` and `s3://bucket/.` share a log.
+If a smaller batch or object limit prevents recovery, restore the
 previous limits and reopen the store.
 
 When upgrading with WAL enabled, flush and close each writer on its original

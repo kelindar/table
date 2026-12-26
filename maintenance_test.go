@@ -127,6 +127,13 @@ func TestPinnedBacklog(t *testing.T) {
 	require.NotEmpty(t, root.Head.ID)
 	require.NotEmpty(t, root.Coverage.ID)
 	items.maintain(ctx)
+	// The next checkpoint covers both generations but prunes only the second.
+	for i := range checkpointSegmentLimit {
+		writeValues(t, items, ctx, "", map[string]any{scoreField: i})
+		require.NoError(t, store.Flush(ctx))
+	}
+	require.NoError(t, items.compact(ctx))
+	require.NoError(t, items.Refresh(ctx))
 	calls := new(objectCalls)
 	store.storage = countedStore{store.storage, calls}
 	items.maintain(ctx)
@@ -137,7 +144,7 @@ func TestPinnedBacklog(t *testing.T) {
 	require.NoError(t, items.Refresh(ctx))
 	n, err := items.Count(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, checkpointSegmentLimit, n)
+	assert.Equal(t, 2*checkpointSegmentLimit, n)
 	items.maintain(ctx)
 	drained, _, err := items.readRoot(ctx)
 	require.NoError(t, err)
@@ -201,8 +208,12 @@ func TestFirstPinSweep(t *testing.T) {
 	abandoned := server.ListObjects(a.key("checkpoints/"))
 	require.Len(t, abandoned, 3)
 	peer := openShards(t, server.URL())
-	peer.sweepAt = time.Time{}
+	deadline := peer.sweepAt
+	hibernateTable(ctx, t, peer)
+	require.Equal(t, deadline, peer.sweepAt)
+	peer.sweepAt = time.Now().Add(-time.Minute)
 	peer.maintain(ctx)
+	require.False(t, peer.isActive())
 	for _, key := range abandoned {
 		_, ok := server.GetObject(key)
 		assert.False(t, ok)
@@ -224,10 +235,10 @@ func TestCompactionBudget(t *testing.T) {
 			<-ctx.Done()
 			return ctx.Err()
 		}
-		a.store.compacting.Store(maintenanceWorkers - 1)
+		a.store.longRunning.Store(maintenanceWorkers - 1)
 		require.False(t, a.backgroundCompact(t.Context(), run))
 		require.Zero(t, a.compactBudget)
-		a.store.compacting.Store(0)
+		a.store.longRunning.Store(0)
 		require.False(t, a.backgroundCompact(t.Context(), run))
 		first := a.compactBudget
 		require.False(t, a.backgroundCompact(t.Context(), run))
@@ -241,6 +252,48 @@ func TestCompactionBudget(t *testing.T) {
 }
 
 // Block one checkpoint listing until shutdown. Another table must still poll.
+type stalledPolls struct {
+	objectStore
+	fast atomic.Int32
+}
+
+func (s *stalledPolls) List(ctx context.Context, key string) ([]fs.DirEntry, error) {
+	if strings.HasSuffix(key, "/fast/segments") {
+		s.fast.Add(1)
+		return nil, fs.ErrPermission
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestRefreshFairness(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		polls := new(stalledPolls)
+		s := &Store{ctx: ctx, refreshCtx: ctx, started: time.Now(), storage: polls,
+			options: options{RefreshInterval: time.Second}, maintenance: make(chan struct{})}
+		for i := range maintenanceWorkers + 1 {
+			a := &Table{store: s, id: "slow", storageGate: wait.NewGate(), records: make(map[string]recordState)}
+			a.refreshBudget = time.Minute
+			if i == maintenanceWorkers {
+				a.id, a.refreshBudget = "fast", 0
+			}
+			s.opened = append(s.opened, a)
+		}
+		go s.maintain()
+		synctest.Wait()
+		for i := range 3 {
+			time.Sleep(time.Second)
+			synctest.Wait()
+			require.EqualValues(t, maintenanceWorkers-1, s.longRunning.Load())
+			require.EqualValues(t, i+1, polls.fast.Load())
+		}
+		cancel()
+		<-s.maintenance
+	})
+}
+
 type holdSweep struct {
 	objectStore
 	armed           atomic.Bool
