@@ -4,10 +4,12 @@ import (
 	"context"
 	"slices"
 	"time"
+	"weak"
 
 	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/version"
+	"github.com/kelindar/table/internal/wait"
 )
 
 // Version identifies an immutable snapshot within one table. Zero is invalid.
@@ -145,6 +147,52 @@ func (t *Table) coverage(ctx context.Context, root tableRoot) ([]string, error) 
 	return checkpoint.InlineCoverage(data)
 }
 
+// Keep a bounded directory without keeping an unused snapshot (or its
+// ordered index) alive. Released advances on every successful Unpin,
+// including those from another store. Pins and checkpoints alone are safe.
+type versionEntry struct {
+	id                string
+	version, released Version
+	view              weak.Pointer[Table]
+	loading           chan struct{}
+}
+
+// Move a hit to the front, or reserve the front slot for one loader.
+// Contenders wait without holding the registry lock.
+func (s *Store) versionSlot(id string, v, released Version) (*Table, chan struct{}, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	i := slices.IndexFunc(s.versions[:], func(e versionEntry) bool { return e.id == id && e.version == v && e.released == released })
+	if i < 0 {
+		i = len(s.versions) - 1
+	} else {
+		e := s.versions[i]
+		copy(s.versions[1:], s.versions[:i])
+		s.versions[0] = e
+		if view := e.view.Value(); view != nil || e.loading != nil {
+			return view, e.loading, false
+		}
+		i = 0
+	}
+	copy(s.versions[1:], s.versions[:i])
+	done := make(chan struct{})
+	s.versions[0] = versionEntry{id: id, version: v, released: released, loading: done}
+	return nil, done, true
+}
+
+func (s *Store) finishVersion(done chan struct{}, view *Table) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.versions {
+		if e := &s.versions[i]; e.loading == done {
+			e.loading = nil
+			e.view = weak.Make(view)
+			break
+		}
+	}
+	close(done)
+}
+
 // Version loads v as a read-only table. A missing or released version
 // returns ErrNotFound. No WAL, polling or upload workers attach to the view.
 func (t *Table) Version(ctx context.Context, v Version) (*Table, error) {
@@ -156,7 +204,18 @@ func (t *Table) Version(ctx context.Context, v Version) (*Table, error) {
 		if err != nil {
 			return nil, err
 		}
-		view, err := t.openVersion(ctx, root, v)
+		view, done, load := t.store.versionSlot(t.id, v, root.Released)
+		switch {
+		case view != nil:
+			return view, nil
+		case !load:
+			if err := wait.For(ctx, done); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		view, err = t.openVersion(ctx, root, v)
+		t.store.finishVersion(done, view)
 		retry, err := t.retryCheckpoint(ctx, etag, err)
 		if !retry {
 			return view, err

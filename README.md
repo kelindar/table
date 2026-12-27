@@ -410,6 +410,13 @@ A version shares immutable objects with the live table and other versions
 until you call `Unpin`. Cleanup can then reclaim unshared objects. New opens
 of a released version return `table.ErrNotFound`. Existing views keep working.
 
+A store tracks up to eight recently opened versions. Reopening a view
+checks the root in S3 so that a release from another writer takes effect.
+If the view is still in memory and the table's release counter hasn't
+changed, the store reuses the rows and any ordered index. These are weak
+references. The garbage collector can reclaim a view after the last caller
+lets it go.
+
 Pins on the same checkpoint can share a segment list within an index
 page. Each pin records how far to read in that list. New pins reuse older
 pages. When a list grows large, later pages link to the shared portion

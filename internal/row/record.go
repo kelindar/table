@@ -36,7 +36,7 @@ func (raw *Payload) lookup(field string, d schema.Definition) (schema.Cell, []by
 	if !input.Exists() {
 		return schema.Cell{}, nil, true
 	}
-	if d.Dims > 0 {
+	if d.Kind.Binary() {
 		data, ok := schema.BinaryField(input, d, raw.Data)
 		if !ok {
 			return schema.Cell{}, nil, false
@@ -66,6 +66,12 @@ func ColumnCell(ref *column.Ref, name string, d schema.Definition) (schema.Cell,
 	}
 	if !d.Kind.Binary() {
 		doc, _ := ref.Block.Row.At(ref.Slot)
+		if d.Kind == schema.Integer {
+			if n, ok := codec.LookupInteger(doc, name); ok {
+				return schema.Cell{Type: d.Kind, Integer: n}, nil
+			}
+			return schema.Cell{}, nil
+		}
 		if v, ok := schema.StoredCell(codec.Lookup(doc, name), d, nil); ok {
 			return v, nil
 		}

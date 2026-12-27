@@ -5,7 +5,6 @@ import (
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"math"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -64,11 +63,7 @@ func ReadInteger(input gjson.Result) (int64, bool) {
 	if input.Type != gjson.Number {
 		return 0, false
 	}
-	n, err := strconv.ParseInt(input.Raw, 10, 64)
-	if err != nil {
-		return 0, false
-	}
-	return n, true
+	return codec.ParseInteger(input.Raw)
 }
 
 // ReadBool accepts only JSON true and false.

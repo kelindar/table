@@ -132,6 +132,7 @@ type selection struct {
 	candidates []string
 	returning  *ast.ReturningClause
 	projection
+	order               *column.Seek
 	ranked              *ranking
 	distinct            bool
 	count               int64
@@ -155,12 +156,19 @@ func (s *selection) run(ctx context.Context, b *binder, t *table.Table, n *ast.S
 		ctx = context.WithValue(ctx, column.Filters{}, b.filters)
 	}
 	reader := b.rowReader()
-	if s.stream {
+	if s.order != nil {
+		ctx = context.WithValue(ctx, column.SeekKey{}, s.order)
+	}
+	if s.stream || s.order != nil {
 		// The driver owns the bound readers until Close. Release the input
 		// arguments and vector search cache once binding is complete.
 		b.args, b.distance = nil, nil
 		stream := rowStream{wide: s.wide, reader: reader, binder: b, fields: s.fields, limit: s.limit, offset: s.offset}
-		return stream.open(ctx, t, s.out, s.keep)
+		out, err := stream.open(ctx, t, s.out, s.keep)
+		if out.Next != nil || err != nil {
+			return out, err
+		}
+		// First use on a mutable snapshot keeps the existing heap scan.
 	}
 	err = s.scan(ctx, b, t, reader, ids)
 	if err = cmp.Or(ctx.Err(), err); err != nil {
@@ -227,6 +235,7 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 		}
 	}
 	b.push = stmt.Access.IDs == nil && b.meter == nil && b.catalog == nil
+	filterArgs := b.args
 	ids, err := b.bindAccess(ctx, stmt.Access, scratch)
 	b.push = false
 	b.seek = ""
@@ -248,6 +257,9 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 		err = s.groups.Init(b.meter)
 	case len(n.OrderingTerms) > 0:
 		err = s.bindOrder(ctx, b, n.OrderingTerms)
+		if err == nil && b.mode == directSelect && b.schema != nil && b.meter == nil && ids == nil && n.WhereExpr != nil {
+			s.order = s.ranked.seek(n.WhereExpr, filterArgs)
+		}
 	}
 	if err == nil {
 		err = s.page(b, n)

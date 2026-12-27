@@ -2,6 +2,8 @@ package sql
 
 import (
 	"database/sql/driver"
+	"errors"
+	"io"
 	"slices"
 	"strings"
 	"testing"
@@ -232,7 +234,7 @@ func TestKeysetPages(t *testing.T) {
 				} {
 					result, err := q.s.Run(t.Context(), e, q.args, true)
 					require.NoError(t, err)
-					require.Equal(t, want, result.Values)
+					require.Equal(t, want, pageValues(t, result))
 				}
 			}
 		})
@@ -256,7 +258,7 @@ func TestOrderedAllocations(t *testing.T) {
 		ctx := t.Context()
 		allocs := testing.AllocsPerRun(5, func() {
 			result, err := s.Run(ctx, e, nil, true)
-			if err != nil || len(result.Values) != 5 {
+			if err != nil || len(pageValues(t, result)) != 5 {
 				t.Fatal(result, err)
 			}
 		})
@@ -274,4 +276,25 @@ func TestRankText(t *testing.T) {
 	require.Equal(t, []any{long, int64(5), "c", int64(3), "b", int64(1)}, got.Values)
 	_, err := runSQL(t, e, "SELECT n FROM labels ORDER BY n,abs(-9223372036854775808+(5-n)) LIMIT 1")
 	require.ErrorContains(t, err, "overflow")
+}
+
+func pageValues(t *testing.T, r Result) []any {
+	if r.Next == nil {
+		return r.Values
+	}
+	defer r.Release()
+	dst := make([]driver.Value, len(r.Columns))
+	values := []any{}
+	for {
+		err := r.Next(dst)
+		if errors.Is(err, io.EOF) {
+			return values
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, v := range dst {
+			values = append(values, v)
+		}
+	}
 }

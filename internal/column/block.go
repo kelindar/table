@@ -19,6 +19,36 @@ type Filter struct {
 // Filters is the private context key for query-local []Filter hints.
 type Filters struct{}
 
+// Seek carries an exact SQL range to a snapshot cursor. Missing values
+// never match a range. A bound may include the row ID for keyset pages.
+type Seek struct {
+	Field                 string
+	Probe                 bool // Allow a heap scan on first use of a live snapshot.
+	Text, Desc, ReverseID bool
+	Low, High             *Bound
+}
+
+// Bound is a lower or upper limit in binary order.
+type Bound struct {
+	Value            any
+	ID               string
+	Tuple, Inclusive bool
+}
+
+// Set accepts only matching types. Mixed numeric comparisons use SQL's normal evaluator.
+func (b *Bound) Set(value any, text bool) bool {
+	b.Value = value
+	if text {
+		_, ok := value.(string)
+		return ok
+	}
+	_, ok := value.(int64)
+	return ok
+}
+
+// SeekKey identifies the internal ordered cursor request.
+type SeekKey struct{}
+
 // Block stores scalars in the built-in _row column and extracts blobs and
 // vectors into Fields. A user field called _row remains unambiguous.
 type Block struct {

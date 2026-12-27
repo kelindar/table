@@ -96,6 +96,16 @@ func (r *RowReader) Get[T any](field string) (T, bool) {
 	var zero T
 	row := &r.row
 	switch any(zero).(type) {
+	case codec.Blob:
+		d := row.schema[field]
+		if d.Kind == column.Blob {
+			v, ok := row.field(field, &r.buf)
+			if ok {
+				result, valid := any(codec.Blob(v.Text)).(T)
+				return result, valid
+			}
+		}
+		return zero, false
 	case []float32, simd.Packed:
 		d := row.schema[field]
 		if d.Dims > 0 && !row.hasEdits() {
