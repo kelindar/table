@@ -164,3 +164,47 @@ func TestSparseClocks(t *testing.T) {
 	require.Equal(t, int64(6), got["0"].Physical)
 	require.Equal(t, clock, got["1"])
 }
+
+func TestFieldColumn(t *testing.T) {
+	var layouts Layouts
+	build := func(n int64) Fields {
+		s := Stamp{Physical: n, Actor: "a"}
+		f := layouts.Start(s, 2)
+		f.Advance("foo", s)
+		f.Advance("bar", s)
+		layouts.Share(&f)
+		return f
+	}
+	var want [32]Fields
+	c := NewFieldColumn(len(want))
+	set := func(slot uint32, f Fields) {
+		t.Helper()
+		want[slot] = f
+		c.Set(slot, f)
+		for i, expected := range want {
+			require.Equal(t, expected, c.At(uint32(i)))
+		}
+	}
+	for i := range want {
+		set(uint32(i), build(int64(i+1)))
+	}
+	require.Nil(t, c.private)
+	require.Nil(t, c.dense)
+	edit := c.At(3)
+	edit.Advance("foo", Stamp{Physical: 33, Actor: "b"})
+	set(3, edit)
+	set(4, Fields{})
+	set(3, build(4))
+	require.Empty(t, c.private)
+	edit.SetExistence(Stamp{Physical: 34, Actor: "a"})
+	set(5, edit)
+	for i := range uint32(4) {
+		f := build(10)
+		f.Existence.Logical = i + 1
+		set(i, f)
+	}
+	require.NotNil(t, c.dense)
+	require.Nil(t, c.private)
+	require.Nil(t, c.times)
+	set(2, Fields{})
+}

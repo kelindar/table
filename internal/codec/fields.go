@@ -270,3 +270,68 @@ func (f Fields) sameNames(other Fields) bool {
 	}
 	return true
 }
+
+// FieldColumn stores the clocks for a packed block. Rows with the same
+// immutable layout, writer and logical counter need only their physical time.
+// Zero marks a private entry. Persisted physical times are always positive.
+type FieldColumn struct {
+	common  Fields
+	times   []int64
+	private map[uint32]Fields
+	dense   []Fields
+}
+
+// NewFieldColumn reserves one clock per slot.
+func NewFieldColumn(n int) FieldColumn {
+	return FieldColumn{times: make([]int64, n)}
+}
+
+// At reconstructs the exact visibility and field clocks.
+func (c *FieldColumn) At(slot uint32) Fields {
+	if c.dense != nil {
+		return c.dense[slot]
+	}
+	if t := c.times[slot]; t > 0 {
+		f := c.common
+		f.Existence.Physical = t
+		return f
+	}
+	return c.private[slot]
+}
+
+// Set installs or clears a slot. Mixed blocks switch to ordinary fields
+// before the exception map costs more than a dense array.
+func (c *FieldColumn) Set(slot uint32, f Fields) {
+	switch t := f.Existence.Physical; {
+	case c.dense != nil:
+		c.dense[slot] = f
+		return
+	case f == (Fields{}):
+		c.times[slot] = 0
+		delete(c.private, slot)
+		return
+	case t > 0 && (f.set == nil || f.set.shared):
+		if c.common.Existence.Physical == 0 {
+			c.common = f
+		}
+		match := c.common
+		match.Existence.Physical = t
+		if f == match {
+			c.times[slot] = t
+			delete(c.private, slot)
+			return
+		}
+	}
+	if c.private == nil {
+		c.private = make(map[uint32]Fields)
+	}
+	c.times[slot] = 0
+	c.private[slot] = f
+	if len(c.private)*8 > len(c.times) {
+		all := make([]Fields, len(c.times))
+		for i := range all {
+			all[i] = c.At(uint32(i))
+		}
+		*c = FieldColumn{dense: all}
+	}
+}

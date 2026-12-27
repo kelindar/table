@@ -12,7 +12,7 @@ import (
 // Pages are immutable. The table owns the visibility masks separately,
 // so old rows and cursors need no locks to read a superseded slot.
 type liveBlock struct {
-	fields   []codec.Fields
+	fields   codec.FieldColumn
 	attached bitmap.Bitmap
 	Visible  bitmap.Bitmap
 	used     int
@@ -61,7 +61,7 @@ func (x *Index) Lookup(delta map[string]codec.Record, id string) (codec.Record, 
 }
 
 func (p *liveBlock) record(ref *column.Ref) codec.Record {
-	return codec.Record{Base: ref, Fields: p.fields[ref.Slot], Exists: p.Visible.Contains(ref.Slot)}
+	return codec.Record{Base: ref, Fields: p.fields.At(ref.Slot), Exists: p.Visible.Contains(ref.Slot)}
 }
 
 func (x *Index) add(id string, r codec.Record) {
@@ -69,10 +69,10 @@ func (x *Index) add(id string, r codec.Record) {
 	x.Packed[id] = ref
 	p := x.Pages[ref.Block]
 	if p == nil {
-		p = &liveBlock{fields: make([]codec.Fields, ref.Block.Len())}
+		p = &liveBlock{fields: codec.NewFieldColumn(ref.Block.Len())}
 		x.Pages[ref.Block] = p
 	}
-	p.fields[ref.Slot] = r.Fields
+	p.fields.Set(ref.Slot, r.Fields)
 	if !p.attached.Contains(ref.Slot) {
 		p.attached.Set(ref.Slot)
 		p.used++
@@ -108,7 +108,7 @@ func (x *Index) Change(delta map[string]codec.Record, id string, before, r codec
 func (x *Index) detach(delta map[string]codec.Record, old *column.Ref) {
 	delete(x.Packed, old.ID)
 	p := x.Pages[old.Block]
-	p.fields[old.Slot] = codec.Fields{}
+	p.fields.Set(old.Slot, codec.Fields{})
 	p.Visible.Remove(old.Slot)
 	p.attached.Remove(old.Slot)
 	p.used--

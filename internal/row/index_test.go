@@ -71,3 +71,35 @@ func TestSparsePage(t *testing.T) {
 	require.Equal(t, deleted, records["d"])
 	require.Equal(t, 3, index.Visible)
 }
+
+func TestPackedMerge(t *testing.T) {
+	old := codec.Record{Exists: true}
+	delta := map[string]codec.Record{"a": old, "b": old}
+	index := NewIndex(delta, nil)
+	index.Limit = len(delta)
+	batch := index.Freeze(delta, nil)
+	require.NoError(t, batch.Build(nil))
+	batch.Install(delta, &index)
+
+	// Reopen a mix of packed and unsealed records. A newer delete
+	// updates visibility without moving the packed payload into the delta.
+	a, ok := index.Lookup(delta, "a")
+	require.True(t, ok)
+	delta = map[string]codec.Record{"a": a, "b": old}
+	index = NewIndex(delta, nil)
+	require.Len(t, delta, 1)
+	b, ok := index.Lookup(delta, "b")
+	require.True(t, ok)
+	require.Equal(t, old, b)
+	gone := a
+	gone.Exists = false
+	gone.Existence = codec.Stamp{Physical: 2, Actor: "replica"}
+	index.Change(delta, "a", a, gone)
+	got, ok := index.Lookup(delta, "a")
+	require.True(t, ok)
+	require.Equal(t, gone, got)
+	require.Equal(t, 1, index.Visible)
+	require.NotContains(t, delta, "a")
+	_, ok = index.Lookup(delta, "missing")
+	require.False(t, ok)
+}

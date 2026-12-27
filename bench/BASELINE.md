@@ -143,3 +143,45 @@ Rows with identical field names can reuse one immutable layout. A field whose st
 These are single runs on a shared host. The checkpoint format did not change. Small storage differences reflect fixture and compression variability. Six alternating 10k runs at one Go processor gave median heap usage of 609 versus 474 B/row and median lifecycle time of 1.24 versus 1.25 s. Timing differences varied across workloads. Recheck sparse checkpoint time and cold opens on a dedicated host.
 
 Run `go test -run '^$' -bench '^Benchmark(FieldClocks|CheckpointCodec)$' -benchmem ./internal/codec` to isolate reuse. Repeated layouts from one through 64 fields reported zero allocations per row after warm-up. Decoding 1,000 two-field rows used 270 KB and 2,017 allocations. A differential 100k-row cold-open profile attributed 24.3 of 33.9 MiB to row map allocation and growth.
+
+## Packed row directory
+
+A million catalog rows occupied 45.60 MB in mock S3 and added 162.1 MB of live Go heap on cold open, about 3.6 times the stored size. The original run used 1.01 GB. These figures measure retained heap after opening the table. Peak memory during checkpointing and total bytes allocated over the lifecycle are separate measurements.
+
+Three changes reduced retained heap.
+
+* Each decoded block gets its own header. References to that block no longer keep the temporary shard map alive after merge. The block data stays shared.
+* A packed ID maps to its existing slot reference. The block's live index stores clocks in slot order and tracks existence in its visibility bitmap. Only pending edits and rows awaiting repacking need full records in the delta.
+* Each block stores the common writer, logical counter and immutable field layout once. Matching rows use eight bytes for physical time. Exceptions keep their complete clocks. When more than one in eight slots needs an exception, the block switches to full metadata.
+
+The catalog benchmark now forces two collections at each heap reading to let unused pooled buffers expire. For comparison, we ran the same measurement on each implementation. The 100k results use one Go processor and alternating binaries. The 1M results use four Go processors and one lifecycle each.
+
+| Live bytes per row | 100k median | 1M |
+| --- | ---: | ---: |
+| Shared layouts, shard maps retained | 336.8 | — |
+| Separate block headers | 234.6 | 316.1 |
+| Packed directory | 173.4 | 194.6 |
+| Packed directory and block clocks | — | 162.1 |
+
+At 100k rows, six trials per binary gave 173.0–173.5 B/row for the packed directory. Timing was noisy on the shared machine. Median catalog time went from 20.4 to 30.4 seconds, with substantial overlap between samples. Column admission allocated 1,431 B/op versus 1,294 B/op. That benchmark preallocates a full record map for the batch even though only the delta needs it now.
+
+The 1M run with block clocks took 452 seconds, compared with 196 seconds for the packed directory alone and 385 seconds for separate headers. These runs overlapped other work on a shared host. Ingestion alone ranged from 20 to 149 seconds. They establish the heap reduction but leave the throughput impact unresolved.
+
+An isolated benchmark built the same 16,384-slot index with and without block clocks. Across 18 alternating samples per build, allocations fell from 2,411,048 to 1,886,840 bytes per index. Lookups stayed allocation-free. Median lookup time went from 281 to 262 ns and median build time from 12.06 to 12.46 ms. Neither timing change was statistically significant.
+
+### A 50 MB budget for one million rows
+
+The catalog's scalar JSON averages 36.78 bytes per row. Even storing its random IDs in 16 binary bytes would put those two columns alone above budget. A separate in-memory experiment sorted IDs and used their first two bytes to narrow the search. It checked every ID and both scalar values, the clock and visibility. The measured heap increase was 47.32 MB, excluding inputs and build scratch space.
+
+| Sealed representation | MB |
+| --- | ---: |
+| Exact 128-bit IDs | 16.00 |
+| Prefix offsets for lookup | 0.26 |
+| UTF-8 names and 32-bit ends | 14.89 |
+| Float64 scores | 8.00 |
+| Physical clocks | 8.00 |
+| Visibility bitmap | 0.13 |
+
+The remaining gap is about 112 bytes per row. On amd64, the live table keeps a 32-byte slot reference and typically 24 bytes of ID storage per row. Scalar JSON and its end offset take about 41 bytes. With the eight-byte clock, that leaves roughly 57 bytes per row for the map, bitmaps and other overhead. Replacing string keys, references and the map with sorted binary IDs and prefix offsets would save around 96 bytes per row. Typed scalar columns account for most of the rest.
+
+This is a capacity experiment for one sealed, single-writer catalog. It assumes a common field layout, logical counter and writer. The live table also has to support arbitrary IDs, private field clocks, edits, overlapping versions and stable references held by readers. A production version of this layout would need typed scalar access and slot-based reads throughout the Go, SQL and vector scan paths. Reconstructing JSON or allocating a reference for each row during a scan could erase much of the benefit.
