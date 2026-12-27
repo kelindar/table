@@ -361,6 +361,25 @@ func TestOrderProjection(t *testing.T) {
 	}
 }
 
+func TestProjectionBatch(t *testing.T) {
+	items := benchmarkReadTable()
+	items.initColumns()
+	for _, tc := range []struct{ limit, width int }{{1, 1}, {5, 8}, {9, 32}} {
+		var key, id any
+		q := &column.Seek{Field: nameField, Text: true, Limit: tc.limit, Projection: &key, ProjectID: &id}
+		next, release, err := items.orderedCursor(t.Context(), q)
+		require.NoError(t, err)
+		for i := range 35 {
+			row, ok := next()
+			require.True(t, ok)
+			require.Equal(t, row.ID(), id)
+			require.Equal(t, fmt.Sprintf("row-%04d", i), key)
+		}
+		release()
+		require.Equal(t, tc.width, projectionBatch(new([32]string), tc.limit).Len())
+	}
+}
+
 func TestOrderOffset(t *testing.T) {
 	items := benchmarkReadTable()
 	items.initColumns()

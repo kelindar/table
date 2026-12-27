@@ -268,9 +268,12 @@ func (s *Statement) execute(ctx context.Context, b binder, t *table.Table) (Resu
 	state := s.pool.Get().(*execution)
 	// Bound plans span connections and stores. A matching table name
 	// alone does not guarantee compatible field readers or SELECT *.
-	if b.engine.Bound != nil && !maps.Equal(state.schema, b.schema) {
-		clear(state.entries)
-		state.projection = projection{}
+	// Compare map identity first so repeated queries on one pool stay O(1).
+	if b.engine.Bound != nil && reflect.ValueOf(state.schema) != reflect.ValueOf(b.schema) {
+		if !maps.Equal(state.schema, b.schema) {
+			clear(state.entries)
+			state.projection = projection{}
+		}
 		state.schema = b.schema
 	}
 	b.execution, b.reader = state, &state.reader

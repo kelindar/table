@@ -1455,32 +1455,40 @@ func TestPinnedExecution(t *testing.T) {
 
 func BenchmarkPinnedPage(b *testing.B) {
 	views := pinnedPages(b)
-	for _, reopen := range []bool{false, true} {
-		b.Run(fmt.Sprintf("Reopen=%t", reopen), func(b *testing.B) {
-			var db *sql.DB
-			if !reopen {
-				db = tablesql.OpenTable(views[0])
-				defer func() { assert.NoError(b, db.Close()) }()
-			}
-			b.ReportAllocs()
-			i := 0
-			for b.Loop() {
-				if reopen {
-					i ^= 1
-					db = tablesql.OpenTable(views[i])
-				}
-				var got int
-				if err := db.QueryRow(firstPage, i*3).Scan(&got); err != nil || got != i*3+2 {
-					b.Fatalf("got %d: %v", got, err)
-				}
-				if reopen {
-					if err := db.Close(); err != nil {
-						b.Fatal(err)
-					}
-				}
-			}
-		})
+	read := func(db *sql.DB, i int) error {
+		var got int
+		if err := db.QueryRow(firstPage, i*3).Scan(&got); err != nil {
+			return err
+		}
+		if got != i*3+2 {
+			return fmt.Errorf("view %d returned %d", i, got)
+		}
+		return nil
 	}
+	b.Run("SamePool", func(b *testing.B) {
+		db := tablesql.OpenTable(views[0])
+		defer func() { assert.NoError(b, db.Close()) }()
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := read(db, 0); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("AlternateViews", func(b *testing.B) {
+		b.ReportAllocs()
+		i := 0
+		for b.Loop() {
+			i ^= 1
+			db := tablesql.OpenTable(views[i])
+			if err := read(db, i); err != nil {
+				b.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
 
 func TestBoundPages(t *testing.T) {
