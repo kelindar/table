@@ -100,3 +100,10 @@ func TestBoundTypes(t *testing.T) {
 	require.False(t, b.Set(nil, true))
 	require.True(t, b.Set("", true))
 }
+
+func TestIndexName(t *testing.T) {
+	q := Seek{Field: "n"}
+	require.Equal(t, "n", q.IndexName())
+	q.Prefix = "team"
+	require.Equal(t, "team, n", q.IndexName())
+}

@@ -29,6 +29,16 @@ type Seek struct {
 	Text, Desc, ReverseID bool
 	NullsHigh             bool // Position missing keys above all present keys in ascending order.
 	Low, High             *Bound
+	Prefix                string
+	Equal                 any
+}
+
+// IndexName describes the columns used by an opened ordered cursor.
+func (q *Seek) IndexName() string {
+	if q.Prefix != "" {
+		return q.Prefix + ", " + q.Field
+	}
+	return q.Field
 }
 
 // Bound is a lower or upper limit in binary order.

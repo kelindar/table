@@ -74,3 +74,18 @@ func TestFirstPage(t *testing.T) {
 		})
 	}
 }
+
+func TestSeekPartition(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE events(team TEXT, n INTEGER)")
+	mustRun(t, e, "INSERT INTO events(team,n) VALUES ('a',1),('b',2),('a',4),('b',3)")
+	mustRun(t, e, "INSERT INTO events(team) VALUES ('a')")
+	const query = "SELECT n FROM events WHERE team='a' AND n>=1 ORDER BY n DESC LIMIT 2"
+	pageValues(t, mustRun(t, e, query))
+	report := mustRun(t, e, "EXPLAIN ANALYZE "+query)
+	require.Contains(t, report.Values[0], "ORDERED INDEX (team, n)")
+	require.Equal(t, int64(2), report.Values[1])
+	require.Equal(t, []any{int64(4), int64(1)}, pageValues(t, mustRun(t, e, query)))
+	require.Equal(t, []any{int64(3), int64(2)}, pageValues(t, mustRun(t, e, "SELECT n FROM events WHERE team='b' ORDER BY n DESC")))
+	require.Equal(t, []any{"a"}, pageValues(t, mustRun(t, e, "SELECT team FROM events WHERE n=1 ORDER BY team")))
+}
