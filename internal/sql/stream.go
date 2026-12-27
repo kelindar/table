@@ -26,6 +26,9 @@ type rowStream struct {
 
 func (s *rowStream) open(ctx context.Context, t *table.Table, out Result, size int) (Result, error) {
 	var err error
+	if s.order != nil {
+		s.order.Offset = &s.offset
+	}
 	if s.order == nil && s.match == nil && size > 0 && size <= 64 {
 		s.next, err = t.Snapshot(ctx, size)
 	} else {
