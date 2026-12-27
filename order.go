@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/kelindar/table/internal/column"
 )
@@ -57,6 +58,7 @@ func (v *snapshotRows) id(loc location) string {
 type orderDelta struct {
 	base *orderedIndex
 	ids  map[string]struct{}
+	view atomic.Pointer[readView]
 }
 
 const maxOrderEdits = 128
@@ -71,6 +73,7 @@ func (t *Table) changeOrder(id string) {
 		v.orderMu.Unlock()
 	}
 	if d := t.ordered; d != nil {
+		d.view.Store(nil)
 		d.ids[id] = struct{}{}
 		if len(d.ids) > maxOrderEdits {
 			t.ordered = nil
@@ -82,21 +85,23 @@ func (idx *orderedIndex) matches(q *column.Seek) bool {
 	return idx != nil && idx.field == q.Field && idx.reverseID == q.ReverseID && idx.nullsHigh == q.NullsHigh
 }
 
-func (t *Table) edits(v *readView, q *column.Seek) *orderedIndex {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	d := t.ordered
-	if d == nil || t.view.Load() != v || !d.base.matches(q) {
-		return nil
+// The caller holds the row read lock. Share just the changed rows between
+// readers without copying the full directory or the visibility bitmaps.
+func (d *orderDelta) capture(t *Table) *readView {
+	if v := d.view.Load(); v != nil {
+		return v
 	}
-	idx := &orderedIndex{base: d.base, changed: maps.Clone(d.ids)}
-	idx.delta = make([]viewRow, 0, len(d.ids))
+	v := &readView{base: d.base, changed: maps.Clone(d.ids)}
+	v.delta = make([]viewRow, 0, len(d.ids))
 	for id := range d.ids {
 		if r := t.record(id); r.Exists {
-			idx.delta = append(idx.delta, viewRow{r.Base, id, r.Payload})
+			v.delta = append(v.delta, viewRow{r.Base, id, r.Payload})
 		}
 	}
-	return idx
+	if d.view.CompareAndSwap(nil, v) {
+		return v
+	}
+	return d.view.Load()
 }
 
 // Keep only the last requested ordering. A cursor retains its own slice
@@ -105,8 +110,14 @@ func (t *Table) orderedCursor(ctx context.Context, q *column.Seek) (func() (Row,
 	if err := t.lockRows(ctx, t.mu.RLocker()); err != nil {
 		return nil, nil, err
 	}
-	v := t.capture(ctx, math.MaxInt)
+	var v *readView
 	count := t.columns.Visible
+	if d := t.ordered; d != nil && d.base.matches(q) {
+		v = d.capture(t)
+		count = len(v.delta)
+	} else {
+		v = t.capture(ctx, math.MaxInt)
+	}
 	t.mu.RUnlock()
 	idx, err := v.indexFor(ctx, t, q, count)
 	if err != nil || idx == nil {
@@ -129,16 +140,11 @@ func (v *readView) indexFor(ctx context.Context, t *Table, q *column.Seek, count
 		return idx, nil
 	}
 	// A nil cursor tells the requesting planner to keep its scan plan.
-	idx = t.edits(v, q)
-	if idx == nil && q.Probe && !t.historical && v.requested != q.Field {
+	if v.base == nil && q.Probe && !t.historical && v.requested != q.Field {
 		v.requested = q.Field
 		return nil, nil
 	}
-	if idx == nil {
-		idx = &orderedIndex{snapshotRows: v.snapshotRows}
-	} else {
-		count = len(idx.delta)
-	}
+	idx = &orderedIndex{snapshotRows: v.snapshotRows, base: v.base, changed: v.changed}
 	idx.field, idx.reverseID, idx.nullsHigh = q.Field, q.ReverseID, q.NullsHigh
 	if q.Text {
 		idx.labels = buildOrder[string](ctx, t, idx, q, count)
