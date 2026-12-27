@@ -265,14 +265,15 @@ func TestOrderEdits(t *testing.T) {
 	q.Probe = true
 	writeValues(t, items, ctx, "d", map[string]any{"n": -1})
 	old := open()
-	require.Same(t, base, items.view.Load().order.base)
-	require.Len(t, items.view.Load().order.numbers, 1)
+	require.Nil(t, items.view.Load(), "a one-row edit should not recapture the full table")
+	require.Same(t, base, items.ordered.view.Load().order.base)
+	require.Len(t, items.ordered.view.Load().order.numbers, 1)
 	writeValues(t, items, ctx, "d", map[string]any{"n": 1})
 	writeValues(t, items, ctx, "e", map[string]any{nameField: "missing key"})
 	require.NoError(t, items.Delete(ctx, "a").Wait())
 	require.Equal(t, "dabc", read(old))
 	require.Equal(t, "ebdc", read(open()))
-	require.Same(t, base, items.view.Load().order.base)
+	require.Same(t, base, items.ordered.view.Load().order.base)
 	q.Desc = true
 	require.Equal(t, "cdbe", read(open()))
 	q.Low = &column.Bound{Value: int64(1), ID: "b", Tuple: true, Inclusive: true}

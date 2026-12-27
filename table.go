@@ -184,6 +184,8 @@ func (t *Table) replaceRows(records map[string]recordState, index row.Index) {
 // tail need copying. Readers share this view until the next mutation.
 type readView struct {
 	snapshotRows
+	base      *orderedIndex
+	changed   map[string]struct{}
 	orderMu   sync.Mutex
 	requested string
 	order     *orderedIndex
