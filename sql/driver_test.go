@@ -19,7 +19,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func database(t *testing.T, options ...table.Option) (*sql.DB, *table.Store) {
+const showTables = "SHOW TABLES"
+
+func database(t testing.TB, options ...table.Option) (*sql.DB, *table.Store) {
 	t.Helper()
 	server := mock.New("example", "us-east-1")
 	t.Cleanup(server.Close)
@@ -137,7 +139,7 @@ func TestErrors(t *testing.T) {
 	assert.Zero(t, count)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	assert.ErrorIs(t, db.QueryRowContext(ctx, "SHOW TABLES").Scan(&count), context.Canceled)
+	assert.ErrorIs(t, db.QueryRowContext(ctx, showTables).Scan(&count), context.Canceled)
 }
 
 func TestRegisteredDriver(t *testing.T) {
@@ -162,7 +164,7 @@ func TestRegisteredDriver(t *testing.T) {
 	require.NoError(t, err)
 	defer reader.Close()
 	var name string
-	require.NoError(t, reader.QueryRow("SHOW TABLES").Scan(&name))
+	require.NoError(t, reader.QueryRow(showTables).Scan(&name))
 	assert.Equal(t, "things", name)
 	require.NoError(t, reader.QueryRow("SELECT name FROM things").Scan(&name))
 	assert.Equal(t, "blue", name)
@@ -1237,4 +1239,114 @@ func TestDenseScalars(t *testing.T) {
 	require.NoError(t, db.QueryRow("SELECT title,n FROM items WHERE _id=?", id).Scan(&name, &n))
 	require.Equal(t, "edited", name)
 	require.Equal(t, int64(1<<53)+1023, n)
+}
+
+func orderedData(b *testing.B, size int) *sql.DB {
+	db, store := database(b, table.WithPending(20000, 1<<28), table.WithoutWAL(), table.WithRefreshInterval(time.Hour), table.WithFlushInterval(time.Hour))
+	ctx := b.Context()
+	t, err := store.Open(ctx, "items", table.Schema{"score": "INTEGER", "name": "TEXT"})
+	require.NoError(b, err)
+	receipts := make([]table.Receipt, size)
+	for i := range size {
+		_, receipts[i] = t.Insert(ctx, func(r *table.Row) error {
+			if err := r.Set("score", i*7919%1000); err != nil {
+				return err
+			}
+			return r.Set("name", fmt.Sprintf("item-%04d", i*7919%size))
+		})
+	}
+	require.NoError(b, store.Flush(ctx))
+	for _, receipt := range receipts {
+		require.NoError(b, receipt.Wait())
+	}
+	return db
+}
+
+func benchmarkPage(b *testing.B, db *sql.DB, query string, count int) {
+	stmt, err := db.Prepare("SELECT _id FROM items " + query)
+	require.NoError(b, err)
+	defer func() { assert.NoError(b, stmt.Close()) }()
+	b.ReportAllocs()
+	for b.Loop() {
+		rows, err := stmt.Query()
+		if err != nil {
+			b.Fatal(err)
+		}
+		n := 0
+		for rows.Next() {
+			n++
+		}
+		if rows.Err() != nil || n != count {
+			b.Fatalf("got %d rows: %v", n, rows.Err())
+		}
+	}
+}
+
+func BenchmarkOrdered(b *testing.B) {
+	for _, size := range []int{1000, 10000} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			db := orderedData(b, size)
+			for _, test := range []struct {
+				name, query string
+				count       int
+			}{
+				{"Score", "ORDER BY score LIMIT 20", 20},
+				{"Name", "ORDER BY name LIMIT 20", 20},
+				{"Composite", "ORDER BY score, _id LIMIT 20", 20},
+				{"Tuple", "WHERE (score,_id) > (500,'a') ORDER BY score, _id LIMIT 20", 20},
+				{"TextPage", "WHERE (name,_id) > ('item-0500','a') ORDER BY name, _id LIMIT 20", 20},
+				{"Multi", "ORDER BY score, name, _id LIMIT 20", 20},
+				{"Keyset", "WHERE score > 500 OR (score = 500 AND _id > 'a') ORDER BY score, _id LIMIT 20", 20},
+				{"Full", "ORDER BY score, _id", size},
+			} {
+				b.Run(test.name, func(b *testing.B) {
+					benchmarkPage(b, db, test.query, test.count)
+				})
+			}
+		})
+	}
+}
+
+func TestOpenTable(t *testing.T) {
+	ctx := t.Context()
+	live, store := database(t, table.WithEmbedder(&embedder{}))
+	execSQL(t, live, "CREATE TABLE docs(title TEXT, vec VECTOR16(2))")
+	execSQL(t, live, "CREATE TABLE other(title TEXT)")
+	execSQL(t, live, "INSERT INTO docs(title,vec) VALUES ('old',?)", []float32{1, 0})
+	docs, err := store.Open(ctx, "docs", nil)
+	require.NoError(t, err)
+	v, err := docs.Pin(ctx)
+	require.NoError(t, err)
+	view, err := docs.Version(ctx, v)
+	require.NoError(t, err)
+	db := tablesql.OpenTable(view)
+	t.Cleanup(func() { assert.NoError(t, db.Close()) })
+	stmt := prepareSQL(t, db, "SELECT title FROM docs ORDER BY cosine_distance(vec, ?) LIMIT 1")
+	defer func() { assert.NoError(t, stmt.Close()) }()
+	execSQL(t, live, "UPDATE docs SET title='new' WHERE TRUE")
+	require.NoError(t, docs.Unpin(ctx, v))
+	var title string
+	require.NoError(t, stmt.QueryRow("search").Scan(&title))
+	assert.Equal(t, "old", title)
+	require.NoError(t, db.QueryRow("WITH x AS (SELECT title FROM docs) SELECT title FROM x").Scan(&title))
+	assert.Equal(t, "old", title)
+	for _, query := range []string{showTables, "SELECT table_name FROM information_schema.tables"} {
+		rows := querySQL(t, db, query)
+		require.True(t, rows.Next())
+		require.NoError(t, rows.Scan(&title))
+		assert.Equal(t, "docs", title)
+		assert.False(t, rows.Next())
+		require.NoError(t, rows.Err())
+	}
+	for _, query := range []string{"SELECT * FROM other", "SHOW STATS FROM other", "DESCRIBE other"} {
+		require.ErrorIs(t, db.QueryRow(query).Scan(&title), table.ErrNotFound)
+	}
+	for _, query := range []string{"CREATE TABLE x(n INTEGER)", "INSERT INTO docs(title) VALUES ('bad')", "DELETE FROM docs WHERE FALSE"} {
+		_, err := db.Exec(query)
+		require.ErrorIs(t, err, table.ErrReadOnly)
+	}
+	require.ErrorIs(t, db.QueryRow("UPDATE docs SET title='bad' WHERE TRUE RETURNING title").Scan(&title), table.ErrReadOnly)
+	require.NoError(t, db.Close())
+	require.NoError(t, live.QueryRow("SELECT title FROM docs").Scan(&title))
+	assert.Equal(t, "new", title)
 }

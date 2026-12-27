@@ -49,7 +49,11 @@ func (b *binder) vector(ctx context.Context, n *ast.Call) (record.Expression, er
 		if b.validate {
 			return record.Expression{Kind: "number", Number: func(*table.RowReader) (float64, bool) { return 0, false }}, nil
 		}
-		v, err = b.engine.Store.EmbedText(ctx, text)
+		var model table.Embedder = b.engine.Store
+		if b.engine.Bound != nil {
+			model = b.engine.Bound
+		}
+		v, err = model.EmbedText(ctx, text)
 		if err != nil {
 			return record.Expression{}, err
 		}

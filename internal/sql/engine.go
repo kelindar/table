@@ -21,8 +21,37 @@ import (
 // Engine shares immutable table handles across pooled connections.
 type Engine struct {
 	Store   *table.Store
+	Bound   *table.Table
 	Options Options
 	opened  sync.Map
+}
+
+// A bound view is the entire catalog. Never resolve its name through the
+// store, which would silently substitute the current table for a version.
+func (e *Engine) open(ctx context.Context, name string, schema table.Schema) (*table.Table, error) {
+	switch {
+	case e.Bound == nil:
+		return e.Store.Open(ctx, name, schema)
+	case schema != nil:
+		return nil, table.ErrReadOnly
+	case name != e.Bound.ID():
+		return nil, table.ErrNotFound
+	}
+	return e.Bound, nil
+}
+
+func (e *Engine) tables(ctx context.Context) ([]string, error) {
+	if e.Bound != nil {
+		return []string{e.Bound.ID()}, nil
+	}
+	return e.Store.Tables(ctx)
+}
+
+func (e *Engine) schemas(ctx context.Context) (map[string]table.Schema, error) {
+	if t := e.Bound; t != nil {
+		return map[string]table.Schema{t.ID(): t.Schema()}, nil
+	}
+	return e.Store.Schemas(ctx)
 }
 
 type openedTable struct {
@@ -40,7 +69,7 @@ func (b *binder) open(ctx context.Context, name string, schema table.Schema) (*t
 		return handle.table, nil
 	}
 
-	t, err := e.Store.Open(ctx, name, schema)
+	t, err := e.open(ctx, name, schema)
 	if err != nil {
 		return nil, fmt.Errorf("open %q: %w", name, err)
 	}
@@ -136,7 +165,7 @@ func (s *Statement) metadata(ctx context.Context, b *binder) (Result, error) {
 	case s.Show != "":
 		return s.inspect(ctx, e)
 	case s.Name == "":
-		ids, err := e.Store.Tables(ctx)
+		ids, err := e.tables(ctx)
 		out.Columns = []string{tableColumn}
 		for _, id := range ids {
 			out.Values = append(out.Values, id)

@@ -393,3 +393,27 @@ func TestBindingCount(t *testing.T) {
 		})
 	}
 }
+
+// A single-table pool can also borrow a live table. Other names must
+// stay inaccessible even when they exist in the same store.
+func TestBoundCatalog(t *testing.T) {
+	live, _ := testEngine(t)
+	mustRun(t, live, "CREATE TABLE docs(n INTEGER, vec VECTOR16(2))")
+	mustRun(t, live, "CREATE TABLE hidden(n INTEGER)")
+	docs, err := live.Store.Open(t.Context(), "docs", nil)
+	require.NoError(t, err)
+	e := &Engine{Bound: docs, Options: Options{ReadOnly: true}}
+	mustRun(t, live, "INSERT INTO docs(n) VALUES(1),(2)")
+	status := mustRun(t, e, "SHOW TABLE STATUS")
+	require.Len(t, status.Values, 5)
+	assert.Equal(t, []any{"docs", int64(2)}, status.Values[:2])
+	columns := mustRun(t, e, "SELECT column_name FROM information_schema.columns ORDER BY column_name")
+	assert.Equal(t, []any{"_id", "n", "vec"}, columns.Values)
+	_, err = runSQL(t, e, "SELECT n FROM docs UNION ALL SELECT n FROM hidden")
+	require.ErrorIs(t, err, table.ErrNotFound)
+	_, err = runSQL(t, e, "SELECT cosine_distance(vec,'search') FROM docs")
+	require.ErrorIs(t, err, table.ErrInvalidValue)
+	_, err = runSQL(t, e, "UPDATE docs SET n=0 WHERE TRUE")
+	require.ErrorIs(t, err, table.ErrReadOnly)
+	assert.Equal(t, []any{int64(3)}, mustRun(t, live, "SELECT sum(n) FROM docs").Values)
+}

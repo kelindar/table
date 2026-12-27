@@ -14,7 +14,7 @@ import (
 // One scan, with exact cardinality per column. Missing values are counted
 // separately and do not enter the distinct sets.
 func columnStats(ctx context.Context, e *Engine, name string) (Result, error) {
-	t, err := e.Store.Open(ctx, name, nil)
+	t, err := e.open(ctx, name, nil)
 	if err != nil {
 		return Result{}, err
 	}

@@ -39,7 +39,7 @@ func (b *binder) loadCatalog(ctx context.Context, name string) error {
 		b.useResult(&out)
 		return nil
 	}
-	schemas, err := b.engine.Store.Schemas(ctx)
+	schemas, err := b.engine.schemas(ctx)
 	if err != nil {
 		return err
 	}

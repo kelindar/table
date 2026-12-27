@@ -143,8 +143,8 @@ func (f *Expression) Borrow(r *table.RowReader) Value {
 	case f.Integer != nil:
 		n, ok := f.Integer(r)
 		return Value{Int: n, Valid: ok}
-	case f.DirectText():
-		s, ok := r.BorrowText(f.Name)
+	case f.Kind == textKind && f.Name != "":
+		s, ok := Text(r, f.Name)
 		return Value{Text: s, Valid: ok}
 	}
 	return ScalarValue(f.Read(r))

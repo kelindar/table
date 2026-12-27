@@ -7,6 +7,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/kelindar/table"
 	"github.com/kelindar/table/internal/sql/limit"
 	"github.com/kelindar/table/internal/sql/record"
 	ast "github.com/rqlite/sql"
@@ -18,6 +19,9 @@ func (s *Statement) Run(ctx context.Context, e *Engine, args []driver.NamedValue
 		return Result{}, Failure("read_only", errors.New("EXPLAIN ANALYZE requires SELECT"))
 	}
 	if e.Options.ReadOnly && !s.Explain && !s.Validate && (s.Schema != nil || s.Node != nil && !selecting) {
+		if e.Bound != nil {
+			return Result{}, Failure("read_only", table.ErrReadOnly)
+		}
 		return Result{}, Failure("read_only", errors.New("read-only SQL connection"))
 	}
 	limits := e.Options
@@ -83,13 +87,13 @@ func (s Statement) inspect(ctx context.Context, e *Engine) (Result, error) {
 	case functionsTable, signatures:
 		return functionCatalog(s.Show == signatures), nil
 	}
-	ids, err := e.Store.Tables(ctx)
+	ids, err := e.tables(ctx)
 	if err != nil {
 		return Result{}, err
 	}
 	out := Result{Columns: []string{tableColumn, "rows", "records", "pending_writes", "pending_bytes"}, Kinds: []string{kindText, kindInteger, kindInteger, kindInteger, kindInteger}}
 	for _, id := range ids {
-		t, err := e.Store.Open(ctx, id, nil)
+		t, err := e.open(ctx, id, nil)
 		if err != nil {
 			return Result{}, err
 		}

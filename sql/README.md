@@ -26,6 +26,34 @@ if err != nil {
 defer db.Close()
 ```
 
+## Querying a pinned version
+
+Pass the view returned by `Version` to `OpenTable`. The pool exposes only
+that table, under its original name. For a table named `books` you can
+page through a stable result using the last price and ID as a cursor.
+
+```go
+view, err := books.Version(ctx, version)
+if err != nil {
+    return err
+}
+db := tablesql.OpenTable(view)
+defer db.Close()
+
+rows, err := db.QueryContext(ctx, `
+    SELECT price, _id, title FROM books
+    WHERE (price, _id) > (?, ?)
+    ORDER BY price, _id LIMIT 20`, lastPrice, lastID)
+if err != nil {
+    return err
+}
+defer rows.Close()
+```
+
+The pool rejects writes. Closing it leaves the pin in place. Unpinning
+prevents new opens while existing views keep their data. Passing a live
+table also gives you a read-only pool, but subsequent queries see live changes.
+
 ## Read-only access and query limits
 
 Use a separate pool for an agent or reporting tool. It borrows the same store

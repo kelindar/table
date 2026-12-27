@@ -76,6 +76,11 @@ func (t *Table) ID() string { return t.id }
 // Schema returns a copy of the immutable table schema.
 func (t *Table) Schema() Schema { return maps.Clone(t.schema) }
 
+// EmbedText uses the owning store's configured embedder, including for historical views.
+func (t *Table) EmbedText(ctx context.Context, text string) ([]float32, error) {
+	return t.store.EmbedText(ctx, text)
+}
+
 // The payload and schema are immutable. Each row stages its own edits.
 func (t *Table) row(id string, payload []byte) Row {
 	return Row{
