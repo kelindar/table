@@ -23,7 +23,11 @@ point them at the same bucket and prefix.
 - **[Recovery](#pending-writes-and-recovery)** uses an optional local write-ahead log to replay pending uploads after a crash.
 
 <p align="center">
-  <img src=".github/architecture.svg" width="900" alt="Two Go processes run SQL and vector search locally. Both can flush and refresh. A flushes a price edit to S3. B refreshes and merges it with a title edit using field-level CRDTs.">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset=".github/architecture.svg">
+    <img src=".github/architecture-dark.svg" width="900" alt="Two Go processes run SQL and vector search locally. Both can flush and refresh. A flushes a price edit to S3. B refreshes and merges it with a title edit using field-level CRDTs.">
+  </picture>
 </p>
 
 ## Quick Start
