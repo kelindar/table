@@ -73,6 +73,9 @@ const maxOrderEdits = 128
 // own reader, but writers never wait for it.
 func (t *Table) changeOrder(id string) {
 	if v := t.view.Swap(nil); v != nil && v.orderMu.TryLock() {
+		// Remember demand across mutations. The new snapshot still builds
+		// from its own rows, even if every request follows a write.
+		t.orderHint = v.requested
 		if idx := v.order; idx != nil && idx.base == nil {
 			t.ordered = &orderDelta{base: idx, ids: make(map[string]struct{})}
 		}

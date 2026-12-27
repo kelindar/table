@@ -437,3 +437,53 @@ func TestOrderPartition(t *testing.T) {
 	q.Low = nil
 	require.Equal(t, "ea", read())
 }
+
+func TestOrderAfterWrite(t *testing.T) {
+	items := orderedTable(t)
+	ctx := t.Context()
+	q := &column.Seek{Field: "n", Probe: true, Desc: true}
+	for i := range maxOrderEdits + 5 {
+		id := fmt.Sprintf("item%03d", i)
+		writeValues(t, items, ctx, id, map[string]any{"n": i})
+		next, release, err := items.orderedCursor(ctx, q)
+		require.NoError(t, err)
+		if i == 0 {
+			require.Nil(t, next)
+			continue
+		}
+		require.NotNil(t, next, "query %d fell back to a scan", i)
+		row, ok := next()
+		release()
+		require.True(t, ok)
+		require.Equal(t, id, row.ID())
+	}
+}
+
+func BenchmarkOrderAfterWrite(b *testing.B) {
+	items, id := seedOrder(b)
+	ctx := b.Context()
+	q := &column.Seek{Field: "n", Probe: true, Desc: true}
+	i, scans := 10000, 0
+	b.ReportAllocs()
+	for b.Loop() {
+		i++
+		row, receipt := items.Write(ctx, id, func(row *Row) error { return row.Set("n", i) })
+		if row.ID() == "" {
+			b.Fatal(receipt.Wait())
+		}
+		next, release, err := items.orderedCursor(ctx, q)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if next == nil {
+			scans++
+			continue
+		}
+		first, ok := next()
+		release()
+		if !ok || first.ID() != id {
+			b.Fatal("stale index")
+		}
+	}
+	b.ReportMetric(float64(scans), "fallbacks")
+}

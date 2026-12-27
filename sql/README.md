@@ -310,8 +310,9 @@ ORDER BY position;
 ```
 
 A pinned view builds an in-memory index on the first eligible query.
-A live table waits for a second request on the same snapshot so a single
-query between writes avoids the cost of sorting the whole table. Each
+A live table waits for a second request on the same ordering column.
+A write between requests preserves that hint, so alternating writes and
+reads can still build the index. Each
 snapshot keeps up to two orderings, evicting the least recently used.
 After a write, the next query matching the most recent ordering
 merges up to 128 changed row IDs with the sorted snapshot. Larger batches
