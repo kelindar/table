@@ -38,7 +38,7 @@ func (t *Table) record(id string) recordState {
 }
 
 func (t *Table) rowCount() int {
-	return len(t.records) + len(t.columns.Packed)
+	return len(t.records) + t.columns.PackedLen()
 }
 
 // Every logical row change, including replay, updates the directory,

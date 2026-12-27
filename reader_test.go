@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/kelindar/table/internal/codec"
+	blocks "github.com/kelindar/table/internal/column"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -12,7 +13,7 @@ import (
 
 func TestRowReader(t *testing.T) {
 	defs := mustFields(Schema{nameField: textType, "x.y": realType, "n": integerType, "doc": jsonType})
-	first := Row{id: "first-row", schema: defs, payload: codec.Compress([]byte(`{"name":"first","x.y":2.5,"n":9223372036854775807,"doc":1.5}`))}
+	first := Row{base: blocks.Ref{ID: "first-row"}, schema: defs, payload: codec.Compress([]byte(`{"name":"first","x.y":2.5,"n":9223372036854775807,"doc":1.5}`))}
 	var reader RowReader
 	reader.Reset(first)
 	assert.Equal(t, first.ID(), reader.ID())

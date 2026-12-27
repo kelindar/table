@@ -198,5 +198,6 @@ func (t *Table) openVersion(ctx context.Context, root tableRoot, v Version) (*Ta
 			return nil, err
 		}
 	}
+	view.columns.Compact(view.fields)
 	return view, nil
 }

@@ -8,14 +8,14 @@ import (
 // The zero cell denotes a missing field. A row keeps its unpacked data until reset.
 func (r *Row) lookup(field string, d definition, buf *row.Buffer) (cell, []byte, error) {
 	var raw row.Payload
-	if r.base == nil {
+	if r.base.Block == nil {
 		doc, err := r.unpack(buf)
 		if err != nil {
 			return cell{}, nil, err
 		}
 		raw = row.Payload{JSON: doc, Data: r.data}
 	}
-	v, data, ok := row.Lookup(r.base, &raw, field, d)
+	v, data, ok := row.Lookup(r.ref(), &raw, field, d)
 	if !ok {
 		return cell{}, nil, invalidField(field)
 	}
@@ -23,7 +23,7 @@ func (r *Row) lookup(field string, d definition, buf *row.Buffer) (cell, []byte,
 }
 
 func (r *Row) unpack(buf *row.Buffer) ([]byte, error) {
-	if r.base != nil {
+	if r.base.Block != nil {
 		doc, _ := r.base.Block.Row.At(r.base.Slot)
 		return doc, nil
 	}

@@ -185,3 +185,24 @@ The catalog's scalar JSON averages 36.78 bytes per row. Even storing its random 
 The remaining gap is about 112 bytes per row. On amd64, the live table keeps a 32-byte slot reference and typically 24 bytes of ID storage per row. Scalar JSON and its end offset take about 41 bytes. With the eight-byte clock, that leaves roughly 57 bytes per row for the map, bitmaps and other overhead. Replacing string keys, references and the map with sorted binary IDs and prefix offsets would save around 96 bytes per row. Typed scalar columns account for most of the rest.
 
 This is a capacity experiment for one sealed, single-writer catalog. It assumes a common field layout, logical counter and writer. The live table also has to support arbitrary IDs, private field clocks, edits, overlapping versions and stable references held by readers. A production version of this layout would need typed scalar access and slot-based reads throughout the Go, SQL and vector scan paths. Reconstructing JSON or allocating a reference for each row during a scan could erase much of the benefit.
+
+### Dense scalar blocks in the live table
+
+The one-million-row catalog added **60.94 MB of live heap** when reopened from 45.54 MB of mock S3 objects. The previous implementation added 162.1 MB. A separate earlier run of the compact layout measured 60.98 MB. Both runs verified the updates after another checkpoint and reopen.
+
+| Approximate budget per catalog row | Bytes |
+| --- | ---: |
+| Original URL-safe ID | 22 |
+| Slot index at two-thirds occupancy | 6 |
+| Physical clock | 8 |
+| Text and end offset | 14.89 |
+| Float64 score | 8 |
+| Masks, block metadata and allocation overhead | 2.05 |
+
+A live or pinned view builds this index before publication. Every entry identifies a block and slot. Lookups compare the full ID even when hashes collide. The table retains the existing clocks and visibility masks. Edits detach changed slots and use the normal delta. Old snapshots keep reading their immutable blocks.
+
+This applies to tables with at least 1,024 packed rows, at most 65,535 blocks and only TEXT, INTEGER or REAL fields. Within a block, IDs must have equal byte lengths, all rows must still be attached and every field must be present. Other blocks keep the existing layout. New batches use the regular write path until the table reloads. The storage format is unchanged.
+
+The figure measures retained heap after opening. The load still builds the original blocks before conversion, so peak memory can be much higher. Mixed clocks, partially filled blocks, longer strings, queued writes and open cursors can increase the footprint. The measured lifecycle allocated 10.41 GB cumulatively, up from 10.19 GB with compact clocks alone.
+
+Run `go test -run '^$' -bench '^BenchmarkResidentRows$' -benchmem .` to compare point reads and scans on the same 1,024-row fixture. Both paths reported zero allocations for those operations. Use the full catalog benchmark to measure cold-open heap.

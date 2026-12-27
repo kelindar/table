@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kelindar/table/internal/codec"
+	blocks "github.com/kelindar/table/internal/column"
 	"github.com/kelindar/table/internal/identity"
 	column "github.com/kelindar/table/internal/schema"
 	"github.com/kelindar/table/internal/wait"
@@ -408,13 +409,13 @@ func TestCompressedRowPatch(t *testing.T) {
 	table := &Table{fields: fields, records: make(map[string]recordState)}
 	require.NoError(t, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 3}, Field: nameField, Value: cell{Type: column.Text, Text: "original"}}))
 	require.NoError(t, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, Field: scoreField, Value: cell{Type: column.Real, Number: 1}}))
-	snapshot := Row{id: "row", payload: table.records["row"].Payload, schema: fields}
+	snapshot := Row{base: blocks.Ref{ID: "row"}, payload: table.records["row"].Payload, schema: fields}
 	update := mutation{ID: "row", Stamp: stamp{Physical: 2}, Values: map[string]cell{
 		nameField:  {Type: column.Text, Text: "loser"},
 		scoreField: {Type: column.Real, Number: 2},
 	}}
 	require.NoError(t, table.apply(update))
-	row := Row{id: "row", payload: table.records["row"].Payload, schema: fields}
+	row := Row{base: blocks.Ref{ID: "row"}, payload: table.records["row"].Payload, schema: fields}
 	raw, err := row.MarshalJSON()
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"name":"original","score":2}`, string(raw))

@@ -1,6 +1,8 @@
 package row
 
 import (
+	"encoding/binary"
+	"math"
 	"slices"
 
 	"github.com/kelindar/table/internal/codec"
@@ -47,6 +49,21 @@ func (raw *Payload) lookup(field string, d schema.Definition) (schema.Cell, []by
 
 // ColumnCell reads a sealed slot. Cells retain the stored dictionary index and original packed vector bytes.
 func ColumnCell(ref *column.Ref, name string, d schema.Definition) (schema.Cell, []byte) {
+	if ref.Block.Scalars != nil {
+		c := ref.Block.Scalars[name]
+		if c == nil {
+			return schema.Cell{}, nil
+		}
+		if d.Kind == schema.Text {
+			text, _ := c.At(ref.Slot)
+			return schema.Cell{Type: d.Kind, Text: codec.Borrow(text)}, nil
+		}
+		bits := binary.LittleEndian.Uint64(c.Data[8*ref.Slot:])
+		if d.Kind == schema.Integer {
+			return schema.Cell{Type: d.Kind, Integer: int64(bits)}, nil
+		}
+		return schema.Cell{Type: d.Kind, Number: math.Float64frombits(bits)}, nil
+	}
 	if !d.Kind.Binary() {
 		doc, _ := ref.Block.Row.At(ref.Slot)
 		if v, ok := schema.StoredCell(codec.Lookup(doc, name), d, nil); ok {
@@ -75,7 +92,11 @@ func (raw *Payload) LoadRecord(r codec.Record, defs map[string]schema.Definition
 	if len(doc) == 0 {
 		raw.JSON = []byte("{}")
 	}
-	for name := range ref.Block.Fields {
+	cols := ref.Block.Fields
+	if ref.Block.Scalars != nil {
+		cols = ref.Block.Scalars
+	}
+	for name := range cols {
 		if v, _ := ColumnCell(ref, name, defs[name]); v.Type != 0 {
 			if err := raw.Patch(name, v, defs); err != nil {
 				return err

@@ -173,11 +173,15 @@ func (t *Table) scanVectors[V floats.Vector](ctx context.Context, field string, 
 		}
 		src[0] = packed
 		rows[n] = newRow(len(query), src[:]...)
-		hits = append(hits, search.Hit{ID: row.id, Payload: row.payload, Base: row.base})
+		hit := search.Hit{ID: row.ID(), Payload: row.payload}
+		if b := row.base.Block; b != nil {
+			hit.Base = &b.Refs[row.base.Slot]
+		}
+		hits = append(hits, hit)
 		n++
 		// Compressed delta data borrows buf until the next lookup. Column
 		// blocks and uncompressed binary payloads are immutable.
-		if n == batchSize || row.base == nil && row.payload[0] != codec.BinaryRowTag {
+		if n == batchSize || row.base.Block == nil && row.payload[0] != codec.BinaryRowTag {
 			flush()
 		}
 	}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/codec"
+	blocks "github.com/kelindar/table/internal/column"
 	column "github.com/kelindar/table/internal/schema"
 	"github.com/kelindar/table/internal/version"
 	"github.com/stretchr/testify/assert"
@@ -450,7 +451,7 @@ func TestCheckpointLocalState(t *testing.T) {
 	assert.Equal(t, checkpointField, fieldStamp(incoming["row"].Fields, scoreField))
 	assert.Equal(t, incomingOnlyPayload, table.records["new"].Payload)
 
-	row := Row{id: "row", payload: table.records["row"].Payload, schema: mustFields(Schema{"name": "TEXT", "score": "REAL"})}
+	row := Row{base: blocks.Ref{ID: "row"}, payload: table.records["row"].Payload, schema: mustFields(Schema{"name": "TEXT", "score": "REAL"})}
 	name, ok := row.Get[string]("name")
 	assert.True(t, ok)
 	assert.Equal(t, "local", name)
@@ -478,13 +479,13 @@ func TestRowFieldNames(t *testing.T) {
 			fields := mustFields(Schema{field: "TEXT"})
 			table := &Table{fields: fields, records: make(map[string]recordState)}
 			require.NoError(t, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, Field: field, Value: cell{Type: column.Text, Text: original}}))
-			row := Row{id: "row", payload: table.records["row"].Payload, schema: fields}
+			row := Row{base: blocks.Ref{ID: "row"}, payload: table.records["row"].Payload, schema: fields}
 			value, ok := row.Get[string](field)
 			require.True(t, ok)
 			assert.Equal(t, original, value)
 			merged, err := checkpoint.MergeRecord(recordState{}, table.records["row"], table.fields)
 			require.NoError(t, err)
-			mergedRow := Row{id: "row", payload: merged.Payload, schema: fields}
+			mergedRow := Row{base: blocks.Ref{ID: "row"}, payload: merged.Payload, schema: fields}
 			value, ok = mergedRow.Get[string](field)
 			assert.True(t, ok)
 			assert.Equal(t, original, value)

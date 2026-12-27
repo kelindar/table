@@ -15,11 +15,13 @@ type liveBlock struct {
 	fields   codec.FieldColumn
 	attached bitmap.Bitmap
 	Visible  bitmap.Bitmap
+	number   int
 	used     int
 }
 
 // Index tracks live row locations. Its zero value only counts visible rows.
 type Index struct {
+	cold    directory
 	Layouts codec.Layouts
 	Visible int
 	Pages   map[*column.Block]*liveBlock
@@ -50,11 +52,33 @@ func NewIndex(records map[string]codec.Record, defs map[string]schema.Definition
 	return x
 }
 
+// PackedLen includes both the original blocks and subsequent batches.
+func (x *Index) PackedLen() int { return len(x.Packed) + x.cold.count }
+
+// Location returns an attached slot by value, avoiding allocations on reads.
+func (x *Index) Location(id string) column.Ref {
+	if ref := x.Packed[id]; ref != nil {
+		return *ref
+	}
+	return x.resident(id)
+}
+
+func (x *Index) resident(id string) column.Ref {
+	ref := x.cold.find(id)
+	if ref.Block != nil && x.Pages[ref.Block].attached.Contains(ref.Slot) {
+		return ref
+	}
+	return column.Ref{}
+}
+
 // Lookup reconstructs a packed record from its slot. Only unsealed rows
 // and rows awaiting evacuation need a full record in the delta.
 func (x *Index) Lookup(delta map[string]codec.Record, id string) (codec.Record, bool) {
 	if ref := x.Packed[id]; ref != nil {
 		return x.Pages[ref.Block].record(ref), true
+	}
+	if ref := x.resident(id); ref.Block != nil {
+		return x.Pages[ref.Block].record(new(ref)), true
 	}
 	r, ok := delta[id]
 	return r, ok
@@ -66,7 +90,9 @@ func (p *liveBlock) record(ref *column.Ref) codec.Record {
 
 func (x *Index) add(id string, r codec.Record) {
 	ref := r.Base
-	x.Packed[id] = ref
+	if ref.Block.IDs == "" {
+		x.Packed[id] = ref
+	}
 	p := x.Pages[ref.Block]
 	if p == nil {
 		p = &liveBlock{fields: codec.NewFieldColumn(ref.Block.Len())}
@@ -93,10 +119,23 @@ func (x *Index) Change(delta map[string]codec.Record, id string, before, r codec
 			x.Visible--
 		}
 	}
-	if old := before.Base; old != nil && old != r.Base && x.Packed[id] != nil {
-		x.detach(delta, old)
+	if old := before.Base; old != nil {
+		p := x.Pages[old.Block]
+		switch {
+		case p == nil || !p.attached.Contains(old.Slot):
+			// An evacuated row stays in the delta on a visibility change.
+			if old == r.Base {
+				delta[id] = r
+				return
+			}
+		case old == r.Base:
+			x.add(id, r)
+			return
+		default:
+			x.detach(delta, old)
+		}
 	}
-	if x.Pages == nil || r.Base == nil || (before.Base == r.Base && x.Packed[id] == nil) {
+	if x.Pages == nil || r.Base == nil {
 		delta[id] = r
 		return
 	}
@@ -106,8 +145,12 @@ func (x *Index) Change(delta map[string]codec.Record, id string, before, r codec
 
 // Evacuate sparse pages to avoid retaining a whole page for a single row.
 func (x *Index) detach(delta map[string]codec.Record, old *column.Ref) {
-	delete(x.Packed, old.ID)
 	p := x.Pages[old.Block]
+	if p.number != 0 {
+		x.cold.count--
+	} else {
+		delete(x.Packed, old.ID)
+	}
 	p.fields.Set(old.Slot, codec.Fields{})
 	p.Visible.Remove(old.Slot)
 	p.attached.Remove(old.Slot)
@@ -116,10 +159,17 @@ func (x *Index) detach(delta map[string]codec.Record, old *column.Ref) {
 		return
 	}
 	delete(x.Pages, old.Block)
+	if p.number != 0 {
+		x.cold.blocks[p.number-1] = nil
+		x.cold.count -= p.used
+		if x.cold.count == 0 {
+			x.cold = directory{}
+		}
+	}
 	p.attached.Range(func(i uint32) {
-		ref := &old.Block.Refs[i]
+		ref := old.Block.RefAt(i)
 		delete(x.Packed, ref.ID)
-		delta[ref.ID] = p.record(ref)
+		delta[ref.ID] = p.record(&ref)
 	})
 }
 

@@ -127,6 +127,8 @@ func fillBlock(b *column.Block, defs map[string]schema.Definition, n int, at fun
 		var raw Payload
 		var err error
 		switch {
+		case r.Base != nil && r.Base.Block.Scalars != nil:
+			err = raw.LoadRecord(codec.Record{Base: r.Base}, defs)
 		case r.Base != nil:
 			size += b.Copy(uint32(i), r.Base)
 		case len(r.Payload) == 0:
@@ -143,7 +145,7 @@ func fillBlock(b *column.Block, defs map[string]schema.Definition, n int, at fun
 		if size > MaxBlockBytes {
 			return store.ErrTooLarge
 		}
-		if r.Base != nil {
+		if r.Base != nil && r.Base.Block.Scalars == nil {
 			continue
 		}
 		if err := appendColumns(b, defs, uint32(i), raw, r.Fields); err != nil {

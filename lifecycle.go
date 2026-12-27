@@ -93,6 +93,7 @@ func (t *Table) load(ctx context.Context) (loaded *Table, err error) {
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
+	candidate.columns.Compact(candidate.fields)
 	_ = candidate.trimWAL(0)
 	candidate.recordRefresh(nil)
 	candidate.pollDelay = 1

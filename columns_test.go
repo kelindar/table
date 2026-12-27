@@ -243,7 +243,7 @@ func fillColumnTable(t *testing.T, a *Table) (string, []byte) {
 	a.commandMu.Unlock()
 	require.NotEmpty(t, a.columns.Pages)
 	packed := mustRead(ctx, t, a, id)
-	require.NotNil(t, packed.base)
+	require.NotNil(t, packed.base.Block)
 	want, err := row.MarshalJSON()
 	require.NoError(t, err)
 	got, err := packed.MarshalJSON()
@@ -343,7 +343,7 @@ func TestColumnDelta(t *testing.T) {
 	tbl.columns.Limit = 1
 	tbl.sealDelta()
 	next := mustRead(t.Context(), t, tbl, id)
-	require.NotNil(t, next.base)
+	require.NotNil(t, next.base.Block)
 	got, ok = next.Get[[]float32]("v")
 	require.True(t, ok)
 	require.Equal(t, []float32{4, 3}, got)
@@ -701,4 +701,137 @@ func TestSealRetry(t *testing.T) {
 	bad := recordState{Payload: []byte("broken")}
 	_, err := row.BuildBlock([]string{"bad"}, map[string]recordState{"bad": bad}, tbl.fields)
 	require.Error(t, err)
+}
+
+func TestResidentSlots(t *testing.T) {
+	ctx := t.Context()
+	srv, bucket := testBucket(t)
+	srv.SetRequestLogging(false)
+	open := func() *Table {
+		s := mustStore(t, "s3://table-test/slots", WithBucket(bucket), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
+		t.Cleanup(func() { assert.NoError(t, s.Close(context.Background())) })
+		return mustOpen(ctx, t, s, "items", testSchema())
+	}
+	a := open()
+	id := seedResidentSlots(t, a)
+	v := pin(t, a)
+	b := open()
+	require.Empty(t, b.columns.Packed)
+	require.Equal(t, blockRows, b.Stats().Rows)
+	old := mustRead(ctx, t, b, id)
+	require.Nil(t, old.base.Block.Refs)
+	raw, err := old.MarshalJSON()
+	require.NoError(t, err)
+	require.JSONEq(t, `{"name":"quoted \"line\"\nλ","score":1023.25}`, string(raw))
+	next, err := b.Snapshot(ctx, 0)
+	require.NoError(t, err)
+	editResidentSlots(t, a, b, id)
+	c := open()
+	checkResidentValues(t, c, id)
+	seen := 0
+	for r, ok := next(); ok; r, ok = next() {
+		if r.ID() == id {
+			seen++
+			got, err := r.MarshalJSON()
+			require.NoError(t, err)
+			require.JSONEq(t, string(raw), string(got))
+		}
+	}
+	require.Equal(t, 1, seen)
+	pinned := historical(t, b, v)
+	prior := mustRead(ctx, t, pinned, id)
+	require.NotNil(t, prior.base.Block.Scalars)
+	score, ok := prior.Get[float64](scoreField)
+	require.True(t, ok)
+	require.Equal(t, 1023.25, score)
+}
+
+func seedResidentSlots(t *testing.T, a *Table) string {
+	t.Helper()
+	ctx := t.Context()
+	const text = "quoted \"line\"\nλ"
+	var id string
+	for i := range blockRows {
+		r, _ := writeValues(t, a, ctx, "", map[string]any{nameField: text, scoreField: float64(i) + 0.25})
+		id = r.ID()
+	}
+	require.NoError(t, a.store.Flush(ctx))
+	require.NoError(t, a.compact(ctx))
+	return id
+}
+
+func editResidentSlots(t *testing.T, a, b *Table, id string) {
+	t.Helper()
+	ctx := t.Context()
+	require.NoError(t, b.Delete(ctx, id).err)
+	_, err := b.Read(ctx, id)
+	require.ErrorIs(t, err, ErrNotFound)
+	require.NoError(t, b.Restore(ctx, id).err)
+	writeValues(t, b, ctx, id, map[string]any{scoreField: 42})
+	writeValues(t, a, ctx, id, map[string]any{nameField: "new"})
+	require.NoError(t, a.store.Flush(ctx))
+	require.NoError(t, b.Refresh(ctx))
+	require.NoError(t, b.store.Flush(ctx))
+	require.NoError(t, b.compact(ctx))
+	checkResidentValues(t, b, id)
+}
+
+func checkResidentValues(t *testing.T, tbl *Table, id string) {
+	t.Helper()
+	r := mustRead(t.Context(), t, tbl, id)
+	name, ok := r.Get[string](nameField)
+	require.True(t, ok)
+	require.Equal(t, "new", name)
+	score, ok := r.Get[int](scoreField)
+	require.True(t, ok)
+	require.Equal(t, 42, score)
+}
+
+func BenchmarkResidentRows(b *testing.B) {
+	for _, layout := range []string{"packed", "compact"} {
+		b.Run(layout, func(b *testing.B) {
+			tbl := benchmarkReadTable()
+			tbl.initColumns()
+			if layout == "compact" {
+				tbl.columns.Compact(tbl.fields)
+			}
+			b.Run("read", func(b *testing.B) { benchmarkResidentRead(b, tbl) })
+			b.Run("scan", func(b *testing.B) { benchmarkResidentScan(b, tbl) })
+		})
+	}
+}
+
+func benchmarkResidentRead(b *testing.B, tbl *Table) {
+	ctx := b.Context()
+	ids := make([]string, blockRows)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("row-%04d", i)
+	}
+	b.ReportAllocs()
+	for i := 0; b.Loop(); i++ {
+		slot := i * 317 % blockRows
+		r, err := tbl.Read(ctx, ids[slot])
+		value, ok := r.Get[float64](scoreField)
+		if err != nil || !ok || value != float64(slot) {
+			b.Fatal(err, value)
+		}
+	}
+}
+
+func benchmarkResidentScan(b *testing.B, tbl *Table) {
+	ctx := b.Context()
+	b.ReportAllocs()
+	for b.Loop() {
+		var sum float64
+		for r, err := range tbl.Each(ctx) {
+			value, ok := r.Get[float64](scoreField)
+			if err != nil || !ok {
+				b.Fatal(err)
+			}
+			sum += value
+		}
+		if sum != blockRows*(blockRows-1)/2 {
+			b.Fatal(sum)
+		}
+	}
 }
