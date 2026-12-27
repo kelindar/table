@@ -1,28 +1,23 @@
-# Table · S3-backed tables for Go
+# S3-backed tables for Go
 
-Suppose you have a few Go services that need to share a product catalog.
-One updates prices, another edits titles, and all of them need to
-look up products without making a network request for every read.
+`table` keeps a local copy of each open table and syncs changes through S3.
+Services that share a bucket and prefix can edit the same row concurrently.
+If one changes a book's price and another changes its title, both edits survive.
 
-With `table`, each service keeps a local copy of the catalog. Point them at
-the same S3 bucket and prefix and they'll pick up each other's changes.
-
-- **Multiple writers.** If you change the price of a book while I change its title, both edits survive.
-- **Local queries.** Look up a row by ID, search by title, or find similar books by comparing vectors.
-- **SQL.** Use the [database/sql driver](sql/README.md) to query the same tables from Go.
+Reads, scans and vector searches run locally. You can also query the same
+tables through the [database/sql driver](sql/README.md).
 
 ## Stores and tables
 
-You'll need Go 1.27 or later. To run the [table tests](table_test.go) with
-a local mock S3 server, clone the repository and run `go test -run '^TestTableCrud$' .`.
+Requires Go 1.27 or later.
 
 ```sh
 go get github.com/kelindar/table
 ```
 
-A store holds all the tables under an S3 prefix. Here we'll use the
+A store manages the tables under one S3 prefix. The examples use the
 `catalog` prefix in an existing bucket. Import `github.com/kelindar/table`
-and pass along your application's context as `ctx`.
+and pass your application's context as `ctx`.
 
 ```go
 store, err := table.New("s3://my-bucket/catalog")
@@ -35,8 +30,7 @@ defer store.Close(ctx)
 The store uses your AWS profile or environment credentials. For an
 S3-compatible service such as MinIO, set `S3_ENDPOINT`.
 
-Let's create a table for our books. The check on `price` prevents us from
-accidentally entering a negative price.
+The `books` table accepts a title and an optional, nonnegative price.
 
 ```go
 books, err := store.Open(ctx, "books", table.Schema{
@@ -48,13 +42,12 @@ if err != nil {
 }
 ```
 
-You can run this again with the same schema. A table's schema is fixed,
-so if you just want to open it, use `store.Open(ctx, "books", nil)`.
+A table's schema is fixed. To reopen the table, pass the same schema
+or call `store.Open(ctx, "books", nil)`.
 
-### Choosing column types
+### Column types
 
-The keys in a `Schema` are column names. The values describe what you can
-store in each column. Here are a few fields you might want in a catalog.
+A `Schema` maps column names to type declarations and optional checks.
 
 | Column | Declaration | Go value |
 | --- | --- | --- |
@@ -98,7 +91,7 @@ An accepted write shows up locally right away and uploads automatically.
 `receipt.Wait()` reports errors and waits for S3 to save that write.
 You don't need to call `Flush` first.
 
-To put the book on sale, we only need its ID and the new price.
+To change just the price, write to the existing book ID.
 
 ```go
 _, sale := books.Write(ctx, book.ID(), func(row *table.Row) error {
@@ -122,8 +115,8 @@ fmt.Printf("$%.2f\n", price) // $7.50
 
 ### Deleting and restoring a book
 
-Say a book was listed by mistake. You can hide it from readers and searches
-without losing its ID or having to enter the details again.
+`Delete` hides a book from reads and searches but keeps its ID and fields
+for `Restore`.
 
 ```go
 if err := books.Delete(ctx, book.ID()).Wait(); err != nil {
@@ -143,7 +136,7 @@ won't put a deleted book back on sale.
 
 ## Finding books
 
-If all you remember is part of the title, `Find` can search for a substring.
+Use `Find` to match part of a title.
 
 ```go
 for match, err := range books.Find(ctx, "title", "Time") {
@@ -186,9 +179,8 @@ work only with the supplied row.
 
 ### Finding similar books
 
-Imagine you have embeddings for the book descriptions. You can store them
-alongside the titles or keep them in a separate table. Here we'll use
-three numbers per book so you can try the search without a model.
+You can store embeddings alongside titles or in a separate table.
+This example uses three-dimensional vectors so it runs without a model.
 
 ```go
 descriptions, err := store.Open(ctx, "descriptions", table.Schema{
@@ -238,19 +230,19 @@ Q8 and Q4 store one FP16 scale per 32 components. The last block is
 zero-padded on disk. Reads and SQL functions see only the declared dimensions.
 Cosine search scores packed rows directly and skips zero vectors.
 
-**Upgrading** — Export older `VECTOR8`, `VECTOR32` and `VECTOR` columns with
-the previous version before upgrading. Reinsert the decoded vectors into a
-new table to encode them in the chosen format.
+To migrate older `VECTOR8`, `VECTOR32` or `VECTOR` columns, export the
+decoded vectors with the previous release. After upgrading, insert them
+into a new table using the format you want.
 
 If your model implements [`Embedder`](options.go), pass
 `table.WithEmbedder(model)` when opening the store. You can then search
 with text, for example `descriptions.Find(ctx, "embedding", "time travel")`.
 Use the same model that produced the stored vectors.
 
-## How do writers stay in sync?
+## Syncing changes
 
-Both uploads and refreshes happen automatically. Most applications can
-leave both to the store.
+The store uploads local writes and checks for changes from other writers
+automatically.
 
 | Operation | Default behavior | When to call it yourself |
 | --- | --- | --- |
@@ -279,19 +271,21 @@ after that snapshot may need another flush. A refresh only reads from S3.
 If a price looks stale, check `books.Stats().LastRefresh` and
 `books.Stats().RefreshError`.
 
-The store automatically checkpoints durable writes and prunes the segments
-covered by each published checkpoint unless a pinned version needs them.
+### Checkpoints and cleanup
+
+The store checkpoints durable writes and deletes covered segments unless
+a pinned version still needs them. Releasing a version locally schedules
+cleanup on the next maintenance pass. Pinning leaves the checkpoint
+threshold unchanged.
+
+Hibernated tables check daily for abandoned objects without reloading
+rows. Closing the store drains pending writes and attempts a final cleanup.
+Check `books.Stats().CompactionError` for failures.
+
 Uploads, background refreshes and checkpoints have separate deadlines.
-After a timeout the store allows more time on the next attempt. Extended
-upload retries leave one worker available for new batches.
-Releasing a version schedules cleanup. Creating a version leaves the normal
-checkpoint threshold unchanged.
-Check `books.Stats().CompactionError` for cleanup failures. Hibernated tables
-check daily for abandoned objects without reloading rows. Local version
-releases still schedule cleanup on the next maintenance pass. The store
-reserves one worker for ordinary polls when checkpoints or extended
-refresh retries are running.
-Closing the store drains pending writes and attempts a final cleanup.
+After a timeout the store allows more time on the next attempt. It reserves
+one upload worker for new batches during extended retries and one maintenance
+worker for ordinary polls during checkpoints or extended refresh retries.
 
 ### Column storage
 
@@ -393,9 +387,14 @@ When recovered writes exceed the pending queue, opening the table uploads
 the queued batches before continuing replay. If a smaller batch or object
 limit prevents recovery, restore the previous limits and reopen the store.
 
-When upgrading with WAL enabled, flush and close each writer on its original
-bucket before upgrading. Older logs do not identify the bucket. If an older
+If you use the WAL, flush and close each writer on its original bucket
+before upgrading. Older logs do not identify the bucket. If an older
 log still contains records, open it with the previous release on the original
 destination and drain it before retrying the upgrade.
+
+## Testing
+
+From the repository root, run `go test -run '^TestTableCrud$' .` to try the
+[CRUD test](table_test.go) with a local mock S3 server.
 
 [Go reference](https://pkg.go.dev/github.com/kelindar/table) · [Store options](options.go) · [Apache 2.0 license](LICENSE)
