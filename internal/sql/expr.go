@@ -31,6 +31,8 @@ const (
 
 // Bind arguments in SQL text order, before entering any scan or write callback.
 type binder struct {
+	seek    string
+	key     scanKey
 	meter   *limit.Meter
 	match   record.Predicate
 	filters []column.Filter
@@ -53,6 +55,7 @@ type binder struct {
 
 func (b *binder) accept(reader *table.RowReader, row *table.Row) (bool, error) {
 	reader.Reset(*row)
+	b.key.name = ""
 	if err := b.meter.Scan(); err != nil {
 		return false, err
 	}
@@ -242,10 +245,36 @@ func (b *binder) compareColumn(ctx context.Context, n *ast.BinaryExpr) (record.P
 	if err != nil || !expr.Compatible(kind, target.Kind) {
 		return nil, fmt.Errorf("incompatible comparison for %q", col.Name)
 	}
+	if b.seek != "" && b.seek == col.Name && kind == target.Kind && (col.Integer != nil || col.Number != nil || col.DirectText()) {
+		return b.key.filter(col, n.Op, value), nil
+	}
 	if text, ok := value.(string); ok && b.catalog == nil {
 		return b.textFilter(col.Name, n.Op, text), nil
 	}
 	return columnFilter(col, n.Op, value), nil
+}
+
+// A cursor such as score > ? OR (score = ? AND _id > ?) can use the
+// leading order key three times. Borrow it once, until the next row.
+type scanKey struct {
+	name  string
+	value record.Value
+}
+
+func (k *scanKey) read(col *record.Expression, r *table.RowReader) *record.Value {
+	if k.name == "" {
+		k.name, k.value = col.Name, col.Borrow(r)
+	}
+	return &k.value
+}
+
+func (k *scanKey) filter(col record.Expression, op ast.Token, value any) record.Predicate {
+	target := record.ScalarValue(value)
+	target.Tag = 0 // Direct columns have a fixed type and omit the tag.
+	return func(r *table.RowReader) bool {
+		v := k.read(&col, r)
+		return v.Valid && expr.Compare(op, record.Direction{}.Compare(v, &target), 0)
+	}
 }
 
 // Compare documents in the same key order used by stored JSON cells.
@@ -434,19 +463,34 @@ func (b *binder) input(ctx context.Context, leaf ast.Expr) (expr.Input, error) {
 	if err != nil {
 		return expr.Input{}, err
 	}
-	if f.Number != nil {
+	shared := b.seek != "" && b.seek == f.Name
+	switch {
+	case shared && f.Integer != nil:
+		return expr.Input{Kind: f.Kind, Integer: func() (int64, bool) {
+			v := b.key.read(&f, b.current)
+			return v.Int, v.Valid
+		}}, nil
+	case shared && f.Number != nil:
+		return expr.Input{Kind: f.Kind, Real: func() (float64, bool) {
+			v := b.key.read(&f, b.current)
+			return v.Real, v.Valid
+		}}, nil
+	case f.Number != nil:
 		return expr.Input{Kind: f.Kind, Real: func() (float64, bool) { return f.Number(b.current) }}, nil
-	}
-	if f.Integer != nil {
+	case f.Integer != nil:
 		return expr.Input{Kind: f.Kind, Integer: func() (int64, bool) { return f.Integer(b.current) }}, nil
 	}
 	in := expr.Input{Kind: f.Kind, Collation: b.Source().ColumnCollation(leaf), Read: func() any { return f.Read(b.current) }}
-	if b.catalog == nil && f.Kind == "json" && f.Name != "" {
-		name := f.Name
+	name := f.Name
+	switch {
+	case shared && f.DirectText():
+		in.Text = func() (string, bool) {
+			v := b.key.read(&f, b.current)
+			return v.Text, v.Valid
+		}
+	case b.catalog == nil && f.Kind == "json" && name != "":
 		in.Document = func() (gjson.Result, bool) { return b.current.Get[gjson.Result](name) }
-	}
-	if b.catalog == nil && f.Kind == "text" {
-		name := f.Name
+	case b.catalog == nil && f.Kind == "text":
 		in.Text = func() (string, bool) { return record.Text(b.current, name) }
 	}
 	return in, nil

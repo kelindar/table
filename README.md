@@ -231,6 +231,10 @@ blank import of the driver lets you call
 `sql.Open("table", "s3://my-bucket/catalog")`.
 In that case the pool owns the store.
 
+To [query a pinned version](sql/README.md#querying-a-pinned-version), pass
+the view returned by `Version` to `tablesql.OpenTable(view)`. The pool is
+read-only and exposes just that table.
+
 The driver supports `SELECT`, `INSERT`, `UPDATE` and `DELETE` on a single
 table. Run one statement per call. Joins and transactions aren't supported.
 See the [SQL guide](sql/README.md) for examples of bulk writes, window

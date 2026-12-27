@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kelindar/table"
+	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/column"
 	"github.com/kelindar/table/internal/sql/aggregate"
 	"github.com/kelindar/table/internal/sql/plan"
@@ -76,10 +77,12 @@ type hit struct {
 // in place. Once full, reuse the last evicted slot for the next candidate.
 type ranking struct {
 	record.Top[int]
-	index int
-	hits  []hit
-	terms record.Order
-	keys  []record.Value
+	index  int
+	cutoff bool
+	hits   []hit
+	terms  record.Order
+	keys   []record.Value
+	text   [][]byte
 }
 
 // Only scratch arrays are shared between queries. Drop large sorts and
@@ -218,9 +221,15 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 		return nil, err
 	}
 	b.filters = nil
+	if b.mode == directSelect && b.schema != nil && s.groups == nil && n.WhereExpr != nil && len(n.OrderingTerms) > 0 {
+		if id, ok := n.OrderingTerms[0].X.(*ast.Ident); ok {
+			b.seek = id.Name
+		}
+	}
 	b.push = stmt.Access.IDs == nil && b.meter == nil && b.catalog == nil
 	ids, err := b.bindAccess(ctx, stmt.Access, scratch)
 	b.push = false
+	b.seek = ""
 	if err != nil {
 		return nil, err
 	}
@@ -390,7 +399,19 @@ func (s *selection) bindOrder(ctx context.Context, b *binder, terms []*ast.Order
 	s.ranked = r
 	var err error
 	r.index, err = r.terms.Bind(ctx, b, &ast.WindowDefinition{OrderingTerms: terms}, &s.out, s.fields)
-	return err
+	if err != nil {
+		return err
+	}
+	// Physical rows already break ties by ID. Avoid storing it twice.
+	last := len(r.terms) - 1
+	if f := &r.terms[last]; last > 0 && f.Name == "_id" && !f.Desc && !f.NoCase {
+		*f = record.SortField{}
+		r.terms = r.terms[:last]
+		r.index = -1
+	}
+	// Never skip an expression that could report an evaluation error.
+	r.cutoff = !slices.ContainsFunc(r.terms[1:], func(f record.SortField) bool { return f.Name == "" })
+	return nil
 }
 
 // Avoid heap maintenance when most of a known input will survive. With
@@ -438,37 +459,52 @@ func (r *ranking) slot() []record.Value {
 	return r.keys[base : base+len(r.terms)]
 }
 
-// Compare single distance keys on the stack. Wider keys borrow the
-// spare slot until the candidate wins a place in the heap.
-func (r *ranking) candidate(id string, reader *table.RowReader) []record.Value {
-	full := len(r.Ranks) == r.Limit
-	if full && len(r.terms) == 1 && r.terms[0].Number != nil {
-		var key record.Value
-		key.Real, key.Valid = r.terms[0].Number(reader)
-		top := r.Ranks[0]
-		if r.breakTie(r.terms[0].Compare(&key, &r.keys[top]), id, top) >= 0 {
-			return nil
-		}
-		keys := r.slot()
-		keys[0] = key
-		return keys
+// Small pages can replace a text key many times. Reuse one buffer per
+// slot. These strings are private to the heap, so project the original
+// column from the winning row instead of returning a scratch string.
+func (r *ranking) keepText(slot int, text string) string {
+	if r.Limit > 1024/len(r.terms) || len(text) > 1024 {
+		return strings.Clone(text)
 	}
+	if r.text == nil {
+		r.text = make([][]byte, (r.Limit+1)*len(r.terms))
+		if r.index >= 0 && r.terms[len(r.terms)-1].DirectText() {
+			r.index = -1
+		}
+	}
+	r.text[slot] = append(r.text[slot][:0], text...)
+	return codec.Borrow(r.text[slot])
+}
+
+// Reject a losing prefix before fetching secondary columns. Equal prefixes
+// still need the remaining terms and the implicit row ID tie-breaker.
+func (r *ranking) candidate(b *binder, id string, reader *table.RowReader) []record.Value {
 	keys := r.slot()
-	for j := range r.terms {
-		keys[j] = r.terms[j].Borrow(reader)
-	}
-	if full {
-		top := r.Ranks[0]
-		order := r.terms.Compare(r.keys, r.Next*len(keys), top*len(keys))
-		if r.breakTie(order, id, top) >= 0 {
+	full := len(r.Ranks) == r.Limit
+	order := 0
+	for j := range keys {
+		f := &r.terms[j]
+		if j == 0 && b.key.name != "" && b.key.name == f.Name {
+			keys[j] = b.key.value
+		} else {
+			keys[j] = f.Borrow(reader)
+		}
+		if !full || order != 0 {
+			continue
+		}
+		order = f.Compare(&keys[j], &r.keys[r.Ranks[0]*len(keys)+j])
+		if order > 0 && r.cutoff {
 			return nil
 		}
+	}
+	if full && r.breakTie(order, id, r.Ranks[0]) >= 0 {
+		return nil
 	}
 	return keys
 }
 
 func (r *ranking) add(b *binder, row *table.Row, reader *table.RowReader) error {
-	keys := r.candidate(row.ID(), reader)
+	keys := r.candidate(b, row.ID(), reader)
 	if keys == nil {
 		return nil
 	}
@@ -478,7 +514,7 @@ func (r *ranking) add(b *binder, row *table.Row, reader *table.RowReader) error 
 	}
 	for j := range r.terms {
 		if r.terms[j].DirectText() {
-			keys[j].Text = strings.Clone(keys[j].Text)
+			keys[j].Text = r.keepText(i*len(keys)+j, keys[j].Text)
 		}
 	}
 	h := &r.hits[i]

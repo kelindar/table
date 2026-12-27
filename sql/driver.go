@@ -19,6 +19,12 @@ func Open(store *table.Store) *sql.DB {
 	return sql.OpenDB(&connector{engine: &engine.Engine{Store: store}})
 }
 
+// OpenTable borrows a single table under its original name. The pool is
+// read-only even for a live table. Pass a Table.Version view for stable reads.
+func OpenTable(t *table.Table) *sql.DB {
+	return sql.OpenDB(&connector{engine: &engine.Engine{Bound: t, Options: Options{ReadOnly: true}}})
+}
+
 // Options configures a pool. Zero values leave reads and writes unrestricted.
 type Options = engine.Options
 
@@ -59,7 +65,7 @@ func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if c.engine.Store == nil {
+	if c.engine.Store == nil && c.engine.Bound == nil {
 		return nil, errors.New("table: nil store")
 	}
 	return &conn{connector: c}, nil

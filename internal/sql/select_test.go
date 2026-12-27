@@ -204,3 +204,74 @@ func TestOrderedPages(t *testing.T) {
 		})
 	}
 }
+
+func TestKeysetPages(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE feed(n INTEGER, x REAL, label TEXT)")
+	mustRun(t, e, "INSERT INTO feed(n,x,label) VALUES (1,1.5,'a'),(1,1.5,'a'),(1,1.5,'B'),(2,2.5,'a'),(2,2.5,'z'),(3,3.5,'b')")
+	mustRun(t, e, "INSERT INTO feed(label) VALUES ('p')")
+	mustRun(t, e, "INSERT INTO feed(n,x) VALUES (9007199254740993,8.5)")
+	for _, tc := range []struct{ field, op, dir string }{
+		{"n", ">", "ASC"}, {"label", "<", "DESC"}, {"x", ">", "ASC"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			field := tc.field
+			prefix := "SELECT " + field + ", _id FROM feed WHERE "
+			order := " ORDER BY " + field + " " + tc.dir + ", _id " + tc.dir
+			all := mustRun(t, e, prefix+field+" IS NOT NULL"+order).Values
+			tuple := mustPrepare(t, prefix+"("+field+",_id) "+tc.op+" (?,?)"+order+" LIMIT 2")
+			expanded := mustPrepare(t, prefix+field+tc.op+"? OR ("+field+"=? AND _id"+tc.op+"?)"+order+" LIMIT 2")
+			for i := 0; i < len(all); i += 2 {
+				key, id := driver.NamedValue{Value: all[i]}, driver.NamedValue{Value: all[i+1]}
+				want := all[i+2 : min(i+6, len(all))]
+				for _, q := range []struct {
+					s    Statement
+					args []driver.NamedValue
+				}{
+					{tuple, []driver.NamedValue{key, id}}, {expanded, []driver.NamedValue{key, key, id}},
+				} {
+					result, err := q.s.Run(t.Context(), e, q.args, true)
+					require.NoError(t, err)
+					require.Equal(t, want, result.Values)
+				}
+			}
+		})
+	}
+	// A projection alias can shadow the filtered column.
+	assert.Equal(t, []any{int64(3)}, mustRun(t, e, "SELECT n AS label FROM feed WHERE label > 'a' ORDER BY label DESC NULLS LAST LIMIT 1").Values)
+	// A matching branch may skip the cursor comparison altogether.
+	assert.Equal(t, []any{int64(1), int64(2)}, mustRun(t, e, "SELECT n FROM feed WHERE label='B' OR n>1 ORDER BY n,_id LIMIT 2").Values)
+}
+
+func TestOrderedAllocations(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE feed(n INTEGER)")
+	mustRun(t, e, "INSERT INTO feed(n) VALUES "+strings.Repeat("(1),", 511)+"(2)")
+	for _, q := range []string{
+		"SELECT _id FROM feed ORDER BY n, _id DESC LIMIT 5",
+		"SELECT _id FROM feed WHERE (n,_id) > (1,'') ORDER BY n,_id LIMIT 5",
+		"SELECT _id FROM feed WHERE n>1 OR (n=1 AND _id>'') ORDER BY n,_id LIMIT 5",
+	} {
+		s := mustPrepare(t, q)
+		ctx := t.Context()
+		allocs := testing.AllocsPerRun(5, func() {
+			result, err := s.Run(ctx, e, nil, true)
+			if err != nil || len(result.Values) != 5 {
+				t.Fatal(result, err)
+			}
+		})
+		assert.Less(t, allocs, 100.0, q)
+	}
+}
+
+func TestRankText(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE labels(n INTEGER, label TEXT)")
+	mustRun(t, e, "INSERT INTO labels(n,label) VALUES (1,'b'),(2,'a'),(3,'c'),(4,'a')")
+	long := strings.Repeat("z", 1500)
+	mustRun(t, e, "INSERT INTO labels(n,label) VALUES (5,'"+long+"')")
+	got := mustRun(t, e, "SELECT label,n FROM labels ORDER BY label DESC,n LIMIT 3")
+	require.Equal(t, []any{long, int64(5), "c", int64(3), "b", int64(1)}, got.Values)
+	_, err := runSQL(t, e, "SELECT n FROM labels ORDER BY n,abs(-9223372036854775808+(5-n)) LIMIT 1")
+	require.ErrorContains(t, err, "overflow")
+}
