@@ -93,6 +93,10 @@ func BenchmarkOrderIndex(b *testing.B) {
 			benchmarkBuild(b, pinned, v, q)
 		})
 	}
+	b.Run("partition", func(b *testing.B) {
+		q := &column.Seek{Field: nameField, Text: true, Prefix: "n", Equal: int64(42)}
+		benchmarkBuild(b, pinned, v, q)
+	})
 	for _, indexed := range []bool{false, true} {
 		b.Run(fmt.Sprintf("Write/rebuild=%t", indexed), func(b *testing.B) {
 			benchmarkOrderWrite(b, items, id, indexed)
@@ -113,7 +117,7 @@ func benchmarkBuild(b *testing.B, pinned *Table, v *readView, q *column.Seek) {
 	b.ReportAllocs()
 	var bytes int
 	for b.Loop() {
-		v.order = nil
+		v.order, v.previous = nil, nil
 		next, release, err := pinned.orderedCursor(ctx, q)
 		if err != nil {
 			b.Fatal(err)

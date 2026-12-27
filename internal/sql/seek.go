@@ -13,7 +13,11 @@ import (
 // validates the predicate first. Unsupported shapes keep the heap plan.
 func (r *ranking) seek(where ast.Expr, args []driver.NamedValue, schema table.Schema) *column.Seek {
 	f := r.terms[0]
-	if f.NoCase || f.Name == "" || f.Name == "_id" || f.Kind != kindInteger && f.Kind != kindText {
+	switch f.Name {
+	case "", "_id":
+		return nil
+	}
+	if f.NoCase || f.Kind != kindInteger && f.Kind != kindText {
 		return nil
 	}
 	q := &column.Seek{Probe: true, Field: f.Name, Text: f.Kind == kindText, Desc: f.Desc, ReverseID: f.Desc, NullsHigh: f.NullsLast != f.Desc}
