@@ -220,3 +220,15 @@ func TestCandidateBindings(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []any{int64(13)}, out.Values)
 }
+
+func TestUpdateID(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE products (price INTEGER)")
+	out := mustRun(t, e, "UPDATE products SET price=7 WHERE _id='missing' RETURNING _id")
+	require.Zero(t, out.Affected)
+	require.Empty(t, out.Values)
+	require.Empty(t, mustRun(t, e, "SELECT _id FROM products").Values)
+
+	_, err := runSQL(t, e, "UPDATE products SET price=7 WHERE _id='bad/id'")
+	require.ErrorIs(t, err, table.ErrInvalidID)
+}
