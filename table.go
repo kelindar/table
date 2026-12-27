@@ -36,6 +36,7 @@ type Table struct {
 	columns       row.Index
 	sealing       *sealJob
 	view          atomic.Pointer[readView]
+	ordered       *orderDelta
 	known         map[string]segmentState // last listing or local upload generation
 	generation    uint64
 	clock         stamp
@@ -176,6 +177,7 @@ func (t *Table) Count(ctx context.Context) (int, error) {
 func (t *Table) replaceRows(records map[string]recordState, index row.Index) {
 	t.records, t.columns, t.sealing = records, index, nil
 	t.view.Store(nil)
+	t.ordered = nil
 }
 
 // Blocks own immutable slot identities. Only visibility and the unsealed

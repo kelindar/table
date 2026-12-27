@@ -298,6 +298,8 @@ For an `INTEGER` or `TEXT` column, the driver can seek directly to a
 range boundary and stop at the end of the range or the page limit.
 
 ```sql
+SELECT * FROM results ORDER BY ordinal DESC, _id DESC LIMIT 20;
+
 SELECT * FROM results
 WHERE (ordinal, _id) < (?, ?)
 ORDER BY ordinal DESC, _id DESC LIMIT 20;
@@ -310,8 +312,13 @@ ORDER BY position;
 A pinned view builds an in-memory index on the first eligible query.
 A live table waits for a second request on the same snapshot so a single
 query between writes avoids the cost of sorting the whole table. Each
-snapshot keeps one ordering. Changes invalidate it for future queries.
-Open cursors keep their original rows.
+snapshot keeps one ordering. After a write, the next matching query
+merges up to 128 changed row IDs with the sorted snapshot. Larger batches
+and block replacements reset the index. Open cursors keep their original rows.
+
+The first page can use the index without a `WHERE` clause when the query
+has a `LIMIT`. Missing keys follow the requested `NULLS FIRST` or
+`NULLS LAST` ordering.
 
 Building the index takes O(n log n) time. The key array uses 16 bytes
 per integer row or 24 bytes per text row on 64-bit platforms, plus any

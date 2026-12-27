@@ -48,3 +48,26 @@ func TestSeekFallback(t *testing.T) {
 		assert.Equal(t, []any{int64(1)}, r.Values, q)
 	}
 }
+
+func TestFirstPage(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE feed(n INTEGER, tag TEXT)")
+	mustRun(t, e, "INSERT INTO feed(n,tag) VALUES(-1,'b'),(0,''),(0,'a'),(3,'a'),(9223372036854775807,'c')")
+	mustRun(t, e, "INSERT INTO feed(n) VALUES (2),(0)")
+	mustRun(t, e, "INSERT INTO feed(tag) VALUES ('b'),('')")
+	for _, order := range []string{"n", "n DESC", "n DESC NULLS FIRST,_id DESC", "n NULLS LAST,_id DESC", "tag DESC NULLS LAST", "tag,_id DESC", "tag DESC NULLS FIRST,_id", "tag NULLS LAST"} {
+		t.Run(order, func(t *testing.T) {
+			query := "SELECT _id,n,tag FROM feed ORDER BY " + order
+			full := mustRun(t, e, query).Values
+			require.Len(t, full, 27)
+			for i := range 2 {
+				first := mustRun(t, e, query+" LIMIT 4")
+				if i == 1 {
+					require.NotNil(t, first.Next)
+				}
+				assert.Equal(t, full[:12], pageValues(t, first))
+			}
+			assert.Equal(t, full[12:], pageValues(t, mustRun(t, e, query+" LIMIT 5 OFFSET 4")))
+		})
+	}
+}

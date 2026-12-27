@@ -15,7 +15,7 @@ func (r *ranking) seek(where ast.Expr, args []driver.NamedValue) *column.Seek {
 	if f.NoCase || f.Name == "" || f.Name == "_id" || f.Kind != kindInteger && f.Kind != kindText {
 		return nil
 	}
-	q := &column.Seek{Probe: true, Field: f.Name, Text: f.Kind == kindText, Desc: f.Desc, ReverseID: f.Desc}
+	q := &column.Seek{Probe: true, Field: f.Name, Text: f.Kind == kindText, Desc: f.Desc, ReverseID: f.Desc, NullsHigh: f.NullsLast != f.Desc}
 	switch len(r.terms) {
 	case 1:
 	case 2:
@@ -28,7 +28,7 @@ func (r *ranking) seek(where ast.Expr, args []driver.NamedValue) *column.Seek {
 		return nil
 	}
 	input := binder{args: args}
-	if !input.bounds(q, where) {
+	if where != nil && !input.bounds(q, where) {
 		return nil
 	}
 	return q

@@ -163,7 +163,7 @@ func (s *selection) run(ctx context.Context, b *binder, t *table.Table, n *ast.S
 		// The driver owns the bound readers until Close. Release the input
 		// arguments and vector search cache once binding is complete.
 		b.args, b.distance = nil, nil
-		stream := rowStream{wide: s.wide, reader: reader, binder: b, fields: s.fields, limit: s.limit, offset: s.offset}
+		stream := rowStream{order: s.order, wide: s.wide, reader: reader, binder: b, fields: s.fields, limit: s.limit, offset: s.offset}
 		out, err := stream.open(ctx, t, s.out, s.keep)
 		if out.Next != nil || err != nil {
 			return out, err
@@ -257,7 +257,7 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 		err = s.groups.Init(b.meter)
 	case len(n.OrderingTerms) > 0:
 		err = s.bindOrder(ctx, b, n.OrderingTerms)
-		if err == nil && b.mode == directSelect && b.schema != nil && b.meter == nil && ids == nil && n.WhereExpr != nil {
+		if err == nil && b.mode == directSelect && b.schema != nil && b.meter == nil && ids == nil && (n.WhereExpr != nil || n.LimitExpr != nil) {
 			s.order = s.ranked.seek(n.WhereExpr, filterArgs)
 		}
 	}
