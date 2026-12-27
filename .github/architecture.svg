@@ -20,19 +20,19 @@
   <g id="process">
     <rect y="5" width="548" height="320" rx="22" fill="#dce5f2" opacity=".6"/>
     <rect width="548" height="320" rx="22" fill="#fff" stroke="#c8d5e7" stroke-width="1.6"/>
-    <rect x="26" y="23" width="42" height="38" rx="10" fill="#eaf1ff"/>
-    <path class="line" d="M37 35l7 7-7 7m11 0h9"/>
-    <g transform="translate(29 98)">
-      <path class="line" d="M8 -16l-8 8 8 8m15-16 8 8-8 8m-5-20-5 24"/>
-      <text x="43" class="cap">Go API</text>
-      <path stroke="#d6dfeb" stroke-width="1.5" d="M141 -21v26m123-26v26"/>
-      <g class="line" transform="translate(171 -16)"><ellipse cx="10" cy="0" rx="10" ry="4"/><path d="M0 0v16a10 4 0 0 0 20 0V0M0 8a10 4 0 0 0 20 0"/></g>
-      <text x="202" class="cap">SQL</text>
-      <g class="line" transform="translate(294 -18)"><path d="M3 17 12 1l10 16z"/><g fill="white"><circle cx="3" cy="17" r="4"/><circle cx="12" cy="1" r="4"/><circle cx="22" cy="17" r="4"/></g></g>
-      <text x="332" class="cap">Vector search</text>
+    <path fill="#eaf1ff" d="M1 57V22A21 21 0 0 1 22 1h504a21 21 0 0 1 21 21v35Z"/>
+    <path stroke="#c8d5e7" d="M1 57h546"/>
+    <g text-anchor="middle">
+      <path stroke="#dce5f0" stroke-width="1.5" d="M188 72v50m172-50v50"/>
+      <path class="line" d="M94 76l-8 8 8 8m16-16 8 8-8 8m-5-20-6 24"/>
+      <g class="line" transform="translate(264 76)"><ellipse cx="10" cy="0" rx="10" ry="4"/><path d="M0 0v16a10 4 0 0 0 20 0V0M0 8a10 4 0 0 0 20 0"/></g>
+      <g class="line" transform="translate(434 75)"><path d="M2 17 12 1l10 16z"/><g fill="white"><circle cx="2" cy="17" r="4"/><circle cx="12" cy="1" r="4"/><circle cx="22" cy="17" r="4"/></g></g>
+      <text x="102" y="121" class="cap">Go API</text>
+      <text x="274" y="121" class="cap">SQL</text>
+      <text x="446" y="121" class="cap">Vector search</text>
     </g>
-    <path stroke="#dce5f0" d="M26 123h496"/>
-    <text class="meta" x="28" y="157">In-memory table</text>
+    <path stroke="#dce5f0" d="M26 136h496"/>
+    <text class="meta" x="28" y="162">In-memory table</text>
     <rect x="27" y="174" width="494" height="89" rx="10" fill="#f0f4fa"/>
     <rect x="27" y="212" width="494" height="51" fill="#fff"/>
     <path d="M365 212h156v41q0 10-10 10H365z" fill="#ffdfcf"/>
@@ -51,7 +51,7 @@
 <!-- Independent processes -->
 <g transform="translate(40 150)">
   <use xlink:href="#process"/>
-  <text x="82" y="51" class="heading">Go process A</text>
+  <text x="274" y="38" text-anchor="middle" class="heading">Go process A</text>
   <use xlink:href="#grid"/>
   <text x="44" y="245" class="code">Time Machine</text>
   <circle cx="36" cy="292" r="6" fill="#ed6c36"/>
@@ -59,7 +59,7 @@
 </g>
 <g transform="translate(612 150)">
   <use xlink:href="#process"/>
-  <text x="82" y="51" class="heading">Go process B</text>
+  <text x="274" y="38" text-anchor="middle" class="heading">Go process B</text>
   <path d="M27 212h338v51H37q-10 0-10-10z" fill="#c8f4e7"/>
   <use xlink:href="#grid"/>
   <text x="44" y="245" class="code teal" font-weight="bold">The Time Machine</text>
