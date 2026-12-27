@@ -189,6 +189,7 @@ type readView struct {
 	orderMu   sync.Mutex
 	requested string
 	order     *orderedIndex
+	previous  *orderedIndex
 }
 
 type snapshotRows struct {

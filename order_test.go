@@ -360,3 +360,22 @@ func TestOrderOffset(t *testing.T) {
 		assert.Equal(t, tc.want, row.ID())
 	}
 }
+
+func TestOrderEviction(t *testing.T) {
+	items := benchmarkReadTable()
+	items.initColumns()
+	open := func(q column.Seek) *orderedIndex {
+		_, release, err := items.orderedCursor(t.Context(), &q)
+		require.NoError(t, err)
+		release()
+		return items.view.Load().order
+	}
+	a := column.Seek{Field: nameField, Text: true}
+	b := column.Seek{Field: nameField, Text: true, ReverseID: true}
+	c := column.Seek{Field: nameField, Text: true, NullsHigh: true}
+	first, second := open(a), open(b)
+	require.Same(t, first, open(a))
+	open(c)
+	require.Same(t, first, open(a))
+	require.NotSame(t, second, open(b))
+}
