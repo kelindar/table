@@ -1,17 +1,28 @@
 <p align="center">
 <img width="300" height="100" src=".github/logo.png" border="0" alt="kelindar/table">
+<br>
+<img src="https://img.shields.io/github/go-mod/go-version/kelindar/table" alt="Go version">
+<a href="https://pkg.go.dev/github.com/kelindar/table"><img src="https://pkg.go.dev/badge/github.com/kelindar/table.svg" alt="Go reference"></a>
+<a href="https://github.com/kelindar/table/actions/workflows/test.yml"><img src="https://github.com/kelindar/table/actions/workflows/test.yml/badge.svg?branch=main" alt="Tests"></a>
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="Apache 2.0"></a>
 </p>
 
-# S3-backed tables for Go
+## S3-backed tables for Go
 
-`table` keeps a local copy of each open table and syncs changes through S3.
-Services that share a bucket and prefix can edit the same row concurrently.
-If one changes a book's price and another changes its title, both edits survive.
+`table` is an **in-memory database for Go** that stores its data in S3.
+Each process queries its own local copy. To share tables across services,
+point them at the same bucket and prefix.
 
-Reads, scans and vector searches run locally. You can also query the same
-tables through the [database/sql driver](sql/README.md).
+## Features
 
-## Stores and tables
+- **Concurrent writers** merge changes by field. One service can update a
+  book's price while another edits its title.
+- **[SQL](#sql)** queries and the Go API share the same rows through `database/sql`.
+- **[Vector search](#vector-search)** ranks matches by cosine distance directly on packed vectors.
+- **[Versioning](#versioning)** lets you pin a table and reopen it later as a read-only snapshot.
+- **[Recovery](#pending-writes-and-recovery)** uses an optional local write-ahead log to replay pending uploads after a crash.
+
+## Quick Start
 
 Requires Go 1.27 or later.
 
@@ -49,7 +60,26 @@ if err != nil {
 A table's schema is fixed. To reopen the table, pass the same schema
 or call `store.Open(ctx, "books", nil)`.
 
-### Column types
+`Insert` gives the book an ID. If either call to `Set` fails, returning
+the error from the callback discards the whole edit.
+
+```go
+book, receipt := books.Insert(ctx, func(row *table.Row) error {
+    if err := row.Set("title", "The Time Machine"); err != nil {
+        return err
+    }
+    return row.Set("price", 9.50)
+})
+if err := receipt.Wait(); err != nil {
+    return err
+}
+```
+
+An accepted write shows up locally right away and uploads automatically.
+`receipt.Wait()` reports errors and waits for S3 to save that write.
+You don't need to call `Flush` first.
+
+## Column Types
 
 A `Schema` maps column names to type declarations and optional checks.
 
@@ -74,26 +104,7 @@ For a more involved rule, use a SQL expression such as
 `"title": "TEXT CHECK (length(title) BETWEEN 1 AND 200)"`.
 A check can only refer to its own column.
 
-## Adding and updating a book
-
-`Insert` gives the book an ID. If either call to `Set` fails, returning
-the error from the callback discards the whole edit.
-
-```go
-book, receipt := books.Insert(ctx, func(row *table.Row) error {
-    if err := row.Set("title", "The Time Machine"); err != nil {
-        return err
-    }
-    return row.Set("price", 9.50)
-})
-if err := receipt.Wait(); err != nil {
-    return err
-}
-```
-
-An accepted write shows up locally right away and uploads automatically.
-`receipt.Wait()` reports errors and waits for S3 to save that write.
-You don't need to call `Flush` first.
+## Updating Rows
 
 To change just the price, write to the existing book ID.
 
@@ -117,7 +128,7 @@ price, _ := current.Get[float64]("price")
 fmt.Printf("$%.2f\n", price) // $7.50
 ```
 
-### Deleting and restoring a book
+### Deleting and Restoring Rows
 
 `Delete` hides a book from reads and searches but keeps its ID and fields
 for `Restore`.
@@ -138,7 +149,7 @@ if err := books.Restore(ctx, book.ID()).Wait(); err != nil {
 Only `Restore` brings the book back. A price update from another writer
 won't put a deleted book back on sale.
 
-## Finding books
+## Querying Rows
 
 Use `Find` to match part of a title.
 
@@ -157,7 +168,7 @@ Text matching is case-sensitive. Use `"The*"` for titles that start with
 of the question mark. To look up an exact price, pass a number instead,
 as in `books.Find(ctx, "price", 7.50)`.
 
-### Scanning a table
+### Scanning a Table
 
 To check how many books still need a price, you can walk the catalog with
 `Each`. It skips deleted rows and visits the rest in no particular order.
@@ -181,7 +192,39 @@ Changes appear in subsequent scans. Use `row.Clone()` to keep a row
 after the loop. Inside write callbacks,
 work only with the supplied row.
 
-### Finding similar books
+## SQL
+
+Import `github.com/kelindar/table/sql` as `tablesql` and pass the existing
+store to `Open`. The returned `*sql.DB` sees local writes immediately.
+For example, `_id` is the same ID returned by `book.ID()`, so you can
+read the updated price without a round trip to S3.
+
+```go
+db := tablesql.Open(store)
+defer db.Close()
+
+var title string
+var salePrice float64
+err = db.QueryRowContext(ctx,
+    "SELECT title, price FROM books WHERE _id = ?", book.ID(),
+).Scan(&title, &salePrice)
+if err != nil {
+    return err
+}
+fmt.Printf("%s $%.2f\n", title, salePrice) // The Time Machine $7.50
+```
+
+Close the pool before closing the store. For SQL-only applications, a
+blank import of the driver lets you call
+`sql.Open("table", "s3://my-bucket/catalog")`.
+In that case the pool owns the store.
+
+The driver supports `SELECT`, `INSERT`, `UPDATE` and `DELETE` on a single
+table. Run one statement per call. Joins and transactions aren't supported.
+See the [SQL guide](sql/README.md) for examples of bulk writes, window
+functions, vector search and read-only connections.
+
+## Vector Search
 
 You can store embeddings alongside titles or in a separate table.
 This example uses three-dimensional vectors so it runs without a model.
@@ -243,7 +286,7 @@ If your model implements [`Embedder`](options.go), pass
 with text, for example `descriptions.Find(ctx, "embedding", "time travel")`.
 Use the same model that produced the stored vectors.
 
-## Syncing changes
+## Syncing Changes
 
 The store uploads local writes and checks for changes from other writers
 automatically.
@@ -275,7 +318,7 @@ after that snapshot may need another flush. A refresh only reads from S3.
 If a price looks stale, check `books.Stats().LastRefresh` and
 `books.Stats().RefreshError`.
 
-### Checkpoints and cleanup
+### Checkpoints and Cleanup
 
 The store checkpoints durable writes and deletes covered segments unless
 a pinned version still needs them. Releasing a version locally schedules
@@ -291,7 +334,7 @@ After a timeout the store allows more time on the next attempt. It reserves
 one upload worker for new batches during extended retries and one maintenance
 worker for ordinary polls during checkpoints or extended refresh retries.
 
-### Column storage
+## Column Storage
 
 The table groups rows into immutable blocks. The built-in `_row` column
 holds scalars, including booleans and JSON. You can still use `_row` as a
@@ -311,7 +354,7 @@ is experimental. This release cannot open earlier column checkpoints,
 including pinned versions that reference them. Use a fresh prefix when
 switching from the earlier column format.
 
-### Keeping a table version
+## Versioning
 
 Pin a catalog before changing prices. Save the returned number to reopen
 the same catalog from any store using this prefix, even after a restart.
@@ -367,7 +410,7 @@ Call `Unpin` when you no longer need to reopen a version.
 If S3 bucket versioning is enabled, configure a lifecycle rule for
 noncurrent objects. S3 can keep those even after the table deletes them.
 
-### Pending writes and recovery
+## Pending Writes and Recovery
 
 If your context expires while you wait, an accepted upload continues.
 Use a fresh context for `store.Flush(ctx)` before deciding whether to retry.
@@ -401,4 +444,8 @@ destination and drain it before retrying the upgrade.
 From the repository root, run `go test -run '^TestTableCrud$' .` to try the
 [CRUD test](table_test.go) with a local mock S3 server.
 
-[Go reference](https://pkg.go.dev/github.com/kelindar/table) · [Store options](options.go) · [Apache 2.0 license](LICENSE)
+[Go reference](https://pkg.go.dev/github.com/kelindar/table) · [Store options](options.go)
+
+## License
+
+[Apache License 2.0](LICENSE)
