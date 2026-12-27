@@ -337,3 +337,26 @@ func TestOrderProjection(t *testing.T) {
 		})
 	}
 }
+
+func TestOrderOffset(t *testing.T) {
+	items := benchmarkReadTable()
+	items.initColumns()
+	for _, tc := range []struct {
+		desc   bool
+		offset int
+		want   string
+	}{
+		{false, 900, "row-0911"},
+		{true, 900, "row-0123"},
+		{true, 2000, ""},
+	} {
+		q := &column.Seek{Field: nameField, Text: true, Desc: tc.desc, Offset: &tc.offset, Low: &column.Bound{Value: "row-0010"}}
+		next, release, err := items.orderedCursor(t.Context(), q)
+		require.NoError(t, err)
+		require.Zero(t, tc.offset)
+		row, ok := next()
+		release()
+		assert.Equal(t, tc.want != "", ok)
+		assert.Equal(t, tc.want, row.ID())
+	}
+}
