@@ -16,6 +16,7 @@ import (
 type rowStream struct {
 	*binder
 	order         *column.Seek
+	key, id       any
 	fields        []record.Expression
 	limit, offset int
 	next          func() (table.Row, bool)
@@ -42,9 +43,11 @@ func (s *rowStream) open(ctx context.Context, t *table.Table, out Result, size i
 			s.meter.Index = s.order.Field
 		}
 		for _, f := range s.fields {
-			if f.Name == s.order.Field {
-				s.order.Projection = new(any)
-				break
+			switch f.Name {
+			case s.order.Field:
+				s.order.Projection = &s.key
+			case "_id":
+				s.order.ProjectID = &s.id
 			}
 		}
 	}
@@ -77,7 +80,9 @@ func (s *rowStream) project(dest []driver.Value) error {
 		for i, f := range s.fields {
 			switch {
 			case s.order != nil && f.Name == s.order.Field:
-				dest[i] = *s.order.Projection
+				dest[i] = s.key
+			case s.order != nil && f.Name == "_id":
+				dest[i] = s.id
 			case f.Kind == "blob" && f.Name != "":
 				dest[i] = s.blob(i, f.Name)
 			default:
@@ -102,18 +107,34 @@ func (s *rowStream) blob(i int, name string) any {
 		return nil
 	}
 	if s.values == nil {
-		s.values = make([]any, len(s.fields))
+		s.values = make([]any, 2*len(s.fields))
 	}
+	// Keep two boxed lengths for alternating payload sizes. Both
+	// headers can share storage because Next ends the previous borrow.
+	i *= 2
 	buf, ok := s.values[i].([]byte)
 	if !ok || len(buf) != len(raw) {
-		if buf == nil || cap(buf) < len(raw) {
-			buf = make([]byte, len(raw))
+		prev, valid := s.values[i+1].([]byte)
+		if valid && len(prev) == len(raw) {
+			s.values[i], s.values[i+1] = s.values[i+1], s.values[i]
+			buf = prev
+		} else {
+			buf = resizeBlob(buf, prev, len(raw))
+			s.values[i+1], s.values[i] = s.values[i], buf
 		}
-		buf = buf[:len(raw)]
-		s.values[i] = buf
 	}
 	copy(buf, raw)
 	return s.values[i]
+}
+
+func resizeBlob(buf, prev []byte, size int) []byte {
+	if cap(prev) > cap(buf) {
+		buf = prev
+	}
+	if buf == nil || cap(buf) < size {
+		return make([]byte, size)
+	}
+	return buf[:size]
 }
 
 func (s *rowStream) advance(ctx context.Context) error {
