@@ -1371,40 +1371,48 @@ func ordinalData(b *testing.B, base int64) *sql.DB {
 	return db
 }
 
+type ordinalQuery struct {
+	name, query string
+	args        []any
+	n           int
+}
+
 func BenchmarkOrdinal(b *testing.B) {
 	for _, base := range []int64{1_700_000_000_000, 1_700_000_000_000_000_000} {
 		b.Run(fmt.Sprint(base), func(b *testing.B) {
 			db := ordinalData(b, base)
-			for _, q := range []struct {
-				name, query string
-				args        []any
-				n           int
-			}{
+			for _, q := range []ordinalQuery{
+				{"First", "SELECT * FROM results ORDER BY ordinal DESC,_id DESC LIMIT 20", nil, 20},
 				{"Scan", "SELECT count(*) FROM results WHERE ordinal>=?", []any{base + 5000}, 1},
 				{"Cursor", "SELECT * FROM results WHERE (ordinal,_id)<(?,?) ORDER BY ordinal DESC,_id DESC LIMIT 20", []any{base + 5000, ""}, 20},
 				{"Range", "SELECT payload FROM results WHERE ordinal>=? AND ordinal<? ORDER BY ordinal", []any{base + 5000, base + 5100}, 100},
 			} {
-				b.Run(q.name, func(b *testing.B) { benchOrdinal(b, db, q.query, q.args, q.n) })
+				b.Run(q.name, func(b *testing.B) { q.run(b, db) })
 			}
 		})
 	}
 }
 
-func benchOrdinal(b *testing.B, db *sql.DB, query string, args []any, count int) {
-	stmt, err := db.Prepare(query)
+func (q ordinalQuery) run(b *testing.B, db *sql.DB, dest ...any) {
+	stmt, err := db.Prepare(q.query)
 	require.NoError(b, err)
 	defer func() { assert.NoError(b, stmt.Close()) }()
 	b.ReportAllocs()
 	for b.Loop() {
-		rows, err := stmt.Query(args...)
+		rows, err := stmt.Query(q.args...)
 		if err != nil {
 			b.Fatal(err)
 		}
 		n := 0
 		for rows.Next() {
+			if dest != nil {
+				if err := rows.Scan(dest...); err != nil {
+					b.Fatal(err)
+				}
+			}
 			n++
 		}
-		if rows.Err() != nil || n != count {
+		if rows.Err() != nil || n != q.n {
 			b.Fatalf("got %d rows: %v", n, rows.Err())
 		}
 	}
@@ -1444,4 +1452,61 @@ func TestBoundPages(t *testing.T) {
 	current := tablesql.OpenTable(items)
 	defer func() { assert.NoError(t, current.Close()) }()
 	require.ErrorIs(t, current.QueryRow(query, 0, int64(math.MaxInt64)).Scan(&first), sql.ErrNoRows)
+}
+
+func BenchmarkBatchScan(b *testing.B) {
+	const base = int64(1700000000000000000)
+	db := ordinalData(b, base)
+	for _, fields := range []string{"payload", "ordinal,payload", "_id,ordinal,payload"} {
+		b.Run(fields, func(b *testing.B) {
+			query := "SELECT " + fields + " FROM results WHERE ordinal >= ? AND ordinal < ? ORDER BY ordinal"
+			var id string
+			var ordinal int64
+			var payload []byte
+			dest := []any{&id, &ordinal, &payload}
+			dest = dest[2-strings.Count(fields, ","):]
+			ordinalQuery{fields, query, []any{base + 5000, base + 5150}, 150}.run(b, db, dest...)
+		})
+	}
+}
+
+func TestBatchAllocations(t *testing.T) {
+	const base = int64(1700000000000000000)
+	db, _ := database(t)
+	execSQL(t, db, "CREATE TABLE results(ordinal INTEGER,payload BLOB)")
+	args := make([]any, 0, 300)
+	for i := range 150 {
+		args = append(args, base+int64(i), []byte{byte(i)})
+	}
+	execSQL(t, db, "INSERT INTO results(ordinal,payload) VALUES "+strings.Repeat("(?,?),", 149)+"(?,?)", args...)
+	stmt, err := db.Prepare("SELECT ordinal,payload FROM results WHERE ordinal>=? ORDER BY ordinal DESC LIMIT 150")
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, stmt.Close()) }()
+	var keys [150]any
+	var data [150][]byte
+	read := func() {
+		rows, err := stmt.Query(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { assert.NoError(t, rows.Close()) }()
+		i := 0
+		for rows.Next() {
+			if err := rows.Scan(&keys[i], &data[i]); err != nil {
+				t.Fatal(err)
+			}
+			i++
+		}
+		if i != len(keys) || rows.Err() != nil {
+			t.Fatal(i, rows.Err())
+		}
+	}
+	read()
+	read()
+	// Allow one owned BLOB copy per row, statement setup and scalar batches.
+	assert.Less(t, testing.AllocsPerRun(5, read), 240.0)
+	for i, k := range keys {
+		require.Equal(t, base+int64(149-i), k)
+		require.Equal(t, []byte{byte(149 - i)}, data[i])
+	}
 }

@@ -3,7 +3,9 @@ package table
 import (
 	"cmp"
 	"context"
+	"maps"
 	"math"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -19,16 +21,24 @@ type entry[T cmp.Ordered] struct {
 	location
 }
 
+// The high page bit marks a missing key without growing every entry.
+const missingPage uint32 = 1 << 31
+
 type orderedIndex struct {
+	snapshotRows
+	base      *orderedIndex
+	changed   map[string]struct{}
+	nullsHigh bool
+	missing   int
 	field     string
 	reverseID bool
 	numbers   []entry[int64]
 	labels    []entry[string]
 }
 
-func (v *readView) at(loc location) (column.Ref, []byte) {
-	if loc.page != 0 {
-		return v.pages[loc.page-1].block.RefAt(loc.slot), nil
+func (v *snapshotRows) at(loc location) (column.Ref, []byte) {
+	if page := loc.page &^ missingPage; page != 0 {
+		return v.pages[page-1].block.RefAt(loc.slot), nil
 	}
 	d := v.delta[loc.slot]
 	if d.base != nil {
@@ -37,9 +47,56 @@ func (v *readView) at(loc location) (column.Ref, []byte) {
 	return column.Ref{ID: d.id}, d.payload
 }
 
-func (v *readView) id(loc location) string {
+func (v *snapshotRows) id(loc location) string {
 	ref, _ := v.at(loc)
 	return ref.ID
+}
+
+// Track only distinct IDs since the last full sort. A cursor owns an
+// immutable copy of the edits and never follows a chain of older indexes.
+type orderDelta struct {
+	base *orderedIndex
+	ids  map[string]struct{}
+}
+
+const maxOrderEdits = 128
+
+// Called under the row write lock. A concurrent build can finish for its
+// own reader, but writers never wait for it.
+func (t *Table) changeOrder(id string) {
+	if v := t.view.Swap(nil); v != nil && v.orderMu.TryLock() {
+		if idx := v.order; idx != nil && idx.base == nil {
+			t.ordered = &orderDelta{base: idx, ids: make(map[string]struct{})}
+		}
+		v.orderMu.Unlock()
+	}
+	if d := t.ordered; d != nil {
+		d.ids[id] = struct{}{}
+		if len(d.ids) > maxOrderEdits {
+			t.ordered = nil
+		}
+	}
+}
+
+func (idx *orderedIndex) matches(q *column.Seek) bool {
+	return idx != nil && idx.field == q.Field && idx.reverseID == q.ReverseID && idx.nullsHigh == q.NullsHigh
+}
+
+func (t *Table) edits(v *readView, q *column.Seek) *orderedIndex {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	d := t.ordered
+	if d == nil || t.view.Load() != v || !d.base.matches(q) {
+		return nil
+	}
+	idx := &orderedIndex{base: d.base, changed: maps.Clone(d.ids)}
+	idx.delta = make([]viewRow, 0, len(d.ids))
+	for id := range d.ids {
+		if r := t.record(id); r.Exists {
+			idx.delta = append(idx.delta, viewRow{r.Base, id, r.Payload})
+		}
+	}
+	return idx
 }
 
 // Keep only the last requested ordering. A cursor retains its own slice
@@ -56,9 +113,9 @@ func (t *Table) orderedCursor(ctx context.Context, q *column.Seek) (func() (Row,
 		return nil, nil, err
 	}
 	if q.Text {
-		return orderedRange(t, v, q, idx.labels)
+		return orderedRange(t, idx, q, func(i *orderedIndex) []entry[string] { return i.labels })
 	}
-	return orderedRange(t, v, q, idx.numbers)
+	return orderedRange(t, idx, q, func(i *orderedIndex) []entry[int64] { return i.numbers })
 }
 
 func (v *readView) indexFor(ctx context.Context, t *Table, q *column.Seek, count int) (*orderedIndex, error) {
@@ -68,19 +125,25 @@ func (v *readView) indexFor(ctx context.Context, t *Table, q *column.Seek, count
 		return nil, err
 	}
 	idx := v.order
-	if idx != nil && idx.field == q.Field && idx.reverseID == q.ReverseID {
+	if idx.matches(q) {
 		return idx, nil
 	}
 	// A nil cursor tells the requesting planner to keep its scan plan.
-	if q.Probe && !t.historical && v.requested != q.Field {
+	idx = t.edits(v, q)
+	if idx == nil && q.Probe && !t.historical && v.requested != q.Field {
 		v.requested = q.Field
 		return nil, nil
 	}
-	idx = &orderedIndex{field: q.Field, reverseID: q.ReverseID}
-	if q.Text {
-		idx.labels = buildOrder[string](ctx, t, v, q, count)
+	if idx == nil {
+		idx = &orderedIndex{snapshotRows: v.snapshotRows}
 	} else {
-		idx.numbers = buildOrder[int64](ctx, t, v, q, count)
+		count = len(idx.delta)
+	}
+	idx.field, idx.reverseID, idx.nullsHigh = q.Field, q.ReverseID, q.NullsHigh
+	if q.Text {
+		idx.labels = buildOrder[string](ctx, t, idx, q, count)
+	} else {
+		idx.numbers = buildOrder[int64](ctx, t, idx, q, count)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -89,16 +152,19 @@ func (v *readView) indexFor(ctx context.Context, t *Table, q *column.Seek, count
 	return idx, nil
 }
 
-func buildOrder[T cmp.Ordered](ctx context.Context, t *Table, v *readView, q *column.Seek, count int) []entry[T] {
+func buildOrder[T cmp.Ordered](ctx context.Context, t *Table, v *orderedIndex, q *column.Seek, count int) []entry[T] {
 	entries := make([]entry[T], 0, count)
 	var reader RowReader
 	row := t.row("", nil)
 	add := func(loc location) {
 		row.base, row.payload = v.at(loc)
 		reader.Reset(row)
-		if key, ok := reader.Get[T](q.Field); ok {
-			entries = append(entries, entry[T]{key, loc})
+		key, ok := reader.Get[T](q.Field)
+		if !ok {
+			loc.page |= missingPage
+			v.missing++
 		}
+		entries = append(entries, entry[T]{key, loc})
 	}
 	for i, p := range v.pages {
 		if ctx.Err() != nil {
@@ -113,19 +179,37 @@ func buildOrder[T cmp.Ordered](ctx context.Context, t *Table, v *readView, q *co
 		add(location{0, uint32(i)})
 	}
 	slices.SortFunc(entries, func(a, b entry[T]) int {
-		if c := cmp.Compare(a.key, b.key); c != 0 {
-			return c
-		}
-		c := strings.Compare(v.id(a.location), v.id(b.location))
-		if q.ReverseID {
-			return -c
-		}
-		return c
+		return compareEntry(a, v, b, v)
 	})
 	return entries
 }
 
-func orderedRange[T cmp.Ordered](t *Table, v *readView, q *column.Seek, entries []entry[T]) (func() (Row, bool), func(), error) {
+func compareEntry[T cmp.Ordered](a entry[T], left *orderedIndex, b entry[T], right *orderedIndex) int {
+	if (a.page^b.page)&missingPage != 0 {
+		if (a.page&missingPage != 0) == left.nullsHigh {
+			return 1
+		}
+		return -1
+	}
+	if c := cmp.Compare(a.key, b.key); c != 0 {
+		return c
+	}
+	c := strings.Compare(left.id(a.location), right.id(b.location))
+	if left.reverseID {
+		return -c
+	}
+	return c
+}
+
+func restrict[T cmp.Ordered](v *orderedIndex, q *column.Seek, entries []entry[T]) []entry[T] {
+	if q.Low == nil && q.High == nil {
+		return entries
+	}
+	if v.nullsHigh {
+		entries = entries[:len(entries)-v.missing]
+	} else {
+		entries = entries[v.missing:]
+	}
 	search := func(bound *column.Bound, upper bool) int {
 		key, ok := bound.Value.(T)
 		if !ok {
@@ -145,20 +229,90 @@ func orderedRange[T cmp.Ordered](t *Table, v *readView, q *column.Seek, entries 
 	if q.High != nil {
 		entries = entries[:search(q.High, true)]
 	}
-	next := func() (Row, bool) {
-		if len(entries) == 0 {
-			return Row{}, false
-		}
-		e := entries[0]
-		if q.Desc {
-			e = entries[len(entries)-1]
-			entries = entries[:len(entries)-1]
-		} else {
-			entries = entries[1:]
-		}
-		r := t.row("", nil)
-		r.base, r.payload = v.at(e.location)
-		return r, true
+	return entries
+}
+
+type orderRun[T cmp.Ordered] struct {
+	index   *orderedIndex
+	entries []entry[T]
+	boxed   reflect.Value
+	start   int
+}
+
+func (r *orderRun[T]) head(desc bool) entry[T] {
+	if desc {
+		return r.entries[len(r.entries)-1]
 	}
-	return next, func() { entries = nil; v = nil }, nil
+	return r.entries[0]
+}
+
+func (r *orderRun[T]) pop(desc bool) {
+	if desc {
+		r.entries = r.entries[:len(r.entries)-1]
+	} else {
+		r.entries = r.entries[1:]
+	}
+}
+
+// Box a small immutable array once. Its non-addressable elements can be
+// returned as driver values without a second decode or a box per row.
+// Scan into any may retain a scalar after the cursor advances.
+func (r *orderRun[T]) project(desc bool) any {
+	e := r.head(desc)
+	if e.page&missingPage != 0 {
+		return nil
+	}
+	const batch = 32
+	n := len(r.entries)
+	if r.start == 0 || r.start-n >= batch {
+		if n < 4 {
+			return e.key
+		}
+		var keys [batch]T
+		for i := range min(n, batch) {
+			j := i
+			if desc {
+				j = n - 1 - i
+			}
+			keys[i] = r.entries[j].key
+		}
+		r.boxed = reflect.ValueOf(keys)
+		r.start = n
+	}
+	return r.boxed.Index(r.start - n).Interface()
+}
+
+func orderedRange[T cmp.Ordered](t *Table, idx *orderedIndex, q *column.Seek, keys func(*orderedIndex) []entry[T]) (func() (Row, bool), func(), error) {
+	edits := orderRun[T]{index: idx, entries: restrict(idx, q, keys(idx))}
+	var base orderRun[T]
+	if b := idx.base; b != nil {
+		base = orderRun[T]{index: b, entries: restrict(b, q, keys(b))}
+	}
+	desc := q.Desc
+	next := func() (Row, bool) {
+		for len(base.entries) > 0 {
+			old := base.head(desc)
+			if _, changed := edits.index.changed[base.index.id(old.location)]; !changed {
+				break
+			}
+			base.pop(desc)
+		}
+		r := &edits
+		switch {
+		case len(base.entries) == 0:
+			if len(edits.entries) == 0 {
+				return Row{}, false
+			}
+		case len(edits.entries) == 0 || (compareEntry(base.head(desc), base.index, edits.head(desc), edits.index) < 0) != desc:
+			r = &base
+		}
+		if q.Projection != nil {
+			*q.Projection = r.project(desc)
+		}
+		row := t.row("", nil)
+		row.base, row.payload = r.index.at(r.head(desc).location)
+		r.pop(desc)
+		return row, true
+	}
+	return next, func() { base, edits = orderRun[T]{}, orderRun[T]{} }, nil
 }

@@ -7,6 +7,7 @@ import (
 
 	"github.com/kelindar/table"
 	"github.com/kelindar/table/internal/codec"
+	"github.com/kelindar/table/internal/column"
 	budget "github.com/kelindar/table/internal/sql/limit"
 	"github.com/kelindar/table/internal/sql/record"
 )
@@ -14,6 +15,7 @@ import (
 // A stream owns its snapshot and reusable projection buffer.
 type rowStream struct {
 	*binder
+	order         *column.Seek
 	fields        []record.Expression
 	limit, offset int
 	next          func() (table.Row, bool)
@@ -24,13 +26,21 @@ type rowStream struct {
 
 func (s *rowStream) open(ctx context.Context, t *table.Table, out Result, size int) (Result, error) {
 	var err error
-	if s.match == nil && size > 0 && size <= 64 {
+	if s.order == nil && s.match == nil && size > 0 && size <= 64 {
 		s.next, err = t.Snapshot(ctx, size)
 	} else {
 		s.next, out.Release, err = t.Cursor(ctx)
 	}
 	if err != nil || s.next == nil {
 		return Result{}, err
+	}
+	if s.order != nil {
+		for _, f := range s.fields {
+			if f.Name == s.order.Field {
+				s.order.Projection = new(any)
+				break
+			}
+		}
 	}
 	out.Next = s.rows(ctx)
 	return out, nil
@@ -59,9 +69,12 @@ func (s *rowStream) project(dest []driver.Value) error {
 		}
 	} else {
 		for i, f := range s.fields {
-			if f.Kind == "blob" && f.Name != "" {
+			switch {
+			case s.order != nil && f.Name == s.order.Field:
+				dest[i] = *s.order.Projection
+			case f.Kind == "blob" && f.Name != "":
 				dest[i] = s.blob(i, f.Name)
-			} else {
+			default:
 				dest[i] = f.Value(s.reader)
 			}
 		}

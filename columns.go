@@ -44,7 +44,7 @@ func (t *Table) rowCount() int {
 // Every logical row change, including replay, updates the directory,
 // count and scan index under the same lock.
 func (t *Table) putRow(id string, before, r recordState) {
-	t.view.Store(nil)
+	t.changeOrder(id)
 	t.columns.Change(t.records, id, before, r)
 	if t.columns.Pages == nil && (len(t.records) >= blockRows || r.Base != nil) {
 		t.initColumns()
@@ -126,5 +126,6 @@ func (t *Table) installBlock(j *sealJob) bool {
 	}
 	j.Install(t.records, x)
 	t.view.Store(nil)
+	t.ordered = nil
 	return true
 }

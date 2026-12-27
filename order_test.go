@@ -232,3 +232,107 @@ func TestOrderMixedRows(t *testing.T) {
 	_, _, err = items.orderedCursor(ctx, q)
 	require.ErrorIs(t, err, context.Canceled)
 }
+
+func TestOrderEdits(t *testing.T) {
+	items := orderedTable(t)
+	ctx := t.Context()
+	for i, id := range []string{"a", "b", "c", "d"} {
+		writeValues(t, items, ctx, id, map[string]any{"n": i})
+	}
+	q := &column.Seek{Field: "n", Projection: new(any)}
+	open := func() func() (Row, bool) {
+		next, release, err := items.orderedCursor(ctx, q)
+		require.NoError(t, err)
+		require.NotNil(t, next)
+		t.Cleanup(release)
+		return next
+	}
+	read := func(next func() (Row, bool)) string {
+		var ids string
+		for r, ok := next(); ok; r, ok = next() {
+			ids += r.ID()
+			n, valid := r.Get[int64]("n")
+			if valid {
+				require.Equal(t, n, *q.Projection)
+			} else {
+				require.Nil(t, *q.Projection)
+			}
+		}
+		return ids
+	}
+	require.Equal(t, "abcd", read(open()))
+	base := items.view.Load().order
+	q.Probe = true
+	writeValues(t, items, ctx, "d", map[string]any{"n": -1})
+	old := open()
+	require.Same(t, base, items.view.Load().order.base)
+	require.Len(t, items.view.Load().order.numbers, 1)
+	writeValues(t, items, ctx, "d", map[string]any{"n": 1})
+	writeValues(t, items, ctx, "e", map[string]any{nameField: "missing key"})
+	require.NoError(t, items.Delete(ctx, "a").Wait())
+	require.Equal(t, "dabc", read(old))
+	require.Equal(t, "ebdc", read(open()))
+	require.Same(t, base, items.view.Load().order.base)
+	q.Desc = true
+	require.Equal(t, "cdbe", read(open()))
+	q.Low = &column.Bound{Value: int64(1), ID: "b", Tuple: true, Inclusive: true}
+	require.Equal(t, "cdb", read(open()))
+	require.NoError(t, items.Restore(ctx, "a").Wait())
+	q.Low = nil
+	require.Equal(t, "cdbae", read(open()))
+}
+
+func TestOrderEditLimit(t *testing.T) {
+	items := benchmarkReadTable()
+	items.initColumns()
+	ctx := t.Context()
+	q := &column.Seek{Field: nameField, Text: true}
+	_, release, err := items.orderedCursor(ctx, q)
+	require.NoError(t, err)
+	release()
+	for i := range maxOrderEdits + 1 {
+		id := fmt.Sprintf("row-%04d", i)
+		require.NoError(t, items.apply(mutation{ID: id, Field: nameField, Value: cell{Type: items.fields[nameField].Kind, Text: "edited name"}, Stamp: stamp{Physical: 2, Actor: "edit"}}))
+	}
+	require.Nil(t, items.ordered)
+	q.Probe = true
+	next, _, err := items.orderedCursor(ctx, q)
+	require.NoError(t, err)
+	require.Nil(t, next)
+	next, release, err = items.orderedCursor(ctx, q)
+	require.NoError(t, err)
+	defer release()
+	row, ok := next()
+	require.True(t, ok)
+	require.Equal(t, "row-0000", row.ID())
+}
+
+func TestOrderProjection(t *testing.T) {
+	items := benchmarkReadTable()
+	items.initColumns()
+	for _, tc := range []struct {
+		name        string
+		desc        bool
+		first, step int
+	}{
+		{"ascending", false, 0, 1},
+		{"descending", true, blockRows - 1, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var value any
+			q := &column.Seek{Field: nameField, Text: true, Desc: tc.desc, Projection: &value}
+			next, release, err := items.orderedCursor(t.Context(), q)
+			require.NoError(t, err)
+			defer release()
+			var kept []any
+			for range 70 {
+				_, ok := next()
+				require.True(t, ok)
+				kept = append(kept, value)
+			}
+			for i, v := range kept {
+				require.Equal(t, fmt.Sprintf("row-%04d", tc.first+tc.step*i), v)
+			}
+		})
+	}
+}

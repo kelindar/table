@@ -268,7 +268,7 @@ func TestOrderedRows(t *testing.T) {
 	} {
 		t.Run(q, func(t *testing.T) {
 			out := mustRun(t, e, q)
-			assert.Equal(t, want, out.Values)
+			assert.Equal(t, want, pageValues(t, out))
 		})
 	}
 	e.Options.MaxBufferedBytes = 1
