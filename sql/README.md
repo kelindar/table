@@ -316,8 +316,7 @@ snapshot keeps one ordering. After a write, the next matching query
 merges up to 128 changed row IDs with the sorted snapshot. Larger batches
 and block replacements reset the index. Open cursors keep their original rows.
 
-The first page can use the index without a `WHERE` clause when the query
-has a `LIMIT`. Missing keys follow the requested `NULLS FIRST` or
+An ordered query can use the index without a `WHERE` clause or a `LIMIT`. Missing keys follow the requested `NULLS FIRST` or
 `NULLS LAST` ordering.
 
 Building the index takes O(n log n) time. The key array uses 16 bytes

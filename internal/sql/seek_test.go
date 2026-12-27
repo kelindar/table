@@ -58,8 +58,11 @@ func TestFirstPage(t *testing.T) {
 	for _, order := range []string{"n", "n DESC", "n DESC NULLS FIRST,_id DESC", "n NULLS LAST,_id DESC", "tag DESC NULLS LAST", "tag,_id DESC", "tag DESC NULLS FIRST,_id", "tag NULLS LAST"} {
 		t.Run(order, func(t *testing.T) {
 			query := "SELECT _id,n,tag FROM feed ORDER BY " + order
-			full := mustRun(t, e, query).Values
+			full := pageValues(t, mustRun(t, e, query))
 			require.Len(t, full, 27)
+			all := mustRun(t, e, query)
+			require.NotNil(t, all.Next)
+			assert.Equal(t, full, pageValues(t, all))
 			for i := range 2 {
 				first := mustRun(t, e, query+" LIMIT 4")
 				if i == 1 {
