@@ -734,3 +734,57 @@ func TestVersionBatch(t *testing.T) {
 	_, err = items.Version(t.Context(), v)
 	require.ErrorIs(t, err, ErrNotFound)
 }
+
+func TestVersionLeaderCancel(t *testing.T) {
+	items := orderedTable(t)
+	v := pin(t, items)
+	view := historical(t, items, v)
+	barrier := make(chan struct{})
+	defer close(barrier)
+	items.validation = &versionCheck{started: true, done: barrier}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	first := versionWait{ctx, make(chan struct{}, 1)}
+	second := versionWait{t.Context(), make(chan struct{}, 1)}
+	leader := make(chan error, 1)
+	go func() {
+		_, err := items.Version(first, v)
+		leader <- err
+	}()
+	<-first.ready
+	follower := make(chan *Table, 1)
+	go func() {
+		got, err := items.Version(second, v)
+		assert.NoError(t, err)
+		follower <- got
+	}()
+	<-second.ready
+	cancel()
+	require.ErrorIs(t, <-leader, context.Canceled)
+	require.Same(t, view, <-follower)
+}
+
+func TestVersionLoaderWait(t *testing.T) {
+	items := orderedTable(t)
+	v := pin(t, items)
+	root, _, err := items.readRoot(t.Context())
+	require.NoError(t, err)
+	_, done, load := items.store.versionSlot(items.id, v, root.Released)
+	require.True(t, load)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = items.loadVersion(ctx, root, v)
+	require.ErrorIs(t, err, context.Canceled)
+
+	waiting := versionWait{t.Context(), make(chan struct{}, 1)}
+	result := make(chan error, 1)
+	go func() {
+		_, err := items.loadVersion(waiting, root, v)
+		result <- err
+	}()
+	<-waiting.ready
+	require.NoError(t, items.store.Close(t.Context()))
+	items.store.finishVersion(done, nil)
+	require.ErrorIs(t, <-result, ErrClosed)
+}
