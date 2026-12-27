@@ -476,17 +476,45 @@ func (r *ranking) keepText(slot int, text string) string {
 	return codec.Borrow(r.text[slot])
 }
 
+// A single sort key can be tested on the stack before touching a heap
+// slot. In particular, vector distances need only one numeric read.
+func (r *ranking) candidate(b *binder, id string, reader *table.RowReader) []record.Value {
+	f := &r.terms[0]
+	var key record.Value
+	switch {
+	case b.key.name != "" && b.key.name == f.Name:
+		key = b.key.value
+	case f.Number != nil:
+		key.Real, key.Valid = f.Number(reader)
+	case f.Integer != nil:
+		key.Int, key.Valid = f.Integer(reader)
+	default:
+		key = f.Borrow(reader)
+	}
+	if len(r.terms) > 1 {
+		return r.tuple(key, id, reader)
+	}
+	if len(r.Ranks) == r.Limit {
+		top := r.Ranks[0]
+		if r.breakTie(f.Compare(&key, &r.keys[top]), id, top) >= 0 {
+			return nil
+		}
+	}
+	keys := r.slot()
+	keys[0] = key
+	return keys
+}
+
 // Reject a losing prefix before fetching secondary columns. Equal prefixes
 // still need the remaining terms and the implicit row ID tie-breaker.
-func (r *ranking) candidate(b *binder, id string, reader *table.RowReader) []record.Value {
+func (r *ranking) tuple(first record.Value, id string, reader *table.RowReader) []record.Value {
 	keys := r.slot()
+	keys[0] = first
 	full := len(r.Ranks) == r.Limit
 	order := 0
 	for j := range keys {
 		f := &r.terms[j]
-		if j == 0 && b.key.name != "" && b.key.name == f.Name {
-			keys[j] = b.key.value
-		} else {
+		if j > 0 {
 			keys[j] = f.Borrow(reader)
 		}
 		if !full || order != 0 {
