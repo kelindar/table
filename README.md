@@ -22,6 +22,10 @@ point them at the same bucket and prefix.
 - **[Versioning](#versioning)** lets you pin a table and reopen it later as a read-only snapshot.
 - **[Recovery](#pending-writes-and-recovery)** uses an optional local write-ahead log to replay pending uploads after a crash.
 
+<p align="center">
+  <img src=".github/architecture.svg" width="900" alt="Two Go processes run SQL and vector search locally. Both can flush and refresh. A flushes a price edit to S3. B refreshes and merges it with a title edit using field-level CRDTs.">
+</p>
+
 ## Quick Start
 
 Requires Go 1.27 or later.

@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="735" viewBox="0 0 1200 735" role="img" aria-labelledby="title desc">
+<title id="title">Local reads, shared storage</title>
+<desc id="desc">Each Go process runs SQL and vector search in memory. Both can flush and refresh. A flushes a new price to S3. B edits the title and refreshes. The field-level CRDT merge keeps both edits. Checkpoints and pinned versions reuse immutable data.</desc>
+<defs>
+  <linearGradient id="paper" x2="0" y2="1"><stop stop-color="#ffffff"/><stop offset="1" stop-color="#f8faff"/></linearGradient>
+  <linearGradient id="ocean" x2="1" y2=".3"><stop stop-color="#233c61"/><stop offset="1" stop-color="#314f78"/></linearGradient>
+  <style>
+    text{font-family:Inter,"Segoe UI","Open Sans",Arial,sans-serif;fill:#122645;font-size:21px}
+    .lead{font-size:45px;font-weight:700;letter-spacing:-1.8px}
+    .sub{font-size:23px;fill:#465c77}
+    .heading{font-size:27px;letter-spacing:-.6px;font-weight:700}
+    .cap{font-size:20px;font-weight:600}
+    .meta{font-size:19px;fill:#50647f}
+    .code{font-family:"SFMono-Regular",Consolas,"Liberation Mono",monospace;font-size:24px}
+    .line{fill:none;stroke:#3969d5;stroke-width:2.3;stroke-linecap:round;stroke-linejoin:round}
+    .white{fill:white}
+    .orange{fill:#b84115}
+    .teal{fill:#007260}
+  </style>
+  <g id="process">
+    <rect width="548" height="290" rx="22" fill="#fff" stroke="#c8d5e7" stroke-width="1.6"/>
+    <path fill="#eaf1ff" d="M1 57V22A21 21 0 0 1 22 1h504a21 21 0 0 1 21 21v35Z"/>
+    <path stroke="#c8d5e7" d="M1 57h546"/>
+    <g text-anchor="middle">
+      <path class="line" d="M94 76l-8 8 8 8m16-16 8 8-8 8m-5-20-6 24"/>
+      <g class="line" transform="translate(264 76)"><ellipse cx="10" cy="0" rx="10" ry="4"/><path d="M0 0v16a10 4 0 0 0 20 0V0M0 8a10 4 0 0 0 20 0"/></g>
+      <g class="line" transform="translate(434 75)"><path d="M2 17 12 1l10 16z"/><g fill="white"><circle cx="2" cy="17" r="4"/><circle cx="12" cy="1" r="4"/><circle cx="22" cy="17" r="4"/></g></g>
+      <text x="102" y="121" class="cap">Go API</text>
+      <text x="274" y="121" class="cap">SQL</text>
+      <text x="446" y="121" class="cap">Vector search</text>
+    </g>
+    <g transform="translate(0 -30)">
+    <rect x="27" y="174" width="494" height="89" rx="10" fill="#f0f4fa"/>
+    <rect x="27" y="212" width="494" height="51" fill="#fff"/>
+    <path d="M365 212h156v41q0 10-10 10H365z" fill="#ffdfcf"/>
+    <text class="code meta" x="44" y="200" style="font-size:19px">title</text>
+    <text class="code meta" x="383" y="200" style="font-size:19px">price</text>
+    <text class="code orange" font-weight="bold" x="383" y="245">$7.50</text>
+    </g>
+  </g>
+  <g id="grid" stroke="#cbd8e8" fill="none" stroke-width="1.4">
+    <rect x="27" y="174" width="494" height="89" rx="10"/><path d="M27 212h494M365 174v89"/>
+  </g>
+  <g id="shard" stroke="#a4d7ff" stroke-width="2" fill="#365c94"><rect width="30" height="38" rx="5"/><path d="M0 12h30M0 25h30M12 12v26"/></g>
+</defs>
+<rect width="1200" height="735" rx="24" fill="url(#paper)"/>
+<text class="lead" x="39" y="68">Local reads, shared storage</text>
+<text class="sub" x="41" y="111">Each process queries its own in-memory table. Field-level CRDTs merge edits.</text>
+<!-- Independent processes -->
+<g transform="translate(40 150)">
+  <use xlink:href="#process"/>
+  <text x="274" y="38" text-anchor="middle" class="heading">Go process A</text>
+  <use xlink:href="#grid" y="-30"/>
+  <text x="44" y="215" class="code">Time Machine</text>
+  <text x="274" text-anchor="middle" y="269" class="meta">A edits the price.</text>
+</g>
+<g transform="translate(612 150)">
+  <use xlink:href="#process"/>
+  <text x="274" y="38" text-anchor="middle" class="heading">Go process B</text>
+  <path d="M27 182h338v51H37q-10 0-10-10z" fill="#c8f4e7"/>
+  <use xlink:href="#grid" y="-30"/>
+  <text x="44" y="215" class="code teal" font-weight="bold">The Time Machine</text>
+  <text x="274" text-anchor="middle" y="269" class="meta">B edits the title. Both changes survive.</text>
+</g>
+<!-- Both processes synchronize through S3. -->
+<defs>
+<g id="sync" transform="translate(0 440)">
+  <text class="cap orange" text-anchor="end" x="-36" y="51">Flush</text>
+  <path d="M-12 0v75" stroke="#eb713c" stroke-width="4"/>
+  <path d="M-21 72h18l-9 16z" fill="#eb713c"/>
+  <path d="M12 88V13" stroke="#099984" stroke-width="4"/>
+  <path d="M3 16h18L12 0z" fill="#099984"/>
+  <text class="cap teal" x="36" y="51">Refresh</text>
+</g>
+</defs>
+<use xlink:href="#sync" x="314"/>
+<use xlink:href="#sync" x="886"/>
+<g transform="translate(0 -68)">
+<!-- Immutable objects and references -->
+<rect x="40" y="596" width="1120" height="170" rx="22" fill="url(#ocean)"/>
+<g transform="translate(73 622)" fill="none" stroke="#9cd4ff" stroke-width="2.5">
+  <ellipse cx="16" cy="4" rx="16" ry="5"/><path d="M0 4l4 23q12 7 24 0l4-23M2 15q14 8 28 0"/>
+</g>
+<text x="120" y="648" class="heading white">Shared S3 prefix</text>
+<g transform="translate(72 687)" stroke="#a9d9ff" stroke-width="2.3" stroke-linejoin="round">
+  <path d="M14 0h29v36h-6M7 6h29v36h-6" fill="#365c94"/>
+  <rect y="12" width="29" height="36" rx="4" fill="#264476"/>
+  <path d="M6 22h17M6 29h17M6 36h10"/>
+</g>
+<text class="cap white" x="130" y="720">Immutable segments</text>
+<path d="M351 715h120m-9-9 9 9-9 9" fill="none" stroke="#99b9dd" stroke-width="2.5"/>
+<text class="meta" style="fill:#c4dafa;font-size:18px" x="411" y="700" text-anchor="middle">Compaction</text>
+<use xlink:href="#shard" x="494" y="694"/>
+<use xlink:href="#shard" x="531" y="694"/>
+<text x="575" y="720" class="cap white">Checkpoint shards</text>
+<path d="M784 715h124" stroke="#a4bfe2" stroke-width="2.5" stroke-dasharray="6 6"/>
+<text class="meta" style="fill:#c4dafa;font-size:18px" x="846" y="700" text-anchor="middle">Shared data</text>
+<path d="M932 732v-36q0-4 4-4h20q4 0 4 4v36l-14-9z" fill="#365c94" stroke="#abdaff" stroke-linejoin="round" stroke-width="2.5"/>
+<text x="975" y="720" class="cap white">Pinned versions</text>
+</g>
+</svg>
