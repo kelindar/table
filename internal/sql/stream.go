@@ -40,7 +40,7 @@ func (s *rowStream) open(ctx context.Context, t *table.Table, out Result, size i
 	}
 	if s.order != nil {
 		if s.meter != nil {
-			s.meter.Index = s.order.Field
+			s.meter.Index = s.order.IndexName()
 		}
 		for _, f := range s.fields {
 			switch f.Name {

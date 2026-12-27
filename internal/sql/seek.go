@@ -3,6 +3,7 @@ package sql
 import (
 	"database/sql/driver"
 
+	"github.com/kelindar/table"
 	"github.com/kelindar/table/internal/column"
 	"github.com/kelindar/table/internal/sql/plan"
 	ast "github.com/rqlite/sql"
@@ -10,9 +11,13 @@ import (
 
 // Seek only through direct, binary-ordered columns. The ordinary binder
 // validates the predicate first. Unsupported shapes keep the heap plan.
-func (r *ranking) seek(where ast.Expr, args []driver.NamedValue) *column.Seek {
+func (r *ranking) seek(where ast.Expr, args []driver.NamedValue, schema table.Schema) *column.Seek {
 	f := r.terms[0]
-	if f.NoCase || f.Name == "" || f.Name == "_id" || f.Kind != kindInteger && f.Kind != kindText {
+	switch f.Name {
+	case "", "_id":
+		return nil
+	}
+	if f.NoCase || f.Kind != kindInteger && f.Kind != kindText {
 		return nil
 	}
 	q := &column.Seek{Probe: true, Field: f.Name, Text: f.Kind == kindText, Desc: f.Desc, ReverseID: f.Desc, NullsHigh: f.NullsLast != f.Desc}
@@ -27,7 +32,7 @@ func (r *ranking) seek(where ast.Expr, args []driver.NamedValue) *column.Seek {
 	default:
 		return nil
 	}
-	input := binder{args: args}
+	input := binder{args: args, schema: schema}
 	if where != nil && !input.bounds(q, where) {
 		return nil
 	}
@@ -43,6 +48,8 @@ func (b *binder) bounds(q *column.Seek, x ast.Expr) bool {
 	switch {
 	case !ok:
 		return false
+	case n.Op == ast.EQ:
+		return b.prefix(q, n)
 	case n.Op == ast.AND:
 		return b.bounds(q, n.X) && b.bounds(q, n.Y)
 	case n.Op == ast.GT || n.Op == ast.GE:
@@ -88,4 +95,26 @@ func (b *binder) boundColumn(q *column.Seek, left, right ast.Expr, out *column.B
 	}
 	value, err := b.Value(right)
 	return err == nil && out.Set(value, q.Text)
+}
+
+// One exact equality on another stored column selects a sorted partition.
+func (b *binder) prefix(q *column.Seek, n *ast.BinaryExpr) bool {
+	field, ok := n.X.(*ast.Ident)
+	if !ok || field.Name == q.Field || q.Prefix != "" || !plan.IsValue(n.Y) {
+		return false
+	}
+	value, err := b.Value(n.Y)
+	if err != nil {
+		return false
+	}
+	switch b.schema[field.Name] {
+	case "INTEGER":
+		_, ok = value.(int64)
+	case "TEXT":
+		_, ok = value.(string)
+	default:
+		return false
+	}
+	q.Prefix, q.Equal = field.Name, value
+	return ok
 }

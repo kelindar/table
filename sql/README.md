@@ -312,7 +312,8 @@ ORDER BY position;
 A pinned view builds an in-memory index on the first eligible query.
 A live table waits for a second request on the same snapshot so a single
 query between writes avoids the cost of sorting the whole table. Each
-snapshot keeps one ordering. After a write, the next matching query
+snapshot keeps up to two orderings, evicting the least recently used.
+After a write, the next query matching the most recent ordering
 merges up to 128 changed row IDs with the sorted snapshot. Larger batches
 and block replacements reset the index. Open cursors keep their original rows.
 
@@ -327,6 +328,12 @@ Use direct column comparisons with matching parameter types. For a tuple
 cursor, sort both keys in the same direction. Other predicates, custom
 collations, grouped queries and queries with resource limits use the
 regular execution path.
+
+A single equality on another INTEGER or TEXT column can select a sorted
+partition. For example, `WHERE team = ? AND ordinal >= ? ORDER BY ordinal`
+uses one index for all teams. EXPLAIN ANALYZE reports both columns when
+the query uses this index. A contiguous range applies OFFSET by slicing
+the index. With pending edits, OFFSET counts the rows after the merge.
 
 ## Distinct values
 

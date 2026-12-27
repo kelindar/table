@@ -25,6 +25,10 @@ type entry[T cmp.Ordered] struct {
 // The high page bit marks a missing key without growing every entry.
 const missingPage uint32 = 1 << 31
 
+type partition struct {
+	start, end, missing int
+}
+
 type orderedIndex struct {
 	snapshotRows
 	base      *orderedIndex
@@ -32,6 +36,8 @@ type orderedIndex struct {
 	nullsHigh bool
 	missing   int
 	field     string
+	prefix    string
+	groups    map[any]partition
 	reverseID bool
 	numbers   []entry[int64]
 	labels    []entry[string]
@@ -82,7 +88,7 @@ func (t *Table) changeOrder(id string) {
 }
 
 func (idx *orderedIndex) matches(q *column.Seek) bool {
-	return idx != nil && idx.field == q.Field && idx.reverseID == q.ReverseID && idx.nullsHigh == q.NullsHigh
+	return idx != nil && idx.field == q.Field && idx.prefix == q.Prefix && idx.reverseID == q.ReverseID && idx.nullsHigh == q.NullsHigh
 }
 
 // The caller holds the row read lock. Share just the changed rows between
@@ -149,6 +155,7 @@ func (v *readView) indexFor(ctx context.Context, t *Table, q *column.Seek, count
 		return nil, nil
 	}
 	idx = &orderedIndex{snapshotRows: v.snapshotRows, base: v.base, changed: v.changed}
+	idx.prefix = q.Prefix
 	idx.field, idx.reverseID, idx.nullsHigh = q.Field, q.ReverseID, q.NullsHigh
 	if q.Text {
 		idx.labels = buildOrder[string](ctx, t, idx, q, count)
@@ -164,6 +171,10 @@ func (v *readView) indexFor(ctx context.Context, t *Table, q *column.Seek, count
 
 func buildOrder[T cmp.Ordered](ctx context.Context, t *Table, v *orderedIndex, q *column.Seek, count int) []entry[T] {
 	entries := make([]entry[T], 0, count)
+	var groups map[any][]entry[T]
+	if q.Prefix != "" {
+		groups = make(map[any][]entry[T])
+	}
 	var reader RowReader
 	row := t.row("", nil)
 	add := func(loc location) {
@@ -174,7 +185,12 @@ func buildOrder[T cmp.Ordered](ctx context.Context, t *Table, v *orderedIndex, q
 			loc.page |= missingPage
 			v.missing++
 		}
-		entries = append(entries, entry[T]{key, loc})
+		e := entry[T]{key, loc}
+		if groups == nil {
+			entries = append(entries, e)
+		} else if prefix, valid := prefixValue(&reader, q); valid {
+			groups[prefix] = append(groups[prefix], e)
+		}
 	}
 	for i, p := range v.pages {
 		if ctx.Err() != nil {
@@ -188,9 +204,37 @@ func buildOrder[T cmp.Ordered](ctx context.Context, t *Table, v *orderedIndex, q
 		}
 		add(location{0, uint32(i)})
 	}
-	slices.SortFunc(entries, func(a, b entry[T]) int {
-		return compareEntry(a, v, b, v)
-	})
+	return sortGroups(v, entries, groups)
+}
+
+func prefixValue(reader *RowReader, q *column.Seek) (any, bool) {
+	if _, ok := q.Equal.(string); ok {
+		return reader.Get[string](q.Prefix)
+	}
+	return reader.Get[int64](q.Prefix)
+}
+
+// Pack all equality values into one index so changing the bound parameter
+// needs only a map lookup and a binary search within that partition.
+func sortGroups[T cmp.Ordered](v *orderedIndex, entries []entry[T], groups map[any][]entry[T]) []entry[T] {
+	compare := func(a, b entry[T]) int { return compareEntry(a, v, b, v) }
+	if groups == nil {
+		slices.SortFunc(entries, compare)
+		return entries
+	}
+	v.groups = make(map[any]partition, len(groups))
+	for k, group := range groups {
+		slices.SortFunc(group, compare)
+		part := partition{start: len(entries)}
+		for _, e := range group {
+			if e.page&missingPage != 0 {
+				part.missing++
+			}
+		}
+		entries = append(entries, group...)
+		part.end = len(entries)
+		v.groups[k] = part
+	}
 	return entries
 }
 
@@ -212,13 +256,19 @@ func compareEntry[T cmp.Ordered](a entry[T], left *orderedIndex, b entry[T], rig
 }
 
 func restrict[T cmp.Ordered](v *orderedIndex, q *column.Seek, entries []entry[T]) []entry[T] {
+	missing := v.missing
+	if v.groups != nil {
+		part := v.groups[q.Equal]
+		entries = entries[part.start:part.end]
+		missing = part.missing
+	}
 	if q.Low == nil && q.High == nil {
 		return entries
 	}
 	if v.nullsHigh {
-		entries = entries[:len(entries)-v.missing]
+		entries = entries[:len(entries)-missing]
 	} else {
-		entries = entries[v.missing:]
+		entries = entries[missing:]
 	}
 	search := func(bound *column.Bound, upper bool) int {
 		key, ok := bound.Value.(T)

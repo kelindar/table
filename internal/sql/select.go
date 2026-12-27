@@ -259,7 +259,7 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 	case len(n.OrderingTerms) > 0:
 		err = s.bindOrder(ctx, b, n.OrderingTerms)
 		if err == nil && b.mode == directSelect && b.schema != nil && optimize && ids == nil {
-			s.order = s.ranked.seek(n.WhereExpr, filterArgs)
+			s.order = s.ranked.seek(n.WhereExpr, filterArgs, b.schema)
 		}
 	}
 	if err == nil {

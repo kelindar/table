@@ -112,6 +112,10 @@ func BenchmarkOrderIndex(b *testing.B) {
 			benchmarkBuild(b, pinned, v, q)
 		})
 	}
+	b.Run("partition", func(b *testing.B) {
+		q := &column.Seek{Field: nameField, Text: true, Prefix: "n", Equal: int64(42)}
+		benchmarkBuild(b, pinned, v, q)
+	})
 	for _, indexed := range []bool{false, true} {
 		b.Run(fmt.Sprintf("Write/rebuild=%t", indexed), func(b *testing.B) {
 			benchmarkOrderWrite(b, items, id, indexed)
@@ -132,7 +136,7 @@ func benchmarkBuild(b *testing.B, pinned *Table, v *readView, q *column.Seek) {
 	b.ReportAllocs()
 	var bytes int
 	for b.Loop() {
-		v.order = nil
+		v.order, v.previous = nil, nil
 		next, release, err := pinned.orderedCursor(ctx, q)
 		if err != nil {
 			b.Fatal(err)
@@ -397,4 +401,39 @@ func TestOrderEviction(t *testing.T) {
 	open(c)
 	require.Same(t, first, open(a))
 	require.NotSame(t, second, open(b))
+}
+
+func TestOrderPartition(t *testing.T) {
+	items := orderedTable(t)
+	ctx := t.Context()
+	for i, id := range []string{"a", "b", "c", "d"} {
+		writeValues(t, items, ctx, id, map[string]any{"n": i % 2, nameField: id})
+	}
+	q := &column.Seek{Field: nameField, Text: true, Prefix: "n", Equal: int64(0)}
+	read := func() string {
+		next, release, err := items.orderedCursor(ctx, q)
+		require.NoError(t, err)
+		defer release()
+		var ids string
+		for row, ok := next(); ok; row, ok = next() {
+			ids += row.ID()
+		}
+		return ids
+	}
+	require.Equal(t, "ac", read())
+	base := items.view.Load().order
+	q.Equal = int64(1)
+	require.Equal(t, "bd", read())
+	require.Same(t, base, items.view.Load().order)
+	writeValues(t, items, ctx, "a", map[string]any{"n": 1})
+	require.Equal(t, "abd", read())
+	q.Equal = int64(0)
+	require.Equal(t, "c", read())
+	q.Equal = int64(3)
+	require.Empty(t, read())
+	writeValues(t, items, ctx, "e", map[string]any{nameField: "a"})
+	q = &column.Seek{Field: "n", Prefix: nameField, Equal: "a", Low: &column.Bound{Value: int64(0)}}
+	require.Equal(t, "a", read())
+	q.Low = nil
+	require.Equal(t, "ea", read())
 }
