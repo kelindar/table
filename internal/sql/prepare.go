@@ -125,6 +125,9 @@ func rows(ctx context.Context, t *table.Table, c *catalog, ids []string) iter.Se
 // A pool entry is exclusive to one execution, through Rows.Close for a
 // stream. Bound readers and runner scratch are not safe to share.
 type execution struct {
+	stream     rowStream
+	release    func()
+	recycle    func()
 	binding    binder
 	reader     table.RowReader
 	projection projection
@@ -141,6 +144,7 @@ func (b *binder) rowReader() *table.RowReader {
 }
 
 func (e *execution) reset() {
+	e.stream.reset()
 	e.binding = binder{}
 	e.reader = table.RowReader{}
 	if e.projection.groups != nil {
@@ -268,15 +272,19 @@ func (s *Statement) execute(ctx context.Context, b binder, t *table.Table) (Resu
 		state.reset()
 		s.pool.Put(state)
 	} else {
-		pool := s.pool
-		release := out.Release
-		out.Release = func() {
-			if release != nil {
-				release()
+		state.release = out.Release
+		if state.recycle == nil {
+			pool := s.pool
+			state.recycle = func() {
+				if state.release != nil {
+					state.release()
+					state.release = nil
+				}
+				state.reset()
+				pool.Put(state)
 			}
-			state.reset()
-			pool.Put(state)
 		}
+		out.Release = state.recycle
 	}
 	return out, err
 }

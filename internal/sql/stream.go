@@ -15,6 +15,8 @@ import (
 // A stream owns its snapshot and reusable projection buffer.
 type rowStream struct {
 	*binder
+	ctx           context.Context
+	read          func([]driver.Value) error
 	order         *column.Seek
 	key, id       any
 	fields        []record.Expression
@@ -23,6 +25,41 @@ type rowStream struct {
 	reader        *table.RowReader
 	wide          *widePlan
 	values        []any
+}
+
+func (b *binder) streamFor(plan *selection, reader *table.RowReader) *rowStream {
+	var s *rowStream
+	if b.execution == nil {
+		s = new(rowStream)
+	} else {
+		s = &b.execution.stream
+	}
+	s.binder, s.reader = b, reader
+	s.fields, s.order, s.wide = plan.fields, plan.order, plan.wide
+	s.limit, s.offset = plan.limit, plan.offset
+	return s
+}
+
+// The execution is exclusive through Close. Keep only the reusable callback
+// and bounded private scratch, never the previous cursor, context or rows.
+func (s *rowStream) reset() {
+	values := s.values
+	switch {
+	case len(values) > 128:
+		values = nil
+	case s.wide != nil:
+		clear(values)
+	default:
+		budget := 64 << 10
+		for i, v := range values {
+			if buf, ok := v.([]byte); ok && cap(buf) <= budget {
+				budget -= cap(buf)
+			} else {
+				values[i] = nil
+			}
+		}
+	}
+	*s = rowStream{values: values, read: s.read}
 }
 
 func (s *rowStream) open(ctx context.Context, t *table.Table, out Result, size int) (Result, error) {
@@ -56,15 +93,19 @@ func (s *rowStream) open(ctx context.Context, t *table.Table, out Result, size i
 }
 
 func (s *rowStream) rows(ctx context.Context) func([]driver.Value) error {
-	if s.wide != nil {
+	if s.wide != nil && len(s.values) != len(s.fields) {
 		s.values = make([]any, len(s.fields))
 	}
-	return func(dest []driver.Value) error {
-		if err := s.advance(ctx); err != nil {
-			return err
+	s.ctx = ctx
+	if s.read == nil {
+		s.read = func(dest []driver.Value) error {
+			if err := s.advance(s.ctx); err != nil {
+				return err
+			}
+			return s.project(dest)
 		}
-		return s.project(dest)
 	}
+	return s.read
 }
 
 func (s *rowStream) project(dest []driver.Value) error {
@@ -106,7 +147,7 @@ func (s *rowStream) blob(i int, name string) any {
 	if !ok {
 		return nil
 	}
-	if s.values == nil {
+	if len(s.values) != 2*len(s.fields) {
 		s.values = make([]any, 2*len(s.fields))
 	}
 	// Keep two boxed lengths for alternating payload sizes. Both
