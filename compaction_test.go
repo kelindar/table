@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math/rand/v2"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -242,10 +244,10 @@ func TestCheckpointInvalid(t *testing.T) {
 		clock stamp
 		row   recordState
 	}{
-		{"missing clock", stamp{}, recordState{Existence: clock}},
-		{"bad actor", stamp{Physical: 1}, recordState{Existence: clock}},
-		{"future row", clock, recordState{Existence: stamp{Physical: 2, Actor: clock.Actor}}},
-		{"missing payload", clock, recordState{Existence: clock, Fields: map[string]stamp{nameField: clock}}},
+		{"missing clock", stamp{}, recordState{Fields: codec.Fields{Existence: clock}}},
+		{"bad actor", stamp{Physical: 1}, recordState{Fields: codec.Fields{Existence: clock}}},
+		{"future row", clock, recordState{Fields: codec.Fields{Existence: stamp{Physical: 2, Actor: clock.Actor}}}},
+		{"missing payload", clock, recordState{Fields: testFields(map[string]stamp{nameField: clock}, clock)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			meta := diskCheckpoint{SchemaHash: items.hash, MaxClock: tc.clock, Records: map[string]recordState{"x": tc.row}}
@@ -304,11 +306,11 @@ func TestCheckpointLists(t *testing.T) {
 
 func TestMergePayload(t *testing.T) {
 	clock := stamp{Physical: 1, Actor: "w"}
-	restored := recordState{Existence: clock, Exists: true}
+	restored := recordState{Fields: codec.Fields{Existence: clock}, Exists: true}
 	got, err := checkpoint.MergeRecord(recordState{}, restored, nil)
 	require.NoError(t, err)
 	assert.Equal(t, restored, got)
-	restored.Fields = map[string]stamp{nameField: clock}
+	restored.Fields = testFields(map[string]stamp{nameField: clock}, clock)
 	restored.Payload = codec.Compress([]byte("{}"))
 	items := Table{records: map[string]recordState{"x": {}}}
 	err = items.mergeCheckpoint(diskCheckpoint{Records: map[string]recordState{"x": restored}})
@@ -464,5 +466,79 @@ func TestCheckpointIndexRace(t *testing.T) {
 			require.NoError(t, peer.compact(ctx))
 			require.Empty(t, server.ListObjects(a.key("segments/")))
 		})
+	}
+}
+
+// BenchmarkReadTail compares point reads with and without a writer flushing
+// and checkpointing a different row. Allocation counters include both workers.
+func BenchmarkReadTail(b *testing.B) {
+	ctx := b.Context()
+	server, bucket := testBucket(b)
+	server.SetRequestLogging(false)
+	s := mustStore(b, "s3://table-test/latency", WithBucket(bucket), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
+	defer func() { assert.NoError(b, s.Close(ctx)) }()
+	t := mustOpen(ctx, b, s, "items", Schema{nameField: textType, scoreField: realType})
+	ids := seedCatalog(b, t, 10000, 2)
+	require.NoError(b, t.runActive(ctx, t.compact))
+	for _, busy := range []bool{false, true} {
+		b.Run(fmt.Sprintf("compact=%t", busy), func(b *testing.B) {
+			if busy {
+				stop := checkpointContinuously(b, t, ids[1])
+				defer stop()
+			}
+			measureReadTail(b, t, ids[0])
+		})
+	}
+}
+
+func measureReadTail(b *testing.B, t *Table, id string) {
+	ctx := b.Context()
+	var samples [32768]int64
+	for i := 0; b.Loop(); i++ {
+		start := time.Now()
+		_, err := t.Read(ctx, id)
+		elapsed := time.Since(start).Nanoseconds()
+		// Reservoir sampling covers the entire run with bounded memory.
+		slot := i
+		if i >= len(samples) {
+			slot = rand.IntN(i + 1)
+		}
+		if slot < len(samples) {
+			samples[slot] = elapsed
+		}
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+	reportLatency(b, samples[:min(b.N, len(samples))])
+}
+
+func checkpointContinuously(b *testing.B, t *Table, id string) func() {
+	ctx := b.Context()
+	var stop atomic.Bool
+	var cycles int
+	var err error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for !stop.Load() {
+			_, r := t.Write(ctx, id, func(row *Row) error { return row.Set(scoreField, -cycles-1) })
+			if err = r.err; err != nil {
+				return
+			}
+			if err = t.store.Flush(ctx); err != nil {
+				return
+			}
+			if err = t.runActive(ctx, t.compact); err != nil {
+				return
+			}
+			cycles++
+		}
+	}()
+	return func() {
+		stop.Store(true)
+		<-done
+		require.NoError(b, err)
+		b.ReportMetric(float64(cycles), "cycles")
 	}
 }

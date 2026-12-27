@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"fmt"
 	"math"
+	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -31,7 +33,7 @@ func BenchmarkSQL(b *testing.B) {
 	db := tablesql.Open(store)
 	defer func() { require.NoError(b, db.Close()) }()
 
-	items, id, err := seedItems(ctx, store)
+	items, id, err := seedItems(ctx, store, 1000)
 	require.NoError(b, err)
 
 	_, err = db.Exec("CREATE TABLE events (label TEXT CHECK (label IN ('A','B','C')),doc JSON)")
@@ -631,4 +633,73 @@ func compareQueries(b *testing.B, db *sql.DB, query string, arg any, native func
 			}
 		})
 	}
+}
+
+// BenchmarkSQLScale separates indexed reads, full scans, and bounded vs
+// unbounded sorting. Setup and statement preparation are outside b.Loop.
+func BenchmarkSQLScale(b *testing.B) {
+	n := 1000
+	if value := os.Getenv("TABLE_BENCH_ROWS"); value != "" {
+		size, err := strconv.Atoi(value)
+		require.NoError(b, err)
+		require.GreaterOrEqual(b, size, 10)
+		n = size
+	}
+	ctx := b.Context()
+	server := mock.New("table-scale", "us-east-1")
+	defer server.Close()
+	server.SetRequestLogging(false)
+	key := aws.DeriveKey(server.URL(), "access", "secret", "us-east-1", "s3")
+	store, err := table.New("s3://table-scale/bench", table.WithBucket(s3.NewBucket(key, "table-scale")), table.WithRefreshInterval(time.Hour), table.WithFlushInterval(time.Hour))
+	require.NoError(b, err)
+	defer func() { require.NoError(b, store.Close(ctx)) }()
+	db := tablesql.Open(store)
+	defer db.Close()
+	_, id, err := seedItems(ctx, store, n)
+	require.NoError(b, err)
+	for _, tc := range []struct {
+		name, query string
+		args        []any
+		want        float64
+	}{
+		{"id", "SELECT score FROM items WHERE _id=?", []any{id}, float64(n - 1)},
+		{"sum", "SELECT SUM(score) FROM items", nil, float64(n) * float64(n-1) / 2},
+		{"filter", "SELECT COUNT(*) FROM items WHERE score>=?", []any{n - 10}, 10},
+		{"top", "SELECT score FROM items ORDER BY name LIMIT 1", nil, 0},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			stmt, err := db.PrepareContext(ctx, tc.query)
+			require.NoError(b, err)
+			defer stmt.Close()
+			var got float64
+			for b.Loop() {
+				if err := stmt.QueryRowContext(ctx, tc.args...).Scan(&got); err != nil || got != tc.want {
+					b.Fatal(got, err)
+				}
+			}
+		})
+	}
+	b.Run("sort", func(b *testing.B) {
+		stmt, err := db.PrepareContext(ctx, "SELECT name FROM items ORDER BY name")
+		require.NoError(b, err)
+		defer stmt.Close()
+		for b.Loop() {
+			rows, err := stmt.QueryContext(ctx)
+			if err != nil {
+				b.Fatal(err)
+			}
+			var prev, name string
+			count := 0
+			for rows.Next() {
+				if err := rows.Scan(&name); err != nil || name <= prev {
+					b.Fatal(name, prev, err)
+				}
+				prev = name
+				count++
+			}
+			if err := rows.Err(); err != nil || count != n {
+				b.Fatal(count, err)
+			}
+		}
+	})
 }

@@ -50,7 +50,7 @@ func main() {
 			log.Fatal(err)
 		}
 	}
-	t, id, err := seedItems(ctx, store)
+	t, id, err := seedItems(ctx, store, 1000)
 	if err != nil {
 		log.Fatal(err)
 	}

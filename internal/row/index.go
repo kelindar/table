@@ -12,22 +12,26 @@ import (
 // Pages are immutable. The table owns the visibility masks separately,
 // so old rows and cursors need no locks to read a superseded slot.
 type liveBlock struct {
+	fields   codec.FieldColumn
 	attached bitmap.Bitmap
 	Visible  bitmap.Bitmap
+	number   int
 	used     int
 }
 
 // Index tracks live row locations. Its zero value only counts visible rows.
 type Index struct {
+	cold    directory
+	Layouts codec.Layouts
 	Visible int
 	Pages   map[*column.Block]*liveBlock
-	Delta   map[string]struct{}
+	Packed  map[string]*column.Ref
 	Limit   int
 }
 
-// NewIndex reconstructs page membership from a loaded directory.
+// NewIndex moves packed rows into the index, leaving only the delta in records.
 func NewIndex(records map[string]codec.Record, defs map[string]schema.Definition) Index {
-	x := Index{Pages: make(map[*column.Block]*liveBlock), Delta: make(map[string]struct{}), Limit: BlockRows}
+	x := Index{Pages: make(map[*column.Block]*liveBlock), Packed: make(map[string]*column.Ref, len(records)), Limit: BlockRows}
 	// Bound large vector pages even when the original frames compress well.
 	width := 0
 	for _, d := range defs {
@@ -37,23 +41,64 @@ func NewIndex(records map[string]codec.Record, defs map[string]schema.Definition
 		x.Limit = max(1, min(BlockRows, (4<<20)/width))
 	}
 	for id, r := range records {
-		x.Change(id, codec.Record{}, r)
+		if r.Exists {
+			x.Visible++
+		}
+		if r.Base != nil {
+			x.add(id, r)
+			delete(records, id)
+		}
 	}
 	return x
 }
 
-// Each ID belongs to one page or to the delta, including deleted rows.
+// PackedLen includes both the original blocks and subsequent batches.
+func (x *Index) PackedLen() int { return len(x.Packed) + x.cold.count }
+
+// Location returns an attached slot by value, avoiding allocations on reads.
+func (x *Index) Location(id string) column.Ref {
+	if ref := x.Packed[id]; ref != nil {
+		return *ref
+	}
+	return x.resident(id)
+}
+
+func (x *Index) resident(id string) column.Ref {
+	ref := x.cold.find(id)
+	if ref.Block != nil && x.Pages[ref.Block].attached.Contains(ref.Slot) {
+		return ref
+	}
+	return column.Ref{}
+}
+
+// Lookup reconstructs a packed record from its slot. Only unsealed rows
+// and rows awaiting evacuation need a full record in the delta.
+func (x *Index) Lookup(delta map[string]codec.Record, id string) (codec.Record, bool) {
+	if ref := x.Packed[id]; ref != nil {
+		return x.Pages[ref.Block].record(ref), true
+	}
+	if ref := x.resident(id); ref.Block != nil {
+		return x.Pages[ref.Block].record(new(ref)), true
+	}
+	r, ok := delta[id]
+	return r, ok
+}
+
+func (p *liveBlock) record(ref *column.Ref) codec.Record {
+	return codec.Record{Base: ref, Fields: p.fields.At(ref.Slot), Exists: p.Visible.Contains(ref.Slot)}
+}
+
 func (x *Index) add(id string, r codec.Record) {
 	ref := r.Base
-	if _, pending := x.Delta[id]; ref == nil || pending {
-		x.Delta[id] = struct{}{}
-		return
+	if ref.Block.IDs == "" {
+		x.Packed[id] = ref
 	}
 	p := x.Pages[ref.Block]
 	if p == nil {
-		p = new(liveBlock)
+		p = &liveBlock{fields: codec.NewFieldColumn(ref.Block.Len())}
 		x.Pages[ref.Block] = p
 	}
+	p.fields.Set(ref.Slot, r.Fields)
 	if !p.attached.Contains(ref.Slot) {
 		p.attached.Set(ref.Slot)
 		p.used++
@@ -66,7 +111,7 @@ func (x *Index) add(id string, r codec.Record) {
 }
 
 // Change updates membership after a mutation or checkpoint merge.
-func (x *Index) Change(id string, before, r codec.Record) {
+func (x *Index) Change(delta map[string]codec.Record, id string, before, r codec.Record) {
 	if before.Exists != r.Exists {
 		if r.Exists {
 			x.Visible++
@@ -74,18 +119,39 @@ func (x *Index) Change(id string, before, r codec.Record) {
 			x.Visible--
 		}
 	}
-	if x.Pages == nil {
+	if old := before.Base; old != nil {
+		p := x.Pages[old.Block]
+		switch {
+		case p == nil || !p.attached.Contains(old.Slot):
+			// An evacuated row stays in the delta on a visibility change.
+			if old == r.Base {
+				delta[id] = r
+				return
+			}
+		case old == r.Base:
+			x.add(id, r)
+			return
+		default:
+			x.detach(delta, old)
+		}
+	}
+	if x.Pages == nil || r.Base == nil {
+		delta[id] = r
 		return
 	}
-	old := before.Base
-	if old != nil && old != r.Base && x.Pages[old.Block] != nil {
-		x.detach(old, x.Pages[old.Block])
-	}
+	delete(delta, id)
 	x.add(id, r)
 }
 
 // Evacuate sparse pages to avoid retaining a whole page for a single row.
-func (x *Index) detach(old *column.Ref, p *liveBlock) {
+func (x *Index) detach(delta map[string]codec.Record, old *column.Ref) {
+	p := x.Pages[old.Block]
+	if p.number != 0 {
+		x.cold.count--
+	} else {
+		delete(x.Packed, old.ID)
+	}
+	p.fields.Set(old.Slot, codec.Fields{})
 	p.Visible.Remove(old.Slot)
 	p.attached.Remove(old.Slot)
 	p.used--
@@ -93,7 +159,18 @@ func (x *Index) detach(old *column.Ref, p *liveBlock) {
 		return
 	}
 	delete(x.Pages, old.Block)
-	p.attached.Range(func(i uint32) { x.Delta[old.Block.Refs[i].ID] = struct{}{} })
+	if p.number != 0 {
+		x.cold.blocks[p.number-1] = nil
+		x.cold.count -= p.used
+		if x.cold.count == 0 {
+			x.cold = directory{}
+		}
+	}
+	p.attached.Range(func(i uint32) {
+		ref := old.Block.RefAt(i)
+		delete(x.Packed, ref.ID)
+		delta[ref.ID] = p.record(&ref)
+	})
 }
 
 // Batch holds immutable inputs so packing can proceed after writes resume.
@@ -102,11 +179,11 @@ type Batch struct {
 	rows  []blockInput
 }
 
-// Freeze selects a full batch of pending rows. The stamp maps are only read here.
+// Freeze selects a full batch of pending rows. The field stamps are only read here.
 func (x *Index) Freeze(records map[string]codec.Record, defs map[string]schema.Definition) Batch {
 	n := x.Limit
 	refs := make([]column.Ref, 0, n)
-	for id := range x.Delta {
+	for id := range records {
 		refs = append(refs, column.Ref{ID: id, Slot: uint32(len(refs))})
 		if len(refs) == n {
 			break
@@ -132,13 +209,12 @@ func (b *Batch) Build(defs map[string]schema.Definition) error {
 func (b *Batch) Install(records map[string]codec.Record, x *Index) {
 	for i, old := range b.rows {
 		ref := &b.Block.Refs[i]
-		r := records[ref.ID]
-		if r.Base != old.Base || !bytes.Equal(r.Payload, old.Payload) {
+		r, ok := records[ref.ID]
+		if !ok || r.Base != old.Base || !bytes.Equal(r.Payload, old.Payload) {
 			continue
 		}
 		r.Base, r.Payload = ref, nil
-		records[ref.ID] = r
-		delete(x.Delta, ref.ID)
+		delete(records, ref.ID)
 		x.add(ref.ID, r)
 	}
 }

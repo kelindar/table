@@ -52,26 +52,27 @@ func TestColumnInput(t *testing.T) {
 		require.Error(t, err)
 	}
 	tbl.initColumns()
-	require.Contains(t, tbl.columns.Delta, "bad")
+	require.Contains(t, tbl.records, "bad")
 	require.NotEmpty(t, tbl.records["bad"].Payload)
 }
 
 func TestColumnMerge(t *testing.T) {
 	tbl := benchmarkReadTable()
-	tbl.initColumns()
 	other := benchmarkReadTable()
 	other.initColumns()
 	const id = "row-0021"
-	r := other.records[id]
+	r := other.record(id)
+	tbl.records["extra"] = tbl.records[id]
 	delete(tbl.records, id)
 	// Start with a separate, valid index that lacks the incoming ID.
 	tbl.initColumns()
 	require.NoError(t, tbl.mergeCheckpoint(diskCheckpoint{Records: map[string]recordState{id: r}}))
-	require.Equal(t, r.Base, tbl.records[id].Base)
+	require.Equal(t, r.Base, tbl.record(id).Base)
 	require.Len(t, tbl.columns.Pages, 2)
-	before := tbl.records[id]
-	r.Fields[scoreField] = stamp{Physical: 3, Actor: "other-column-writer"}
-	r.Fields[nameField] = r.Fields[scoreField]
+	before := tbl.record(id)
+	otherStamp := stamp{Physical: 3, Actor: "other-column-writer"}
+	r.Advance(scoreField, otherStamp)
+	r.Advance(nameField, otherStamp)
 	merged, err := checkpoint.MergeRecord(recordState{Base: before.Base}, r, tbl.fields)
 	require.NoError(t, err)
 	require.Nil(t, merged.Base)
@@ -81,7 +82,7 @@ func TestColumnMerge(t *testing.T) {
 	require.Equal(t, 21.0, value)
 	_, err = checkpoint.MergeRecord(recordState{Payload: []byte{1}}, r, tbl.fields)
 	require.Error(t, err)
-	r.Fields = map[string]stamp{"absent": {Physical: 4, Actor: "other-column-writer"}}
+	r.Fields = testFields(map[string]stamp{"absent": {Physical: 4, Actor: "other-column-writer"}})
 	_, err = checkpoint.MergeRecord(recordState{}, r, tbl.fields)
 	require.ErrorIs(t, err, ErrInvalidSegment)
 }

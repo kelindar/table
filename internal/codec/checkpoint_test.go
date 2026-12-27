@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 
@@ -12,41 +13,66 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The alias uses the original reflective codec for wire compatibility checks.
-type checkpointWire Checkpoint
+// Keep the original map-based representation independent of the live record.
+type checkpointWire struct {
+	SchemaHash uint64
+	Coverage   []string
+	MaxClock   Stamp
+	Records    map[string]wireRecord
+}
+
+type wireRecord struct {
+	Exists    bool
+	Existence Stamp
+	Fields    map[string]Stamp
+	Payload   []byte
+}
+
+func wire(c Checkpoint) checkpointWire {
+	w := checkpointWire{c.SchemaHash, c.Coverage, c.MaxClock, make(map[string]wireRecord, len(c.Records))}
+	for id, r := range c.Records {
+		w.Records[id] = wireRecord{r.Exists, r.Existence, maps.Collect(r.All), r.Payload}
+	}
+	return w
+}
 
 func TestCheckpointCodec(t *testing.T) {
 	marker := Stamp{Physical: 123, Logical: 2, Actor: "writer"}
+	wide := make(map[string]Stamp)
+	for i := range smallLimit + 1 {
+		wide[fmt.Sprintf("col-%d", i)] = marker
+	}
 	for _, tc := range []struct {
 		name    string
-		records map[string]Record
+		records map[string]wireRecord
 	}{
-		{"empty", map[string]Record{}},
-		{"row", map[string]Record{
+		{"empty", map[string]wireRecord{}},
+		{"row", map[string]wireRecord{
 			"row": {Exists: true, Existence: marker, Fields: map[string]Stamp{"name": marker}, Payload: []byte{1, 2, 3}},
 		}},
-		{"deleted", map[string]Record{"row": {Existence: marker, Fields: map[string]Stamp{}}}},
-		{"multiple", map[string]Record{
+		{"deleted", map[string]wireRecord{"row": {Existence: marker, Fields: map[string]Stamp{}}}},
+		{"wide", map[string]wireRecord{"row": {Existence: marker, Fields: wide}}},
+		{"multiple", map[string]wireRecord{
 			"row":     {Exists: true, Existence: marker, Fields: map[string]Stamp{"name": marker, "score": {Physical: -1, Logical: ^uint32(0), Actor: "other"}}, Payload: []byte{1, 2, 3}},
 			"deleted": {Existence: marker, Fields: map[string]Stamp{}},
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			checkpoint := Checkpoint{SchemaHash: 42, Coverage: []string{"segment.bin"}, MaxClock: marker, Records: tc.records}
-			original, err := kbinary.Marshal(checkpointWire(checkpoint))
+			originalWire := checkpointWire{SchemaHash: 42, Coverage: []string{"segment.bin"}, MaxClock: marker, Records: tc.records}
+			original, err := kbinary.Marshal(originalWire)
 			require.NoError(t, err)
+			var checkpoint Checkpoint
+			require.NoError(t, kbinary.Unmarshal(original, &checkpoint))
+			assert.Equal(t, originalWire, wire(checkpoint))
 			encoded, err := kbinary.Marshal(checkpoint)
 			require.NoError(t, err)
-			if tc.name != "multiple" {
+			if tc.name != "multiple" && tc.name != "wide" {
 				assert.Equal(t, original, encoded)
 			}
 
-			var current Checkpoint
-			require.NoError(t, kbinary.Unmarshal(original, &current))
-			assert.Equal(t, checkpoint, current)
 			var previous checkpointWire
 			require.NoError(t, kbinary.Unmarshal(encoded, &previous))
-			assert.Equal(t, checkpointWire(checkpoint), previous)
+			assert.Equal(t, originalWire, previous)
 
 			for i := range encoded {
 				assert.Error(t, kbinary.Unmarshal(encoded[:i], &Checkpoint{}), "prefix %d", i)
@@ -54,11 +80,11 @@ func TestCheckpointCodec(t *testing.T) {
 
 			var streamed Checkpoint
 			require.NoError(t, kbinary.NewDecoder(bytes.NewBuffer(encoded)).Decode(&streamed))
-			assert.Equal(t, checkpoint, streamed)
+			assert.Equal(t, originalWire, wire(streamed))
 			clear(original)
 			clear(encoded)
-			assert.Equal(t, checkpoint, current)
-			assert.Equal(t, checkpoint, streamed)
+			assert.Equal(t, originalWire, wire(checkpoint))
+			assert.Equal(t, originalWire, wire(streamed))
 		})
 	}
 
@@ -78,7 +104,7 @@ func TestCheckpointCodec(t *testing.T) {
 }
 
 func FuzzCheckpointCodec(f *testing.F) {
-	data, err := kbinary.Marshal(checkpointWire{Records: map[string]Record{"row": {Exists: true, Fields: map[string]Stamp{"name": {Physical: 1, Actor: "writer"}}, Payload: []byte{1, 2}}}})
+	data, err := kbinary.Marshal(checkpointWire{Records: map[string]wireRecord{"row": {Exists: true, Fields: map[string]Stamp{"name": {Physical: 1, Actor: "writer"}}, Payload: []byte{1, 2}}}})
 	require.NoError(f, err)
 	f.Add(data)
 	f.Add([]byte{})
@@ -92,8 +118,12 @@ func BenchmarkCheckpointCodec(b *testing.B) {
 	marker := Stamp{Physical: 123, Logical: 2, Actor: "writer"}
 	checkpoint := Checkpoint{SchemaHash: 42, Coverage: []string{"segment.bin"}, MaxClock: marker, Records: make(map[string]Record, 1000)}
 	for i := range 1000 {
+		fields := NewFields(2)
+		fields.Existence = marker
+		fields.Advance("name", marker)
+		fields.Advance("score", marker)
 		checkpoint.Records[fmt.Sprintf("row-%d", i)] = Record{
-			Exists: true, Existence: marker, Fields: map[string]Stamp{"name": marker, "score": marker},
+			Exists: true, Fields: fields,
 			Payload: Compress(fmt.Appendf(nil, `{"name":"row-%d","score":%d}`, i, i)),
 		}
 	}
@@ -120,7 +150,7 @@ func BenchmarkCheckpointCodec(b *testing.B) {
 // Corrupted map entries or clocks must not overwrite a valid row on replay.
 func TestInvalidCheckpoint(t *testing.T) {
 	marker := Stamp{Physical: 1, Logical: 98765, Actor: "writer"}
-	data, err := kbinary.Marshal(checkpointWire{MaxClock: marker, Records: map[string]Record{
+	data, err := kbinary.Marshal(checkpointWire{MaxClock: marker, Records: map[string]wireRecord{
 		"row-a": {Exists: true, Existence: marker, Fields: map[string]Stamp{"col-a": marker, "col-b": marker}},
 		"row-b": {Exists: true, Existence: marker},
 	}})

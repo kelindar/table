@@ -14,7 +14,7 @@ import (
 // MarshalJSON returns the row's schema values as a JSON object with owned bytes.
 func (r Row) MarshalJSON() ([]byte, error) {
 	doc := row.Payload{Data: r.data}
-	if err := doc.LoadRecord(recordState{Base: r.base, Payload: r.payload}, r.schema); err != nil {
+	if err := doc.LoadRecord(recordState{Base: r.ref(), Payload: r.payload}, r.schema); err != nil {
 		return nil, err
 	}
 	raw := doc.JSON
@@ -100,7 +100,7 @@ func (r *Row) stageJSON(field string, input gjson.Result, buf *row.Buffer) error
 		return err
 	}
 	_, staged := r.edits[field]
-	if (r.base != nil || len(r.payload) != 0) && !staged && r.editField != field {
+	if (r.base.Block != nil || len(r.payload) != 0) && !staged && r.editField != field {
 		current, _, err := r.lookup(field, d, buf)
 		if err != nil || current == value {
 			return err

@@ -1,6 +1,7 @@
 package row
 
 import (
+	"maps"
 	"math"
 	"testing"
 
@@ -13,7 +14,7 @@ import (
 func TestReplay(t *testing.T) {
 	records := make(map[string]codec.Record)
 	m := Mutation{ID: "x", Stamp: codec.Stamp{Physical: 2}, Existence: Visible, Field: "a", Value: schema.Cell{Type: schema.Integer, Integer: 7}}
-	require.NoError(t, m.Apply(records, nil))
+	require.NoError(t, m.Apply(records, nil, new(codec.Layouts)))
 	first := records[m.ID]
 	require.True(t, first.Exists)
 	assert.JSONEq(t, `{"a":7}`, string(first.Payload))
@@ -21,17 +22,16 @@ func TestReplay(t *testing.T) {
 	m.Existence = Deleted
 	m.Field = ""
 	m.Values = map[string]schema.Cell{"a": {Type: schema.Integer, Integer: 8}, "b": {Type: schema.Boolean, Integer: 1}}
-	require.NoError(t, m.Apply(records, nil))
+	require.NoError(t, m.Apply(records, nil, new(codec.Layouts)))
 	current := records[m.ID]
 	assert.True(t, current.Exists)
 	assert.JSONEq(t, `{"a":7,"b":true}`, string(current.Payload))
-	assert.Equal(t, first.Existence, current.Fields["a"])
-	assert.Equal(t, m.Stamp, current.Fields["b"])
-	require.NoError(t, m.Apply(records, nil))
+	assert.Equal(t, map[string]codec.Stamp{"a": first.Existence, "b": m.Stamp}, maps.Collect(current.All))
+	require.NoError(t, m.Apply(records, nil, new(codec.Layouts)))
 	assert.Same(t, &current.Payload[0], &records[m.ID].Payload[0])
 	m.Stamp.Physical = 3
 	m.Values = nil
-	require.NoError(t, m.Apply(records, nil))
+	require.NoError(t, m.Apply(records, nil, new(codec.Layouts)))
 	assert.False(t, records[m.ID].Exists)
 	assert.Equal(t, current.Payload, records[m.ID].Payload)
 }
@@ -63,7 +63,7 @@ func TestFailedEdit(t *testing.T) {
 	m := Mutation{ID: "x", Values: map[string]schema.Cell{"b": {Type: schema.Blob, Text: "abc"}}}
 	for _, payload := range [][]byte{{255}, []byte(`{"b":55}`)} {
 		records := map[string]codec.Record{"x": {Payload: payload}}
-		require.Error(t, m.Apply(records, nil))
+		require.Error(t, m.Apply(records, nil, new(codec.Layouts)))
 		assert.Equal(t, codec.Record{Payload: payload}, records["x"])
 	}
 }

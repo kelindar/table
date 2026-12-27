@@ -90,7 +90,7 @@ func newBlock(count int, at func(int) codec.Record, defs map[string]schema.Defin
 		}
 		n := 0
 		for i := range count {
-			if _, ok := at(i).Fields[name]; ok {
+			if _, ok := at(i).Get(name); ok {
 				n++
 			}
 		}
@@ -109,14 +109,14 @@ func BuildBlock(ids []string, records map[string]codec.Record, defs map[string]s
 	return b, fillBlock(b, defs, len(ids), func(i int) blockInput { return inputOf(at(i)) })
 }
 
-// blockInput borrows immutable data without retaining the mutable stamp map.
+// blockInput borrows immutable data without retaining the mutable field stamps.
 type blockInput struct {
 	Base    *column.Ref
 	Payload []byte
 	Fields  int
 }
 
-func inputOf(r codec.Record) blockInput { return blockInput{r.Base, r.Payload, len(r.Fields)} }
+func inputOf(r codec.Record) blockInput { return blockInput{r.Base, r.Payload, r.Len()} }
 
 // fillBlock packs a checkpoint or frozen batch in slot order.
 func fillBlock(b *column.Block, defs map[string]schema.Definition, n int, at func(int) blockInput) error {
@@ -127,6 +127,8 @@ func fillBlock(b *column.Block, defs map[string]schema.Definition, n int, at fun
 		var raw Payload
 		var err error
 		switch {
+		case r.Base != nil && r.Base.Block.Scalars != nil:
+			err = raw.LoadRecord(codec.Record{Base: r.Base}, defs)
 		case r.Base != nil:
 			size += b.Copy(uint32(i), r.Base)
 		case len(r.Payload) == 0:
@@ -143,7 +145,7 @@ func fillBlock(b *column.Block, defs map[string]schema.Definition, n int, at fun
 		if size > MaxBlockBytes {
 			return store.ErrTooLarge
 		}
-		if r.Base != nil {
+		if r.Base != nil && r.Base.Block.Scalars == nil {
 			continue
 		}
 		if err := appendColumns(b, defs, uint32(i), raw, r.Fields); err != nil {

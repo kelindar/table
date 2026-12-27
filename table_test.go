@@ -240,10 +240,9 @@ func benchmarkReadTable() *Table {
 		id := fmt.Sprintf("row-%04d", i)
 		marker := stamp{Physical: 1, Actor: "benchmark"}
 		table.records[id] = recordState{
-			Exists:    true,
-			Existence: marker,
-			Fields:    map[string]stamp{"name": marker, "score": marker},
-			Payload:   codec.Compress([]byte(fmt.Sprintf(`{"name":%q,"score":%d}`, id, i))),
+			Exists:  true,
+			Fields:  testFields(map[string]stamp{nameField: marker, scoreField: marker}, marker),
+			Payload: codec.Compress([]byte(fmt.Sprintf(`{"name":%q,"score":%d}`, id, i))),
 		}
 	}
 	return table
@@ -413,6 +412,11 @@ func BenchmarkWriteAdmission(b *testing.B) {
 
 func benchmarkWriteAdmission(b *testing.B, operation string) {
 	table := benchmarkReadTable()
+	// Leave room for a new row without starting an asynchronous block build
+	// while the benchmark removes the row between iterations.
+	delete(table.records, "row-0000")
+	delete(table.records, "row-0001")
+	table.initColumns()
 	ctx, cancel := context.WithCancel(context.Background())
 	table.store = &Store{actor: "bench", ctx: ctx, started: time.Now()}
 	defer cancel()
@@ -451,7 +455,6 @@ func benchmarkWriteAdmission(b *testing.B, operation string) {
 		runtime.KeepAlive(row)
 		if operation != benchmarkExisting {
 			delete(table.records, row.ID())
-			delete(table.columns.Delta, row.ID())
 			table.columns.Visible--
 		}
 		// This fixture has no uploads and its flush timer is an hour away.

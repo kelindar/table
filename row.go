@@ -18,8 +18,7 @@ import (
 // independent mutation. A Row does not support concurrent use.
 // The zero value has no ID or fields and marshals as an empty JSON object.
 type Row struct {
-	base *blocks.Ref
-	id   string
+	base blocks.Ref
 	// A single staged field stays inline until another field is set.
 	editField     string
 	editValue     cell
@@ -32,7 +31,14 @@ type Row struct {
 }
 
 // ID returns the stable row ID.
-func (r Row) ID() string { return r.id }
+func (r Row) ID() string { return r.base.ID }
+
+func (r *Row) ref() *blocks.Ref {
+	if r.base.Block == nil {
+		return nil
+	}
+	return &r.base
+}
 
 // Clone returns an independent row snapshot that can outlive a scan or store.
 // It copies staged edits and shares the immutable payload and schema.
@@ -119,7 +125,7 @@ func (r *Row) hasEdits() bool {
 
 // Sealed blocks own immutable strings. Delta rows may borrow reusable scratch.
 func (r *Row) ownedText(s string) string {
-	if r.base == nil {
+	if r.base.Block == nil {
 		return strings.Clone(s)
 	}
 	return s
@@ -134,6 +140,10 @@ func (r *Row) stored() bool {
 func (r *Row) read[T any](field string, buf *row.Buffer) (zero T, ok bool) {
 	if r.hasEdits() {
 		return r.convert[T](field, buf)
+	}
+	if b := r.base.Block; b != nil && b.Scalars != nil {
+		v, _ := row.ColumnCell(&r.base, field, r.schema[field])
+		return v.As[T](0)
 	}
 	doc, err := r.unpack(buf)
 	if err != nil {
@@ -155,7 +165,7 @@ func (r *Row) read[T any](field string, buf *row.Buffer) (zero T, ok bool) {
 			return native[T](column.ReadInteger(codec.Lookup(doc, field)))
 		}
 	case bool:
-		if r.base == nil && r.schema[field].Kind == column.Boolean {
+		if r.base.Block == nil && r.schema[field].Kind == column.Boolean {
 			return native[T](column.ReadBool(codec.Lookup(doc, field)))
 		}
 	}

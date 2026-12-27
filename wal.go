@@ -103,7 +103,7 @@ func (t *Table) replay(pos wal.Position, payload []byte) error {
 	if !m.Valid(t.fields, t.maxValueBytes()) {
 		return fmt.Errorf("table: validate WAL record: %w", ErrInvalidSegment)
 	}
-	row, changed, err := m.Prepare(t.records[m.ID], t.fields, cacheRows)
+	row, changed, err := m.Prepare(t.record(m.ID), t.fields, cacheRows)
 	if err != nil || !changed {
 		return err
 	}

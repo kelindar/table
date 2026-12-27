@@ -198,6 +198,7 @@ func (t *Table) applySegments(ctx context.Context, previous checkpoint.Manifest,
 // Load each affected shard once, leaving untouched ranges for reuse.
 func (t *Table) replaySegment(ctx context.Context, previous checkpoint.Manifest, next *checkpoint.Manifest, dirty []map[string]recordState, seg segment) error {
 	var err error
+	var layouts codec.Layouts
 	for _, m := range seg.Mutations {
 		i := checkpoint.Index(previous.Shards, m.ID)
 		if dirty[i] == nil {
@@ -206,7 +207,7 @@ func (t *Table) replaySegment(ctx context.Context, previous checkpoint.Manifest,
 				return err
 			}
 		}
-		if err := m.Apply(dirty[i], t.fields); err != nil {
+		if err := m.Apply(dirty[i], t.fields, &layouts); err != nil {
 			return fmt.Errorf("table: apply segment %q for checkpoint: %w", seg.ID+".bin", err)
 		}
 		if m.Stamp.Newer(next.Meta.MaxClock) {
@@ -273,7 +274,7 @@ func (t *Table) mergeCheckpoint(snapshot diskCheckpoint) error {
 	t.mu.Lock()
 	defer t.unlockRows()
 
-	switch len(t.records) {
+	switch t.rowCount() {
 	case 0:
 		t.records = snapshot.Records
 		if t.records == nil {
@@ -282,7 +283,7 @@ func (t *Table) mergeCheckpoint(snapshot diskCheckpoint) error {
 		t.initColumns()
 	default:
 		for id, record := range snapshot.Records {
-			current, found := t.records[id]
+			current, found := t.columns.Lookup(t.records, id)
 			if found {
 				var err error
 				record, err = checkpoint.MergeRecord(current, record, t.fields)

@@ -1,6 +1,7 @@
 package checkpoint
 
 import (
+	"maps"
 	"testing"
 
 	"github.com/kelindar/table/internal/codec"
@@ -25,7 +26,7 @@ func TestHeader(t *testing.T) {
 		"extension":     {Coverage: []string{"a"}},
 		"missing actor": {MaxClock: codec.Stamp{Physical: 1}},
 		"partial clock": {MaxClock: codec.Stamp{Logical: 1}},
-		"missing clock": {Records: map[string]codec.Record{"x": {Existence: valid}}},
+		"missing clock": {Records: map[string]codec.Record{"x": {Fields: codec.Fields{Existence: valid}}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.ErrorIs(t, ValidateHeader(bad, 0), ErrInvalidSegment)
@@ -37,12 +38,12 @@ func TestRowCache(t *testing.T) {
 	clock := codec.Stamp{Physical: 1, Actor: "a"}
 	defs := map[string]schema.Definition{"x": {Kind: schema.Integer}}
 	c := codec.Checkpoint{MaxClock: clock, Records: map[string]codec.Record{
-		"empty": {Existence: clock},
-		"base":  {Existence: clock, Base: &column.Ref{}},
+		"empty": {Fields: codec.Fields{Existence: clock}},
+		"base":  {Fields: codec.Fields{Existence: clock}, Base: &column.Ref{}},
 	}}
 	docs := map[string]string{"a": `{"x":1}`, "b": `{"x":2}`}
 	for id, doc := range docs {
-		c.Records[id] = codec.Record{Existence: clock, Fields: map[string]codec.Stamp{"x": clock}, Payload: codec.Compress([]byte(doc))}
+		c.Records[id] = codec.Record{Fields: testFields(map[string]codec.Stamp{"x": clock}, clock), Payload: codec.Compress([]byte(doc))}
 	}
 	require.NoError(t, ValidateRows(c, defs, 64, 0, row.KeepFrames))
 	for id, doc := range docs {
@@ -75,7 +76,7 @@ func TestRowValidation(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			payload := row.Payload{JSON: []byte(tc.doc), Data: tc.data}.Compress()
-			r := codec.Record{Existence: clock, Fields: map[string]codec.Stamp{"x": tc.marker}, Payload: payload}
+			r := codec.Record{Fields: testFields(map[string]codec.Stamp{"x": tc.marker}, clock), Payload: payload}
 			c := codec.Checkpoint{MaxClock: clock, Records: map[string]codec.Record{"item": r}}
 			err := ValidateRows(c, defs, 64, 1, row.CacheRows)
 			if tc.valid {
@@ -93,14 +94,13 @@ func TestRowValidation(t *testing.T) {
 func TestMergeRecord(t *testing.T) {
 	early := codec.Stamp{Physical: 1, Actor: "a"}
 	late := codec.Stamp{Physical: 2, Actor: "b"}
-	current := codec.Record{Exists: true, Existence: early, Fields: map[string]codec.Stamp{"x": late}, Payload: []byte(`{"x":1}`)}
-	incoming := codec.Record{Existence: late, Fields: map[string]codec.Stamp{"x": early, "y": late}, Payload: codec.Compress([]byte(`{"x":0,"y":2}`))}
+	current := codec.Record{Exists: true, Fields: testFields(map[string]codec.Stamp{"x": late}, early), Payload: []byte(`{"x":1}`)}
+	incoming := codec.Record{Fields: testFields(map[string]codec.Stamp{"x": early, "y": late}, late), Payload: codec.Compress([]byte(`{"x":0,"y":2}`))}
 	got, err := MergeRecord(current, incoming, nil)
 	require.NoError(t, err)
 	assert.False(t, got.Exists)
 	assert.Equal(t, late, got.Existence)
-	assert.Equal(t, late, got.Fields["x"])
-	assert.Equal(t, late, got.Fields["y"])
+	assert.Equal(t, map[string]codec.Stamp{"x": late, "y": late}, maps.Collect(got.All))
 	assert.JSONEq(t, `{"x":1,"y":2}`, string(got.Payload))
 	assert.JSONEq(t, `{"x":1}`, string(current.Payload))
 	incoming.Payload = []byte{0xff}
@@ -114,11 +114,11 @@ func TestMergeColumn(t *testing.T) {
 	b := new(column.Block)
 	b.Row.Append(0, 0, []byte(`{"x":1}`))
 	require.True(t, b.SealRows(1))
-	incoming := codec.Record{Base: &column.Ref{Block: b}, Fields: map[string]codec.Stamp{"x": marker}}
+	incoming := codec.Record{Base: &column.Ref{Block: b}, Fields: testFields(map[string]codec.Stamp{"x": marker})}
 	got, err := MergeRecord(codec.Record{}, incoming, map[string]schema.Definition{"x": {Kind: schema.Integer}})
 	require.NoError(t, err)
 	assert.Nil(t, got.Base)
-	assert.Equal(t, marker, got.Fields["x"])
+	assert.Equal(t, map[string]codec.Stamp{"x": marker}, maps.Collect(got.All))
 	assert.JSONEq(t, `{"x":1}`, string(got.Payload))
 }
 
@@ -130,11 +130,22 @@ func TestMergeCorruption(t *testing.T) {
 		"bad destination": {[]byte{0xff}, []byte(`{"x":1}`)},
 	} {
 		t.Run(name, func(t *testing.T) {
-			left := codec.Record{Fields: map[string]codec.Stamp{}, Payload: tc.left}
-			right := codec.Record{Fields: map[string]codec.Stamp{"x": stamp}, Payload: tc.right}
+			left := codec.Record{Payload: tc.left}
+			right := codec.Record{Fields: testFields(map[string]codec.Stamp{"x": stamp}), Payload: tc.right}
 			_, err := MergeRecord(left, right, nil)
 			assert.Error(t, err)
 			assert.Empty(t, left.Fields)
 		})
 	}
+}
+
+func testFields(values map[string]codec.Stamp, existence ...codec.Stamp) codec.Fields {
+	f := codec.NewFields(len(values))
+	if len(existence) > 0 {
+		f.Existence = existence[0]
+	}
+	for k, v := range values {
+		f.Advance(k, v)
+	}
+	return f
 }

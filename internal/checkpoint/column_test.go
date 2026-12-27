@@ -16,7 +16,7 @@ func TestColumnCorruption(t *testing.T) {
 	require.NoError(t, err)
 	marker := codec.Stamp{Physical: 1, Actor: "column-actor"}
 	fresh := func() columnCheckpoint {
-		r := codec.Record{Exists: true, Existence: marker, Fields: map[string]codec.Stamp{"b": marker}, Payload: make([]byte, 8)}
+		r := codec.Record{Exists: true, Fields: testFields(map[string]codec.Stamp{"b": marker}, marker), Payload: make([]byte, 8)}
 		c := codec.Checkpoint{MaxClock: marker, Records: map[string]codec.Record{"id": r}}
 		var col column.Values
 		col.Append(0, 0, make([]byte, 8))
@@ -24,6 +24,9 @@ func TestColumnCorruption(t *testing.T) {
 	}
 	p := fresh()
 	require.NoError(t, bindColumns(&p, defs, 0, 0))
+	ref := p.Meta.Records["id"].Base
+	require.NotSame(t, &p.Block, ref.Block)
+	require.Same(t, ref, &ref.Block.Refs[ref.Slot])
 	// A binary-only slot has no _row document. Reconstruct it for editing.
 	var raw row.Payload
 	require.NoError(t, raw.LoadRecord(p.Meta.Records["id"], defs))
@@ -31,20 +34,30 @@ func TestColumnCorruption(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, make([]byte, 8), blob)
 	for name, damage := range map[string]func(*columnCheckpoint){
-		"hash":           func(p *columnCheckpoint) { p.Meta.SchemaHash++ },
-		"unknown":        func(p *columnCheckpoint) { p.Block.Fields["x"] = new(column.Values) },
-		"size":           func(p *columnCheckpoint) { p.Block.Fields["b"].Data = nil },
-		"slot":           func(p *columnCheckpoint) { p.Meta.Records["id"].Payload[0]++ },
-		"duplicate":      func(p *columnCheckpoint) { p.Meta.Records["other"] = p.Meta.Records["id"] },
-		"record":         func(p *columnCheckpoint) { p.Meta.Records["id"] = codec.Record{} },
-		"clock":          func(p *columnCheckpoint) { p.Meta.Records["id"].Fields["b"] = codec.Stamp{} },
+		"hash":      func(p *columnCheckpoint) { p.Meta.SchemaHash++ },
+		"unknown":   func(p *columnCheckpoint) { p.Block.Fields["x"] = new(column.Values) },
+		"size":      func(p *columnCheckpoint) { p.Block.Fields["b"].Data = nil },
+		"slot":      func(p *columnCheckpoint) { p.Meta.Records["id"].Payload[0]++ },
+		"duplicate": func(p *columnCheckpoint) { p.Meta.Records["other"] = p.Meta.Records["id"] },
+		"record":    func(p *columnCheckpoint) { p.Meta.Records["id"] = codec.Record{} },
+		"clock": func(p *columnCheckpoint) {
+			r := p.Meta.Records["id"]
+			r.Advance("b", codec.Stamp{Physical: 2, Actor: "../bad"})
+			p.Meta.Records["id"] = r
+		},
 		"missing column": func(p *columnCheckpoint) { delete(p.Block.Fields, "b") },
-		"extra":          func(p *columnCheckpoint) { delete(p.Meta.Records["id"].Fields, "b") },
-		"json":           func(p *columnCheckpoint) { p.Block.Row.Append(0, 0, []byte("{")) },
-		"residual":       func(p *columnCheckpoint) { p.Block.Row.Append(0, 0, []byte(`{"doc":1}`)) },
-		"scalar column":  func(p *columnCheckpoint) { p.Block.Fields["s"] = new(column.Values) },
+		"extra": func(p *columnCheckpoint) {
+			r := p.Meta.Records["id"]
+			r.Fields = codec.Fields{Existence: r.Existence}
+			p.Meta.Records["id"] = r
+		},
+		"json":          func(p *columnCheckpoint) { p.Block.Row.Append(0, 0, []byte("{")) },
+		"residual":      func(p *columnCheckpoint) { p.Block.Row.Append(0, 0, []byte(`{"doc":1}`)) },
+		"scalar column": func(p *columnCheckpoint) { p.Block.Fields["s"] = new(column.Values) },
 		"invalid UTF-8": func(p *columnCheckpoint) {
-			p.Meta.Records["id"].Fields["s"] = marker
+			r := p.Meta.Records["id"]
+			r.Advance("s", marker)
+			p.Meta.Records["id"] = r
 			p.Block.Row.Append(0, 0, []byte("{\"s\":\"\xff\"}"))
 		},
 	} {
@@ -72,7 +85,7 @@ func TestColumnWire(t *testing.T) {
 	_, defs, err := schema.Compile(map[string]string{"ok": "BOOLEAN"})
 	require.NoError(t, err)
 	marker := codec.Stamp{Physical: 1, Actor: "column-actor"}
-	record := codec.Record{Exists: true, Existence: marker, Fields: map[string]codec.Stamp{"ok": marker}, Payload: []byte(`{"ok":true}`)}
+	record := codec.Record{Exists: true, Fields: testFields(map[string]codec.Stamp{"ok": marker}, marker), Payload: []byte(`{"ok":true}`)}
 	c := codec.Checkpoint{MaxClock: marker, Records: map[string]codec.Record{"id": record}}
 	got, err := PackColumns(c, defs)
 	require.NoError(t, err)

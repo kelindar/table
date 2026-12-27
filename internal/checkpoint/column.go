@@ -75,7 +75,9 @@ func UnpackColumns(data []byte, defs map[string]schema.Definition, hash uint64, 
 
 // Adopt the validated block for both live readers and compaction.
 func bindColumns(page *columnCheckpoint, defs map[string]schema.Definition, hash uint64, maxValueBytes int) error {
-	c, b := page.Meta, &page.Block
+	// Rows outlive the merge. Give the block its own header so its references
+	// cannot keep the decoded shard's entire record map alive.
+	c, b := page.Meta, new(page.Block)
 	n := len(c.Records)
 	if !row.SealBlock(b, n, defs) {
 		return ErrInvalidSegment
@@ -115,7 +117,7 @@ func bindColumns(page *columnCheckpoint, defs map[string]schema.Definition, hash
 }
 
 // Every field stamp must have one value, and no unstamped value may exist.
-func checkSlot(ref *column.Ref, stamps map[string]codec.Stamp, clock codec.Stamp, defs map[string]schema.Definition, maxValueBytes int) (int, error) {
+func checkSlot(ref *column.Ref, stamps codec.Fields, clock codec.Stamp, defs map[string]schema.Definition, maxValueBytes int) (int, error) {
 	scalars := 0
 	if doc, ok := ref.Block.Row.At(ref.Slot); ok {
 		if jsontext.Value(doc).Kind() != '{' || !jsontext.Value(doc).IsValid() {
@@ -127,7 +129,7 @@ func checkSlot(ref *column.Ref, stamps map[string]codec.Stamp, clock codec.Stamp
 		})
 	}
 	count := 0
-	for name, s := range stamps {
+	for name, s := range stamps.All {
 		d := defs[name]
 		v, _ := row.ColumnCell(ref, name, d)
 		if v.Type == 0 || !s.Valid() || s.Newer(clock) || !schema.ValidValue(d, v, maxValueBytes) {

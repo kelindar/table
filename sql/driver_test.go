@@ -1198,3 +1198,43 @@ func TestNumericFilters(t *testing.T) {
 		assert.Equal(t, tc.want, count == 1, tc.test)
 	}
 }
+
+func TestDenseScalars(t *testing.T) {
+	server := mock.New("example", "us-east-1")
+	defer server.Close()
+	server.SetRequestLogging(false)
+	bucket := s3.NewBucket(aws.DeriveKey(server.URL(), "access", "secret", "us-east-1", "s3"), "example")
+	open := func() *table.Store {
+		s, err := table.New("s3://example/dense", table.WithBucket(bucket))
+		require.NoError(t, err)
+		return s
+	}
+	ctx := t.Context()
+	writer := open()
+	items, err := writer.Open(ctx, "items", table.Schema{"title": "TEXT", "n": "INTEGER", "price": "REAL"})
+	require.NoError(t, err)
+	for i := range 1024 {
+		item, _ := items.Insert(ctx, func(r *table.Row) error {
+			require.NoError(t, r.Set("title", fmt.Sprintf("item-%04d", i)))
+			require.NoError(t, r.Set("n", int64(1<<53)+int64(i)))
+			return r.Set("price", float64(i)+0.25)
+		})
+		require.NotEmpty(t, item.ID())
+	}
+	require.NoError(t, writer.Close(ctx))
+	reader := open()
+	defer func() { assert.NoError(t, reader.Close(context.Background())) }()
+	db := tablesql.Open(reader)
+	defer func() { assert.NoError(t, db.Close()) }()
+	var id, name string
+	var n int64
+	var price float64
+	require.NoError(t, db.QueryRow("SELECT _id,title,n,price FROM items ORDER BY title DESC LIMIT 1").Scan(&id, &name, &n, &price))
+	require.Equal(t, "item-1023", name)
+	require.Equal(t, int64(1<<53)+1023, n)
+	require.Equal(t, 1023.25, price)
+	execSQL(t, db, "UPDATE items SET title='edited' WHERE _id=?", id)
+	require.NoError(t, db.QueryRow("SELECT title,n FROM items WHERE _id=?", id).Scan(&name, &n))
+	require.Equal(t, "edited", name)
+	require.Equal(t, int64(1<<53)+1023, n)
+}

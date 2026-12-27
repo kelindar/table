@@ -77,3 +77,17 @@ func TestBooleanCopy(t *testing.T) {
 	require.Equal(t, bitmap.Bitmap{1}, dst.Bools["private"][0])
 	require.Empty(t, dst.Bools["private"][1])
 }
+
+func TestSlotReference(t *testing.T) {
+	for name, b := range map[string]*Block{
+		"dense":  {IDs: "abcxyz", IDWidth: 3},
+		"packed": {Refs: []Ref{{ID: "abc"}, {ID: "xyz", Slot: 1}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if b.Refs != nil {
+				b.Refs[1].Block = b
+			}
+			require.Equal(t, Ref{Block: b, ID: "xyz", Slot: 1}, b.RefAt(1))
+		})
+	}
+}

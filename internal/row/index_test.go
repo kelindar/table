@@ -10,7 +10,7 @@ import (
 
 func TestFrozenEdits(t *testing.T) {
 	defs := map[string]schema.Definition{"n": {Kind: schema.Integer}}
-	old := codec.Record{Exists: true, Payload: []byte(`{"n":1}`), Fields: map[string]codec.Stamp{"n": {}}}
+	old := codec.Record{Exists: true, Payload: []byte(`{"n":1}`), Fields: testFields("n")}
 	records := map[string]codec.Record{"edit": old, "delete": old}
 	index := NewIndex(records, defs)
 	index.Limit = len(records)
@@ -18,15 +18,13 @@ func TestFrozenEdits(t *testing.T) {
 	edit, deleted := old, old
 	edit.Payload = []byte(`{"n":2}`)
 	deleted.Exists = false
-	records["edit"], records["delete"] = edit, deleted
-	index.Change("edit", old, edit)
-	index.Change("delete", old, deleted)
+	index.Change(records, "edit", old, edit)
+	index.Change(records, "delete", old, deleted)
 	require.NoError(t, batch.Build(defs))
 	batch.Install(records, &index)
 	require.Equal(t, edit, records["edit"])
-	require.Contains(t, index.Delta, "edit")
-	require.NotContains(t, index.Delta, "delete")
-	ref := records["delete"].Base
+	require.NotContains(t, records, "delete")
+	ref := index.Packed["delete"]
 	require.NotNil(t, ref)
 	require.False(t, index.Pages[ref.Block].Visible.Contains(ref.Slot))
 	require.Equal(t, 1, index.Visible)
@@ -37,10 +35,10 @@ func TestSparsePage(t *testing.T) {
 	records := map[string]codec.Record{}
 	for _, id := range []string{"a", "b", "c", "d"} {
 		records[id] = codec.Record{Exists: true}
-		small.Change(id, codec.Record{}, records[id])
+		small.Change(records, id, codec.Record{}, records[id])
 	}
 	require.Equal(t, 4, small.Visible)
-	require.Nil(t, small.Delta)
+	require.Nil(t, small.Packed)
 
 	defs := map[string]schema.Definition{"v": {Kind: schema.Vector16, Size: 1 << 20}}
 	index := NewIndex(records, defs)
@@ -48,20 +46,60 @@ func TestSparsePage(t *testing.T) {
 	batch := index.Freeze(records, defs)
 	require.NoError(t, batch.Build(defs))
 	batch.Install(records, &index)
-	require.Empty(t, index.Delta)
+	require.Empty(t, records)
 	for _, id := range []string{"a", "b", "c"} {
-		before := records[id]
+		before, ok := index.Lookup(records, id)
+		require.True(t, ok)
 		after := before
 		after.Base = nil
 		after.Payload = []byte("{}")
-		index.Change(id, before, after)
-		records[id] = after
+		index.Change(records, id, before, after)
 		if id == "b" {
 			require.Len(t, index.Pages, 1)
 		}
 	}
 	require.Empty(t, index.Pages)
-	require.Len(t, index.Delta, 4)
+	require.Len(t, records, 4)
 	require.Equal(t, 4, index.Visible)
-	require.NotNil(t, records["d"].Base)
+	require.Empty(t, index.Packed)
+	before := records["d"]
+	require.NotNil(t, before.Base)
+	deleted := before
+	deleted.Exists = false
+	index.Change(records, "d", before, deleted)
+	require.Empty(t, index.Pages)
+	require.Equal(t, deleted, records["d"])
+	require.Equal(t, 3, index.Visible)
+}
+
+func TestPackedMerge(t *testing.T) {
+	old := codec.Record{Exists: true}
+	delta := map[string]codec.Record{"a": old, "b": old}
+	index := NewIndex(delta, nil)
+	index.Limit = len(delta)
+	batch := index.Freeze(delta, nil)
+	require.NoError(t, batch.Build(nil))
+	batch.Install(delta, &index)
+
+	// Reopen a mix of packed and unsealed records. A newer delete
+	// updates visibility without moving the packed payload into the delta.
+	a, ok := index.Lookup(delta, "a")
+	require.True(t, ok)
+	delta = map[string]codec.Record{"a": a, "b": old}
+	index = NewIndex(delta, nil)
+	require.Len(t, delta, 1)
+	b, ok := index.Lookup(delta, "b")
+	require.True(t, ok)
+	require.Equal(t, old, b)
+	gone := a
+	gone.Exists = false
+	gone.Existence = codec.Stamp{Physical: 2, Actor: "replica"}
+	index.Change(delta, "a", a, gone)
+	got, ok := index.Lookup(delta, "a")
+	require.True(t, ok)
+	require.Equal(t, gone, got)
+	require.Equal(t, 1, index.Visible)
+	require.NotContains(t, delta, "a")
+	_, ok = index.Lookup(delta, "missing")
+	require.False(t, ok)
 }

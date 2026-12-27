@@ -35,7 +35,7 @@ func (r *RowReader) Reset(row Row) {
 }
 
 // ID returns the current row ID.
-func (r *RowReader) ID() string { return r.row.id }
+func (r *RowReader) ID() string { return r.row.ID() }
 
 // BorrowText returns a text field valid until the next Reset. Use Get[string]
 // to keep the string beyond the current row.

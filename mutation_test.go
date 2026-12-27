@@ -3,6 +3,7 @@ package table
 import (
 	"context"
 	"errors"
+	"maps"
 	"math"
 	"math/rand"
 	"sync"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kelindar/table/internal/codec"
+	blocks "github.com/kelindar/table/internal/column"
 	"github.com/kelindar/table/internal/identity"
 	column "github.com/kelindar/table/internal/schema"
 	"github.com/kelindar/table/internal/wait"
@@ -405,13 +407,13 @@ func TestCompressedRowPatch(t *testing.T) {
 	table := &Table{fields: fields, records: make(map[string]recordState)}
 	require.NoError(t, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 3}, Field: nameField, Value: cell{Type: column.Text, Text: "original"}}))
 	require.NoError(t, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, Field: scoreField, Value: cell{Type: column.Real, Number: 1}}))
-	snapshot := Row{id: "row", payload: table.records["row"].Payload, schema: fields}
+	snapshot := Row{base: blocks.Ref{ID: "row"}, payload: table.records["row"].Payload, schema: fields}
 	update := mutation{ID: "row", Stamp: stamp{Physical: 2}, Values: map[string]cell{
 		nameField:  {Type: column.Text, Text: "loser"},
 		scoreField: {Type: column.Real, Number: 2},
 	}}
 	require.NoError(t, table.apply(update))
-	row := Row{id: "row", payload: table.records["row"].Payload, schema: fields}
+	row := Row{base: blocks.Ref{ID: "row"}, payload: table.records["row"].Payload, schema: fields}
 	raw, err := row.MarshalJSON()
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"name":"original","score":2}`, string(raw))
@@ -437,7 +439,7 @@ func TestCompressedRowPatch(t *testing.T) {
 func TestMutationPayloadError(t *testing.T) {
 	old := stamp{Physical: 1, Actor: "a"}
 	table := &Table{records: map[string]recordState{
-		"row": {Fields: map[string]stamp{"name": old}, Payload: []byte{1}},
+		"row": {Fields: testFields(map[string]stamp{nameField: old}), Payload: []byte{1}},
 	}}
 	before := table.records["row"]
 	err := table.apply(mutation{ID: "row", Stamp: stamp{Physical: 2, Actor: "b"}, Field: nameField, Value: cell{Type: column.Text, Text: "new"}})
@@ -455,7 +457,8 @@ func assertRecordSnapshots(t *testing.T, want, got map[string]recordState, schem
 		}
 		assert.Equal(t, wantRecord.Exists, gotRecord.Exists)
 		assert.Equal(t, wantRecord.Existence, gotRecord.Existence)
-		assert.Equal(t, wantRecord.Fields, gotRecord.Fields)
+		assert.Equal(t, wantRecord.Len(), gotRecord.Len())
+		assert.Equal(t, maps.Collect(wantRecord.All), maps.Collect(gotRecord.All))
 		wantJSON, err := (Row{payload: wantRecord.Payload, schema: mustFields(schema)}).MarshalJSON()
 		require.NoError(t, err)
 		gotJSON, err := (Row{payload: gotRecord.Payload, schema: mustFields(schema)}).MarshalJSON()

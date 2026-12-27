@@ -22,10 +22,14 @@ type Filters struct{}
 // Block stores scalars in the built-in _row column and extracts blobs and
 // vectors into Fields. A user field called _row remains unambiguous.
 type Block struct {
-	rows   int
-	Refs   []Ref `binary:"-"` // Stable slot identities, shared by all readers.
-	Row    Values
-	Fields map[string]*Values
+	// Dense scalar blocks in a resident view store fixed-width IDs back to back.
+	IDWidth int                `binary:"-"`
+	IDs     string             `binary:"-"`
+	Scalars map[string]*Values `binary:"-"`
+	rows    int
+	Refs    []Ref `binary:"-"` // Stable slot identities, shared by all readers.
+	Row     Values
+	Fields  map[string]*Values
 
 	// Derived from Row. Missing booleans belong to neither mask.
 	Bools map[string]*[2]bitmap.Bitmap `binary:"-"`
@@ -50,6 +54,16 @@ type Ref struct {
 	Block     *Block
 	Slot      uint32
 	FrameSize uint32 // Original compressed size for checkpoint shard budgeting.
+}
+
+// RefAt returns a value so scans need no per-slot pointer or allocation.
+func (b *Block) RefAt(slot uint32) Ref {
+	if b.Refs != nil {
+		return b.Refs[slot]
+	}
+	width := b.IDWidth
+	start := int(slot) * width
+	return Ref{ID: b.IDs[start : start+width], Block: b, Slot: slot}
 }
 
 // Len is the number of logical slots, including empty and deleted rows.

@@ -31,8 +31,8 @@ type Table struct {
 	fields      fields
 	maxRowBytes int64
 
-	mu            sync.RWMutex // protects the row view and refresh status
-	records       map[string]recordState
+	mu            sync.RWMutex           // protects the row view and refresh status
+	records       map[string]recordState // Unsealed and evacuated rows. Nil while asleep.
 	columns       row.Index
 	sealing       *sealJob
 	view          atomic.Pointer[readView]
@@ -79,14 +79,16 @@ func (t *Table) Schema() Schema { return maps.Clone(t.schema) }
 // The payload and schema are immutable. Each row stages its own edits.
 func (t *Table) row(id string, payload []byte) Row {
 	return Row{
-		id: id, payload: payload, schema: t.fields,
+		base: column.Ref{ID: id}, payload: payload, schema: t.fields,
 		maxValueBytes: t.store.options.MaxValueBytes,
 	}
 }
 
 func (t *Table) recordRow(id string, payload []byte, base *column.Ref) Row {
 	r := t.row(id, payload)
-	r.base = base
+	if base != nil {
+		r.base = *base
+	}
 	return r
 }
 
@@ -101,6 +103,14 @@ func (t *Table) Read(ctx context.Context, id string) (Row, error) {
 	}
 	if err := t.lockRows(ctx, t.mu.RLocker()); err != nil {
 		return Row{}, err
+	}
+	if ref := t.columns.Location(id); ref.Block != nil {
+		visible := t.columns.Pages[ref.Block].Visible.Contains(ref.Slot)
+		t.mu.RUnlock()
+		if !visible {
+			return Row{}, ErrNotFound
+		}
+		return t.recordRow(id, nil, &ref), nil
 	}
 	r := t.records[id]
 	t.mu.RUnlock()
@@ -131,7 +141,7 @@ func (t *Table) Stats() Stats {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	s := Stats{
-		Rows:            len(t.records),
+		Rows:            t.rowCount(),
 		PendingWrites:   t.pending,
 		PendingBytes:    t.pendingBytes,
 		Uploads:         len(t.batches),
@@ -181,43 +191,52 @@ type viewRow struct {
 	payload []byte
 }
 
-// Short limits can stop directly in the directory.
+// A short snapshot can stop after the first blocks containing enough
+// visible rows. Only complete views may be shared by later scans.
 func (t *Table) capture(ctx context.Context, limit int) *readView {
 	if v := t.view.Load(); v != nil {
 		return v
 	}
 	v := new(readView)
-	if t.columns.Delta != nil && limit > 64 {
-		v.capture(&t.columns, t.records)
-	} else {
-		v.delta = make([]viewRow, 0, min(limit, len(t.records)))
-		for id, r := range t.records {
-			if r.Exists {
-				v.delta = append(v.delta, viewRow{r.Base, id, r.Payload})
-			}
-			if len(v.delta) == limit || ctx.Err() != nil {
-				return v
-			}
+	if len(t.columns.Pages) > 0 && v.capturePages(&t.columns, limit) {
+		return v
+	}
+	v.delta = make([]viewRow, 0, min(limit, len(t.records)))
+	for id, r := range t.records {
+		if r.Exists {
+			v.delta = append(v.delta, viewRow{r.Base, id, r.Payload})
+		}
+		if len(v.delta) == limit || ctx.Err() != nil {
+			return v
 		}
 	}
 	t.view.Store(v)
 	return v
 }
 
-func (v *readView) capture(x *row.Index, records map[string]recordState) {
-	v.pages = make([]pageView, 0, len(x.Pages))
-	words := make(bitmap.Bitmap, 0, (len(records)+63)/64+len(x.Pages))
+func (v *readView) capturePages(x *row.Index, limit int) bool {
+	v.pages = make([]pageView, 0, min(limit, len(x.Pages)))
+	words := make(bitmap.Bitmap, 0, (min(limit, x.PackedLen())+63)/64+cap(v.pages))
+	short := limit <= 64
 	for b, p := range x.Pages {
 		start := len(words)
-		words = append(words, p.Visible...)
+		if short {
+			for _, mask := range p.Visible {
+				words = append(words, mask)
+				limit -= bits.OnesCount64(mask)
+				if limit <= 0 {
+					break
+				}
+			}
+		} else {
+			words = append(words, p.Visible...)
+		}
 		v.pages = append(v.pages, pageView{b, words[start:]})
-	}
-	v.delta = make([]viewRow, 0, len(x.Delta))
-	for id := range x.Delta {
-		if r := records[id]; r.Exists {
-			v.delta = append(v.delta, viewRow{r.Base, id, r.Payload})
+		if limit <= 0 {
+			return true
 		}
 	}
+	return false
 }
 
 // Snapshot captures a local view. A positive limit bounds the number of
@@ -304,9 +323,9 @@ func (s *scan) advance(row *Row) bool {
 	for len(s.pages) > 0 {
 		p := s.pages[0]
 		if s.mask != 0 {
-			ref := &p.block.Refs[(s.word-1)*64+bits.TrailingZeros64(s.mask)]
+			ref := p.block.RefAt(uint32((s.word-1)*64 + bits.TrailingZeros64(s.mask)))
 			s.mask &= s.mask - 1
-			row.id, row.payload, row.base = ref.ID, nil, ref
+			row.payload, row.base = nil, ref
 			return true
 		}
 		if s.word == len(p.visible) {
@@ -323,6 +342,9 @@ func (s *scan) advance(row *Row) bool {
 	s.packed = nil
 	r := s.delta[0]
 	s.delta = s.delta[1:]
-	row.id, row.payload, row.base = r.id, r.payload, r.base
+	row.payload, row.base = r.payload, column.Ref{ID: r.id}
+	if r.base != nil {
+		row.base = *r.base
+	}
 	return true
 }
