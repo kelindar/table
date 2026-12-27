@@ -1476,13 +1476,13 @@ func TestBatchAllocations(t *testing.T) {
 	execSQL(t, db, "CREATE TABLE results(ordinal INTEGER,payload BLOB)")
 	args := make([]any, 0, 300)
 	for i := range 150 {
-		args = append(args, base+int64(i), []byte{byte(i)})
+		args = append(args, base+int64(i), []byte{byte(i), 0}[:1+i%2])
 	}
 	execSQL(t, db, "INSERT INTO results(ordinal,payload) VALUES "+strings.Repeat("(?,?),", 149)+"(?,?)", args...)
-	stmt, err := db.Prepare("SELECT ordinal,payload FROM results WHERE ordinal>=? ORDER BY ordinal DESC LIMIT 150")
+	stmt, err := db.Prepare("SELECT _id,ordinal,payload FROM results WHERE ordinal>=? ORDER BY ordinal DESC LIMIT 150")
 	require.NoError(t, err)
 	defer func() { assert.NoError(t, stmt.Close()) }()
-	var keys [150]any
+	var ids, keys [150]any
 	var data [150][]byte
 	read := func() {
 		rows, err := stmt.Query(base)
@@ -1492,7 +1492,7 @@ func TestBatchAllocations(t *testing.T) {
 		defer func() { assert.NoError(t, rows.Close()) }()
 		i := 0
 		for rows.Next() {
-			if err := rows.Scan(&keys[i], &data[i]); err != nil {
+			if err := rows.Scan(&ids[i], &keys[i], &data[i]); err != nil {
 				t.Fatal(err)
 			}
 			i++
@@ -1507,6 +1507,7 @@ func TestBatchAllocations(t *testing.T) {
 	assert.Less(t, testing.AllocsPerRun(5, read), 240.0)
 	for i, k := range keys {
 		require.Equal(t, base+int64(149-i), k)
-		require.Equal(t, []byte{byte(149 - i)}, data[i])
+		require.NotEmpty(t, ids[i])
+		require.Equal(t, []byte{byte(149 - i), 0}[:1+(149-i)%2], data[i])
 	}
 }

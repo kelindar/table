@@ -246,6 +246,7 @@ type orderRun[T cmp.Ordered] struct {
 	index   *orderedIndex
 	entries []entry[T]
 	boxed   reflect.Value
+	ids     reflect.Value
 	start   int
 }
 
@@ -268,29 +269,44 @@ func (r *orderRun[T]) skip(n int, desc bool) {
 // Box a small immutable array once. Its non-addressable elements can be
 // returned as driver values without a second decode or a box per row.
 // Scan into any may retain a scalar after the cursor advances.
-func (r *orderRun[T]) project(desc bool) any {
-	e := r.head(desc)
-	if e.page&missingPage != 0 {
-		return nil
-	}
-	const batch = 32
+func (r *orderRun[T]) project(q *column.Seek) {
 	n := len(r.entries)
-	if r.start == 0 || r.start-n >= batch {
-		if n < 4 {
-			return e.key
-		}
-		var keys [batch]T
-		for i := range min(n, batch) {
-			j := i
-			if desc {
-				j = n - 1 - i
-			}
-			keys[i] = r.entries[j].key
-		}
-		r.boxed = reflect.ValueOf(keys)
-		r.start = n
+	if r.start == 0 || r.start-n >= 32 {
+		r.box(q)
 	}
-	return r.boxed.Index(r.start - n).Interface()
+	i := r.start - n
+	if q.ProjectID != nil {
+		*q.ProjectID = r.ids.Index(i).Interface()
+	}
+	if q.Projection != nil {
+		*q.Projection = nil
+		if r.head(q.Desc).page&missingPage == 0 {
+			*q.Projection = r.boxed.Index(i).Interface()
+		}
+	}
+}
+
+func (r *orderRun[T]) box(q *column.Seek) {
+	var keys [32]T
+	var ids [32]string
+	r.start = len(r.entries)
+	for i := range min(r.start, len(keys)) {
+		j := i
+		if q.Desc {
+			j = r.start - 1 - i
+		}
+		e := r.entries[j]
+		keys[i] = e.key
+		if q.ProjectID != nil {
+			ids[i] = r.index.id(e.location)
+		}
+	}
+	if q.Projection != nil {
+		r.boxed = reflect.ValueOf(keys)
+	}
+	if q.ProjectID != nil {
+		r.ids = reflect.ValueOf(ids)
+	}
 }
 
 func orderedRange[T cmp.Ordered](t *Table, idx *orderedIndex, q *column.Seek, keys func(*orderedIndex) []entry[T]) (func() (Row, bool), func(), error) {
@@ -322,8 +338,8 @@ func orderedRange[T cmp.Ordered](t *Table, idx *orderedIndex, q *column.Seek, ke
 		case len(edits.entries) == 0 || (compareEntry(base.head(desc), base.index, edits.head(desc), edits.index) < 0) != desc:
 			r = &base
 		}
-		if q.Projection != nil {
-			*q.Projection = r.project(desc)
+		if q.Projection != nil || q.ProjectID != nil {
+			r.project(q)
 		}
 		row := t.row("", nil)
 		row.base, row.payload = r.index.at(r.head(desc).location)
