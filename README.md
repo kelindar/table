@@ -412,6 +412,8 @@ of a released version return `table.ErrNotFound`. Existing views keep working.
 
 A store tracks up to eight recently opened versions. Reopening a view
 checks the root in S3 so that a release from another writer takes effect.
+Concurrent opens can share a check that begins after they arrive. Sequential
+opens still check S3. Keep an open view for repeated reads without validation.
 If the view is still in memory and the table's release counter hasn't
 changed, the store reuses the rows and any ordered index. These are weak
 references. The garbage collector can reclaim a view after the last caller

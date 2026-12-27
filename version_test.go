@@ -689,3 +689,48 @@ func TestVersionEviction(t *testing.T) {
 	}
 	require.NotSame(t, first, historical(t, items, v))
 }
+
+type versionWait struct {
+	context.Context
+	ready chan struct{}
+}
+
+func (c versionWait) Done() <-chan struct{} {
+	select {
+	case c.ready <- struct{}{}:
+	default:
+	}
+	return c.Context.Done()
+}
+
+func TestVersionBatch(t *testing.T) {
+	items := orderedTable(t)
+	v := pin(t, items)
+	view := historical(t, items, v)
+	before := items.store.Stats().Gets
+	// Hold a preceding check open while all readers queue behind it.
+	barrier := make(chan struct{})
+	items.validation = &versionCheck{started: true, done: barrier}
+	results := make(chan *Table, 8)
+	for range cap(results) {
+		ctx := versionWait{t.Context(), make(chan struct{}, 1)}
+		go func() {
+			got, err := items.Version(ctx, v)
+			assert.NoError(t, err)
+			results <- got
+		}()
+		<-ctx.ready
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := items.Version(canceled, v)
+	assert.ErrorIs(t, err, context.Canceled)
+	close(barrier)
+	for range cap(results) {
+		require.Same(t, view, <-results)
+	}
+	require.EqualValues(t, 1, items.store.Stats().Gets-before)
+	require.NoError(t, items.Unpin(t.Context(), v))
+	_, err = items.Version(t.Context(), v)
+	require.ErrorIs(t, err, ErrNotFound)
+}
