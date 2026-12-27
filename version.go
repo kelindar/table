@@ -193,6 +193,53 @@ func (s *Store) finishVersion(done chan struct{}, view *Table) {
 	close(done)
 }
 
+// Callers arriving during a GET can share the next GET, never the one
+// already in flight. An Unpin may have completed after that GET began.
+type versionCheck struct {
+	done    chan struct{}
+	started bool
+	root    tableRoot
+	etag    string
+	err     error
+}
+
+func (t *Table) versionRoot(ctx context.Context) (tableRoot, string, error) {
+	s := t.store
+	s.mu.Lock()
+	prev := t.validation
+	if prev != nil && !prev.started {
+		s.mu.Unlock()
+		if err := wait.For(ctx, prev.done); err != nil {
+			return tableRoot{}, "", err
+		}
+		if prev.err != nil {
+			// A canceled leader must not cancel other callers.
+			return t.readRoot(ctx)
+		}
+		return prev.root, prev.etag, ctx.Err()
+	}
+	check := &versionCheck{done: make(chan struct{}), started: prev == nil}
+	t.validation = check
+	s.mu.Unlock()
+
+	if prev != nil {
+		check.err = wait.For(ctx, prev.done)
+		s.mu.Lock()
+		check.started = true
+		s.mu.Unlock()
+	}
+	if check.err == nil {
+		check.root, check.etag, check.err = t.readRoot(ctx)
+	}
+	s.mu.Lock()
+	if t.validation == check {
+		t.validation = nil
+	}
+	close(check.done)
+	s.mu.Unlock()
+	return check.root, check.etag, check.err
+}
+
 // Version loads v as a read-only table. A missing or released version
 // returns ErrNotFound. No WAL, polling or upload workers attach to the view.
 func (t *Table) Version(ctx context.Context, v Version) (*Table, error) {
@@ -200,25 +247,36 @@ func (t *Table) Version(ctx context.Context, v Version) (*Table, error) {
 		if t.store.state.Load() != storeOpen {
 			return nil, ErrClosed
 		}
-		root, etag, err := t.readRoot(ctx)
+		root, etag, err := t.versionRoot(ctx)
 		if err != nil {
 			return nil, err
 		}
+		view, err := t.loadVersion(ctx, root, v)
+		retry, err := t.retryCheckpoint(ctx, etag, err)
+		if !retry {
+			return view, err
+		}
+	}
+}
+
+// Recheck the cache after a concurrent load using the root we validated
+// during this call. A failed load leaves the slot available for retry.
+func (t *Table) loadVersion(ctx context.Context, root tableRoot, v Version) (*Table, error) {
+	for {
 		view, done, load := t.store.versionSlot(t.id, v, root.Released)
 		switch {
 		case view != nil:
 			return view, nil
-		case !load:
-			if err := wait.For(ctx, done); err != nil {
-				return nil, err
-			}
-			continue
-		}
-		view, err = t.openVersion(ctx, root, v)
-		t.store.finishVersion(done, view)
-		retry, err := t.retryCheckpoint(ctx, etag, err)
-		if !retry {
+		case load:
+			view, err := t.openVersion(ctx, root, v)
+			t.store.finishVersion(done, view)
 			return view, err
+		}
+		if err := wait.For(ctx, done); err != nil {
+			return nil, err
+		}
+		if t.store.state.Load() != storeOpen {
+			return nil, ErrClosed
 		}
 	}
 }

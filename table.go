@@ -30,6 +30,7 @@ type Table struct {
 	schema      Schema
 	fields      fields
 	maxRowBytes int64
+	validation  *versionCheck // protected by store.mu
 
 	mu            sync.RWMutex           // protects the row view and refresh status
 	records       map[string]recordState // Unsealed and evacuated rows. Nil while asleep.
