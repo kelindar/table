@@ -1418,6 +1418,71 @@ func (q ordinalQuery) run(b *testing.B, db *sql.DB, dest ...any) {
 	}
 }
 
+func pinnedPages(t testing.TB) [2]*table.Table {
+	t.Helper()
+	db, store := database(t)
+	ctx := t.Context()
+	_, err := db.Exec("CREATE TABLE pages(n INTEGER)")
+	require.NoError(t, err)
+	items, err := store.Open(ctx, "pages", nil)
+	require.NoError(t, err)
+	var views [2]*table.Table
+	for i := range views {
+		_, err = db.Exec("INSERT INTO pages(n) VALUES (?), (?), (?)", i*3, i*3+1, i*3+2)
+		require.NoError(t, err)
+		v, err := items.Pin(ctx)
+		require.NoError(t, err)
+		views[i], err = items.Version(ctx, v)
+		require.NoError(t, err)
+		require.NoError(t, items.Unpin(ctx, v))
+	}
+	return views
+}
+
+const firstPage = "SELECT n FROM pages WHERE n >= ? ORDER BY n DESC LIMIT 1"
+
+func TestPinnedExecution(t *testing.T) {
+	views := pinnedPages(t)
+	for _, i := range []int{0, 1, 0, 1} {
+		db := tablesql.OpenTable(views[i])
+		var got int
+		require.NoError(t, db.QueryRow(firstPage, i*3).Scan(&got))
+		assert.Equal(t, i*3+2, got)
+		require.ErrorIs(t, db.QueryRow(firstPage, i*3+3).Scan(&got), sql.ErrNoRows)
+		require.NoError(t, db.Close())
+	}
+}
+
+func BenchmarkPinnedPage(b *testing.B) {
+	views := pinnedPages(b)
+	for _, reopen := range []bool{false, true} {
+		b.Run(fmt.Sprintf("Reopen=%t", reopen), func(b *testing.B) {
+			var db *sql.DB
+			if !reopen {
+				db = tablesql.OpenTable(views[0])
+				defer func() { assert.NoError(b, db.Close()) }()
+			}
+			b.ReportAllocs()
+			i := 0
+			for b.Loop() {
+				if reopen {
+					i ^= 1
+					db = tablesql.OpenTable(views[i])
+				}
+				var got int
+				if err := db.QueryRow(firstPage, i*3).Scan(&got); err != nil || got != i*3+2 {
+					b.Fatalf("got %d: %v", got, err)
+				}
+				if reopen {
+					if err := db.Close(); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestBoundPages(t *testing.T) {
 	db, store := database(t)
 	execSQL(t, db, "CREATE TABLE results(ordinal INTEGER,payload BLOB)")

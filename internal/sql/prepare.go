@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"maps"
 	"math"
 	"reflect"
 	"slices"
@@ -125,6 +126,7 @@ func rows(ctx context.Context, t *table.Table, c *catalog, ids []string) iter.Se
 // A pool entry is exclusive to one execution, through Rows.Close for a
 // stream. Bound readers and runner scratch are not safe to share.
 type execution struct {
+	schema     table.Schema
 	stream     rowStream
 	release    func()
 	recycle    func()
@@ -264,6 +266,13 @@ func (s *Statement) execute(ctx context.Context, b binder, t *table.Table) (Resu
 		return s.dispatch(ctx, &local, t)
 	}
 	state := s.pool.Get().(*execution)
+	// Bound plans span connections and stores. A matching table name
+	// alone does not guarantee compatible field readers or SELECT *.
+	if b.engine.Bound != nil && !maps.Equal(state.schema, b.schema) {
+		clear(state.entries)
+		state.projection = projection{}
+		state.schema = b.schema
+	}
 	b.execution, b.reader = state, &state.reader
 	// Keep the binder passed through aggregate.Binder in reusable storage.
 	state.binding = b

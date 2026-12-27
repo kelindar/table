@@ -66,6 +66,7 @@ func (s *rowStream) open(ctx context.Context, t *table.Table, out Result, size i
 	var err error
 	if s.order != nil {
 		s.order.Offset = &s.offset
+		s.order.Limit = s.limit
 	}
 	if s.order == nil && s.match == nil && size > 0 && size <= 64 {
 		s.next, err = t.Snapshot(ctx, size)

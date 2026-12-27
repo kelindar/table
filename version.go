@@ -162,22 +162,24 @@ type versionEntry struct {
 func (s *Store) versionSlot(id string, v, released Version) (*Table, chan struct{}, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	i := slices.IndexFunc(s.versions[:], func(e versionEntry) bool { return e.id == id && e.version == v && e.released == released })
+	var cached *Table
+	i := slices.IndexFunc(s.versions[:], func(e versionEntry) bool { return e.id == id && e.version == v })
 	if i < 0 {
 		i = len(s.versions) - 1
 	} else {
 		e := s.versions[i]
 		copy(s.versions[1:], s.versions[:i])
 		s.versions[0] = e
-		if view := e.view.Value(); view != nil || e.loading != nil {
-			return view, e.loading, false
+		cached = e.view.Value()
+		if e.loading != nil || cached != nil && e.released == released {
+			return cached, e.loading, false
 		}
 		i = 0
 	}
 	copy(s.versions[1:], s.versions[:i])
 	done := make(chan struct{})
 	s.versions[0] = versionEntry{id: id, version: v, released: released, loading: done}
-	return nil, done, true
+	return cached, done, true
 }
 
 func (s *Store) finishVersion(done chan struct{}, view *Table) {
@@ -218,7 +220,14 @@ func (t *Table) versionRoot(ctx context.Context) (tableRoot, string, error) {
 		}
 		return prev.root, prev.etag, ctx.Err()
 	}
-	check := &versionCheck{done: make(chan struct{}), started: prev == nil}
+	// An uncontended validation needs no notification channel.
+	check := &versionCheck{started: prev == nil}
+	if prev != nil {
+		if prev.done == nil {
+			prev.done = make(chan struct{})
+		}
+		check.done = make(chan struct{})
+	}
 	t.validation = check
 	s.mu.Unlock()
 
@@ -235,7 +244,9 @@ func (t *Table) versionRoot(ctx context.Context) (tableRoot, string, error) {
 	if t.validation == check {
 		t.validation = nil
 	}
-	close(check.done)
+	if check.done != nil {
+		close(check.done)
+	}
 	s.mu.Unlock()
 	return check.root, check.etag, check.err
 }
@@ -265,12 +276,12 @@ func (t *Table) loadVersion(ctx context.Context, root tableRoot, v Version) (*Ta
 	for {
 		view, done, load := t.store.versionSlot(t.id, v, root.Released)
 		switch {
-		case view != nil:
-			return view, nil
 		case load:
-			view, err := t.openVersion(ctx, root, v)
+			view, err := t.openVersion(ctx, root, v, view)
 			t.store.finishVersion(done, view)
 			return view, err
+		case view != nil:
+			return view, nil
 		}
 		if err := wait.For(ctx, done); err != nil {
 			return nil, err
@@ -281,7 +292,7 @@ func (t *Table) loadVersion(ctx context.Context, root tableRoot, v Version) (*Ta
 	}
 }
 
-func (t *Table) openVersion(ctx context.Context, root tableRoot, v Version) (*Table, error) {
+func (t *Table) openVersion(ctx context.Context, root tableRoot, v Version, cached *Table) (*Table, error) {
 	c, err := t.readCatalog(ctx, root)
 	if err != nil {
 		return nil, err
@@ -293,6 +304,11 @@ func (t *Table) openVersion(ctx context.Context, root tableRoot, v Version) (*Ta
 	i, j := pins.Find(uint64(v))
 	if i < 0 {
 		return nil, ErrNotFound
+	}
+	// An unrelated Unpin invalidates membership, not immutable data.
+	// Once membership is confirmed, keep the decoded rows and indexes.
+	if cached != nil {
+		return cached, nil
 	}
 	p := pins[i]
 	names, err := t.readPrefix(ctx, p.Prefix, nil)
