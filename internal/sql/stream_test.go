@@ -120,3 +120,30 @@ func TestStreamBlob(t *testing.T) {
 	}
 	require.ErrorIs(t, result.Next(dest), io.EOF)
 }
+
+func TestStreamScratch(t *testing.T) {
+	var e execution
+	b := binder{execution: &e}
+	plan := &selection{limit: 1}
+	s := b.streamFor(plan, &e.reader)
+	s.values = []any{[]byte("small"), make([]byte, 65537)}
+	s.id = "previous"
+	s.rows(t.Context())
+	e.reset()
+	require.Nil(t, s.ctx)
+	require.Nil(t, s.id)
+	require.Equal(t, []byte("small"), s.values[0])
+	require.Nil(t, s.values[1])
+	require.NotNil(t, s.read)
+	s.wide = new(widePlan)
+	s.values[0] = "borrowed"
+	e.reset()
+	require.Nil(t, s.values[0])
+	s.values = make([]any, 129)
+	e.reset()
+	require.Nil(t, s.values)
+	require.Zero(t, testing.AllocsPerRun(50, func() {
+		b.streamFor(plan, &e.reader).rows(t.Context())
+		e.reset()
+	}))
+}

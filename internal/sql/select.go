@@ -163,7 +163,7 @@ func (s *selection) run(ctx context.Context, b *binder, t *table.Table, n *ast.S
 		// The driver owns the bound readers until Close. Release the input
 		// arguments and vector search cache once binding is complete.
 		b.args, b.distance = nil, nil
-		stream := rowStream{order: s.order, wide: s.wide, reader: reader, binder: b, fields: s.fields, limit: s.limit, offset: s.offset}
+		stream := b.streamFor(s, reader)
 		out, err := stream.open(ctx, t, s.out, s.keep)
 		if out.Next != nil || err != nil {
 			return out, err
