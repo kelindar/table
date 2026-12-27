@@ -140,6 +140,17 @@ func (w *batch) submit(ctx context.Context, t *table.Table, ids []string, i int)
 func (w *batch) write(ctx context.Context, t *table.Table, ids []string, count int) (Result, error) {
 	pending := make([]table.Receipt, 0, min(count, 128))
 	for i := range count {
+		// A direct ID predicate can include absent rows. UPDATE must
+		// skip them because Write would create them.
+		if ids != nil && w.columns != nil {
+			_, err := t.Read(ctx, ids[i])
+			switch {
+			case table.IsNotFound(err):
+				continue
+			case err != nil:
+				return w.flush(pending, err)
+			}
+		}
 		receipt, admitted := w.submit(ctx, t, ids, i)
 		if !admitted {
 			failure := receipt.Wait()
