@@ -71,8 +71,8 @@ func TestColumnMerge(t *testing.T) {
 	require.Len(t, tbl.columns.Pages, 2)
 	before := tbl.records[id]
 	otherStamp := stamp{Physical: 3, Actor: "other-column-writer"}
-	r.Fields.Advance(scoreField, otherStamp)
-	r.Fields.Advance(nameField, otherStamp)
+	r.Advance(scoreField, otherStamp)
+	r.Advance(nameField, otherStamp)
 	merged, err := checkpoint.MergeRecord(recordState{Base: before.Base}, r, tbl.fields)
 	require.NoError(t, err)
 	require.Nil(t, merged.Base)

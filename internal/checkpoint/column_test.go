@@ -16,7 +16,7 @@ func TestColumnCorruption(t *testing.T) {
 	require.NoError(t, err)
 	marker := codec.Stamp{Physical: 1, Actor: "column-actor"}
 	fresh := func() columnCheckpoint {
-		r := codec.Record{Exists: true, Existence: marker, Fields: testFields(map[string]codec.Stamp{"b": marker}), Payload: make([]byte, 8)}
+		r := codec.Record{Exists: true, Fields: testFields(map[string]codec.Stamp{"b": marker}, marker), Payload: make([]byte, 8)}
 		c := codec.Checkpoint{MaxClock: marker, Records: map[string]codec.Record{"id": r}}
 		var col column.Values
 		col.Append(0, 0, make([]byte, 8))
@@ -39,13 +39,13 @@ func TestColumnCorruption(t *testing.T) {
 		"record":    func(p *columnCheckpoint) { p.Meta.Records["id"] = codec.Record{} },
 		"clock": func(p *columnCheckpoint) {
 			r := p.Meta.Records["id"]
-			r.Fields.Advance("b", codec.Stamp{Physical: 2, Actor: "../bad"})
+			r.Advance("b", codec.Stamp{Physical: 2, Actor: "../bad"})
 			p.Meta.Records["id"] = r
 		},
 		"missing column": func(p *columnCheckpoint) { delete(p.Block.Fields, "b") },
 		"extra": func(p *columnCheckpoint) {
 			r := p.Meta.Records["id"]
-			r.Fields = codec.Fields{}
+			r.Fields = codec.Fields{Existence: r.Existence}
 			p.Meta.Records["id"] = r
 		},
 		"json":          func(p *columnCheckpoint) { p.Block.Row.Append(0, 0, []byte("{")) },
@@ -53,7 +53,7 @@ func TestColumnCorruption(t *testing.T) {
 		"scalar column": func(p *columnCheckpoint) { p.Block.Fields["s"] = new(column.Values) },
 		"invalid UTF-8": func(p *columnCheckpoint) {
 			r := p.Meta.Records["id"]
-			r.Fields.Advance("s", marker)
+			r.Advance("s", marker)
 			p.Meta.Records["id"] = r
 			p.Block.Row.Append(0, 0, []byte("{\"s\":\"\xff\"}"))
 		},
@@ -82,7 +82,7 @@ func TestColumnWire(t *testing.T) {
 	_, defs, err := schema.Compile(map[string]string{"ok": "BOOLEAN"})
 	require.NoError(t, err)
 	marker := codec.Stamp{Physical: 1, Actor: "column-actor"}
-	record := codec.Record{Exists: true, Existence: marker, Fields: testFields(map[string]codec.Stamp{"ok": marker}), Payload: []byte(`{"ok":true}`)}
+	record := codec.Record{Exists: true, Fields: testFields(map[string]codec.Stamp{"ok": marker}, marker), Payload: []byte(`{"ok":true}`)}
 	c := codec.Checkpoint{MaxClock: marker, Records: map[string]codec.Record{"id": record}}
 	got, err := PackColumns(c, defs)
 	require.NoError(t, err)

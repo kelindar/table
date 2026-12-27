@@ -244,10 +244,10 @@ func TestCheckpointInvalid(t *testing.T) {
 		clock stamp
 		row   recordState
 	}{
-		{"missing clock", stamp{}, recordState{Existence: clock}},
-		{"bad actor", stamp{Physical: 1}, recordState{Existence: clock}},
-		{"future row", clock, recordState{Existence: stamp{Physical: 2, Actor: clock.Actor}}},
-		{"missing payload", clock, recordState{Existence: clock, Fields: testFields(map[string]stamp{nameField: clock})}},
+		{"missing clock", stamp{}, recordState{Fields: codec.Fields{Existence: clock}}},
+		{"bad actor", stamp{Physical: 1}, recordState{Fields: codec.Fields{Existence: clock}}},
+		{"future row", clock, recordState{Fields: codec.Fields{Existence: stamp{Physical: 2, Actor: clock.Actor}}}},
+		{"missing payload", clock, recordState{Fields: testFields(map[string]stamp{nameField: clock}, clock)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			meta := diskCheckpoint{SchemaHash: items.hash, MaxClock: tc.clock, Records: map[string]recordState{"x": tc.row}}
@@ -306,11 +306,11 @@ func TestCheckpointLists(t *testing.T) {
 
 func TestMergePayload(t *testing.T) {
 	clock := stamp{Physical: 1, Actor: "w"}
-	restored := recordState{Existence: clock, Exists: true}
+	restored := recordState{Fields: codec.Fields{Existence: clock}, Exists: true}
 	got, err := checkpoint.MergeRecord(recordState{}, restored, nil)
 	require.NoError(t, err)
 	assert.Equal(t, restored, got)
-	restored.Fields = testFields(map[string]stamp{nameField: clock})
+	restored.Fields = testFields(map[string]stamp{nameField: clock}, clock)
 	restored.Payload = codec.Compress([]byte("{}"))
 	items := Table{records: map[string]recordState{"x": {}}}
 	err = items.mergeCheckpoint(diskCheckpoint{Records: map[string]recordState{"x": restored}})

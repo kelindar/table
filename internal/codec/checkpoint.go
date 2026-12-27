@@ -23,11 +23,10 @@ type Checkpoint struct {
 // Record owns either a delta payload or an immutable base slot.
 // The checkpoint codec writes only Payload. Column blocks have their own envelope.
 type Record struct {
-	Exists    bool
-	Existence Stamp
-	Fields    Fields
-	Payload   []byte
-	Base      *column.Ref `binary:"-"`
+	Exists bool
+	Fields
+	Payload []byte
+	Base    *column.Ref `binary:"-"`
 }
 
 // Stamp orders concurrent values; Actor breaks equal clocks.
@@ -77,8 +76,8 @@ func (checkpointCodec) EncodeTo(e *kbinary.Encoder, value reflect.Value) error {
 		}
 		e.WriteUvarint(exists)
 		writeCheckpointStamp(e, record.Existence)
-		e.WriteUvarint(uint64(record.Fields.Len()))
-		for field, marker := range record.Fields.All {
+		e.WriteUvarint(uint64(record.Len()))
+		for field, marker := range record.All {
 			if err := writeCheckpointKey(e, field); err != nil {
 				return err
 			}
@@ -109,6 +108,7 @@ func (checkpointCodec) DecodeTo(d *kbinary.Decoder, value reflect.Value) error {
 		return err
 	}
 	records := make(map[string]Record, size)
+	var layouts Layouts
 	for range count {
 		// The one-byte existence flag immediately follows the row ID.
 		length, err := d.ReadUint16()
@@ -131,7 +131,7 @@ func (checkpointCodec) DecodeTo(d *kbinary.Decoder, value reflect.Value) error {
 		if err != nil {
 			return err
 		}
-		record.Fields = NewFields(capacity)
+		record.Fields = layouts.Start(record.Existence, capacity)
 		for range fields {
 			key, err := readCheckpointKey(d)
 			if err != nil {
@@ -142,11 +142,12 @@ func (checkpointCodec) DecodeTo(d *kbinary.Decoder, value reflect.Value) error {
 			if err != nil {
 				return err
 			}
-			record.Fields.Advance(field, marker)
+			record.Advance(field, marker)
 		}
-		if record.Fields.Len() != fields {
+		if record.Len() != fields {
 			return fmt.Errorf("table: duplicate checkpoint field")
 		}
+		layouts.Share(&record.Fields)
 		payload, err := d.ReadSlice()
 		switch {
 		case err != nil:

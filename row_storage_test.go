@@ -157,7 +157,7 @@ func TestBinaryMerge(t *testing.T) {
 			require.True(t, ok)
 			require.NoError(t, p.Patch(id, c, defs))
 		}
-		return recordState{Payload: p.Compress(), Existence: old, Fields: testFields(map[string]stamp{first: recent, second: old})}
+		return recordState{Payload: p.Compress(), Fields: testFields(map[string]stamp{first: recent, second: old}, old)}
 	}
 	left, right := makeRecord("a", "b", 1), makeRecord("b", "a", 2)
 	merged, err := checkpoint.MergeRecord(left, right, defs)

@@ -217,8 +217,7 @@ func BenchmarkMergeCheckpoint(b *testing.B) {
 	records := make(map[string]recordState, count)
 	for i := range count {
 		records[fmt.Sprintf("row-%06d", i)] = recordState{
-			Exists: true, Existence: marker,
-			Fields:  testFields(map[string]stamp{nameField: marker, scoreField: marker}),
+			Exists: true, Fields: testFields(map[string]stamp{nameField: marker, scoreField: marker}, marker),
 			Payload: payload,
 		}
 	}
@@ -343,12 +342,10 @@ func TestCheckpointMerge(t *testing.T) {
 	newerField := stamp{Physical: 2, Actor: "c"}
 	currentPayload := codec.Compress([]byte(`{"name":"old","score":1}`))
 	current := recordState{
-		Exists: true, Existence: newerExistence,
-		Fields: testFields(map[string]stamp{nameField: old, scoreField: old}), Payload: currentPayload,
+		Exists: true, Fields: testFields(map[string]stamp{nameField: old, scoreField: old}, newerExistence), Payload: currentPayload,
 	}
 	incoming := recordState{
-		Exists: false, Existence: old,
-		Fields: testFields(map[string]stamp{nameField: newerField}), Payload: codec.Compress([]byte(`{"name":"new"}`)),
+		Exists: false, Fields: testFields(map[string]stamp{nameField: newerField}, old), Payload: codec.Compress([]byte(`{"name":"new"}`)),
 	}
 
 	merged, err := checkpoint.MergeRecord(current, incoming, nil)
@@ -392,8 +389,7 @@ func TestCheckpointAdopt(t *testing.T) {
 	payload := codec.Compress([]byte(`{"name":"saved"}`))
 	records := map[string]recordState{
 		"row": {
-			Exists: true, Existence: marker,
-			Fields: testFields(map[string]stamp{nameField: marker}), Payload: payload,
+			Exists: true, Fields: testFields(map[string]stamp{nameField: marker}, marker), Payload: payload,
 		},
 	}
 	table := &Table{records: make(map[string]recordState)}
@@ -422,27 +418,22 @@ func TestCheckpointLocalState(t *testing.T) {
 	incomingOnlyPayload := codec.Compress([]byte(`{"name":"new","score":5}`))
 	incoming := map[string]recordState{
 		"row": {
-			Exists: true, Existence: checkpointField,
-			Fields: testFields(map[string]stamp{nameField: checkpointField, scoreField: checkpointField}), Payload: incomingPayload,
+			Exists: true, Fields: testFields(map[string]stamp{nameField: checkpointField, scoreField: checkpointField}, checkpointField), Payload: incomingPayload,
 		},
 		"restored": {
-			Exists: false, Existence: checkpointField,
-			Fields: testFields(map[string]stamp{nameField: checkpointField}), Payload: incomingRestoredPayload,
+			Exists: false, Fields: testFields(map[string]stamp{nameField: checkpointField}, checkpointField), Payload: incomingRestoredPayload,
 		},
 		"new": {
-			Exists: true, Existence: checkpointField,
-			Fields: testFields(map[string]stamp{nameField: checkpointField, scoreField: checkpointField}), Payload: incomingOnlyPayload,
+			Exists: true, Fields: testFields(map[string]stamp{nameField: checkpointField, scoreField: checkpointField}, checkpointField), Payload: incomingOnlyPayload,
 		},
 	}
 	payloadSnapshot := slices.Clone(incoming["row"].Payload)
 	local := map[string]recordState{
 		"row": {
-			Exists: false, Existence: localName,
-			Fields: testFields(map[string]stamp{nameField: localName, scoreField: localScore}), Payload: localPayload,
+			Exists: false, Fields: testFields(map[string]stamp{nameField: localName, scoreField: localScore}, localName), Payload: localPayload,
 		},
 		"restored": {
-			Exists: true, Existence: localName,
-			Fields: testFields(map[string]stamp{nameField: localName}), Payload: restoredPayload,
+			Exists: true, Fields: testFields(map[string]stamp{nameField: localName}, localName), Payload: restoredPayload,
 		},
 	}
 	table := &Table{records: local}
@@ -474,7 +465,7 @@ func TestCheckpointLocalState(t *testing.T) {
 	assert.Equal(t, checkpointField, fieldStamp(incoming["row"].Fields, nameField))
 
 	newRow := table.records["new"]
-	newRow.Fields.Advance("name", edited)
+	newRow.Advance("name", edited)
 	assert.Equal(t, edited, fieldStamp(incoming["new"].Fields, nameField), "an unseen row transfers its field stamps")
 	table.records["local"] = recordState{}
 	assert.NotContains(t, incoming, "local", "an existing table keeps its record map")
@@ -508,7 +499,7 @@ func TestCheckpointFrames(t *testing.T) {
 	rows := map[string]string{"a": `{"name":"value"}`, "b": `{"name":"other"}`, "c": `{"name":"` + strings.Repeat("long", 1024) + `"}`}
 	checkpoint := diskCheckpoint{SchemaHash: 1, MaxClock: marker, Records: make(map[string]recordState)}
 	for id, row := range rows {
-		checkpoint.Records[id] = recordState{Exists: true, Existence: marker, Fields: testFields(map[string]stamp{nameField: marker}), Payload: codec.Compress([]byte(row))}
+		checkpoint.Records[id] = recordState{Exists: true, Fields: testFields(map[string]stamp{nameField: marker}, marker), Payload: codec.Compress([]byte(row))}
 	}
 	require.NoError(t, reader.validateCheckpoint(checkpoint, keepFrames))
 	for id, row := range rows {
@@ -541,7 +532,7 @@ func TestCheckpointPayload(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checkpoint := diskCheckpoint{SchemaHash: 1, MaxClock: marker, Records: map[string]recordState{
-				"row": {Exists: true, Existence: marker, Fields: testFields(map[string]stamp{nameField: marker}), Payload: codec.Compress([]byte(tc.json))},
+				"row": {Exists: true, Fields: testFields(map[string]stamp{nameField: marker}, marker), Payload: codec.Compress([]byte(tc.json))},
 			}}
 			err := table.validateCheckpoint(checkpoint, keepFrames)
 			if tc.ok {
@@ -554,7 +545,7 @@ func TestCheckpointPayload(t *testing.T) {
 
 	t.Run("empty row", func(t *testing.T) {
 		checkpoint := diskCheckpoint{SchemaHash: 1, MaxClock: marker, Records: map[string]recordState{
-			"row": {Exists: true, Existence: marker},
+			"row": {Exists: true, Fields: codec.Fields{Existence: marker}},
 		}}
 		assert.NoError(t, table.validateCheckpoint(checkpoint, keepFrames))
 	})
@@ -782,8 +773,11 @@ func TestCheckpointCoverage(t *testing.T) {
 	require.NoError(t, store.Close(ctx))
 }
 
-func testFields(values map[string]codec.Stamp) codec.Fields {
+func testFields(values map[string]codec.Stamp, existence ...codec.Stamp) codec.Fields {
 	f := codec.NewFields(len(values))
+	if len(existence) > 0 {
+		f.Existence = existence[0]
+	}
 	for k, v := range values {
 		f.Advance(k, v)
 	}

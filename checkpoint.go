@@ -198,6 +198,7 @@ func (t *Table) applySegments(ctx context.Context, previous checkpoint.Manifest,
 // Load each affected shard once, leaving untouched ranges for reuse.
 func (t *Table) replaySegment(ctx context.Context, previous checkpoint.Manifest, next *checkpoint.Manifest, dirty []map[string]recordState, seg segment) error {
 	var err error
+	var layouts codec.Layouts
 	for _, m := range seg.Mutations {
 		i := checkpoint.Index(previous.Shards, m.ID)
 		if dirty[i] == nil {
@@ -206,7 +207,7 @@ func (t *Table) replaySegment(ctx context.Context, previous checkpoint.Manifest,
 				return err
 			}
 		}
-		if err := m.Apply(dirty[i], t.fields); err != nil {
+		if err := m.Apply(dirty[i], t.fields, &layouts); err != nil {
 			return fmt.Errorf("table: apply segment %q for checkpoint: %w", seg.ID+".bin", err)
 		}
 		if m.Stamp.Newer(next.Meta.MaxClock) {

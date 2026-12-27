@@ -48,13 +48,13 @@ func (m *Mutation) Valid(defs map[string]schema.Definition, maxBytes int) bool {
 }
 
 // Apply replays a durable mutation into a checkpoint.
-func (m Mutation) Apply(records map[string]codec.Record, defs map[string]schema.Definition) error {
+func (m Mutation) Apply(records map[string]codec.Record, defs map[string]schema.Definition, layouts *codec.Layouts) error {
 	r := records[m.ID]
 	payload, changed, err := m.Prepare(r, defs, KeepFrames)
 	if err != nil || !changed {
 		return err
 	}
-	records[m.ID] = m.Install(r, payload)
+	records[m.ID] = m.Install(r, payload, layouts)
 	return nil
 }
 
@@ -78,7 +78,7 @@ func (m *Mutation) Prepare(current codec.Record, defs map[string]schema.Definiti
 	var raw Payload
 	var vector string
 	for field, value := range Edits(m.Field, m.Value, m.Values) {
-		if !current.Fields.Accepts(field, m.Stamp) {
+		if !current.Accepts(field, m.Stamp) {
 			continue
 		}
 		if err := raw.LoadRecord(current, defs); err != nil {
@@ -108,16 +108,20 @@ func (m *Mutation) Prepare(current codec.Record, defs map[string]schema.Definiti
 }
 
 // Install advances the owned field stamps and attaches the prepared payload.
-func (m *Mutation) Install(r codec.Record, payload []byte) codec.Record {
+func (m *Mutation) Install(r codec.Record, payload []byte, layouts *codec.Layouts) codec.Record {
 	if m.Existence != Unchanged && m.Stamp.Newer(r.Existence) {
 		r.Exists = m.Existence == Visible
-		r.Existence = m.Stamp
+		r.SetExistence(m.Stamp)
 	}
-	if r.Fields.Len() == 0 && len(m.Values) > 1 {
-		r.Fields = codec.NewFields(len(m.Values))
+	fresh := r.Len() == 0 && (m.Field != "" || len(m.Values) > 0)
+	if fresh {
+		r.Fields = layouts.Start(r.Existence, max(1, len(m.Values)))
 	}
 	for field := range Edits(m.Field, m.Value, m.Values) {
-		r.Fields.Advance(field, m.Stamp)
+		r.Advance(field, m.Stamp)
+	}
+	if fresh {
+		layouts.Share(&r.Fields)
 	}
 	if payload != nil {
 		r.Base = nil

@@ -240,10 +240,9 @@ func benchmarkReadTable() *Table {
 		id := fmt.Sprintf("row-%04d", i)
 		marker := stamp{Physical: 1, Actor: "benchmark"}
 		table.records[id] = recordState{
-			Exists:    true,
-			Existence: marker,
-			Fields:    testFields(map[string]stamp{nameField: marker, scoreField: marker}),
-			Payload:   codec.Compress([]byte(fmt.Sprintf(`{"name":%q,"score":%d}`, id, i))),
+			Exists:  true,
+			Fields:  testFields(map[string]stamp{nameField: marker, scoreField: marker}, marker),
+			Payload: codec.Compress([]byte(fmt.Sprintf(`{"name":%q,"score":%d}`, id, i))),
 		}
 	}
 	return table

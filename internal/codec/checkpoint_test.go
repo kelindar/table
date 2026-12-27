@@ -31,7 +31,7 @@ type wireRecord struct {
 func wire(c Checkpoint) checkpointWire {
 	w := checkpointWire{c.SchemaHash, c.Coverage, c.MaxClock, make(map[string]wireRecord, len(c.Records))}
 	for id, r := range c.Records {
-		w.Records[id] = wireRecord{r.Exists, r.Existence, maps.Collect(r.Fields.All), r.Payload}
+		w.Records[id] = wireRecord{r.Exists, r.Existence, maps.Collect(r.All), r.Payload}
 	}
 	return w
 }
@@ -80,11 +80,11 @@ func TestCheckpointCodec(t *testing.T) {
 
 			var streamed Checkpoint
 			require.NoError(t, kbinary.NewDecoder(bytes.NewBuffer(encoded)).Decode(&streamed))
-			assert.Equal(t, checkpoint, streamed)
+			assert.Equal(t, originalWire, wire(streamed))
 			clear(original)
 			clear(encoded)
 			assert.Equal(t, originalWire, wire(checkpoint))
-			assert.Equal(t, checkpoint, streamed)
+			assert.Equal(t, originalWire, wire(streamed))
 		})
 	}
 
@@ -119,10 +119,11 @@ func BenchmarkCheckpointCodec(b *testing.B) {
 	checkpoint := Checkpoint{SchemaHash: 42, Coverage: []string{"segment.bin"}, MaxClock: marker, Records: make(map[string]Record, 1000)}
 	for i := range 1000 {
 		fields := NewFields(2)
+		fields.Existence = marker
 		fields.Advance("name", marker)
 		fields.Advance("score", marker)
 		checkpoint.Records[fmt.Sprintf("row-%d", i)] = Record{
-			Exists: true, Existence: marker, Fields: fields,
+			Exists: true, Fields: fields,
 			Payload: Compress(fmt.Appendf(nil, `{"name":"row-%d","score":%d}`, i, i)),
 		}
 	}

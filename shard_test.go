@@ -441,7 +441,7 @@ func TestShardBounds(t *testing.T) {
 	server, _ := testBucket(t)
 	items := openShards(t, server.URL())
 	clock := stamp{Physical: 2, Actor: "w"}
-	meta := diskCheckpoint{SchemaHash: items.hash, MaxClock: clock, Records: map[string]recordState{"item": {Existence: clock, Exists: true}}}
+	meta := diskCheckpoint{SchemaHash: items.hash, MaxClock: clock, Records: map[string]recordState{"item": {Fields: codec.Fields{Existence: clock}, Exists: true}}}
 	head, err := items.writeManifest(ctx, checkpoint.Manifest{Meta: meta})
 	require.NoError(t, err)
 	m := checkpoint.Manifest{Shards: []checkpoint.Shard{{End: 0, ID: "a"}, {End: ^uint64(0), ID: "b"}}}

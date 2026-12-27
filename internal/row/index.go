@@ -19,6 +19,7 @@ type liveBlock struct {
 
 // Index tracks live row locations. Its zero value only counts visible rows.
 type Index struct {
+	Layouts codec.Layouts
 	Visible int
 	Pages   map[*column.Block]*liveBlock
 	Delta   map[string]struct{}

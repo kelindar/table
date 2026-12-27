@@ -62,7 +62,7 @@ func ValidateRows(c codec.Checkpoint, defs map[string]schema.Definition, maxRowB
 		case record.Base != nil:
 			// Already validated on load. Field edits detach the immutable slot.
 			continue
-		case len(record.Payload) == 0 && record.Fields.Len() == 0:
+		case len(record.Payload) == 0 && record.Len() == 0:
 			continue
 		}
 		raw, err := buf.Unpack(record.Payload, maxRowBytes)
@@ -117,15 +117,16 @@ func MergeRecord(current, incoming codec.Record, defs map[string]schema.Definiti
 	if payload != nil {
 		current.Payload = payload
 		current.Base = nil
-		if current.Fields.Len() == 0 {
-			current.Fields = codec.NewFields(incoming.Fields.Len())
+		if current.Len() == 0 {
+			current.Reserve(incoming.Len())
 		}
-		for field, marker := range incoming.Fields.All {
-			current.Fields.Advance(field, marker)
+		for field, marker := range incoming.All {
+			current.Advance(field, marker)
 		}
 	}
 	if incoming.Existence.Newer(current.Existence) {
-		current.Exists, current.Existence = incoming.Exists, incoming.Existence
+		current.Exists = incoming.Exists
+		current.SetExistence(incoming.Existence)
 	}
 	return current, nil
 }
@@ -133,8 +134,8 @@ func MergeRecord(current, incoming codec.Record, defs map[string]schema.Definiti
 // Decode lazily so an existence-only update or a stale row needs no buffers.
 func mergePayload(current, incoming codec.Record, defs map[string]schema.Definition) ([]byte, error) {
 	var raw, source row.Payload
-	for field, marker := range incoming.Fields.All {
-		if !current.Fields.Accepts(field, marker) {
+	for field, marker := range incoming.All {
+		if !current.Accepts(field, marker) {
 			continue
 		}
 		value, ok := mergeValue(incoming, &source, field, defs[field])

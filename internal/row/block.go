@@ -90,7 +90,7 @@ func newBlock(count int, at func(int) codec.Record, defs map[string]schema.Defin
 		}
 		n := 0
 		for i := range count {
-			if _, ok := at(i).Fields.Get(name); ok {
+			if _, ok := at(i).Get(name); ok {
 				n++
 			}
 		}
@@ -116,7 +116,7 @@ type blockInput struct {
 	Fields  int
 }
 
-func inputOf(r codec.Record) blockInput { return blockInput{r.Base, r.Payload, r.Fields.Len()} }
+func inputOf(r codec.Record) blockInput { return blockInput{r.Base, r.Payload, r.Len()} }
 
 // fillBlock packs a checkpoint or frozen batch in slot order.
 func fillBlock(b *column.Block, defs map[string]schema.Definition, n int, at func(int) blockInput) error {

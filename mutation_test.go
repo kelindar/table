@@ -458,8 +458,8 @@ func assertRecordSnapshots(t *testing.T, want, got map[string]recordState, schem
 		}
 		assert.Equal(t, wantRecord.Exists, gotRecord.Exists)
 		assert.Equal(t, wantRecord.Existence, gotRecord.Existence)
-		assert.Equal(t, wantRecord.Fields.Len(), gotRecord.Fields.Len())
-		assert.Equal(t, maps.Collect(wantRecord.Fields.All), maps.Collect(gotRecord.Fields.All))
+		assert.Equal(t, wantRecord.Len(), gotRecord.Len())
+		assert.Equal(t, maps.Collect(wantRecord.All), maps.Collect(gotRecord.All))
 		wantJSON, err := (Row{payload: wantRecord.Payload, schema: mustFields(schema)}).MarshalJSON()
 		require.NoError(t, err)
 		gotJSON, err := (Row{payload: gotRecord.Payload, schema: mustFields(schema)}).MarshalJSON()

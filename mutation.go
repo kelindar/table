@@ -367,5 +367,5 @@ func (t *Table) apply(m mutation) error {
 
 func (t *Table) installRow(m mutation, payload []byte) {
 	before := t.records[m.ID]
-	t.putRow(m.ID, before, m.Install(before, payload))
+	t.putRow(m.ID, before, m.Install(before, payload, &t.columns.Layouts))
 }

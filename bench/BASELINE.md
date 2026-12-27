@@ -125,3 +125,21 @@ The first experiment keeps up to eight field stamps in a slice, then promotes to
 Each 1M run used four Go processors and one lifecycle. Six alternating trials per binary at 10k rows with one Go processor also showed lower median heap usage, from 930 to 609 B/row. Ingestion there was 25,469 versus 28,915 rows/s. The clearest gain is memory. Recheck timing differences on a dedicated host, particularly ingestion and sparse checkpoints.
 
 For a quick comparison, run `go test -run '^$' -bench '^BenchmarkCheckpointCodec$' -benchmem ./internal/codec`. Decoding 1,000 two-field rows fell from 733 KB to 414 KB and from 4,013 to 3,013 allocations per operation.
+
+## Shared field layouts
+
+Rows with identical field names can reuse one immutable layout. A field whose stamp matches the visibility clock needs no separate stamp. Updates to existing fields keep private overrides. Changing visibility or adding a field materializes independent stamps before modifying the row. The cache checks exact names on every hash match. Eviction only affects reuse.
+
+| Million-row catalog | Original | Compact stamps | Shared layouts |
+| --- | ---: | ---: | ---: |
+| Live heap per row | 1,014 B | 739 B | 549 B |
+| Storage per row | 45.66 B | 45.48 B | 45.26 B |
+| Lifecycle allocations | 58.24 M | 53.24 M | 48.25 M |
+| Cold open | 9.29 s | 7.64 s | 3.08 s |
+| Ingest rows/s | 23,974 | 23,008 | 51,777 |
+| First checkpoint | 60.3 s | 49.5 s | 38.5 s |
+| Scattered update checkpoint | 31.8 s | 15.0 s | 22.9 s |
+
+These are single runs on a shared host. The checkpoint format did not change. Small storage differences reflect fixture and compression variability. Six alternating 10k runs at one Go processor gave median heap usage of 609 versus 474 B/row and median lifecycle time of 1.24 versus 1.25 s. Timing differences varied across workloads. Recheck sparse checkpoint time and cold opens on a dedicated host.
+
+Run `go test -run '^$' -bench '^Benchmark(FieldClocks|CheckpointCodec)$' -benchmem ./internal/codec` to isolate reuse. Repeated layouts from one through 64 fields reported zero allocations per row after warm-up. Decoding 1,000 two-field rows used 270 KB and 2,017 allocations. A differential 100k-row cold-open profile attributed 24.3 of 33.9 MiB to row map allocation and growth.
