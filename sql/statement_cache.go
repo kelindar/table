@@ -17,8 +17,8 @@ type statementCache struct {
 	next   int
 }
 
-// Only the immutable syntax plan crosses pools. Prepared readers and
-// projection caches depend on the bound schema and stay local.
+// Bound pools share prepared plans. Each execution checks its schema
+// before reusing readers and never shares a cursor with another query.
 var boundPlans statementCache
 
 func (c *connector) statement(query string) (*stmt, error) {
@@ -47,7 +47,9 @@ func (c *connector) statement(query string) (*stmt, error) {
 	if err = p.CheckDepth(o.MaxExpressionDepth); err != nil {
 		return nil, engine.Failure("limit", err)
 	}
-	p.Prepare()
+	if !keep || c.engine.Bound == nil {
+		p.Prepare()
+	}
 	s := &stmt{engine: c.engine, sql: p}
 	if !keep {
 		return s, nil
@@ -63,6 +65,7 @@ func (cache *statementCache) plan(query string) (engine.Statement, error) {
 	if err != nil {
 		return p, err
 	}
+	p.Prepare()
 	return cache.put(query, &stmt{sql: p}).sql, nil
 }
 

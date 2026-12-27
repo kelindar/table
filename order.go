@@ -301,6 +301,7 @@ type orderRun[T cmp.Ordered] struct {
 	boxed   reflect.Value
 	ids     reflect.Value
 	start   int
+	width   int
 }
 
 func (r *orderRun[T]) head(desc bool) entry[T] {
@@ -324,7 +325,7 @@ func (r *orderRun[T]) skip(n int, desc bool) {
 // Scan into any may retain a scalar after the cursor advances.
 func (r *orderRun[T]) project(q *column.Seek) {
 	n := len(r.entries)
-	if r.start == 0 || r.start-n >= 32 {
+	if r.start == 0 || r.start-n >= r.width {
 		r.box(q)
 	}
 	i := r.start - n
@@ -343,7 +344,11 @@ func (r *orderRun[T]) box(q *column.Seek) {
 	var keys [32]T
 	var ids [32]string
 	r.start = len(r.entries)
-	for i := range min(r.start, len(keys)) {
+	r.width = min(r.start, len(keys))
+	if q.Limit > 0 {
+		r.width = min(r.width, q.Limit)
+	}
+	for i := range r.width {
 		j := i
 		if q.Desc {
 			j = r.start - 1 - i
@@ -355,10 +360,22 @@ func (r *orderRun[T]) box(q *column.Seek) {
 		}
 	}
 	if q.Projection != nil {
-		r.boxed = reflect.ValueOf(keys)
+		r.boxed = projectionBatch(&keys, r.width)
 	}
 	if q.ProjectID != nil {
-		r.ids = reflect.ValueOf(ids)
+		r.ids = projectionBatch(&ids, r.width)
+	}
+}
+
+// Avoid retaining a full 32-element array for a short page.
+func projectionBatch[T any](values *[32]T, n int) reflect.Value {
+	switch {
+	case n == 1:
+		return reflect.ValueOf([1]T(values[:1]))
+	case n <= 8:
+		return reflect.ValueOf([8]T(values[:8]))
+	default:
+		return reflect.ValueOf(*values)
 	}
 }
 
