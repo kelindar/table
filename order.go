@@ -104,7 +104,7 @@ func (d *orderDelta) capture(t *Table) *readView {
 	return d.view.Load()
 }
 
-// Keep only the last requested ordering. A cursor retains its own slice
+// Keep two orderings per snapshot. A cursor retains its own slice
 // across eviction. No table lock is held during decoding or sorting.
 func (t *Table) orderedCursor(ctx context.Context, q *column.Seek) (func() (Row, bool), func(), error) {
 	if err := t.lockRows(ctx, t.mu.RLocker()); err != nil {
@@ -139,6 +139,10 @@ func (v *readView) indexFor(ctx context.Context, t *Table, q *column.Seek, count
 	if idx.matches(q) {
 		return idx, nil
 	}
+	if v.previous.matches(q) {
+		v.order, v.previous = v.previous, v.order
+		return v.order, nil
+	}
 	// A nil cursor tells the requesting planner to keep its scan plan.
 	if v.base == nil && q.Probe && !t.historical && v.requested != q.Field {
 		v.requested = q.Field
@@ -154,7 +158,7 @@ func (v *readView) indexFor(ctx context.Context, t *Table, q *column.Seek, count
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	v.order = idx
+	v.previous, v.order = v.order, idx
 	return idx, nil
 }
 
