@@ -360,7 +360,7 @@ func (p *Plan) FrameValue() any { return p.fields[0].Read() }
 // A scalar aggregate over one stored numeric column needs one typed read
 // per row. Keep the existing reducers for overflow and rounding semantics.
 func (p *Plan) canReduceNumeric() bool {
-	if len(p.keys) != 0 || len(p.inputs) != 1 || len(p.filters) != 0 {
+	if len(p.keys)+len(p.filters) != 0 || len(p.inputs) != 1 {
 		return false
 	}
 	f := p.inputs[0]
