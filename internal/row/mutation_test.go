@@ -1,6 +1,7 @@
 package row
 
 import (
+	"maps"
 	"math"
 	"testing"
 
@@ -25,8 +26,7 @@ func TestReplay(t *testing.T) {
 	current := records[m.ID]
 	assert.True(t, current.Exists)
 	assert.JSONEq(t, `{"a":7,"b":true}`, string(current.Payload))
-	assert.Equal(t, first.Existence, current.Fields["a"])
-	assert.Equal(t, m.Stamp, current.Fields["b"])
+	assert.Equal(t, map[string]codec.Stamp{"a": first.Existence, "b": m.Stamp}, maps.Collect(current.Fields.All))
 	require.NoError(t, m.Apply(records, nil))
 	assert.Same(t, &current.Payload[0], &records[m.ID].Payload[0])
 	m.Stamp.Physical = 3

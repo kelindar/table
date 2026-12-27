@@ -108,3 +108,20 @@ Reads use a reservoir of 32,768 samples. The background worker changes another r
 4. **Measure replication fan-out under realistic batching.** Vary segments per writer and refresh cadence. Track requests and time to visibility together.
 
 The largest catalog here is a 45.7 MB cold read. The run stopped at 1M rows because 10M full sorts and multi-GB checkpoints risk exceeding the 16 GiB limit. Live object-store latency, wire-level billing, recovery time after an outage and CPU profiles of maintenance remain unmeasured.
+
+## Compact field stamps
+
+The first experiment keeps up to eight field stamps in a slice, then promotes to a map. Rows that start wider than eight allocate the map directly. The extra slice header costs wide rows 24 bytes on amd64. The checkpoint format stays the same.
+
+| Measurement | Phase 1 | Original rerun | Compact |
+| --- | ---: | ---: | ---: |
+| 1M rows, live heap per row | 1,014 B | 1,003 B | 739 B |
+| Lifecycle allocations | 58.24 M | 58.24 M | 53.24 M |
+| Ingest rows/s | 23,974 | 27,067 | 23,008 |
+| Cold open | 9.29 s | 6.72 s | 7.64 s |
+| First checkpoint | 60.3 s | 90.7 s | 49.5 s |
+| Scattered update checkpoint | 31.8 s | 28.2 s | 15.0 s |
+
+Each 1M run used four Go processors and one lifecycle. Six alternating trials per binary at 10k rows with one Go processor also showed lower median heap usage, from 930 to 609 B/row. Ingestion there was 25,469 versus 28,915 rows/s. The clearest gain is memory. Recheck timing differences on a dedicated host, particularly ingestion and sparse checkpoints.
+
+For a quick comparison, run `go test -run '^$' -bench '^BenchmarkCheckpointCodec$' -benchmem ./internal/codec`. Decoding 1,000 two-field rows fell from 733 KB to 414 KB and from 4,013 to 3,013 allocations per operation.

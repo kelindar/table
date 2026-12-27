@@ -115,7 +115,7 @@ func bindColumns(page *columnCheckpoint, defs map[string]schema.Definition, hash
 }
 
 // Every field stamp must have one value, and no unstamped value may exist.
-func checkSlot(ref *column.Ref, stamps map[string]codec.Stamp, clock codec.Stamp, defs map[string]schema.Definition, maxValueBytes int) (int, error) {
+func checkSlot(ref *column.Ref, stamps codec.Fields, clock codec.Stamp, defs map[string]schema.Definition, maxValueBytes int) (int, error) {
 	scalars := 0
 	if doc, ok := ref.Block.Row.At(ref.Slot); ok {
 		if jsontext.Value(doc).Kind() != '{' || !jsontext.Value(doc).IsValid() {
@@ -127,7 +127,7 @@ func checkSlot(ref *column.Ref, stamps map[string]codec.Stamp, clock codec.Stamp
 		})
 	}
 	count := 0
-	for name, s := range stamps {
+	for name, s := range stamps.All {
 		d := defs[name]
 		v, _ := row.ColumnCell(ref, name, d)
 		if v.Type == 0 || !s.Valid() || s.Newer(clock) || !schema.ValidValue(d, v, maxValueBytes) {

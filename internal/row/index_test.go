@@ -10,7 +10,7 @@ import (
 
 func TestFrozenEdits(t *testing.T) {
 	defs := map[string]schema.Definition{"n": {Kind: schema.Integer}}
-	old := codec.Record{Exists: true, Payload: []byte(`{"n":1}`), Fields: map[string]codec.Stamp{"n": {}}}
+	old := codec.Record{Exists: true, Payload: []byte(`{"n":1}`), Fields: testFields("n")}
 	records := map[string]codec.Record{"edit": old, "delete": old}
 	index := NewIndex(records, defs)
 	index.Limit = len(records)

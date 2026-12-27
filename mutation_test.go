@@ -3,6 +3,7 @@ package table
 import (
 	"context"
 	"errors"
+	"maps"
 	"math"
 	"math/rand"
 	"sync"
@@ -439,7 +440,7 @@ func TestCompressedRowPatch(t *testing.T) {
 func TestMutationPayloadError(t *testing.T) {
 	old := stamp{Physical: 1, Actor: "a"}
 	table := &Table{records: map[string]recordState{
-		"row": {Fields: map[string]stamp{"name": old}, Payload: []byte{1}},
+		"row": {Fields: testFields(map[string]stamp{nameField: old}), Payload: []byte{1}},
 	}}
 	before := table.records["row"]
 	err := table.apply(mutation{ID: "row", Stamp: stamp{Physical: 2, Actor: "b"}, Field: nameField, Value: cell{Type: column.Text, Text: "new"}})
@@ -457,7 +458,8 @@ func assertRecordSnapshots(t *testing.T, want, got map[string]recordState, schem
 		}
 		assert.Equal(t, wantRecord.Exists, gotRecord.Exists)
 		assert.Equal(t, wantRecord.Existence, gotRecord.Existence)
-		assert.Equal(t, wantRecord.Fields, gotRecord.Fields)
+		assert.Equal(t, wantRecord.Fields.Len(), gotRecord.Fields.Len())
+		assert.Equal(t, maps.Collect(wantRecord.Fields.All), maps.Collect(gotRecord.Fields.All))
 		wantJSON, err := (Row{payload: wantRecord.Payload, schema: mustFields(schema)}).MarshalJSON()
 		require.NoError(t, err)
 		gotJSON, err := (Row{payload: gotRecord.Payload, schema: mustFields(schema)}).MarshalJSON()

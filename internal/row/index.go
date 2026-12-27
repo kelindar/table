@@ -102,7 +102,7 @@ type Batch struct {
 	rows  []blockInput
 }
 
-// Freeze selects a full batch of pending rows. The stamp maps are only read here.
+// Freeze selects a full batch of pending rows. The field stamps are only read here.
 func (x *Index) Freeze(records map[string]codec.Record, defs map[string]schema.Definition) Batch {
 	n := x.Limit
 	refs := make([]column.Ref, 0, n)

@@ -70,8 +70,9 @@ func TestColumnMerge(t *testing.T) {
 	require.Equal(t, r.Base, tbl.records[id].Base)
 	require.Len(t, tbl.columns.Pages, 2)
 	before := tbl.records[id]
-	r.Fields[scoreField] = stamp{Physical: 3, Actor: "other-column-writer"}
-	r.Fields[nameField] = r.Fields[scoreField]
+	otherStamp := stamp{Physical: 3, Actor: "other-column-writer"}
+	r.Fields.Advance(scoreField, otherStamp)
+	r.Fields.Advance(nameField, otherStamp)
 	merged, err := checkpoint.MergeRecord(recordState{Base: before.Base}, r, tbl.fields)
 	require.NoError(t, err)
 	require.Nil(t, merged.Base)
@@ -81,7 +82,7 @@ func TestColumnMerge(t *testing.T) {
 	require.Equal(t, 21.0, value)
 	_, err = checkpoint.MergeRecord(recordState{Payload: []byte{1}}, r, tbl.fields)
 	require.Error(t, err)
-	r.Fields = map[string]stamp{"absent": {Physical: 4, Actor: "other-column-writer"}}
+	r.Fields = testFields(map[string]stamp{"absent": {Physical: 4, Actor: "other-column-writer"}})
 	_, err = checkpoint.MergeRecord(recordState{}, r, tbl.fields)
 	require.ErrorIs(t, err, ErrInvalidSegment)
 }

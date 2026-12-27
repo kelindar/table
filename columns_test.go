@@ -89,7 +89,7 @@ func BenchmarkColumnFind(b *testing.B) {
 					b.Fatal("vector search needs at least 10 rows")
 				}
 				tbl := &Table{store: &Store{started: time.Now()}, fields: mustFields(Schema{"v": decl}), records: make(map[string]recordState, n)}
-				stamps := map[string]stamp{"v": {Physical: 1, Actor: "vector-bench"}}
+				stamps := testFields(map[string]stamp{"v": {Physical: 1, Actor: "vector-bench"}})
 				v := make([]float32, dims)
 				for i := range n {
 					for j := range v {
@@ -425,7 +425,7 @@ func TestVectorBatches(t *testing.T) {
 	for _, w := range []codec.Vector{4, 8, 16} {
 		fields := mustFields(Schema{"v": fmt.Sprintf("VECTOR%d(%d)", w, dims)})
 		tbl := &Table{store: &Store{started: time.Now()}, fields: fields, records: make(map[string]recordState)}
-		stamps := map[string]stamp{"v": {Physical: 1, Actor: "batch-test"}}
+		stamps := testFields(map[string]stamp{"v": {Physical: 1, Actor: "batch-test"}})
 		v := make([]float32, dims)
 		for i := range 519 {
 			v[dims-1] = float32(i%3 - 1)
@@ -571,11 +571,11 @@ func BenchmarkIdleWriter(b *testing.B) { benchmarkWriter(b, 100000, false) }
 
 func benchmarkWriter(b *testing.B, n int, scan bool) {
 	tbl := &Table{store: &Store{started: time.Now()}, records: make(map[string]recordState, n), fields: mustFields(testSchema())}
-	r := recordState{Exists: true, Fields: map[string]stamp{scoreField: {Physical: 1}}, Payload: []byte(`{"score":1}`)}
+	r := recordState{Exists: true, Fields: testFields(map[string]stamp{scoreField: {Physical: 1}}), Payload: []byte(`{"score":1}`)}
 	for i := range n {
 		tbl.records[strconv.Itoa(i)] = r
 		if i == 0 {
-			r.Fields = map[string]stamp{scoreField: {Physical: 1}}
+			r.Fields = testFields(map[string]stamp{scoreField: {Physical: 1}})
 		}
 	}
 	tbl.initColumns()

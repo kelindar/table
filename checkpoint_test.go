@@ -218,7 +218,7 @@ func BenchmarkMergeCheckpoint(b *testing.B) {
 	for i := range count {
 		records[fmt.Sprintf("row-%06d", i)] = recordState{
 			Exists: true, Existence: marker,
-			Fields:  map[string]stamp{"name": marker, "score": marker},
+			Fields:  testFields(map[string]stamp{nameField: marker, scoreField: marker}),
 			Payload: payload,
 		}
 	}
@@ -344,19 +344,19 @@ func TestCheckpointMerge(t *testing.T) {
 	currentPayload := codec.Compress([]byte(`{"name":"old","score":1}`))
 	current := recordState{
 		Exists: true, Existence: newerExistence,
-		Fields: map[string]stamp{"name": old, "score": old}, Payload: currentPayload,
+		Fields: testFields(map[string]stamp{nameField: old, scoreField: old}), Payload: currentPayload,
 	}
 	incoming := recordState{
 		Exists: false, Existence: old,
-		Fields: map[string]stamp{"name": newerField}, Payload: codec.Compress([]byte(`{"name":"new"}`)),
+		Fields: testFields(map[string]stamp{nameField: newerField}), Payload: codec.Compress([]byte(`{"name":"new"}`)),
 	}
 
 	merged, err := checkpoint.MergeRecord(current, incoming, nil)
 	require.NoError(t, err)
 	assert.True(t, merged.Exists)
 	assert.Equal(t, newerExistence, merged.Existence)
-	assert.Equal(t, newerField, merged.Fields["name"])
-	assert.Equal(t, old, merged.Fields["score"])
+	assert.Equal(t, newerField, fieldStamp(merged.Fields, nameField))
+	assert.Equal(t, old, fieldStamp(merged.Fields, scoreField))
 	row := Row{payload: merged.Payload, schema: mustFields(Schema{"name": "TEXT", "score": "REAL"})}
 	name, ok := row.Get[string]("name")
 	assert.True(t, ok)
@@ -369,8 +369,8 @@ func TestMergeLiterals(t *testing.T) {
 	old := stamp{Physical: 1, Actor: "w"}
 	next := stamp{Physical: 2, Actor: "w"}
 	doc := []byte(`{"a.b":9007199254740993,"f":false,"caption":"quoted \"word\"","kind":1}`)
-	incoming := recordState{Payload: doc, Fields: map[string]stamp{"a.b": next, "f": next, "caption": next, category: next}}
-	current := recordState{Payload: []byte(`{"kind":0}`), Fields: map[string]stamp{category: old}}
+	incoming := recordState{Payload: doc, Fields: testFields(map[string]stamp{"a.b": next, "f": next, "caption": next, category: next})}
+	current := recordState{Payload: []byte(`{"kind":0}`), Fields: testFields(map[string]stamp{category: old})}
 	defs := fields{
 		"a.b": {Kind: column.Integer}, "f": {Kind: column.Boolean}, "caption": {Kind: column.Text},
 		category: {Kind: column.Dictionary, Labels: []string{"one", "two"}},
@@ -393,7 +393,7 @@ func TestCheckpointAdopt(t *testing.T) {
 	records := map[string]recordState{
 		"row": {
 			Exists: true, Existence: marker,
-			Fields: map[string]stamp{"name": marker}, Payload: payload,
+			Fields: testFields(map[string]stamp{nameField: marker}), Payload: payload,
 		},
 	}
 	table := &Table{records: make(map[string]recordState)}
@@ -423,26 +423,26 @@ func TestCheckpointLocalState(t *testing.T) {
 	incoming := map[string]recordState{
 		"row": {
 			Exists: true, Existence: checkpointField,
-			Fields: map[string]stamp{"name": checkpointField, "score": checkpointField}, Payload: incomingPayload,
+			Fields: testFields(map[string]stamp{nameField: checkpointField, scoreField: checkpointField}), Payload: incomingPayload,
 		},
 		"restored": {
 			Exists: false, Existence: checkpointField,
-			Fields: map[string]stamp{"name": checkpointField}, Payload: incomingRestoredPayload,
+			Fields: testFields(map[string]stamp{nameField: checkpointField}), Payload: incomingRestoredPayload,
 		},
 		"new": {
 			Exists: true, Existence: checkpointField,
-			Fields: map[string]stamp{"name": checkpointField, "score": checkpointField}, Payload: incomingOnlyPayload,
+			Fields: testFields(map[string]stamp{nameField: checkpointField, scoreField: checkpointField}), Payload: incomingOnlyPayload,
 		},
 	}
 	payloadSnapshot := slices.Clone(incoming["row"].Payload)
 	local := map[string]recordState{
 		"row": {
 			Exists: false, Existence: localName,
-			Fields: map[string]stamp{"name": localName, "score": localScore}, Payload: localPayload,
+			Fields: testFields(map[string]stamp{nameField: localName, scoreField: localScore}), Payload: localPayload,
 		},
 		"restored": {
 			Exists: true, Existence: localName,
-			Fields: map[string]stamp{"name": localName}, Payload: restoredPayload,
+			Fields: testFields(map[string]stamp{nameField: localName}), Payload: restoredPayload,
 		},
 	}
 	table := &Table{records: local}
@@ -452,11 +452,11 @@ func TestCheckpointLocalState(t *testing.T) {
 	assert.Equal(t, localName, table.records["row"].Existence)
 	assert.True(t, table.records["restored"].Exists, "a newer recovered restore wins")
 	assert.Equal(t, localName, table.records["restored"].Existence)
-	assert.Equal(t, localName, table.records["row"].Fields["name"])
-	assert.Equal(t, checkpointField, table.records["row"].Fields["score"])
+	assert.Equal(t, localName, fieldStamp(table.records["row"].Fields, nameField))
+	assert.Equal(t, checkpointField, fieldStamp(table.records["row"].Fields, scoreField))
 	assert.Equal(t, payloadSnapshot, incoming["row"].Payload)
-	assert.Equal(t, checkpointField, incoming["row"].Fields["name"])
-	assert.Equal(t, checkpointField, incoming["row"].Fields["score"])
+	assert.Equal(t, checkpointField, fieldStamp(incoming["row"].Fields, nameField))
+	assert.Equal(t, checkpointField, fieldStamp(incoming["row"].Fields, scoreField))
 	assert.Equal(t, incomingOnlyPayload, table.records["new"].Payload)
 
 	row := Row{id: "row", payload: table.records["row"].Payload, schema: mustFields(Schema{"name": "TEXT", "score": "REAL"})}
@@ -469,12 +469,13 @@ func TestCheckpointLocalState(t *testing.T) {
 
 	edited := stamp{Physical: 4, Actor: "local"}
 	require.NoError(t, table.apply(mutation{ID: "row", Stamp: edited, Field: nameField, Value: cell{Type: column.Text, Text: "edited"}}))
-	assert.Equal(t, edited, table.records["row"].Fields["name"])
+	assert.Equal(t, edited, fieldStamp(table.records["row"].Fields, nameField))
 	assert.Equal(t, payloadSnapshot, incoming["row"].Payload)
-	assert.Equal(t, checkpointField, incoming["row"].Fields["name"])
+	assert.Equal(t, checkpointField, fieldStamp(incoming["row"].Fields, nameField))
 
-	table.records["new"].Fields["name"] = edited
-	assert.Equal(t, edited, incoming["new"].Fields["name"], "an unseen row transfers its stamp map")
+	newRow := table.records["new"]
+	newRow.Fields.Advance("name", edited)
+	assert.Equal(t, edited, fieldStamp(incoming["new"].Fields, nameField), "an unseen row transfers its field stamps")
 	table.records["local"] = recordState{}
 	assert.NotContains(t, incoming, "local", "an existing table keeps its record map")
 }
@@ -507,7 +508,7 @@ func TestCheckpointFrames(t *testing.T) {
 	rows := map[string]string{"a": `{"name":"value"}`, "b": `{"name":"other"}`, "c": `{"name":"` + strings.Repeat("long", 1024) + `"}`}
 	checkpoint := diskCheckpoint{SchemaHash: 1, MaxClock: marker, Records: make(map[string]recordState)}
 	for id, row := range rows {
-		checkpoint.Records[id] = recordState{Exists: true, Existence: marker, Fields: map[string]stamp{"name": marker}, Payload: codec.Compress([]byte(row))}
+		checkpoint.Records[id] = recordState{Exists: true, Existence: marker, Fields: testFields(map[string]stamp{nameField: marker}), Payload: codec.Compress([]byte(row))}
 	}
 	require.NoError(t, reader.validateCheckpoint(checkpoint, keepFrames))
 	for id, row := range rows {
@@ -540,7 +541,7 @@ func TestCheckpointPayload(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checkpoint := diskCheckpoint{SchemaHash: 1, MaxClock: marker, Records: map[string]recordState{
-				"row": {Exists: true, Existence: marker, Fields: map[string]stamp{"name": marker}, Payload: codec.Compress([]byte(tc.json))},
+				"row": {Exists: true, Existence: marker, Fields: testFields(map[string]stamp{nameField: marker}), Payload: codec.Compress([]byte(tc.json))},
 			}}
 			err := table.validateCheckpoint(checkpoint, keepFrames)
 			if tc.ok {
@@ -559,11 +560,11 @@ func TestCheckpointPayload(t *testing.T) {
 	})
 
 	t.Run("failed merge", func(t *testing.T) {
-		current := recordState{Fields: map[string]stamp{"name": marker}, Payload: codec.Compress([]byte(`{"name":"old"}`))}
-		incoming := recordState{Fields: map[string]stamp{"name": {Physical: 2, Actor: "actor"}}, Payload: []byte{1, 0}}
+		current := recordState{Fields: testFields(map[string]stamp{nameField: marker}), Payload: codec.Compress([]byte(`{"name":"old"}`))}
+		incoming := recordState{Fields: testFields(map[string]stamp{nameField: {Physical: 2, Actor: "actor"}}), Payload: []byte{1, 0}}
 		_, err := checkpoint.MergeRecord(current, incoming, nil)
 		require.Error(t, err)
-		assert.Equal(t, marker, current.Fields["name"])
+		assert.Equal(t, marker, fieldStamp(current.Fields, nameField))
 		raw, err := codec.Decompress(current.Payload, 0)
 		require.NoError(t, err)
 		assert.JSONEq(t, `{"name":"old"}`, string(raw))
@@ -779,4 +780,17 @@ func TestCheckpointCoverage(t *testing.T) {
 	}
 	require.NoError(t, readerStore.Close(ctx))
 	require.NoError(t, store.Close(ctx))
+}
+
+func testFields(values map[string]codec.Stamp) codec.Fields {
+	f := codec.NewFields(len(values))
+	for k, v := range values {
+		f.Advance(k, v)
+	}
+	return f
+}
+
+func fieldStamp(f codec.Fields, name string) codec.Stamp {
+	s, _ := f.Get(name)
+	return s
 }

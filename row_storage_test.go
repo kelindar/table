@@ -157,7 +157,7 @@ func TestBinaryMerge(t *testing.T) {
 			require.True(t, ok)
 			require.NoError(t, p.Patch(id, c, defs))
 		}
-		return recordState{Payload: p.Compress(), Existence: old, Fields: map[string]stamp{first: recent, second: old}}
+		return recordState{Payload: p.Compress(), Existence: old, Fields: testFields(map[string]stamp{first: recent, second: old})}
 	}
 	left, right := makeRecord("a", "b", 1), makeRecord("b", "a", 2)
 	merged, err := checkpoint.MergeRecord(left, right, defs)
@@ -403,10 +403,10 @@ func TestBlobResize(t *testing.T) {
 	}
 	old := stamp{Physical: 1, Actor: testActor}
 	newer := stamp{Physical: 2, Actor: testActor}
-	dst := recordState{Payload: p.Compress(), Fields: map[string]stamp{"a.x": old, "v": old, "b": old, "n": old}}
+	dst := recordState{Payload: p.Compress(), Fields: testFields(map[string]stamp{"a.x": old, "v": old, "b": old, "n": old})}
 	src := rows.Payload{JSON: []byte("{}")}
 	require.NoError(t, src.Patch("a.x", cell{Type: column.Blob, Text: "replacement"}, defs))
-	merged, err := checkpoint.MergeRecord(dst, recordState{Payload: src.Compress(), Fields: map[string]stamp{"a.x": newer}}, defs)
+	merged, err := checkpoint.MergeRecord(dst, recordState{Payload: src.Compress(), Fields: testFields(map[string]stamp{"a.x": newer})}, defs)
 	require.NoError(t, err)
 	row := Row{schema: defs, payload: merged.Payload}
 	got, ok := row.Get[[]byte]("a.x")
