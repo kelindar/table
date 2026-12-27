@@ -17,23 +17,30 @@ type statementCache struct {
 	next   int
 }
 
+// Only the immutable syntax plan crosses pools. Prepared readers and
+// projection caches depend on the bound schema and stay local.
+var boundPlans statementCache
+
 func (c *connector) statement(query string) (*stmt, error) {
 	o := c.engine.Options
 	if n := o.MaxStatementBytes; n > 0 && len(query) > n {
 		return nil, engine.Failure("limit", fmt.Errorf("statement exceeds %d bytes", n))
 	}
 	cache := &c.cache
-	cache.RLock()
-	cached := cache.byText[query]
-	cache.RUnlock()
-	if cached != nil {
+	if cached := cache.get(query); cached != nil {
 		return cached, nil
 	}
 	keep := len(query) <= 4096
 	if keep {
 		query = strings.Clone(query)
 	}
-	p, err := engine.Parse(query)
+	var p engine.Statement
+	var err error
+	if keep && c.engine.Bound != nil {
+		p, err = boundPlans.plan(query)
+	} else {
+		p, err = engine.Parse(query)
+	}
 	if err != nil {
 		return nil, engine.Failure("syntax", err)
 	}
@@ -45,17 +52,38 @@ func (c *connector) statement(query string) (*stmt, error) {
 	if !keep {
 		return s, nil
 	}
+	return cache.put(query, s), nil
+}
+
+func (cache *statementCache) plan(query string) (engine.Statement, error) {
+	if s := cache.get(query); s != nil {
+		return s.sql, nil
+	}
+	p, err := engine.Parse(query)
+	if err != nil {
+		return p, err
+	}
+	return cache.put(query, &stmt{sql: p}).sql, nil
+}
+
+func (cache *statementCache) get(query string) *stmt {
+	cache.RLock()
+	defer cache.RUnlock()
+	return cache.byText[query]
+}
+
+func (cache *statementCache) put(query string, s *stmt) *stmt {
 	cache.Lock()
 	defer cache.Unlock()
 	if cache.byText == nil {
 		cache.byText = make(map[string]*stmt)
 	}
 	if existing := cache.byText[query]; existing != nil {
-		return existing, nil
+		return existing
 	}
 	delete(cache.byText, cache.keys[cache.next])
 	cache.keys[cache.next] = query
 	cache.next = (cache.next + 1) % len(cache.keys)
 	cache.byText[query] = s
-	return s, nil
+	return s
 }

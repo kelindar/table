@@ -2,6 +2,7 @@ package codec
 
 import (
 	"encoding/json/jsontext"
+	"math"
 	"slices"
 	"strings"
 	"unsafe"
@@ -184,6 +185,64 @@ func readString(tail string, off int) (gjson.Result, bool) {
 		pos = i + 2
 	}
 	return gjson.Result{}, false
+}
+
+// LookupInteger reads a signed decimal directly from a validated row.
+// Escaped keys and noncompact documents use the regular path lookup.
+func LookupInteger(data []byte, field string) (int64, bool) {
+	raw := Borrow(data)
+	off := simd.FieldOffset(raw, field)
+	if off == 0 || raw[off] <= ' ' {
+		v := gjson.Get(raw, Path(field))
+		if v.Type != gjson.Number {
+			return 0, false
+		}
+		return ParseInteger(v.Raw)
+	}
+	tail := raw[off:]
+	n, i := decimal(tail)
+	if i == 0 || i < len(tail) && tail[i] != ',' && tail[i] != '}' && tail[i] > ' ' {
+		return 0, false
+	}
+	return n, true
+}
+
+// ParseInteger requires the entire token to be a signed decimal.
+func ParseInteger(raw string) (int64, bool) {
+	n, i := decimal(raw)
+	if i == 0 || i != len(raw) {
+		return 0, false
+	}
+	return n, true
+}
+
+// Every 19-digit magnitude fits in uint64, including abs(MinInt64).
+// Check the signed bound just once after accumulating the digits.
+func decimal(s string) (int64, int) {
+	negative := strings.HasPrefix(s, "-")
+	start := 0
+	if negative {
+		start = 1
+	}
+	var n uint64
+	i := start
+	for ; i < len(s) && i-start < 19; i++ {
+		d := s[i] - '0'
+		if d > 9 {
+			break
+		}
+		n = n*10 + uint64(d)
+	}
+	switch {
+	case i == start || i > start+1 && s[start] == '0':
+		return 0, 0
+	case negative && n <= 1<<63:
+		return -int64(n), i
+	case n <= math.MaxInt64:
+		return int64(n), i
+	default:
+		return 0, 0
+	}
 }
 
 // Lookup borrows the row buffer. Clone any strings retained by callers.

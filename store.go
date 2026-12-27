@@ -36,6 +36,7 @@ type Store struct {
 	actor         string
 	started       time.Time // immutable monotonic origin for table activity.
 	closeGate     wait.Gate // serializes Close attempts
+	versions      [8]versionEntry
 	opening       map[string]*openWait
 	tables        map[string]*Table
 	options       options

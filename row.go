@@ -162,7 +162,7 @@ func (r *Row) read[T any](field string, buf *row.Buffer) (zero T, ok bool) {
 		}
 	case int64:
 		if r.schema[field].Kind == column.Integer {
-			return native[T](column.ReadInteger(codec.Lookup(doc, field)))
+			return native[T](codec.LookupInteger(doc, field))
 		}
 	case bool:
 		if r.base.Block == nil && r.schema[field].Kind == column.Boolean {

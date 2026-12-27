@@ -1,0 +1,234 @@
+package table
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+	"unsafe"
+
+	"github.com/kelindar/table/internal/column"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func orderedTable(t testing.TB) *Table {
+	server, bucket := testBucket(t)
+	server.SetRequestLogging(false)
+	s := mustStore(t, "s3://table-test/order", WithBucket(bucket), WithoutWAL(), WithPending(20000, 1<<28), WithRefreshInterval(time.Hour))
+	t.Cleanup(func() { assert.NoError(t, s.Close(context.Background())) })
+	return mustOpen(t.Context(), t, s, "items", Schema{"n": integerType, nameField: textType})
+}
+
+func TestOrderSnapshot(t *testing.T) {
+	items := orderedTable(t)
+	ctx := t.Context()
+	for i, id := range []string{"b", "c", "a"} {
+		writeValues(t, items, ctx, id, map[string]any{"n": i, nameField: "same"})
+	}
+	v := pin(t, items)
+	old := historical(t, items, v)
+	seek := context.WithValue(ctx, column.SeekKey{}, &column.Seek{Field: "n", Low: &column.Bound{Value: int64(0), Inclusive: true}})
+	next, closeScan, err := items.Cursor(seek)
+	require.NoError(t, err)
+	defer closeScan()
+	writeValues(t, items, ctx, "b", map[string]any{"n": 9})
+	require.NoError(t, items.Delete(ctx, "c").Wait())
+	for _, id := range []string{"b", "c", "a"} {
+		row, ok := next()
+		require.True(t, ok)
+		assert.Equal(t, id, row.ID())
+	}
+	_, ok := next()
+	assert.False(t, ok)
+	read := func(source *Table) []string {
+		next, release, err := source.Cursor(seek)
+		require.NoError(t, err)
+		defer release()
+		var ids []string
+		for row, ok := next(); ok; row, ok = next() {
+			ids = append(ids, row.ID())
+		}
+		return ids
+	}
+	assert.Equal(t, []string{"a", "b"}, read(items))
+	assert.Equal(t, []string{"b", "c", "a"}, read(old))
+	require.NoError(t, items.Restore(ctx, "c").Wait())
+	assert.Equal(t, []string{"c", "a", "b"}, read(items))
+	require.NoError(t, items.Unpin(ctx, v))
+	assert.Equal(t, []string{"b", "c", "a"}, read(old))
+}
+
+func seedOrder(b *testing.B) (*Table, string) {
+	items := orderedTable(b)
+	ctx := b.Context()
+	var id string
+	for i := range 10000 {
+		row, r := items.Insert(ctx, func(r *Row) error {
+			if err := r.Set("n", i*7919%10000); err != nil {
+				return err
+			}
+			return r.Set(nameField, fmt.Sprintf("value-%05d", i))
+		})
+		if row.ID() == "" {
+			b.Fatal(r.Wait())
+		}
+		id = row.ID()
+	}
+	require.NoError(b, items.store.Flush(ctx))
+	return items, id
+}
+
+func BenchmarkOrderIndex(b *testing.B) {
+	items, id := seedOrder(b)
+	ctx := b.Context()
+	pin, err := items.Pin(ctx)
+	require.NoError(b, err)
+	pinned, err := items.Version(ctx, pin)
+	require.NoError(b, err)
+	v := capturedView(b, pinned)
+	for _, q := range []*column.Seek{{Field: "n"}, {Field: nameField, Text: true}} {
+		b.Run(q.Field, func(b *testing.B) {
+			benchmarkBuild(b, pinned, v, q)
+		})
+	}
+	for _, indexed := range []bool{false, true} {
+		b.Run(fmt.Sprintf("Write/rebuild=%t", indexed), func(b *testing.B) {
+			benchmarkOrderWrite(b, items, id, indexed)
+		})
+	}
+}
+
+func capturedView(b *testing.B, items *Table) *readView {
+	b.Helper()
+	_, closeScan, err := items.Cursor(b.Context())
+	require.NoError(b, err)
+	closeScan()
+	return items.view.Load()
+}
+
+func benchmarkBuild(b *testing.B, pinned *Table, v *readView, q *column.Seek) {
+	ctx := b.Context()
+	b.ReportAllocs()
+	var bytes int
+	for b.Loop() {
+		v.order = nil
+		next, release, err := pinned.orderedCursor(ctx, q)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, ok := next(); !ok {
+			b.Fatal("empty index")
+		}
+		release()
+		bytes = cap(v.order.numbers)*int(unsafe.Sizeof(entry[int64]{})) + cap(v.order.labels)*int(unsafe.Sizeof(entry[string]{}))
+	}
+	b.ReportMetric(float64(bytes), "key-array-B")
+}
+
+func benchmarkOrderWrite(b *testing.B, items *Table, id string, indexed bool) {
+	ctx := b.Context()
+	i := 0
+	for b.Loop() {
+		if indexed {
+			_, release, err := items.orderedCursor(ctx, &column.Seek{Field: "n"})
+			if err != nil {
+				b.Fatal(err)
+			}
+			release()
+		}
+		i++
+		row, r := items.Write(ctx, id, func(r *Row) error { return r.Set("n", i) })
+		if row.ID() == "" {
+			b.Fatal(r.Wait())
+		}
+	}
+}
+
+func TestOrderConcurrent(t *testing.T) {
+	items := orderedTable(t)
+	ctx := t.Context()
+	want := make([]string, 100)
+	for i := range want {
+		want[i] = fmt.Sprintf("r%03d", i)
+		writeValues(t, items, ctx, want[i], map[string]any{"n": i, nameField: "a"})
+	}
+	v := pin(t, items)
+	orders := []column.Seek{{Field: "n"}, {Field: nameField, Text: true, Desc: true, ReverseID: true}}
+	var views [8]*Table
+	var ids [8][]string
+	var group sync.WaitGroup
+	for i := range views {
+		group.Go(func() {
+			view, err := items.Version(ctx, v)
+			if !assert.NoError(t, err) {
+				return
+			}
+			views[i] = view
+			next, release, err := view.orderedCursor(ctx, &orders[i%len(orders)])
+			if !assert.NoError(t, err) {
+				return
+			}
+			defer release()
+			for row, ok := next(); ok; row, ok = next() {
+				ids[i] = append(ids[i], row.ID())
+			}
+		})
+	}
+	group.Wait()
+	for i, view := range views {
+		assert.Same(t, views[0], view)
+		assert.Equal(t, want, ids[i])
+	}
+}
+
+func TestOrderBounds(t *testing.T) {
+	items := orderedTable(t)
+	ctx := t.Context()
+	for _, id := range []string{"a", "b", "c", "d"} {
+		writeValues(t, items, ctx, id, map[string]any{"n": 5})
+	}
+	q := &column.Seek{Field: "n", Probe: true, Desc: true,
+		Low:  &column.Bound{Value: int64(5), Tuple: true, ID: "a"},
+		High: &column.Bound{Value: int64(5), Tuple: true, ID: "c", Inclusive: true}}
+	next, _, err := items.orderedCursor(ctx, q)
+	require.NoError(t, err)
+	require.Nil(t, next)
+	next, release, err := items.orderedCursor(ctx, q)
+	require.NoError(t, err)
+	defer release()
+	for _, id := range []string{"c", "b"} {
+		row, ok := next()
+		require.True(t, ok)
+		assert.Equal(t, id, row.ID())
+	}
+	_, ok := next()
+	assert.False(t, ok)
+}
+
+func TestOrderMixedRows(t *testing.T) {
+	items := benchmarkReadTable()
+	items.initColumns()
+	require.NotEmpty(t, items.columns.Pages)
+	// Move a sealed row into the middle of a different range.
+	require.NoError(t, items.apply(mutation{
+		ID: "row-0001", Field: nameField, Value: cell{Type: items.fields[nameField].Kind, Text: "row-0500x"},
+		Stamp: stamp{Physical: 2, Actor: "edit"},
+	}))
+	q := &column.Seek{Field: nameField, Text: true, Low: &column.Bound{Value: "row-0500", Inclusive: true}, High: &column.Bound{Value: "row-0502"}}
+	next, release, err := items.orderedCursor(t.Context(), q)
+	require.NoError(t, err)
+	defer release()
+	for _, want := range []string{"row-0500", "row-0001", "row-0501"} {
+		row, ok := next()
+		require.True(t, ok)
+		require.Equal(t, want, row.ID())
+	}
+	_, ok := next()
+	require.False(t, ok)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, _, err = items.orderedCursor(ctx, q)
+	require.ErrorIs(t, err, context.Canceled)
+}

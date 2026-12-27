@@ -1350,3 +1350,98 @@ func TestOpenTable(t *testing.T) {
 	require.NoError(t, live.QueryRow("SELECT title FROM docs").Scan(&title))
 	assert.Equal(t, "new", title)
 }
+
+func ordinalData(b *testing.B, base int64) *sql.DB {
+	db, store := database(b, table.WithPending(20000, 1<<28), table.WithoutWAL(), table.WithRefreshInterval(time.Hour), table.WithFlushInterval(time.Hour))
+	ctx := b.Context()
+	items, err := store.Open(ctx, "results", table.Schema{"ordinal": "INTEGER", "payload": "BLOB"})
+	require.NoError(b, err)
+	for i := range 10000 {
+		row, r := items.Insert(ctx, func(r *table.Row) error {
+			if err := r.Set("ordinal", base+int64(i)); err != nil {
+				return err
+			}
+			return r.Set("payload", []byte("payload"))
+		})
+		if row.ID() == "" {
+			b.Fatal(r.Wait())
+		}
+	}
+	require.NoError(b, store.Flush(ctx))
+	return db
+}
+
+func BenchmarkOrdinal(b *testing.B) {
+	for _, base := range []int64{1_700_000_000_000, 1_700_000_000_000_000_000} {
+		b.Run(fmt.Sprint(base), func(b *testing.B) {
+			db := ordinalData(b, base)
+			for _, q := range []struct {
+				name, query string
+				args        []any
+				n           int
+			}{
+				{"Scan", "SELECT count(*) FROM results WHERE ordinal>=?", []any{base + 5000}, 1},
+				{"Cursor", "SELECT * FROM results WHERE (ordinal,_id)<(?,?) ORDER BY ordinal DESC,_id DESC LIMIT 20", []any{base + 5000, ""}, 20},
+				{"Range", "SELECT payload FROM results WHERE ordinal>=? AND ordinal<? ORDER BY ordinal", []any{base + 5000, base + 5100}, 100},
+			} {
+				b.Run(q.name, func(b *testing.B) { benchOrdinal(b, db, q.query, q.args, q.n) })
+			}
+		})
+	}
+}
+
+func benchOrdinal(b *testing.B, db *sql.DB, query string, args []any, count int) {
+	stmt, err := db.Prepare(query)
+	require.NoError(b, err)
+	defer func() { assert.NoError(b, stmt.Close()) }()
+	b.ReportAllocs()
+	for b.Loop() {
+		rows, err := stmt.Query(args...)
+		if err != nil {
+			b.Fatal(err)
+		}
+		n := 0
+		for rows.Next() {
+			n++
+		}
+		if rows.Err() != nil || n != count {
+			b.Fatalf("got %d rows: %v", n, rows.Err())
+		}
+	}
+}
+
+func TestBoundPages(t *testing.T) {
+	db, store := database(t)
+	execSQL(t, db, "CREATE TABLE results(ordinal INTEGER,payload BLOB)")
+	for i, data := range [][]byte{{1, 2}, {3, 4}, {5}, {6, 7, 8}, {}} {
+		execSQL(t, db, "INSERT INTO results(ordinal,payload) VALUES(?,?)", int64(1700000000000000000)+int64(i), data)
+	}
+	ctx := t.Context()
+	items, err := store.Open(ctx, "results", nil)
+	require.NoError(t, err)
+	v, err := items.Pin(ctx)
+	require.NoError(t, err)
+	view, err := items.Version(ctx, v)
+	require.NoError(t, err)
+	old := tablesql.OpenTable(view)
+	defer func() { assert.NoError(t, old.Close()) }()
+	execSQL(t, db, "DELETE FROM results WHERE TRUE")
+	require.NoError(t, items.Unpin(ctx, v))
+	const query = "SELECT payload FROM results WHERE ordinal>=? AND ordinal<? ORDER BY ordinal"
+	rows := querySQL(t, old, query, int64(1700000000000000000), int64(1700000000000000005))
+	var values [][]byte
+	for rows.Next() {
+		var data []byte
+		require.NoError(t, rows.Scan(&data))
+		values = append(values, data)
+	}
+	require.NoError(t, rows.Err())
+	assert.Equal(t, [][]byte{{1, 2}, {3, 4}, {5}, {6, 7, 8}, {}}, values)
+	values[0][0] = 99
+	var first []byte
+	require.NoError(t, old.QueryRow(query, int64(1700000000000000000), int64(1700000000000000001)).Scan(&first))
+	assert.Equal(t, []byte{1, 2}, first)
+	current := tablesql.OpenTable(items)
+	defer func() { assert.NoError(t, current.Close()) }()
+	require.ErrorIs(t, current.QueryRow(query, 0, int64(math.MaxInt64)).Scan(&first), sql.ErrNoRows)
+}

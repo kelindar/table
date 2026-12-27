@@ -6,6 +6,7 @@ import (
 	"io"
 
 	"github.com/kelindar/table"
+	"github.com/kelindar/table/internal/codec"
 	budget "github.com/kelindar/table/internal/sql/limit"
 	"github.com/kelindar/table/internal/sql/record"
 )
@@ -28,7 +29,7 @@ func (s *rowStream) open(ctx context.Context, t *table.Table, out Result, size i
 	} else {
 		s.next, out.Release, err = t.Cursor(ctx)
 	}
-	if err != nil {
+	if err != nil || s.next == nil {
 		return Result{}, err
 	}
 	out.Next = s.rows(ctx)
@@ -58,7 +59,11 @@ func (s *rowStream) project(dest []driver.Value) error {
 		}
 	} else {
 		for i, f := range s.fields {
-			dest[i] = f.Value(s.reader)
+			if f.Kind == "blob" && f.Name != "" {
+				dest[i] = s.blob(i, f.Name)
+			} else {
+				dest[i] = f.Value(s.reader)
+			}
 		}
 	}
 	if err := s.evalErr; err != nil {
@@ -68,6 +73,28 @@ func (s *rowStream) project(dest []driver.Value) error {
 		return budget.Measure(s.meter, dest)
 	}
 	return nil
+}
+
+// database/sql borrows driver bytes until Next. Reuse a private slice and
+// its boxed header for equal-sized values. Never expose a block's bytes.
+func (s *rowStream) blob(i int, name string) any {
+	raw, ok := s.reader.Get[codec.Blob](name)
+	if !ok {
+		return nil
+	}
+	if s.values == nil {
+		s.values = make([]any, len(s.fields))
+	}
+	buf, ok := s.values[i].([]byte)
+	if !ok || len(buf) != len(raw) {
+		if buf == nil || cap(buf) < len(raw) {
+			buf = make([]byte, len(raw))
+		}
+		buf = buf[:len(raw)]
+		s.values[i] = buf
+	}
+	copy(buf, raw)
+	return s.values[i]
 }
 
 func (s *rowStream) advance(ctx context.Context) error {

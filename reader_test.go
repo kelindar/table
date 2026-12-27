@@ -185,3 +185,15 @@ func TestReaderCorruption(t *testing.T) {
 	_, err := row.MarshalJSON()
 	assert.Error(t, err)
 }
+
+func TestReaderBlob(t *testing.T) {
+	var reader RowReader
+	r := Row{schema: mustFields(Schema{"data": blobType, "thumbnail": blobType})}
+	require.NoError(t, r.Set("data", []byte{0, 255}))
+	reader.Reset(r)
+	data, ok := reader.Get[codec.Blob]("data")
+	require.True(t, ok)
+	assert.Equal(t, []byte{0, 255}, []byte(data))
+	_, ok = reader.Get[codec.Blob]("thumbnail")
+	assert.False(t, ok)
+}

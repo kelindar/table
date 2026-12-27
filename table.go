@@ -181,6 +181,13 @@ func (t *Table) replaceRows(records map[string]recordState, index row.Index) {
 // Blocks own immutable slot identities. Only visibility and the unsealed
 // tail need copying. Readers share this view until the next mutation.
 type readView struct {
+	snapshotRows
+	orderMu   sync.Mutex
+	requested string
+	order     *orderedIndex
+}
+
+type snapshotRows struct {
 	pages []pageView
 	delta []viewRow
 }
@@ -215,7 +222,9 @@ func (t *Table) capture(ctx context.Context, limit int) *readView {
 			return v
 		}
 	}
-	t.view.Store(v)
+	if !t.view.CompareAndSwap(nil, v) {
+		return t.view.Load()
+	}
 	return v
 }
 
@@ -257,6 +266,9 @@ func (t *Table) Snapshot(ctx context.Context, limit int) (func() (Row, bool), er
 // Cursor returns a single-consumer snapshot. Call close to release it.
 // Context controls opening only. Do not call next and close concurrently.
 func (t *Table) Cursor(ctx context.Context) (next func() (Row, bool), close func(), err error) {
+	if q, ok := ctx.Value(column.SeekKey{}).(*column.Seek); ok {
+		return t.orderedCursor(ctx, q)
+	}
 	s, err := t.scan(ctx, 0)
 	if err != nil {
 		return nil, nil, err
@@ -265,7 +277,7 @@ func (t *Table) Cursor(ctx context.Context) (next func() (Row, bool), close func
 }
 
 type scan struct {
-	readView
+	snapshotRows
 	table           *Table
 	word, remaining int
 	mask            uint64
@@ -283,7 +295,7 @@ func (t *Table) scan(ctx context.Context, limit int) (scan, error) {
 	}
 	v := t.capture(ctx, limit)
 	t.mu.RUnlock()
-	s := scan{table: t, readView: *v, remaining: limit}
+	s := scan{table: t, snapshotRows: v.snapshotRows, remaining: limit}
 	if filters, ok := ctx.Value(column.Filters{}).([]column.Filter); ok {
 		s.filters = filters
 	}

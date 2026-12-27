@@ -132,3 +132,22 @@ func TestVisitCompact(t *testing.T) {
 	clear(data)
 	assert.Equal(t, []string{"a", "first"}, seen)
 }
+
+func TestLookupInteger(t *testing.T) {
+	for _, n := range []int64{math.MinInt64, math.MinInt64 + 1, -1700000000000000001, -1, 0, 1, 1<<53 + 1, 1700000000000000001, math.MaxInt64} {
+		raw := strconv.FormatInt(n, 10)
+		t.Run(raw, func(t *testing.T) {
+			for _, doc := range []string{`{"x":` + raw + `,"y":1}`, `{"y":"z","x":` + raw + `}`, `{"x": ` + raw + ` }`} {
+				got, ok := LookupInteger([]byte(doc), "x")
+				require.True(t, ok, doc)
+				assert.Equal(t, n, got)
+			}
+		})
+	}
+	for _, raw := range []string{"", "-", "01", "1e2", "1.5", "null", "true", `"1"`, "9223372036854775808", "-9223372036854775809", "18446744073709551616", "-10000000000000000000"} {
+		_, ok := LookupInteger([]byte(`{"x":`+raw+`}`), "x")
+		_, parsed := ParseInteger(raw)
+		assert.False(t, parsed, raw)
+		assert.False(t, ok, raw)
+	}
+}

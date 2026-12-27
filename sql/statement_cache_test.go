@@ -142,3 +142,24 @@ func concurrent(t *testing.T, stmt *sql.Stmt, rank bool) {
 		assert.NoError(t, <-results)
 	}
 }
+
+func TestBoundPlanSchemas(t *testing.T) {
+	for _, tc := range []struct {
+		definition, lit string
+		want            any
+	}{
+		{"val INTEGER", "9007199254740993", int64(9007199254740993)},
+		{"val TEXT", "'second'", "second"},
+	} {
+		db, store := database(t)
+		execSQL(t, db, "CREATE TABLE source("+tc.definition+")")
+		execSQL(t, db, "INSERT INTO source(val) VALUES ("+tc.lit+")")
+		items, err := store.Open(t.Context(), "source", nil)
+		require.NoError(t, err)
+		pool := tablesql.OpenTable(items)
+		var got any
+		require.NoError(t, pool.QueryRow("SELECT val FROM source").Scan(&got))
+		assert.Equal(t, tc.want, got)
+		require.NoError(t, pool.Close())
+	}
+}

@@ -285,12 +285,42 @@ ORDER BY price DESC NULLS FIRST, title ASC NULLS LAST, _id LIMIT 10;
 For keyset pagination, bind the last price and ID from the previous page.
 Use a unique final key to break ties. Row comparisons stop at the first
 difference. A NULL encountered before that difference makes the ordering
-unknown. The predicate still scans the table.
+unknown.
 
 ```sql
 SELECT title, price, _id FROM books
 WHERE (price, _id) > (?, ?) ORDER BY price, _id LIMIT 20;
 ```
+
+### Ordered range scans
+
+For an `INTEGER` or `TEXT` column, the driver can seek directly to a
+range boundary and stop at the end of the range or the page limit.
+
+```sql
+SELECT * FROM results
+WHERE (ordinal, _id) < (?, ?)
+ORDER BY ordinal DESC, _id DESC LIMIT 20;
+
+SELECT payload FROM dataset
+WHERE position >= ? AND position < ?
+ORDER BY position;
+```
+
+A pinned view builds an in-memory index on the first eligible query.
+A live table waits for a second request on the same snapshot so a single
+query between writes avoids the cost of sorting the whole table. Each
+snapshot keeps one ordering. Changes invalidate it for future queries.
+Open cursors keep their original rows.
+
+Building the index takes O(n log n) time. The key array uses 16 bytes
+per integer row or 24 bytes per text row on 64-bit platforms, plus any
+text that needs copying. The index adds no S3 objects or writes.
+
+Use direct column comparisons with matching parameter types. For a tuple
+cursor, sort both keys in the same direction. Other predicates, custom
+collations, grouped queries and queries with resource limits use the
+regular execution path.
 
 ## Distinct values
 

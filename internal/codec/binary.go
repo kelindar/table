@@ -9,6 +9,9 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+// Blob borrows a stored BLOB until the row reader advances.
+type Blob string
+
 // Span identifies a binary field, including any length prefix.
 type Span struct{ Offset, Size, Header int }
 

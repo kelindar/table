@@ -660,3 +660,32 @@ func BenchmarkPinHistory(b *testing.B) {
 		require.NoError(b, err)
 	}
 }
+
+func TestVersionCache(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	a, b := openShards(t, server.URL()), openShards(t, server.URL())
+	writeValues(t, a, ctx, "", map[string]any{scoreField: 1})
+	first := pin(t, a)
+	view := historical(t, b, first)
+	pin(t, a)
+	before := b.store.Stats()
+	require.Same(t, view, historical(t, b, first))
+	assert.EqualValues(t, 1, b.store.Stats().Gets-before.Gets)
+	require.NoError(t, a.Unpin(ctx, first))
+	_, err := b.Version(ctx, first)
+	require.ErrorIs(t, err, ErrNotFound)
+	n, err := view.Count(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+}
+
+func TestVersionEviction(t *testing.T) {
+	items := orderedTable(t)
+	v := pin(t, items)
+	first := historical(t, items, v)
+	for range items.store.versions {
+		historical(t, items, pin(t, items))
+	}
+	require.NotSame(t, first, historical(t, items, v))
+}

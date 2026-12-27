@@ -100,3 +100,23 @@ func TestProjectionIsolation(t *testing.T) {
 		})
 	}
 }
+
+func TestStreamBlob(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE files(n INTEGER, data BLOB)")
+	ins := mustParse(t, "INSERT INTO files(n,data) VALUES (1,?),(2,?),(4,?),(5,?)")
+	_, err := ins.Run(t.Context(), e, []driver.NamedValue{{Value: []byte("ab")}, {Value: []byte("cd")}, {Value: []byte{}}, {Value: []byte("efg")}}, false)
+	require.NoError(t, err)
+	mustRun(t, e, "INSERT INTO files(n) VALUES (3)")
+	const q = "SELECT data FROM files WHERE n>=1 ORDER BY n"
+	pageValues(t, mustRun(t, e, q))
+	result := mustRun(t, e, q)
+	require.NotNil(t, result.Next)
+	defer result.Release()
+	dest := make([]driver.Value, 1)
+	for _, want := range []any{[]byte("ab"), []byte("cd"), nil, []byte{}, []byte("efg")} {
+		require.NoError(t, result.Next(dest))
+		require.Equal(t, want, dest[0])
+	}
+	require.ErrorIs(t, result.Next(dest), io.EOF)
+}
