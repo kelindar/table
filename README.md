@@ -1,3 +1,7 @@
+<p align="center">
+<img width="300" height="100" src=".github/logo.png" border="0" alt="kelindar/table">
+</p>
+
 # S3-backed tables for Go
 
 `table` keeps a local copy of each open table and syncs changes through S3.
