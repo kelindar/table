@@ -37,6 +37,7 @@ type Table struct {
 	sealing       *sealJob
 	view          atomic.Pointer[readView]
 	ordered       *orderDelta
+	orderHint     string
 	known         map[string]segmentState // last listing or local upload generation
 	generation    uint64
 	clock         stamp
@@ -178,6 +179,7 @@ func (t *Table) replaceRows(records map[string]recordState, index row.Index) {
 	t.records, t.columns, t.sealing = records, index, nil
 	t.view.Store(nil)
 	t.ordered = nil
+	t.orderHint = ""
 }
 
 // Blocks own immutable slot identities. Only visibility and the unsealed
@@ -214,7 +216,7 @@ func (t *Table) capture(ctx context.Context, limit int) *readView {
 	if v := t.view.Load(); v != nil {
 		return v
 	}
-	v := new(readView)
+	v := &readView{requested: t.orderHint}
 	if len(t.columns.Pages) > 0 && v.capturePages(&t.columns, limit) {
 		return v
 	}
