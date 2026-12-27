@@ -234,8 +234,6 @@ func TestMutationErrors(t *testing.T) {
 	assert.ErrorIs(t, receipt.err, ErrInvalidID)
 	_, receipt = table.Write(ctx, "", func(row *Row) error { return row.Set("missing", "x") })
 	assert.ErrorIs(t, receipt.err, ErrInvalidValue)
-	_, receipt = table.Write(ctx, "row", func(*Row) error { return nil })
-	assert.ErrorIs(t, receipt.err, ErrNotFound)
 	receipt = table.Delete(ctx, "row")
 	assert.ErrorIs(t, receipt.err, ErrNotFound)
 
@@ -600,4 +598,106 @@ func FuzzMutationOrder(f *testing.F) {
 		require.NoError(t, right.apply(one))
 		assert.Equal(t, left.records, right.records)
 	})
+}
+
+func TestWriteID(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx := t.Context()
+	store, err := New("s3://table-test/write-id", WithBucket(bucket))
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, store.Close(ctx)) }()
+	items, err := store.Open(ctx, "items", testSchema())
+	require.NoError(t, err)
+
+	const id = "book-42"
+	abort := errors.New("abort")
+	row, receipt := items.Write(ctx, id, func(row *Row) error {
+		assert.Equal(t, id, row.ID())
+		require.NoError(t, row.Set("name", "discard"))
+		return abort
+	})
+	assert.ErrorIs(t, receipt.Wait(), abort)
+	assert.Empty(t, row.ID())
+	assert.Zero(t, items.Stats().Rows)
+
+	created, receipt := writeValues(t, items, ctx, id, nil)
+	require.NoError(t, receipt.Wait())
+	assert.Equal(t, id, created.ID())
+	_, err = items.Read(ctx, id)
+	require.NoError(t, err)
+	for range 2 {
+		_, receipt = writeValues(t, items, ctx, id, map[string]any{"score": 7})
+		require.NoError(t, receipt.Wait())
+	}
+	assert.Equal(t, 1, items.Stats().Rows)
+	require.NoError(t, items.Delete(ctx, id).Wait())
+	_, receipt = items.Write(ctx, id, func(*Row) error {
+		t.Fatal("edit called for deleted row")
+		return nil
+	})
+	assert.ErrorIs(t, receipt.Wait(), ErrNotFound)
+	require.NoError(t, items.Restore(ctx, id).Wait())
+	row, err = items.Read(ctx, id)
+	require.NoError(t, err)
+	score, ok := row.Get[int]("score")
+	assert.True(t, ok)
+	assert.Equal(t, 7, score)
+	_, ok = row.Get[string]("name")
+	assert.False(t, ok)
+}
+
+func TestConcurrentCreation(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx := t.Context()
+	open := func(schema Schema) *Table {
+		t.Helper()
+		store, err := New("s3://table-test/shared-id", WithBucket(bucket), WithRefreshInterval(time.Hour))
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, store.Close(context.Background())) })
+		items, err := store.Open(ctx, "items", schema)
+		require.NoError(t, err)
+		return items
+	}
+	left, right := open(testSchema()), open(nil)
+	const id = "shared"
+	var writers sync.WaitGroup
+	for items, edit := range map[*Table]func(*Row) error{
+		left:  func(row *Row) error { return row.Set("name", "book") },
+		right: func(row *Row) error { return row.Set("score", 42) },
+	} {
+		writers.Go(func() {
+			row, receipt := items.Write(ctx, id, edit)
+			assert.NoError(t, receipt.Wait())
+			assert.Equal(t, id, row.ID())
+		})
+	}
+	writers.Wait()
+
+	check := func(items *Table) {
+		t.Helper()
+		assert.Equal(t, 1, items.Stats().Rows)
+		row, err := items.Read(ctx, id)
+		require.NoError(t, err)
+		name, ok := row.Get[string]("name")
+		assert.True(t, ok)
+		assert.Equal(t, "book", name)
+		score, ok := row.Get[int]("score")
+		assert.True(t, ok)
+		assert.Equal(t, 42, score)
+	}
+	for _, items := range []*Table{left, right} {
+		require.NoError(t, items.Refresh(ctx))
+		check(items)
+	}
+	require.NoError(t, left.compact(ctx))
+	check(open(nil))
+
+	// Retrying a visible row must only update fields, even if another
+	// writer has deleted it since our last refresh.
+	require.NoError(t, right.Delete(ctx, id).Wait())
+	_, retry := writeValues(t, left, ctx, id, map[string]any{"name": "book"})
+	require.NoError(t, retry.Wait())
+	require.NoError(t, left.Refresh(ctx))
+	_, err := left.Read(ctx, id)
+	assert.ErrorIs(t, err, ErrNotFound)
 }

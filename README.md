@@ -112,7 +112,11 @@ For a more involved rule, use a SQL expression such as
 `"title": "TEXT CHECK (length(title) BETWEEN 1 AND 200)"`.
 A check can only refer to its own column.
 
-## Updating Rows
+## Creating and Updating Rows
+
+Use `Write(ctx, id, edit)` to supply your own ID. It creates a row if the
+ID is absent from the local view and edits it if present. An empty ID works
+like `Insert`. A deleted row requires `Restore` before you can edit it.
 
 To change just the price, write to the existing book ID.
 

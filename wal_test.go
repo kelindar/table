@@ -234,7 +234,7 @@ func TestTableWALRecovery(t *testing.T) {
 	options := []Option{WithBucket(bucket), WithWAL(t.TempDir()), WithFlushInterval(time.Hour)}
 	writerStore := mustStore(t, "s3://table-test/wal-recovery", options...)
 	writer := mustOpen(ctx, t, writerStore, "items", testSchema())
-	row, receipt := writer.Write(ctx, "", func(row *Row) error {
+	row, receipt := writer.Write(ctx, "custom-id", func(row *Row) error {
 		return row.Set("name", "recovered")
 	})
 	require.NoError(t, receipt.err)
@@ -243,7 +243,8 @@ func TestTableWALRecovery(t *testing.T) {
 
 	readerStore := mustStore(t, "s3://table-test/wal-recovery", options...)
 	reader := mustOpen(ctx, t, readerStore, "items", nil)
-	recovered := mustRead(ctx, t, reader, row.ID())
+	assert.Equal(t, "custom-id", row.ID())
+	recovered := mustRead(ctx, t, reader, "custom-id")
 	name, ok := recovered.Get[string]("name")
 	assert.True(t, ok)
 	assert.Equal(t, "recovered", name)
@@ -883,7 +884,11 @@ func runCrashWriter(t *testing.T, dir string) {
 		wg.Go(func() {
 			for seq := range 100 {
 				value := fmt.Sprintf("%d-%d", worker, seq)
-				row, receipt := items.Insert(ctx, func(row *Row) error { return row.Set("name", value) })
+				id := ""
+				if seq%2 == 0 {
+					id = "custom-" + value
+				}
+				row, receipt := items.Write(ctx, id, func(row *Row) error { return row.Set("name", value) })
 				if receipt.err != nil {
 					t.Error(receipt.err)
 					return

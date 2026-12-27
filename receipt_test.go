@@ -70,7 +70,7 @@ func TestReceiptErrors(t *testing.T) {
 	}{
 		{name: "nil callback", err: ErrInvalidValue},
 		{name: "invalid ID", id: "bad/id", edit: func(*Row) error { return nil }, err: ErrInvalidID},
-		{name: "missing row", id: "missing", edit: func(*Row) error { return nil }, err: ErrNotFound},
+		{name: "new ID callback error", id: "missing", edit: func(*Row) error { return abort }, err: abort},
 		{name: "callback error", edit: func(*Row) error { return abort }, err: abort},
 		{name: "field error", edit: func(row *Row) error { return row.Set("missing", "x") }, err: ErrInvalidValue},
 		{name: "value limit", edit: func(row *Row) error { return row.Set("name", "oversized") }, err: ErrTooLarge},
