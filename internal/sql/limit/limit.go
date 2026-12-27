@@ -56,7 +56,8 @@ type Meter struct {
 	Bytes                         int64
 	Buffered, Groups, Sorted      int
 	Memory, Peak                  int64
-	Verbose                       bool
+	Verbose, Observe              bool
+	Index                         string
 	ScanTime, SortTime, GroupTime time.Duration
 }
 

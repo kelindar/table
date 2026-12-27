@@ -22,6 +22,7 @@ type Filters struct{}
 // Seek carries an exact SQL range to a snapshot cursor. Missing values
 // never match a range. A bound may include the row ID for keyset pages.
 type Seek struct {
+	Offset                *int // Remaining offset after positioning a single sorted run.
 	Projection            *any // Optional destination for the current key, owned by one cursor.
 	Field                 string
 	Probe                 bool // Allow a heap scan on first use of a live snapshot.

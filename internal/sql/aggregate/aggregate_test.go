@@ -4,6 +4,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/kelindar/table"
 	"github.com/kelindar/table/internal/sql/limit"
 	"github.com/kelindar/table/internal/sql/record"
 	"github.com/stretchr/testify/assert"
@@ -41,4 +42,31 @@ func TestStatistics(t *testing.T) {
 			assert.ErrorContains(t, s.add(&a, input{Value: x}, nil), "non-finite")
 		})
 	}
+}
+
+func TestNumericInput(t *testing.T) {
+	var n, calls int64
+	p := Plan{
+		inputs: []record.Expression{{Name: "n", Integer: func(*table.RowReader) (int64, bool) {
+			calls++
+			return n, n != 0
+		}}},
+		aggregates: []aggregate{
+			{reducer: reducers.Lookup("sum"), kind: kindInteger},
+			{reducer: reducers.Lookup("count"), kind: kindInteger},
+		},
+		states: make([]accumulator, 2),
+	}
+	require.NoError(t, p.Init(nil))
+	require.True(t, p.numeric)
+	for _, n = range []int64{0, -5, 8} {
+		require.NoError(t, p.Add(nil))
+	}
+	require.Equal(t, int64(3), calls)
+	require.Equal(t, int64(3), p.states[0].Int)
+	require.Equal(t, int64(2), p.states[1].count)
+	n = math.MaxInt64
+	require.ErrorContains(t, p.Add(nil), "overflow")
+	p.aggregates[0].distinct = true
+	require.False(t, p.canReduceNumeric())
 }

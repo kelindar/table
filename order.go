@@ -256,11 +256,12 @@ func (r *orderRun[T]) head(desc bool) entry[T] {
 	return r.entries[0]
 }
 
-func (r *orderRun[T]) pop(desc bool) {
+func (r *orderRun[T]) skip(n int, desc bool) {
+	n = min(n, len(r.entries))
 	if desc {
-		r.entries = r.entries[:len(r.entries)-1]
+		r.entries = r.entries[:len(r.entries)-n]
 	} else {
-		r.entries = r.entries[1:]
+		r.entries = r.entries[n:]
 	}
 }
 
@@ -297,6 +298,11 @@ func orderedRange[T cmp.Ordered](t *Table, idx *orderedIndex, q *column.Seek, ke
 	var base orderRun[T]
 	if b := idx.base; b != nil {
 		base = orderRun[T]{index: b, entries: restrict(b, q, keys(b))}
+	} else if q.Offset != nil {
+		// The exact range is contiguous. With pending edits the stream
+		// applies OFFSET after merging and discarding superseded rows.
+		edits.skip(*q.Offset, q.Desc)
+		*q.Offset = 0
 	}
 	desc := q.Desc
 	next := func() (Row, bool) {
@@ -305,7 +311,7 @@ func orderedRange[T cmp.Ordered](t *Table, idx *orderedIndex, q *column.Seek, ke
 			if _, changed := edits.index.changed[base.index.id(old.location)]; !changed {
 				break
 			}
-			base.pop(desc)
+			base.skip(1, desc)
 		}
 		r := &edits
 		switch {
@@ -321,7 +327,7 @@ func orderedRange[T cmp.Ordered](t *Table, idx *orderedIndex, q *column.Seek, ke
 		}
 		row := t.row("", nil)
 		row.base, row.payload = r.index.at(r.head(desc).location)
-		r.pop(desc)
+		r.skip(1, desc)
 		return row, true
 	}
 	return next, func() { base, edits = orderRun[T]{}, orderRun[T]{} }, nil
