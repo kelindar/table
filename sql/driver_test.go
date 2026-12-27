@@ -1455,24 +1455,18 @@ func TestPinnedExecution(t *testing.T) {
 
 func BenchmarkPinnedPage(b *testing.B) {
 	views := pinnedPages(b)
-	read := func(db *sql.DB, i int) error {
+	read := func(b *testing.B, db *sql.DB, i int) {
 		var got int
-		if err := db.QueryRow(firstPage, i*3).Scan(&got); err != nil {
-			return err
+		if err := db.QueryRow(firstPage, i*3).Scan(&got); err != nil || got != i*3+2 {
+			b.Fatalf("view %d returned %d: %v", i, got, err)
 		}
-		if got != i*3+2 {
-			return fmt.Errorf("view %d returned %d", i, got)
-		}
-		return nil
 	}
 	b.Run("SamePool", func(b *testing.B) {
 		db := tablesql.OpenTable(views[0])
 		defer func() { assert.NoError(b, db.Close()) }()
 		b.ReportAllocs()
 		for b.Loop() {
-			if err := read(db, 0); err != nil {
-				b.Fatal(err)
-			}
+			read(b, db, 0)
 		}
 	})
 	b.Run("AlternateViews", func(b *testing.B) {
@@ -1481,9 +1475,7 @@ func BenchmarkPinnedPage(b *testing.B) {
 		for b.Loop() {
 			i ^= 1
 			db := tablesql.OpenTable(views[i])
-			if err := read(db, i); err != nil {
-				b.Fatal(err)
-			}
+			read(b, db, i)
 			if err := db.Close(); err != nil {
 				b.Fatal(err)
 			}
