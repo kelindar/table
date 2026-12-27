@@ -1391,7 +1391,7 @@ func BenchmarkOrdinal(b *testing.B) {
 	}
 }
 
-func benchOrdinal(b *testing.B, db *sql.DB, query string, args []any, count int) {
+func benchOrdinal(b *testing.B, db *sql.DB, query string, args []any, count int, dest ...any) {
 	stmt, err := db.Prepare(query)
 	require.NoError(b, err)
 	defer func() { assert.NoError(b, stmt.Close()) }()
@@ -1403,6 +1403,11 @@ func benchOrdinal(b *testing.B, db *sql.DB, query string, args []any, count int)
 		}
 		n := 0
 		for rows.Next() {
+			if dest != nil {
+				if err := rows.Scan(dest...); err != nil {
+					b.Fatal(err)
+				}
+			}
 			n++
 		}
 		if rows.Err() != nil || n != count {
@@ -1452,31 +1457,13 @@ func BenchmarkBatchScan(b *testing.B) {
 	db := ordinalData(b, base)
 	for _, fields := range []string{"payload", "ordinal,payload", "_id,ordinal,payload"} {
 		b.Run(fields, func(b *testing.B) {
-			stmt, err := db.Prepare("SELECT " + fields + " FROM results WHERE ordinal >= ? AND ordinal < ? ORDER BY ordinal")
-			require.NoError(b, err)
-			defer stmt.Close()
+			query := "SELECT " + fields + " FROM results WHERE ordinal >= ? AND ordinal < ? ORDER BY ordinal"
 			var id string
 			var ordinal int64
 			var payload []byte
 			dest := []any{&id, &ordinal, &payload}
 			dest = dest[2-strings.Count(fields, ","):]
-			b.ReportAllocs()
-			for b.Loop() {
-				rows, err := stmt.Query(base+5000, base+5150)
-				if err != nil {
-					b.Fatal(err)
-				}
-				n := 0
-				for rows.Next() {
-					if err := rows.Scan(dest...); err != nil {
-						b.Fatal(err)
-					}
-					n++
-				}
-				if n != 150 || rows.Err() != nil {
-					b.Fatal(n, rows.Err())
-				}
-			}
+			benchOrdinal(b, db, query, []any{base + 5000, base + 5150}, 150, dest...)
 		})
 	}
 }
@@ -1485,12 +1472,14 @@ func TestBatchAllocations(t *testing.T) {
 	const base = int64(1700000000000000000)
 	db, _ := database(t)
 	execSQL(t, db, "CREATE TABLE results(ordinal INTEGER,payload BLOB)")
+	args := make([]any, 0, 300)
 	for i := range 150 {
-		execSQL(t, db, "INSERT INTO results(ordinal,payload) VALUES(?,?)", base+int64(i), []byte{byte(i)})
+		args = append(args, base+int64(i), []byte{byte(i)})
 	}
+	execSQL(t, db, "INSERT INTO results(ordinal,payload) VALUES "+strings.Repeat("(?,?),", 149)+"(?,?)", args...)
 	stmt, err := db.Prepare("SELECT ordinal,payload FROM results WHERE ordinal>=? ORDER BY ordinal DESC LIMIT 150")
 	require.NoError(t, err)
-	defer stmt.Close()
+	defer func() { assert.NoError(t, stmt.Close()) }()
 	var keys [150]any
 	var data [150][]byte
 	read := func() {
@@ -1498,7 +1487,7 @@ func TestBatchAllocations(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer rows.Close()
+		defer func() { assert.NoError(t, rows.Close()) }()
 		i := 0
 		for rows.Next() {
 			if err := rows.Scan(&keys[i], &data[i]); err != nil {

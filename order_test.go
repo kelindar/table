@@ -292,7 +292,7 @@ func TestOrderEditLimit(t *testing.T) {
 	release()
 	for i := range maxOrderEdits + 1 {
 		id := fmt.Sprintf("row-%04d", i)
-		require.NoError(t, items.apply(mutation{ID: id, Field: nameField, Value: cell{Type: items.fields[nameField].Kind, Text: "changed"}, Stamp: stamp{Physical: 2, Actor: "edit"}}))
+		require.NoError(t, items.apply(mutation{ID: id, Field: nameField, Value: cell{Type: items.fields[nameField].Kind, Text: "edited name"}, Stamp: stamp{Physical: 2, Actor: "edit"}}))
 	}
 	require.Nil(t, items.ordered)
 	q.Probe = true
