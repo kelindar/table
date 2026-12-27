@@ -619,3 +619,44 @@ func TestPinColumns(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, 100, score)
 }
+
+// BenchmarkPinHistory isolates index growth by pinning an unchanged row.
+// Use a fixed iteration count to compare histories of the same length.
+func BenchmarkPinHistory(b *testing.B) {
+	server, bucket := testBucket(b)
+	server.SetRequestLogging(false)
+	ctx := b.Context()
+	store := mustStore(b, "s3://table-test/history", WithBucket(bucket), WithRefreshInterval(time.Hour))
+	defer func() { assert.NoError(b, store.Close(ctx)) }()
+	calls := new(objectCalls)
+	store.storage = countedStore{store.storage, calls}
+	items := mustOpen(ctx, b, store, "items", Schema{scoreField: realType})
+	row, r := items.Insert(ctx, func(row *Row) error { return row.Set(scoreField, 1) })
+	require.NoError(b, r.Wait())
+	base := storedBytes(server)
+	read, written := calls.read.Load(), calls.written.Load()
+	before := store.Stats()
+	var last Version
+	for b.Loop() {
+		v, err := items.Pin(ctx)
+		if err != nil || v != last+1 {
+			b.Fatalf("pin after %d: %d, %v", last, v, err)
+		}
+		last = v
+	}
+	after := store.Stats()
+	n := float64(b.N)
+	b.ReportMetric(float64(calls.read.Load()-read)/n, "read-B/pin")
+	b.ReportMetric(float64(calls.written.Load()-written)/n, "upload-B/pin")
+	b.ReportMetric(float64(storedBytes(server)-base)/n, "retained-B/pin")
+	b.ReportMetric(float64(after.Puts-before.Puts)/n, "puts/pin")
+	b.ReportMetric(float64(after.Lists-before.Lists)/n, "lists/pin")
+	b.ReportMetric(float64(after.Gets-before.Gets)/n, "gets/pin")
+	b.ReportMetric(float64(after.Deletes-before.Deletes)/n, "deletes/pin")
+	for _, v := range []Version{1, last} {
+		view, err := items.Version(ctx, v)
+		require.NoError(b, err)
+		_, err = view.Read(ctx, row.ID())
+		require.NoError(b, err)
+	}
+}

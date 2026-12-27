@@ -3,6 +3,7 @@ package table
 import (
 	"context"
 	"io/fs"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -470,4 +471,49 @@ func TestRefreshBudget(t *testing.T) {
 	peer.maintain(ctx)
 	require.NoError(t, peer.Stats().RefreshError)
 	checkScores(t, ctx, peer, scores)
+}
+
+// BenchmarkTenants measures one maintenance pass over a store with 10%
+// resident tables. Start quiet tables at their maximum poll delay.
+func BenchmarkTenants(b *testing.B) {
+	n := benchmarkSize(b, "TABLE_BENCH_TABLES", 100)
+	server, bucket := testBucket(b)
+	server.SetRequestLogging(false)
+	ctx := b.Context()
+	s := mustStore(b, "s3://table-test/tenants", WithBucket(bucket))
+	defer func() { assert.NoError(b, s.Close(ctx)) }()
+	s.cancelRefresh()
+	base := liveHeap()
+	active := max(1, n/10)
+	for i := range n {
+		t := mustOpen(ctx, b, s, strconv.Itoa(i), Schema{scoreField: realType})
+		if i >= active {
+			t.lastUsed.Store(-int64(24 * time.Hour))
+			t.maintain(ctx)
+			require.False(b, t.isActive())
+		}
+	}
+	<-s.maintenance
+	heap := liveHeap() - base
+	// Stagger the steady-state phase so every 60 passes sample all tables.
+	for i, t := range s.opened[:active] {
+		t.pollDelay, t.skipPolls = 60, i%60
+	}
+	before := s.Stats()
+	for b.Loop() {
+		for i, t := range s.opened {
+			if i < active {
+				t.touch()
+			}
+			t.maintain(ctx)
+		}
+	}
+	after := s.Stats()
+	b.ReportMetric(float64(heap)/float64(n), "heap-B/table")
+	b.ReportMetric(float64(after.Lists-before.Lists)/float64(b.N), "lists/pass")
+	b.ReportMetric(float64(after.Gets-before.Gets)/float64(b.N), "gets/pass")
+	for i, t := range s.opened {
+		require.Equal(b, i < active, t.isActive())
+		require.NoError(b, t.Stats().RefreshError)
+	}
 }

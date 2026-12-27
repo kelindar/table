@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1019,21 +1020,22 @@ func TestStorageTimeout(t *testing.T) {
 	assert.NoError(t, store.Close(context.Background()))
 }
 
+func benchmarkSize(b *testing.B, name string, fallback int) int {
+	value := os.Getenv(name)
+	if value == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(value)
+	require.NoError(b, err, name)
+	require.Positive(b, n, name)
+	return n
+}
+
 // BenchmarkReplication uses the mock bucket unless TABLE_BENCH_S3 is set.
 // Live runs leave objects under a fresh prefix. Use -benchtime=1x.
 func BenchmarkReplication(b *testing.B) {
-	size := func(name string, fallback int) int {
-		value := os.Getenv(name)
-		if value == "" {
-			return fallback
-		}
-		n, err := strconv.Atoi(value)
-		require.NoError(b, err, name)
-		require.Positive(b, n, name)
-		return n
-	}
-	rows := size("TABLE_BENCH_ROWS", 1024)
-	writers := size("TABLE_BENCH_WRITERS", 2)
+	rows := benchmarkSize(b, "TABLE_BENCH_ROWS", 1024)
+	writers := benchmarkSize(b, "TABLE_BENCH_WRITERS", 2)
 	require.LessOrEqual(b, writers, rows)
 	options := []Option{WithRefreshInterval(time.Hour)}
 	location := os.Getenv("TABLE_BENCH_S3")
@@ -1282,4 +1284,136 @@ func TestCloseDuringWrite(t *testing.T) {
 	receipt := <-written
 	require.NoError(t, store.Close(ctx))
 	require.NoError(t, receipt.Wait())
+}
+
+// BenchmarkCatalog measures the whole lifecycle of a fresh table. Each round
+// reopens a checkpoint and changes one 8-byte score per thousand rows by default.
+func BenchmarkCatalog(b *testing.B) {
+	n := benchmarkSize(b, "TABLE_BENCH_ROWS", 1000)
+	changed := benchmarkSize(b, "TABLE_BENCH_CHANGES", max(1, n/1000))
+	require.LessOrEqual(b, changed, n)
+	ctx := b.Context()
+	totals := make(map[string]float64)
+	for b.Loop() {
+		server := mock.New("table-test", "us-east-1")
+		bucket := testBucketAt(server.URL())
+		server.SetRequestLogging(false)
+		calls := new(objectCalls)
+		open := func() *Store {
+			s := mustStore(b, "s3://table-test/catalog", WithBucket(bucket), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
+			s.storage = countedStore{s.storage, calls}
+			return s
+		}
+		writer := open()
+		items := mustOpen(ctx, b, writer, "items", Schema{scoreField: realType, nameField: textType})
+		calls.written.Store(0)
+		start := time.Now()
+		ids := seedCatalog(b, items, n, changed)
+		totals["ingest-ms"] += float64(time.Since(start)) / 1e6
+		totals["segment-B/row"] += float64(calls.written.Load()) / float64(n)
+		start = time.Now()
+		require.NoError(b, writer.Close(ctx))
+		totals["checkpoint-ms"] += float64(time.Since(start)) / 1e6
+		require.True(b, server.ObjectExists(items.key("checkpoint.bin")))
+		require.Empty(b, server.ListObjects(items.key("segments")+"/"))
+		totals["stored-B/row"] += float64(storedBytes(server)) / float64(n)
+
+		reader := open()
+		t := coldCatalog(b, reader, n, calls, totals)
+		measureSparse(b, t, ids, calls, totals)
+		require.NoError(b, reader.Close(ctx))
+		verifyCatalog(b, open(), ids)
+		server.Close()
+	}
+	for name, total := range totals {
+		b.ReportMetric(total/float64(b.N), name)
+	}
+	b.ReportMetric(float64(n*b.N)*1000/totals["ingest-ms"], "rows/s")
+}
+
+func coldCatalog(b *testing.B, reader *Store, n int, calls *objectCalls, totals map[string]float64) *Table {
+	ctx := b.Context()
+	calls.read.Store(0)
+	before := liveHeap()
+	start := time.Now()
+	t := mustOpen(ctx, b, reader, "items", nil)
+	totals["cold-ms"] += float64(time.Since(start)) / 1e6
+	totals["cold-B"] += float64(calls.read.Load())
+	totals["heap-B/row"] += float64(liveHeap()-before) / float64(n)
+	require.Equal(b, n, t.Stats().Rows)
+	return t
+}
+
+func verifyCatalog(b *testing.B, check *Store, ids []string) {
+	ctx := b.Context()
+	reopened := mustOpen(ctx, b, check, "items", nil)
+	for _, id := range ids {
+		row, err := reopened.Read(ctx, id)
+		require.NoError(b, err)
+		v, ok := row.Get[int](scoreField)
+		require.True(b, ok && v == -1)
+	}
+	require.NoError(b, check.Close(ctx))
+}
+
+func measureSparse(b *testing.B, t *Table, ids []string, calls *objectCalls, totals map[string]float64) {
+	ctx := b.Context()
+	calls.written.Store(0)
+	for i, id := range ids {
+		_, r := t.Write(ctx, id, func(row *Row) error { return row.Set(scoreField, -1) })
+		require.NoError(b, r.err)
+		if (i+1)%2048 == 0 {
+			require.NoError(b, t.store.Flush(ctx))
+		}
+	}
+	require.NoError(b, t.store.Flush(ctx))
+	upload := calls.written.Swap(0)
+	calls.read.Store(0)
+	start := time.Now()
+	require.NoError(b, t.runActive(ctx, t.compact))
+	totals["sparse-ms"] += float64(time.Since(start)) / 1e6
+	totals["sparse-upload-B"] += float64(upload)
+	totals["sparse-rewrite-B"] += float64(calls.written.Load())
+	totals["sparse-read-B"] += float64(calls.read.Load())
+	totals["write-amp"] += float64(upload+calls.written.Load()) / float64(8*len(ids))
+}
+
+func seedCatalog(b *testing.B, items *Table, n, changed int) []string {
+	ids := make([]string, 0, changed)
+	ctx := b.Context()
+	for i := range n {
+		r, receipt := items.Insert(ctx, func(r *Row) error {
+			if err := r.Set(nameField, "item-"+strconv.Itoa(i)); err != nil {
+				return err
+			}
+			return r.Set(scoreField, i)
+		})
+		if receipt.err != nil {
+			b.Fatal(receipt.err)
+		}
+		if i%(n/changed) == 0 && len(ids) < changed {
+			ids = append(ids, r.ID())
+		}
+		if (i+1)%1024 == 0 {
+			require.NoError(b, items.store.Flush(ctx))
+		}
+	}
+	require.NoError(b, items.store.Flush(ctx))
+	return ids
+}
+
+func storedBytes(s *mock.Server) int64 {
+	var total int64
+	for _, key := range s.ListObjects("") {
+		obj, _ := s.GetObject(key)
+		total += int64(len(obj.Content))
+	}
+	return total
+}
+
+func liveHeap() int64 {
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return int64(m.HeapAlloc)
 }

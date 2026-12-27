@@ -9,13 +9,13 @@ import (
 )
 
 // seedItems returns the last ID for a repeatable point lookup.
-func seedItems(ctx context.Context, store *table.Store) (*table.Table, string, error) {
+func seedItems(ctx context.Context, store *table.Store, count int) (*table.Table, string, error) {
 	items, err := store.Open(ctx, "items", benchmarkSchema())
 	if err != nil {
 		return nil, "", err
 	}
 	var id string
-	for i := range 1000 {
+	for i := range count {
 		row, receipt := items.Insert(ctx, func(r *table.Row) error {
 			if err := r.Set("name", fmt.Sprintf("row-%d", i)); err != nil {
 				return err
@@ -26,6 +26,11 @@ func seedItems(ctx context.Context, store *table.Store) (*table.Table, string, e
 			return nil, "", receipt.Wait()
 		}
 		id = row.ID()
+		if (i+1)%1024 == 0 {
+			if err := store.Flush(ctx); err != nil {
+				return nil, "", err
+			}
+		}
 	}
 	return items, id, store.Flush(ctx)
 }

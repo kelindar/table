@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math/rand/v2"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -464,5 +466,79 @@ func TestCheckpointIndexRace(t *testing.T) {
 			require.NoError(t, peer.compact(ctx))
 			require.Empty(t, server.ListObjects(a.key("segments/")))
 		})
+	}
+}
+
+// BenchmarkReadTail compares point reads with and without a writer flushing
+// and checkpointing a different row. Allocation counters include both workers.
+func BenchmarkReadTail(b *testing.B) {
+	ctx := b.Context()
+	server, bucket := testBucket(b)
+	server.SetRequestLogging(false)
+	s := mustStore(b, "s3://table-test/latency", WithBucket(bucket), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
+	defer func() { assert.NoError(b, s.Close(ctx)) }()
+	t := mustOpen(ctx, b, s, "items", Schema{nameField: textType, scoreField: realType})
+	ids := seedCatalog(b, t, 10000, 2)
+	require.NoError(b, t.runActive(ctx, t.compact))
+	for _, busy := range []bool{false, true} {
+		b.Run(fmt.Sprintf("compact=%t", busy), func(b *testing.B) {
+			if busy {
+				stop := checkpointContinuously(b, t, ids[1])
+				defer stop()
+			}
+			measureReadTail(b, t, ids[0])
+		})
+	}
+}
+
+func measureReadTail(b *testing.B, t *Table, id string) {
+	ctx := b.Context()
+	var samples [32768]int64
+	for i := 0; b.Loop(); i++ {
+		start := time.Now()
+		_, err := t.Read(ctx, id)
+		elapsed := time.Since(start).Nanoseconds()
+		// Reservoir sampling covers the entire run with bounded memory.
+		slot := i
+		if i >= len(samples) {
+			slot = rand.IntN(i + 1)
+		}
+		if slot < len(samples) {
+			samples[slot] = elapsed
+		}
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+	reportLatency(b, samples[:min(b.N, len(samples))])
+}
+
+func checkpointContinuously(b *testing.B, t *Table, id string) func() {
+	ctx := b.Context()
+	var stop atomic.Bool
+	var cycles int
+	var err error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for !stop.Load() {
+			_, r := t.Write(ctx, id, func(row *Row) error { return row.Set(scoreField, -cycles-1) })
+			if err = r.err; err != nil {
+				return
+			}
+			if err = t.store.Flush(ctx); err != nil {
+				return
+			}
+			if err = t.runActive(ctx, t.compact); err != nil {
+				return
+			}
+			cycles++
+		}
+	}()
+	return func() {
+		stop.Store(true)
+		<-done
+		require.NoError(b, err)
+		b.ReportMetric(float64(cycles), "cycles")
 	}
 }

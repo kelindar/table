@@ -1,0 +1,110 @@
+# Table workload baseline
+
+Run `./bench/baseline.sh` from the repository root. Add `--full` for the million-row workloads, 10,000 handles and 10,000 pins. The script prints a temporary directory containing Go benchmark output for each workload. Compare matching files with `benchstat`. Keep the fixture size, iteration count, machine and Go version fixed. Repeat large runs before treating a timing change as a regression.
+
+For a single experiment, for example a point update on a large checkpoint, run
+
+```sh
+TABLE_BENCH_ROWS=1000000 TABLE_BENCH_CHANGES=1 GOMAXPROCS=4 \
+  go test -run '^$' -bench '^BenchmarkCatalog$' -benchtime=1x -benchmem .
+```
+
+## Measurements
+
+Production code at `bf74df4`, Go 1.27.5, Linux amd64, AMD EPYC 7763, four Go processors, 16 GiB memory limit. The mock S3 server runs in the benchmark process. Timings on this shared machine are directional. Some runs overlapped with verification. The second 1M fixture took 20.5 s to open versus 9.29 s for the first, with similar heap and object sizes. Object counts and payload sizes are more portable. They exclude HTTP framing, LIST response bodies, SDK probes and retries.
+
+Small workloads report medians of three runs. Million-row catalog cases, tenant sweeps and pin histories ran once per size. SQL scale and vector search report the mean of three timed queries per case. MB and GB are decimal. Go's B/op counts cumulative allocations, including other goroutines.
+
+### Catalog lifecycle
+
+Each row has an ID, a short name and a numeric score. Ingestion includes flushing every 1,024 rows. Closing the writer builds the first checkpoint. Cold open uses a fresh store. Heap is the change in live Go heap across open after forced collections. Caches and mock storage can affect this estimate, especially at 1,000 rows.
+
+| Rows | Ingest rows/s | First checkpoint | Cold open | Stored B/row | Heap B/row |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 65,734 | 21 ms | 5.1 ms | 41.9 | 554 |
+| 100,000 | 46,480 | 3.91 s | 924 ms | 44.3 | 795 |
+| 1,000,000 | 23,974 | 60.3 s | 9.29 s | 45.7 | 1,014 |
+
+At one million rows, opening 45.7 MB took about 1.01 GB of additional live heap. The process peaked at 3.28 GiB across the whole lifecycle, including the server, checkpoint and verification.
+
+### Sparse updates
+
+After reopening, change scores at regular intervals in insertion order, flush, force one checkpoint, reopen again and check every edit. Rewrite bytes count checkpoint uploads alone. The last column divides all uploaded bytes by eight bytes per edited score. It is sensitive to the choice of logical value size.
+
+| Rows | Edits | Flush bytes | Rewrite bytes | Checkpoint time | Write amplification |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 1 | 126 | 41,943 | 14.4 ms | 5,259× |
+| 100,000 | 100 | 7,551 | 4,435,495 | 1.80 s | 5,554× |
+| 1,000,000 | 1 | 126 | 1,433,396 | 785 ms | 179,190× |
+| 1,000,000 | 1,000 | 75,052 | 45,733,264 | 31.8 s | 5,726× |
+
+A single edit rewrote about 3% of the stored size. A thousand scattered edits rewrote roughly 100%. Forced compaction makes this a measure of checkpoint granularity. Automatic batching can spread that cost over many flushes.
+
+### SQL and vectors
+
+| Prepared SQL query | 100k rows | 1M rows | Allocated per query at 1M |
+| --- | ---: | ---: | ---: |
+| Sum scores | 140 ms | 694 ms | 68.5 KB |
+| Count ten highest scores by threshold | 54.8 ms | 1.20 s | 2.3 KB |
+| Order by name, limit one | 53.0 ms | 967 ms | 1.9 KB |
+| Order by name, drain all names | 1.19 s | 11.86 s | 1.26 GB |
+
+Full sort includes scanning and validating the ordered output through database/sql. Compare it with an unordered full drain to isolate sorting cost before changing the sorter. The existing warm 1,000-row lookup measured 677 ns native, 6.45 µs prepared and 8.16 µs unprepared.
+
+Retrieving ten results from 1M packed VECTOR8(768) rows averaged 1.31 s and 56.1 MB allocated per query. The deterministic vectors repeat every 997 rows. Setup and packing are excluded. This measures exhaustive search with many ties. It says little about ranking quality on real embeddings.
+
+### Writers and durability
+
+The WAL benchmark uses concurrent callers on one store, 2,048 inserts per round and a flush at the end. Percentiles measure Insert alone. Throughput includes the flush and depends on local filesystem sync performance.
+
+| Callers | Writes/s | p50 | p95 | p99 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 146 | 2.45 ms | 22.8 ms | 67.2 ms |
+| 8 | 1,704 | 2.61 ms | 14.3 ms | 32.8 ms |
+| 32 | 9,131 | 2.82 ms | 6.98 ms | 21.6 ms |
+| 128 | 15,395 | 6.98 ms | 15.1 ms | 18.9 ms |
+
+With the default flush interval, waiting for durability took 101 ms for one write and 103 ms for 32 together. With uploads failing and the queue full, inserts returned backpressure. Heap above the initial level measured 10.0 MiB at saturation and 8.9 MiB at the end of rejection sampling. This case does not time recovery.
+
+The replication benchmark splits 1,024 inserts across independent stores, publishes concurrently and then refreshes each writer in sequence. These totals cover just the refresh phase.
+
+| Stores | Logical calls | Bytes read |
+| ---: | ---: | ---: |
+| 2 | 6 | 72,810 |
+| 8 | 72 | 511,896 |
+| 32 | 1,056 | 2,305,408 |
+
+With one segment per writer, each store checks the checkpoint, lists segments and reads the other W−1 segments. That yields W(W+1) calls for a complete catch-up. This scaling depends on segment count and how often peers refresh.
+
+### Quiet tables and version history
+
+The maintenance benchmark creates 10,000 empty tables, hibernates 9,000 and keeps 1,000 resident at maximum poll backoff. It staggers polls and drives 60 passes manually. One serial pass averaged 81 ms, 16.67 GETs and 16.67 LISTs. The heap delta averaged 2.66 KB per handle, including mock schemas. This excludes the cost of resident rows and initial table discovery.
+
+At five seconds per pass that implies 8.64 million GETs and as many LISTs per 30 days. With illustrative S3 Standard rates of $0.0004 and $0.005 per thousand respectively, the observed operations alone would cost **$46.66/month**. Missing-object checks can trigger extra LISTs inside the client. One extra LIST per poll adds $43.20. At a flat request price of zero, as on a request-inclusive Hetzner plan, the marginal request cost is zero. Both models exclude storage, transfer, subscriptions, writes, compaction and changes that reset backoff.
+
+| Pins | Net retained B/pin | Uploaded B/pin | Read B/pin | Mean time |
+| ---: | ---: | ---: | ---: | ---: |
+| 100 | 3.02 | 203 | 200 | 7.25 ms |
+| 10,000 | 3.30 | 985 | 982 | 4.71 ms |
+
+Each pin retained the same unchanged row. Both histories averaged about two GETs, two PUTs, one LIST and one DELETE per pin. The oldest and newest versions were reopened. Repeating identical state isolates index overhead. For edits between pins, retained shards and segments will also contribute.
+
+### Latency under concurrent work
+
+| Operation | p50 | p95 | p99 | p99.9 |
+| --- | ---: | ---: | ---: | ---: |
+| Read, 10k rows | 190 ns | 230 ns | 331 ns | 3.57 µs |
+| Read during flush and checkpoint | 191 ns | 240 ns | 361 ns | 27.8 µs |
+| Apply mutation, 100k rows | 912 ns | 1.14 µs | 2.15 µs | 648 µs |
+| Apply during scan | 932 ns | 1.19 µs | 2.94 µs | 1.19 ms |
+
+Reads use a reservoir of 32,768 samples. The background worker changes another row and completed two to three checkpoint cycles per run, including the final in-flight cycle. The writer benchmark times in-memory mutation under the table lock, excluding WAL and storage, and keeps the last 32,768 samples. The idle writer's p99.9 alone varied from 149 µs to 2.20 ms. Repeat on an isolated host before attributing the extreme tail to locking.
+
+## What to try first
+
+1. **Reduce CRDT metadata overhead.** A separate 100k cold-open profile with one Go processor attributed 48.5 of 87.9 MiB of sampled heap growth to inserting field stamps into per-row maps in `checkpointCodec.DecodeTo`. Compare a compact representation for narrow rows with the same merge, deletion and restore tests. Track heap, cold open and ingestion together.
+2. **Reduce checkpoint work for scattered changes.** Compare clustered and scattered edits at fixed change counts. Measure bytes read, rewritten, requests and cold replay cost together before changing shard size or checkpoint frequency.
+3. **Bound query memory.** Benchmark a bounded top-ten vector collector against exhaustive iteration, including ties. For SQL, measure the allocation cost of returning all rows separately from sorting.
+4. **Measure replication fan-out under realistic batching.** Vary segments per writer and refresh cadence. Track requests and time to visibility together.
+
+The largest catalog here is a 45.7 MB cold read. The run stopped at 1M rows because 10M full sorts and multi-GB checkpoints risk exceeding the 16 GiB limit. Live object-store latency, wire-level billing, recovery time after an outage and CPU profiles of maintenance remain unmeasured.

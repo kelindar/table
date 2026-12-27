@@ -83,28 +83,33 @@ func BenchmarkColumnFind(b *testing.B) {
 	const dims = 768
 	for _, w := range []codec.Vector{4, 8, 16} {
 		decl := fmt.Sprintf("VECTOR%d(%d)", w, dims)
-		for _, n := range []int{1024, 16384} {
-			tbl := &Table{store: &Store{started: time.Now()}, fields: mustFields(Schema{"v": decl}), records: make(map[string]recordState, n)}
-			stamps := map[string]stamp{"v": {Physical: 1, Actor: "vector-bench"}}
-			v := make([]float32, dims)
-			for i := range n {
-				for j := range v {
-					v[j] = float32((i*137+j*37)%997) / 997
+		b.Run(decl, func(b *testing.B) {
+			for _, n := range []int{1024, benchmarkSize(b, "TABLE_BENCH_VECTORS", 16384)} {
+				if n < 10 {
+					b.Fatal("vector search needs at least 10 rows")
 				}
-				packed, ok := w.Encode(v, dims)
-				require.True(b, ok)
-				data := []byte(packed)
-				tbl.records[strconv.Itoa(i)] = recordState{Exists: true, Fields: stamps, Payload: codec.Compress(codec.JoinRow([]byte(`{"v":0}`), data))}
-			}
-			for _, mode := range []string{"rows", "columns"} {
-				if mode == "columns" {
-					tbl.initColumns()
+				tbl := &Table{store: &Store{started: time.Now()}, fields: mustFields(Schema{"v": decl}), records: make(map[string]recordState, n)}
+				stamps := map[string]stamp{"v": {Physical: 1, Actor: "vector-bench"}}
+				v := make([]float32, dims)
+				for i := range n {
+					for j := range v {
+						v[j] = float32((i*137+j*37)%997) / 997
+					}
+					packed, ok := w.Encode(v, dims)
+					require.True(b, ok)
+					data := []byte(packed)
+					tbl.records[strconv.Itoa(i)] = recordState{Exists: true, Fields: stamps, Payload: codec.Compress(codec.JoinRow([]byte(`{"v":0}`), data))}
 				}
-				b.Run(fmt.Sprintf("%s/%s/%d", decl, mode, n), func(b *testing.B) {
-					benchmarkVectorScan(b, tbl, v)
-				})
+				for _, mode := range []string{"rows", "columns"} {
+					if mode == "columns" {
+						tbl.initColumns()
+					}
+					b.Run(fmt.Sprintf("%s/%d", mode, n), func(b *testing.B) {
+						benchmarkVectorScan(b, tbl, v)
+					})
+				}
 			}
-		}
+		})
 	}
 }
 
@@ -557,12 +562,14 @@ func TestSealPressure(t *testing.T) {
 func BenchmarkScanWriter(b *testing.B) {
 	for _, n := range []int{10000, 100000, 1000000} {
 		b.Run(strconv.Itoa(n), func(b *testing.B) {
-			benchmarkWriter(b, n)
+			benchmarkWriter(b, n, true)
 		})
 	}
 }
 
-func benchmarkWriter(b *testing.B, n int) {
+func BenchmarkIdleWriter(b *testing.B) { benchmarkWriter(b, 100000, false) }
+
+func benchmarkWriter(b *testing.B, n int, scan bool) {
 	tbl := &Table{store: &Store{started: time.Now()}, records: make(map[string]recordState, n), fields: mustFields(testSchema())}
 	r := recordState{Exists: true, Fields: map[string]stamp{scoreField: {Physical: 1}}, Payload: []byte(`{"score":1}`)}
 	for i := range n {
@@ -573,9 +580,11 @@ func benchmarkWriter(b *testing.B, n int) {
 	}
 	tbl.initColumns()
 	tbl.start()
-	stop := scanContinuously(b.Context(), tbl)
-	defer stop()
-	var samples [4096]int64
+	if scan {
+		stop := scanContinuously(b.Context(), tbl)
+		defer stop()
+	}
+	var samples [32768]int64
 	m := mutation{ID: "0", Field: scoreField, Value: cell{Type: tbl.fields[scoreField].Kind}, Stamp: stamp{Physical: 2}}
 	for i := 0; b.Loop(); i++ {
 		m.Stamp.Physical++
@@ -592,9 +601,14 @@ func benchmarkWriter(b *testing.B, n int) {
 		}
 	}
 
-	times := samples[:min(b.N, len(samples))]
+	reportLatency(b, samples[:min(b.N, len(samples))])
+}
+
+func reportLatency(b *testing.B, times []int64) {
 	slices.Sort(times)
-	b.ReportMetric(float64(times[len(times)*99/100]), "p99-ns")
+	for _, p := range []int{500, 950, 990, 999} {
+		b.ReportMetric(float64(times[(len(times)*p-1)/1000]), fmt.Sprintf("p%g-ns", float64(p)/10))
+	}
 }
 
 func scanContinuously(parent context.Context, tbl *Table) func() {
