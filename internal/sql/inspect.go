@@ -29,7 +29,7 @@ func (s *Statement) Run(ctx context.Context, e *Engine, args []driver.NamedValue
 	if !s.Analyze && ((!selecting && s.Show != "stats") || s.Explain || limits == (Options{})) {
 		return s.run(ctx, e, args, query, nil)
 	}
-	m := &limit.Meter{Options: e.Options, Verbose: s.Verbose}
+	m := &limit.Meter{Options: e.Options, Verbose: s.Verbose, Observe: s.Analyze && limits == (Options{})}
 	var start time.Time
 	if s.Analyze {
 		start = time.Now()
@@ -67,7 +67,11 @@ func (s *Statement) Run(ctx context.Context, e *Engine, args []driver.NamedValue
 			m.ScanTime += time.Since(scanStart)
 		}
 	}
-	report := Result{Columns: []string{planColumn, "scanned", "matched", "returned", "elapsed_ns"}, Kinds: []string{kindText, kindInteger, kindInteger, kindInteger, kindInteger}, Values: []any{s.explainPlan().Values[0], int64(m.Scanned), int64(m.Matched), int64(m.Returned), time.Since(start).Nanoseconds()}}
+	plan := s.explainPlan().Values[0]
+	if m.Index != "" {
+		plan = "SEARCH " + s.Name + " USING ORDERED INDEX (" + m.Index + ")"
+	}
+	report := Result{Columns: []string{planColumn, "scanned", "matched", "returned", "elapsed_ns"}, Kinds: []string{kindText, kindInteger, kindInteger, kindInteger, kindInteger}, Values: []any{plan, int64(m.Scanned), int64(m.Matched), int64(m.Returned), time.Since(start).Nanoseconds()}}
 	if s.Verbose {
 		report.Columns = append(report.Columns, "groups", "sorted", "buffered_rows", "peak_buffered_bytes", "result_bytes", "scan_ns", "group_ns", "sort_ns")
 		report.Values = append(report.Values, int64(m.Groups), int64(m.Sorted), int64(m.Buffered), m.Peak, m.Bytes, m.ScanTime.Nanoseconds(), m.GroupTime.Nanoseconds(), m.SortTime.Nanoseconds())

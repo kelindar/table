@@ -35,6 +35,9 @@ func (s *rowStream) open(ctx context.Context, t *table.Table, out Result, size i
 		return Result{}, err
 	}
 	if s.order != nil {
+		if s.meter != nil {
+			s.meter.Index = s.order.Field
+		}
 		for _, f := range s.fields {
 			if f.Name == s.order.Field {
 				s.order.Projection = new(any)

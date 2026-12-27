@@ -234,7 +234,8 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 			b.seek = id.Name
 		}
 	}
-	b.push = stmt.Access.IDs == nil && b.meter == nil && b.catalog == nil
+	optimize := b.meter == nil || b.meter.Observe
+	b.push = stmt.Access.IDs == nil && optimize && b.catalog == nil
 	filterArgs := b.args
 	ids, err := b.bindAccess(ctx, stmt.Access, scratch)
 	b.push = false
@@ -257,7 +258,7 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 		err = s.groups.Init(b.meter)
 	case len(n.OrderingTerms) > 0:
 		err = s.bindOrder(ctx, b, n.OrderingTerms)
-		if err == nil && b.mode == directSelect && b.schema != nil && b.meter == nil && ids == nil {
+		if err == nil && b.mode == directSelect && b.schema != nil && optimize && ids == nil {
 			s.order = s.ranked.seek(n.WhereExpr, filterArgs)
 		}
 	}
