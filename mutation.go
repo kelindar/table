@@ -62,10 +62,12 @@ func (t *Table) Insert(ctx context.Context, edit func(*Row) error) (Row, Receipt
 	return t.Write(ctx, "", edit)
 }
 
-// Write creates a row when id is empty, or atomically edits a visible row in
-// this table's local view when id is set. A callback error aborts the write and
-// is reported by Receipt.Wait. An existing-row callback that stages no Set
-// returns its row and a receipt that succeeds immediately.
+// Write atomically edits a visible row or creates one if id is absent from
+// the local view. An empty id generates a new ID. For a deleted row, Wait
+// reports ErrNotFound without calling edit. Use Restore to make it visible.
+// A callback error aborts the write and is reported by Receipt.Wait.
+// If edit stages no Set on an existing row, Write returns its snapshot
+// and a receipt that succeeds immediately.
 // Explicit Set calls are mutations even when the value is unchanged. The
 // returned row owns a snapshot of the committed values. The callback runs
 // under the writer lock. Concurrent readers see the last committed view.
@@ -84,10 +86,9 @@ func (t *Table) Write(ctx context.Context, id string, edit func(*Row) error) (Ro
 	case edit == nil:
 		return Row{}, Receipt{err: ErrInvalidValue}
 	}
-	creating := id == ""
 	var err error
-	switch {
-	case creating:
+	switch id {
+	case "":
 		id, err = identity.New()
 	default:
 		err = validateID(id)
@@ -97,8 +98,8 @@ func (t *Table) Write(ctx context.Context, id string, edit func(*Row) error) (Ro
 	}
 	var result Row
 	receipt := t.edit(ctx, id, func() Receipt {
-		state := t.record(id)
-		if !creating && !state.Exists {
+		state, found := t.columns.Lookup(t.records, id)
+		if found && !state.Exists {
 			return Receipt{err: ErrNotFound}
 		}
 		row := t.recordRow(id, state.Payload, state.Base)
@@ -119,12 +120,12 @@ func (t *Table) Write(ctx context.Context, id string, edit func(*Row) error) (Ro
 		row.edits = nil
 		row.editField = ""
 		row.editValue = cell{}
-		if !creating && len(result.edits) == 0 && result.editField == "" {
+		if found && len(result.edits) == 0 && result.editField == "" {
 			result.edits = nil
 			return Receipt{}
 		}
 		m := mutation{ID: id}
-		if creating {
+		if !found {
 			m.Existence = existenceVisible
 		}
 		m.Field, m.Value, m.Values = rowChanges(result)

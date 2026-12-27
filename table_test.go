@@ -400,7 +400,17 @@ func BenchmarkParallelApply(b *testing.B) {
 	})
 }
 
+const benchmarkExisting = "WriteExisting"
+
 func BenchmarkWriteAdmission(b *testing.B) {
+	for _, operation := range []string{"Insert", "WriteGenerated", "WriteSupplied", benchmarkExisting} {
+		b.Run(operation, func(b *testing.B) {
+			benchmarkWriteAdmission(b, operation)
+		})
+	}
+}
+
+func benchmarkWriteAdmission(b *testing.B, operation string) {
 	table := benchmarkReadTable()
 	ctx, cancel := context.WithCancel(context.Background())
 	table.store = &Store{actor: "bench", ctx: ctx, started: time.Now()}
@@ -421,13 +431,28 @@ func BenchmarkWriteAdmission(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		row, receipt := table.Write(ctx, "row-0512", func(row *Row) error {
-			return row.Set("score", float64(i))
-		})
+		edit := func(row *Row) error { return row.Set("score", float64(i)) }
+		var row Row
+		var receipt Receipt
+		switch operation {
+		case "Insert":
+			row, receipt = table.Insert(ctx, edit)
+		case "WriteGenerated":
+			row, receipt = table.Write(ctx, "", edit)
+		case "WriteSupplied":
+			row, receipt = table.Write(ctx, "caller-supplied-row-id", edit)
+		case benchmarkExisting:
+			row, receipt = table.Write(ctx, "row-0512", edit)
+		}
 		if receipt.err != nil {
 			b.Fatal(receipt.err)
 		}
 		runtime.KeepAlive(row)
+		if operation != benchmarkExisting {
+			delete(table.records, row.ID())
+			delete(table.columns.Delta, row.ID())
+			table.columns.Visible--
+		}
 		// This fixture has no uploads and its flush timer is an hour away.
 		table.store.releasePending(1, table.pendingBytes)
 		table.queue = table.queue[:0]

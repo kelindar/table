@@ -766,6 +766,8 @@ func editResidentSlots(t *testing.T, a, b *Table, id string) {
 	require.NoError(t, b.Delete(ctx, id).err)
 	_, err := b.Read(ctx, id)
 	require.ErrorIs(t, err, ErrNotFound)
+	_, receipt := b.Write(ctx, id, func(r *Row) error { return r.Set(scoreField, 99) })
+	require.ErrorIs(t, receipt.err, ErrNotFound)
 	require.NoError(t, b.Restore(ctx, id).err)
 	writeValues(t, b, ctx, id, map[string]any{scoreField: 42})
 	writeValues(t, a, ctx, id, map[string]any{nameField: "new"})
