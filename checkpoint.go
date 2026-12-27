@@ -274,7 +274,7 @@ func (t *Table) mergeCheckpoint(snapshot diskCheckpoint) error {
 	t.mu.Lock()
 	defer t.unlockRows()
 
-	switch len(t.records) {
+	switch t.rowCount() {
 	case 0:
 		t.records = snapshot.Records
 		if t.records == nil {
@@ -283,7 +283,7 @@ func (t *Table) mergeCheckpoint(snapshot diskCheckpoint) error {
 		t.initColumns()
 	default:
 		for id, record := range snapshot.Records {
-			current, found := t.records[id]
+			current, found := t.columns.Lookup(t.records, id)
 			if found {
 				var err error
 				record, err = checkpoint.MergeRecord(current, record, t.fields)

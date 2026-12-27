@@ -14,6 +14,9 @@ func (t *Table) initColumns() {
 	for _, r := range t.records {
 		if len(t.records) >= blockRows || r.Base != nil {
 			index = row.NewIndex(t.records, t.fields)
+			if len(t.records) == 0 {
+				t.records = make(map[string]recordState)
+			}
 			break
 		}
 		if r.Exists {
@@ -26,16 +29,27 @@ func (t *Table) initColumns() {
 	}
 }
 
+func (t *Table) record(id string) recordState {
+	if t.columns.Packed == nil {
+		return t.records[id]
+	}
+	r, _ := t.columns.Lookup(t.records, id)
+	return r
+}
+
+func (t *Table) rowCount() int {
+	return len(t.records) + len(t.columns.Packed)
+}
+
 // Every logical row change, including replay, updates the directory,
 // count and scan index under the same lock.
 func (t *Table) putRow(id string, before, r recordState) {
-	t.records[id] = r
 	t.view.Store(nil)
+	t.columns.Change(t.records, id, before, r)
 	if t.columns.Pages == nil && (len(t.records) >= blockRows || r.Base != nil) {
 		t.initColumns()
 		return
 	}
-	t.columns.Change(id, before, r)
 	if t.storageGate == nil && t.columns.Limit > 0 {
 		t.sealDelta()
 	}
@@ -60,8 +74,8 @@ func (t *Table) unlockRows() {
 
 func (t *Table) sealDelta() {
 	x := &t.columns
-	for x.Limit > 0 && len(x.Delta) >= x.Limit {
-		async := t.storageGate != nil && len(x.Delta) < 2*x.Limit
+	for x.Limit > 0 && len(t.records) >= x.Limit {
+		async := t.storageGate != nil && len(t.records) < 2*x.Limit
 		j := t.sealing
 		switch {
 		case j == nil:

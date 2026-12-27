@@ -52,24 +52,24 @@ func TestColumnInput(t *testing.T) {
 		require.Error(t, err)
 	}
 	tbl.initColumns()
-	require.Contains(t, tbl.columns.Delta, "bad")
+	require.Contains(t, tbl.records, "bad")
 	require.NotEmpty(t, tbl.records["bad"].Payload)
 }
 
 func TestColumnMerge(t *testing.T) {
 	tbl := benchmarkReadTable()
-	tbl.initColumns()
 	other := benchmarkReadTable()
 	other.initColumns()
 	const id = "row-0021"
-	r := other.records[id]
+	r := other.record(id)
+	tbl.records["extra"] = tbl.records[id]
 	delete(tbl.records, id)
 	// Start with a separate, valid index that lacks the incoming ID.
 	tbl.initColumns()
 	require.NoError(t, tbl.mergeCheckpoint(diskCheckpoint{Records: map[string]recordState{id: r}}))
-	require.Equal(t, r.Base, tbl.records[id].Base)
+	require.Equal(t, r.Base, tbl.record(id).Base)
 	require.Len(t, tbl.columns.Pages, 2)
-	before := tbl.records[id]
+	before := tbl.record(id)
 	otherStamp := stamp{Physical: 3, Actor: "other-column-writer"}
 	r.Advance(scoreField, otherStamp)
 	r.Advance(nameField, otherStamp)

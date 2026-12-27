@@ -97,7 +97,7 @@ func (t *Table) Write(ctx context.Context, id string, edit func(*Row) error) (Ro
 	}
 	var result Row
 	receipt := t.edit(ctx, id, func() Receipt {
-		state := t.records[id]
+		state := t.record(id)
 		if !creating && !state.Exists {
 			return Receipt{err: ErrNotFound}
 		}
@@ -243,7 +243,7 @@ func (t *Table) exist(ctx context.Context, id string, change existence, check fu
 		return Receipt{err: err}
 	}
 	return t.edit(ctx, id, func() Receipt {
-		r, ok := t.records[id]
+		r, ok := t.columns.Lookup(t.records, id)
 		switch {
 		case !ok, change == existenceDeleted && !r.Exists:
 			return Receipt{err: ErrNotFound}
@@ -300,7 +300,7 @@ func (t *Table) commit(ctx context.Context, m mutation) Receipt {
 			return Receipt{err: ErrBackpressure}
 		}
 	}
-	rowPayload, _, err := m.Prepare(t.records[m.ID], t.fields, cacheRows)
+	rowPayload, _, err := m.Prepare(t.record(m.ID), t.fields, cacheRows)
 	if err != nil {
 		return Receipt{err: err}
 	}
@@ -358,7 +358,7 @@ func (t *Table) enqueue(item queued) {
 }
 
 func (t *Table) apply(m mutation) error {
-	payload, changed, err := m.Prepare(t.records[m.ID], t.fields, cacheRows)
+	payload, changed, err := m.Prepare(t.record(m.ID), t.fields, cacheRows)
 	if err == nil && changed {
 		t.installRow(m, payload)
 	}
@@ -366,6 +366,6 @@ func (t *Table) apply(m mutation) error {
 }
 
 func (t *Table) installRow(m mutation, payload []byte) {
-	before := t.records[m.ID]
+	before := t.record(m.ID)
 	t.putRow(m.ID, before, m.Install(before, payload, &t.columns.Layouts))
 }

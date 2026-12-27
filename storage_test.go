@@ -1412,6 +1412,8 @@ func storedBytes(s *mock.Server) int64 {
 }
 
 func liveHeap() int64 {
+	// The first collection moves pooled buffers to the victim cache.
+	runtime.GC()
 	runtime.GC()
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)

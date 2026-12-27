@@ -31,8 +31,8 @@ type Table struct {
 	fields      fields
 	maxRowBytes int64
 
-	mu            sync.RWMutex // protects the row view and refresh status
-	records       map[string]recordState
+	mu            sync.RWMutex           // protects the row view and refresh status
+	records       map[string]recordState // Unsealed and evacuated rows. Nil while asleep.
 	columns       row.Index
 	sealing       *sealJob
 	view          atomic.Pointer[readView]
@@ -102,7 +102,7 @@ func (t *Table) Read(ctx context.Context, id string) (Row, error) {
 	if err := t.lockRows(ctx, t.mu.RLocker()); err != nil {
 		return Row{}, err
 	}
-	r := t.records[id]
+	r := t.record(id)
 	t.mu.RUnlock()
 	if !r.Exists {
 		return Row{}, ErrNotFound
@@ -131,7 +131,7 @@ func (t *Table) Stats() Stats {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	s := Stats{
-		Rows:            len(t.records),
+		Rows:            t.rowCount(),
 		PendingWrites:   t.pending,
 		PendingBytes:    t.pendingBytes,
 		Uploads:         len(t.batches),
@@ -187,17 +187,26 @@ func (t *Table) capture(ctx context.Context, limit int) *readView {
 		return v
 	}
 	v := new(readView)
-	if t.columns.Delta != nil && limit > 64 {
+	if t.columns.Pages != nil && limit > 64 {
 		v.capture(&t.columns, t.records)
-	} else {
-		v.delta = make([]viewRow, 0, min(limit, len(t.records)))
-		for id, r := range t.records {
-			if r.Exists {
-				v.delta = append(v.delta, viewRow{r.Base, id, r.Payload})
-			}
-			if len(v.delta) == limit || ctx.Err() != nil {
-				return v
-			}
+		t.view.Store(v)
+		return v
+	}
+	v.delta = make([]viewRow, 0, min(limit, t.rowCount()))
+	for id, ref := range t.columns.Packed {
+		if t.columns.Pages[ref.Block].Visible.Contains(ref.Slot) {
+			v.delta = append(v.delta, viewRow{base: ref, id: id})
+		}
+		if len(v.delta) == limit || ctx.Err() != nil {
+			return v
+		}
+	}
+	for id, r := range t.records {
+		if r.Exists {
+			v.delta = append(v.delta, viewRow{r.Base, id, r.Payload})
+		}
+		if len(v.delta) == limit || ctx.Err() != nil {
+			return v
 		}
 	}
 	t.view.Store(v)
@@ -206,15 +215,15 @@ func (t *Table) capture(ctx context.Context, limit int) *readView {
 
 func (v *readView) capture(x *row.Index, records map[string]recordState) {
 	v.pages = make([]pageView, 0, len(x.Pages))
-	words := make(bitmap.Bitmap, 0, (len(records)+63)/64+len(x.Pages))
+	words := make(bitmap.Bitmap, 0, (len(x.Packed)+63)/64+len(x.Pages))
 	for b, p := range x.Pages {
 		start := len(words)
 		words = append(words, p.Visible...)
 		v.pages = append(v.pages, pageView{b, words[start:]})
 	}
-	v.delta = make([]viewRow, 0, len(x.Delta))
-	for id := range x.Delta {
-		if r := records[id]; r.Exists {
+	v.delta = make([]viewRow, 0, len(records))
+	for id, r := range records {
+		if r.Exists {
 			v.delta = append(v.delta, viewRow{r.Base, id, r.Payload})
 		}
 	}

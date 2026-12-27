@@ -60,6 +60,41 @@ func TestColumnVersions(t *testing.T) {
 	require.NoError(t, c.compact(ctx))
 }
 
+func TestPackedDirectory(t *testing.T) {
+	tbl := benchmarkReadTable()
+	tbl.initColumns()
+	tbl.start()
+	require.Empty(t, tbl.records)
+	require.Len(t, tbl.columns.Packed, blockRows)
+	const id = "row-0000"
+	change := func(n int64, state existence) {
+		t.Helper()
+		require.NoError(t, tbl.apply(mutation{ID: id, Existence: state, Stamp: stamp{Physical: n, Actor: "packed-writer"}}))
+		require.Equal(t, blockRows, tbl.Stats().Rows)
+		require.Empty(t, tbl.records)
+	}
+	change(3, existenceDeleted)
+	change(2, existenceVisible)
+	_, err := tbl.Read(t.Context(), id)
+	require.ErrorIs(t, err, ErrNotFound)
+	require.Equal(t, blockRows-1, tbl.columns.Visible)
+	next, err := tbl.Snapshot(t.Context(), 3)
+	require.NoError(t, err)
+	for range 3 {
+		r, ok := next()
+		require.True(t, ok)
+		require.NotEqual(t, id, r.ID())
+	}
+	_, ok := next()
+	require.False(t, ok)
+	change(4, existenceVisible)
+	r := mustRead(t.Context(), t, tbl, id)
+	name, ok := r.Get[string](nameField)
+	require.True(t, ok)
+	require.Equal(t, id, name)
+	require.Equal(t, blockRows, tbl.columns.Visible)
+}
+
 func TestColumnChurn(t *testing.T) {
 	ctx := t.Context()
 	tbl := benchmarkReadTable()
@@ -357,7 +392,7 @@ func TestBooleanIndex(t *testing.T) {
 	}
 	change(first, 2, flag(1))
 	change(second, 2, flag(0))
-	tbl.initColumns()
+	require.Len(t, tbl.columns.Pages, 1)
 	check := func(field string, query any, want ...string) {
 		t.Helper()
 		var ids []string
@@ -389,7 +424,7 @@ func TestBooleanIndex(t *testing.T) {
 func checkRepack(t *testing.T, tbl *Table, first, second string) {
 	t.Helper()
 	// Repack a mix of delta and sealed rows. The original block is immutable.
-	b, err := row.BuildBlock([]string{first, second}, tbl.records, tbl.fields)
+	b, err := row.BuildBlock([]string{first, second}, map[string]recordState{first: tbl.record(first), second: tbl.record(second)}, tbl.fields)
 	require.NoError(t, err)
 	require.Equal(t, 2, b.Bools[flagField][0].Count())
 	require.Empty(t, b.Bools[flagField][1])
@@ -404,7 +439,6 @@ func BenchmarkBooleanFind(b *testing.B) {
 		v, _ := schema.CellFrom(i%8 == 0, schema.Definition{Kind: schema.Boolean})
 		require.NoError(b, tbl.apply(mutation{ID: id, Field: flagField, Value: v, Stamp: stamp{Physical: 2, Actor: "boolean-bench"}}))
 	}
-	tbl.initColumns()
 	b.ReportAllocs()
 	for b.Loop() {
 		n := 0
@@ -477,8 +511,8 @@ func TestFrozenDelta(t *testing.T) {
 	defer stop()
 	<-j.done
 	require.True(t, tbl.installBlock(j))
-	require.Contains(t, tbl.columns.Delta, id)
-	require.NotNil(t, tbl.records[other].Base)
+	require.Contains(t, tbl.records, id)
+	require.NotNil(t, tbl.record(other).Base)
 	name, _ := old.Get[string](nameField)
 	require.Equal(t, id, name)
 	check := func(r Row) {
@@ -544,17 +578,16 @@ func TestSealPressure(t *testing.T) {
 	for i := range blockRows {
 		id := fmt.Sprint(i)
 		tbl.records[id] = tbl.records["row-0000"]
-		tbl.columns.Delta[id] = struct{}{}
 	}
 	tbl.sealDelta()
 	require.Len(t, tbl.columns.Pages, 1)
-	require.Len(t, tbl.columns.Delta, blockRows)
+	require.Len(t, tbl.records, blockRows)
 	j := tbl.sealing
 	require.NotNil(t, j)
 	<-j.done
 	require.True(t, tbl.installBlock(j))
 	require.Len(t, tbl.columns.Pages, 2)
-	require.Empty(t, tbl.columns.Delta)
+	require.Empty(t, tbl.records)
 }
 
 // Measure the writer critical path while a reader continuously scans the table.
