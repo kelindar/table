@@ -21,6 +21,25 @@ func orderedTable(t testing.TB) *Table {
 	return mustOpen(t.Context(), t, s, "items", Schema{"n": integerType, nameField: textType})
 }
 
+func TestOrderIDs(t *testing.T) {
+	items := benchmarkReadTable()
+	items.initColumns()
+	var id any
+	q := &column.Seek{Field: nameField, Text: true, Desc: true, ProjectID: &id}
+	next, release, err := items.orderedCursor(t.Context(), q)
+	require.NoError(t, err)
+	defer release()
+	var saved []any
+	for range 65 {
+		r, ok := next()
+		require.True(t, ok)
+		require.Equal(t, r.ID(), id)
+		saved = append(saved, id)
+	}
+	require.Equal(t, "row-1023", saved[0])
+	require.Equal(t, "row-0959", saved[64])
+}
+
 func TestOrderSnapshot(t *testing.T) {
 	items := orderedTable(t)
 	ctx := t.Context()
