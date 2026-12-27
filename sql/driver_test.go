@@ -1371,33 +1371,35 @@ func ordinalData(b *testing.B, base int64) *sql.DB {
 	return db
 }
 
+type ordinalQuery struct {
+	name, query string
+	args        []any
+	n           int
+}
+
 func BenchmarkOrdinal(b *testing.B) {
 	for _, base := range []int64{1_700_000_000_000, 1_700_000_000_000_000_000} {
 		b.Run(fmt.Sprint(base), func(b *testing.B) {
 			db := ordinalData(b, base)
-			for _, q := range []struct {
-				name, query string
-				args        []any
-				n           int
-			}{
+			for _, q := range []ordinalQuery{
 				{"First", "SELECT * FROM results ORDER BY ordinal DESC,_id DESC LIMIT 20", nil, 20},
 				{"Scan", "SELECT count(*) FROM results WHERE ordinal>=?", []any{base + 5000}, 1},
 				{"Cursor", "SELECT * FROM results WHERE (ordinal,_id)<(?,?) ORDER BY ordinal DESC,_id DESC LIMIT 20", []any{base + 5000, ""}, 20},
 				{"Range", "SELECT payload FROM results WHERE ordinal>=? AND ordinal<? ORDER BY ordinal", []any{base + 5000, base + 5100}, 100},
 			} {
-				b.Run(q.name, func(b *testing.B) { benchOrdinal(b, db, q.query, q.args, q.n) })
+				b.Run(q.name, func(b *testing.B) { q.run(b, db) })
 			}
 		})
 	}
 }
 
-func benchOrdinal(b *testing.B, db *sql.DB, query string, args []any, count int, dest ...any) {
-	stmt, err := db.Prepare(query)
+func (q ordinalQuery) run(b *testing.B, db *sql.DB, dest ...any) {
+	stmt, err := db.Prepare(q.query)
 	require.NoError(b, err)
 	defer func() { assert.NoError(b, stmt.Close()) }()
 	b.ReportAllocs()
 	for b.Loop() {
-		rows, err := stmt.Query(args...)
+		rows, err := stmt.Query(q.args...)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -1410,7 +1412,7 @@ func benchOrdinal(b *testing.B, db *sql.DB, query string, args []any, count int,
 			}
 			n++
 		}
-		if rows.Err() != nil || n != count {
+		if rows.Err() != nil || n != q.n {
 			b.Fatalf("got %d rows: %v", n, rows.Err())
 		}
 	}
@@ -1463,7 +1465,7 @@ func BenchmarkBatchScan(b *testing.B) {
 			var payload []byte
 			dest := []any{&id, &ordinal, &payload}
 			dest = dest[2-strings.Count(fields, ","):]
-			benchOrdinal(b, db, query, []any{base + 5000, base + 5150}, 150, dest...)
+			ordinalQuery{fields, query, []any{base + 5000, base + 5150}, 150}.run(b, db, dest...)
 		})
 	}
 }
