@@ -24,6 +24,9 @@ func TestColumnCorruption(t *testing.T) {
 	}
 	p := fresh()
 	require.NoError(t, bindColumns(&p, defs, 0, 0))
+	ref := p.Meta.Records["id"].Base
+	require.NotSame(t, &p.Block, ref.Block)
+	require.Same(t, ref, &ref.Block.Refs[ref.Slot])
 	// A binary-only slot has no _row document. Reconstruct it for editing.
 	var raw row.Payload
 	require.NoError(t, raw.LoadRecord(p.Meta.Records["id"], defs))

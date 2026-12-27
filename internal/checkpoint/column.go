@@ -75,7 +75,9 @@ func UnpackColumns(data []byte, defs map[string]schema.Definition, hash uint64, 
 
 // Adopt the validated block for both live readers and compaction.
 func bindColumns(page *columnCheckpoint, defs map[string]schema.Definition, hash uint64, maxValueBytes int) error {
-	c, b := page.Meta, &page.Block
+	// Rows outlive the merge. Give the block its own header so its references
+	// cannot keep the decoded shard's entire record map alive.
+	c, b := page.Meta, new(page.Block)
 	n := len(c.Records)
 	if !row.SealBlock(b, n, defs) {
 		return ErrInvalidSegment
