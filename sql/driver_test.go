@@ -484,6 +484,7 @@ func TestAggregates(t *testing.T) {
 	for range 2 {
 		execSQL(t, db, "INSERT INTO sales(active) VALUES (false)")
 	}
+	check("SELECT count(*),count(qty),sum(qty),avg(price),max(qty),min(price) FROM sales", [][]any{{int64(6), int64(4), int64(10), 2.0, int64(5), 1.0}})
 	check("SELECT count(*),count(qty),count(distinct qty),sum(qty),sum(distinct qty),avg(qty),min(dept),max(price),min(active) FROM sales", [][]any{{int64(6), int64(4), int64(3), int64(10), int64(8), 2.5, "a", 3.5, false}})
 	check("SELECT dept,COUNT(*),sum(qty),avg(price) FROM sales GROUP BY dept ORDER BY dept", [][]any{{nil, int64(2), nil, nil}, {"a", int64(2), int64(4), 2.5}, {"b", int64(2), int64(6), 1.5}})
 	check("SELECT dept,SUM(qty*price+?) AS revenue FROM sales WHERE qty>=? GROUP BY dept HAVING COUNT(*)>=? AND revenue>? ORDER BY revenue DESC LIMIT ? OFFSET ?", [][]any{{"b", 9.0}}, 1, 1, 2, 5, 1, 1)
@@ -1574,5 +1575,45 @@ func TestBatchAllocations(t *testing.T) {
 		require.Equal(t, base+int64(149-i), k)
 		require.NotEmpty(t, ids[i])
 		require.Equal(t, []byte{byte(149 - i), 0}[:1+(149-i)%2], data[i])
+	}
+}
+
+func BenchmarkNumericScan(b *testing.B) {
+	db, _ := database(b)
+	_, err := db.Exec("CREATE TABLE samples(a INTEGER,b REAL,unused TEXT)")
+	require.NoError(b, err)
+	_, err = db.Exec("INSERT INTO samples(a,b,unused) VALUES " + strings.Repeat("(7,2.5,'unused'),", 999) + "(7,2.5,'unused')")
+	require.NoError(b, err)
+	stmt, err := db.Prepare("SELECT count(*),sum(a),avg(b),max(a),min(b) FROM samples")
+	require.NoError(b, err)
+	defer func() { assert.NoError(b, stmt.Close()) }()
+	var n, total, high int64
+	var avg, low float64
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := stmt.QueryRow().Scan(&n, &total, &avg, &high, &low); err != nil {
+			b.Fatal(err)
+		}
+	}
+	require.Equal(b, []any{int64(1000), int64(7000), 2.5, int64(7), 2.5}, []any{n, total, avg, high, low})
+}
+
+func TestBlobKeys(t *testing.T) {
+	db, _ := database(t)
+	execSQL(t, db, "CREATE TABLE files(n INTEGER, data BLOB)")
+	execSQL(t, db, "INSERT INTO files(n,data) VALUES(1,?),(2,?),(3,?),(4,?),(5,NULL)", []byte{255, 0}, []byte{0, 1}, []byte{255, 0}, []byte{})
+	for _, query := range []string{
+		"SELECT data FROM files WHERE data IS NOT NULL ORDER BY data LIMIT 3",
+		"SELECT data FROM files WHERE data IS NOT NULL GROUP BY data ORDER BY data",
+	} {
+		rows := querySQL(t, db, query)
+		var got [][]byte
+		for rows.Next() {
+			var value []byte
+			require.NoError(t, rows.Scan(&value))
+			got = append(got, value)
+		}
+		require.NoError(t, rows.Err())
+		require.Equal(t, [][]byte{{}, {0, 1}, {255, 0}}, got)
 	}
 }

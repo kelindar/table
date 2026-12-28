@@ -91,6 +91,9 @@ func (t *Table) changeVersion(ctx context.Context, remove Version) (Version, err
 			t.sweepAt = time.Time{} // Publication may have left an unreachable proposal.
 			return 0, err
 		case ok:
+			if remove != 0 {
+				t.noteRelease(remove, root.Released)
+			}
 			t.observeHistory(true, root.PendingRelease())
 			t.discardParts(ctx, previous)
 			t.discardParts(ctx, change.before)
@@ -155,6 +158,22 @@ type versionEntry struct {
 	version, released Version
 	view              weak.Pointer[Table]
 	loading           chan struct{}
+}
+
+// A successful conditional write proves exactly which pin disappeared.
+// Advance only entries validated at the immediately preceding generation.
+// A gap could hide a release from another store.
+func (t *Table) noteRelease(v, generation Version) {
+	t.lastReleased.Store(uint64(v))
+	s := t.store
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.versions {
+		e := &s.versions[i]
+		if e.id == t.id && e.version != v && e.released == generation-1 {
+			e.released = generation
+		}
+	}
 }
 
 // Move a hit to the front, or reserve the front slot for one loader.
@@ -254,13 +273,31 @@ func (t *Table) versionRoot(ctx context.Context) (tableRoot, string, error) {
 // Version loads v as a read-only table. A missing or released version
 // returns ErrNotFound. No WAL, polling or upload workers attach to the view.
 func (t *Table) Version(ctx context.Context, v Version) (*Table, error) {
+	// Historical handles share the live table's validation queue.
+	if t.historical {
+		s := t.store
+		s.mu.Lock()
+		if live := s.tables[t.id]; live != nil {
+			t = live
+		}
+		s.mu.Unlock()
+	}
 	for {
 		if t.store.state.Load() != storeOpen {
 			return nil, ErrClosed
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if uint64(v) == t.lastReleased.Load() || v == 0 {
+			return nil, ErrNotFound
+		}
 		root, etag, err := t.versionRoot(ctx)
 		if err != nil {
 			return nil, err
+		}
+		if v > root.Last {
+			return nil, ErrNotFound
 		}
 		view, err := t.loadVersion(ctx, root, v)
 		retry, err := t.retryCheckpoint(ctx, etag, err)
@@ -303,6 +340,10 @@ func (t *Table) openVersion(ctx context.Context, root tableRoot, v Version, cach
 	}
 	i, j := pins.Find(uint64(v))
 	if i < 0 {
+		// Only a validated catalog can prove permanent absence.
+		if v <= root.Last {
+			t.lastReleased.Store(uint64(v))
+		}
 		return nil, ErrNotFound
 	}
 	// An unrelated Unpin invalidates membership, not immutable data.

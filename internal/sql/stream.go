@@ -77,6 +77,9 @@ func (s *rowStream) open(ctx context.Context, t *table.Table, out Result, size i
 		return Result{}, err
 	}
 	if s.order != nil {
+		// A successful seek covers the entire predicate. The heap fallback
+		// above still needs the ordinary filter.
+		s.match = nil
 		if s.meter != nil {
 			s.meter.Index = s.order.IndexName()
 		}

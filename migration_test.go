@@ -2,7 +2,10 @@ package table
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"maps"
+	"os"
 	"testing"
 
 	"github.com/kelindar/table/internal/checkpoint"
@@ -226,4 +229,43 @@ func TestMigrationUploads(t *testing.T) {
 	}
 	items.store.storage = storage
 	checkMigration(t, items, head, shards)
+}
+
+// Frozen mock S3 objects written by v0.6.2 with seedShards. Pin 1 precedes
+// an edit, pin 2 was released, pin 3 captures a delete. The live restore
+// was flushed after compaction. Never regenerate with the current encoder.
+func TestReleasedStorage(t *testing.T) {
+	var fixture struct {
+		Objects map[string][]byte
+		Scores  map[string]int64
+		ID      string
+	}
+	data, err := os.ReadFile("testdata/v0.6.2.json")
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(data, &fixture))
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	for key, data := range fixture.Objects {
+		server.PutObject(key, data)
+	}
+	deleted := maps.Clone(fixture.Scores)
+	delete(deleted, fixture.ID)
+	live := maps.Clone(fixture.Scores)
+	live[fixture.ID] = 777
+	check := func(items *Table) {
+		t.Helper()
+		checkScores(t, ctx, items, live)
+		checkScores(t, ctx, historical(t, items, 1), fixture.Scores)
+		_, err := items.Version(ctx, 2)
+		require.ErrorIs(t, err, ErrNotFound)
+		checkScores(t, ctx, historical(t, items, 3), deleted)
+	}
+	items := openShards(t, server.URL())
+	check(items)
+	require.Equal(t, Version(4), pin(t, items))
+	require.NoError(t, items.compact(ctx))
+	reopened := openShards(t, server.URL())
+	check(reopened)
+	checkScores(t, ctx, historical(t, reopened, 4), live)
 }

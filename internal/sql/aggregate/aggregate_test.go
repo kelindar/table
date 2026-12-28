@@ -45,17 +45,23 @@ func TestStatistics(t *testing.T) {
 }
 
 func TestNumericInput(t *testing.T) {
-	var n, calls int64
+	var n, calls, reals int64
 	p := Plan{
 		inputs: []record.Expression{{Name: "n", Integer: func(*table.RowReader) (int64, bool) {
 			calls++
 			return n, n != 0
+		}}, {Name: "price", Number: func(*table.RowReader) (float64, bool) {
+			reals++
+			return 1.5, n <= 0
 		}}},
+		scratch: make([]record.Value, 2),
 		aggregates: []aggregate{
 			{reducer: reducers.Lookup("sum"), kind: kindInteger},
 			{reducer: reducers.Lookup("count"), kind: kindInteger},
+			{reducer: reducers.Lookup("count"), kind: kindInteger, input: -1},
+			{reducer: reducers.Lookup("count"), kind: kindInteger, input: 1},
 		},
-		states: make([]accumulator, 2),
+		states: make([]accumulator, 4),
 	}
 	require.NoError(t, p.Init(nil))
 	require.True(t, p.numeric)
@@ -63,6 +69,9 @@ func TestNumericInput(t *testing.T) {
 		require.NoError(t, p.Add(nil))
 	}
 	require.Equal(t, int64(3), calls)
+	require.Equal(t, int64(3), reals)
+	require.Equal(t, int64(3), p.states[2].count)
+	require.Equal(t, int64(2), p.states[3].count)
 	require.Equal(t, int64(3), p.states[0].Int)
 	require.Equal(t, int64(2), p.states[1].count)
 	n = math.MaxInt64

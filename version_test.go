@@ -677,9 +677,37 @@ func TestVersionCache(t *testing.T) {
 	require.NoError(t, a.Unpin(ctx, first))
 	_, err := b.Version(ctx, first)
 	require.ErrorIs(t, err, ErrNotFound)
+	before = b.store.Stats()
+	_, err = view.Version(ctx, first)
+	require.ErrorIs(t, err, ErrNotFound)
+	require.Equal(t, before.Gets, b.store.Stats().Gets)
 	n, err := view.Count(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, 1, n)
+}
+
+func TestReleaseValidation(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	a, b := openShards(t, server.URL()), openShards(t, server.URL())
+	first := pin(t, a)
+	view := historical(t, a, first)
+	_, err := a.Version(ctx, first+1)
+	require.ErrorIs(t, err, ErrNotFound)
+	second := pin(t, a)
+	historical(t, a, second)
+	require.NoError(t, a.Unpin(ctx, second))
+	before := a.store.Stats().Gets
+	_, err = a.Version(ctx, second)
+	require.ErrorIs(t, err, ErrNotFound)
+	require.Equal(t, before, a.store.Stats().Gets)
+	require.Same(t, view, historical(t, a, first))
+	require.EqualValues(t, 1, a.store.Stats().Gets-before)
+	third := pin(t, a)
+	require.NoError(t, b.Unpin(ctx, first))
+	require.NoError(t, a.Unpin(ctx, third))
+	_, err = a.Version(ctx, first)
+	require.ErrorIs(t, err, ErrNotFound)
 }
 
 func TestVersionEviction(t *testing.T) {
@@ -714,10 +742,14 @@ func TestVersionBatch(t *testing.T) {
 	barrier := make(chan struct{})
 	items.validation = &versionCheck{started: true, done: barrier}
 	results := make(chan *Table, 8)
-	for range cap(results) {
+	for i := range cap(results) {
+		source := items
+		if i%2 == 1 {
+			source = view
+		}
 		ctx := versionWait{t.Context(), make(chan struct{}, 1)}
 		go func() {
-			got, err := items.Version(ctx, v)
+			got, err := source.Version(ctx, v)
 			assert.NoError(t, err)
 			results <- got
 		}()
