@@ -110,7 +110,7 @@ func (r *RowReader) blob(field string) (codec.Blob, bool) {
 	if err != nil {
 		return codec.Blob{}, false
 	}
-	data, ok := column.BinaryField(codec.Lookup(doc, field), d, row.data)
+	data, ok := codec.LookupBlob(doc, row.data, field)
 	return codec.Blob{Bytes: data, Private: compressed}, ok
 }
 

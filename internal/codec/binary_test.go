@@ -40,3 +40,18 @@ func TestCovers(t *testing.T) {
 		assert.False(t, Covers(spans, 3))
 	}
 }
+
+func TestLookupBlob(t *testing.T) {
+	data := []byte{1, 'x', 0, 128}
+	doc := []byte(`{"a":0,"empty":2,"truncated":3,"end":4,"neg":-1,"big":9223372036854775807}`)
+	v, ok := LookupBlob(doc, data, "a")
+	assert.True(t, ok)
+	assert.Equal(t, []byte("x"), v)
+	v, ok = LookupBlob(doc, data, "empty")
+	assert.True(t, ok)
+	assert.Equal(t, []byte{}, v)
+	for _, name := range []string{"truncated", "end", "neg", "missing", "big"} {
+		_, ok = LookupBlob(doc, data, name)
+		assert.False(t, ok, name)
+	}
+}

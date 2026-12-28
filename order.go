@@ -438,7 +438,13 @@ func (r *orderRun[T]) keyCursor(q *column.Seek) func() bool {
 		if len(r.entries) == 0 {
 			return false
 		}
-		r.project(q)
+		if q.DirectInt {
+			e := r.head(q.Desc)
+			q.IntValue, q.IntValid = any(e.key).(int64)
+			q.IntValid = q.IntValid && e.page&missingPage == 0
+		} else {
+			r.project(q)
+		}
 		r.skip(1, q.Desc)
 		return true
 	}

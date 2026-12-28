@@ -8,7 +8,15 @@ import (
 	"time"
 
 	engine "github.com/kelindar/table/internal/sql"
+	"github.com/kelindar/table/internal/sql/record"
 )
+
+type directRows struct {
+	rows
+	record.ColumnScanner
+}
+
+var _ driver.RowsColumnScanner = (*directRows)(nil)
 
 type rows struct {
 	columns, kinds []string

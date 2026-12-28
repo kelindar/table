@@ -2,6 +2,7 @@ package sql
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"io"
 
@@ -77,6 +78,7 @@ func (s *rowStream) open(ctx context.Context, t *table.Table, out Result, size i
 			switch f.Name {
 			case s.order.Field:
 				s.order.Projection = &s.key
+				s.order.DirectInt = len(s.fields) == 1 && !s.order.Text && s.meter == nil
 			case "_id":
 				s.order.ProjectID = &s.id
 			default:
@@ -107,6 +109,9 @@ func (s *rowStream) open(ctx context.Context, t *table.Table, out Result, size i
 		}
 	}
 	out.Next = s.rows(ctx)
+	if s.meter == nil && len(s.fields) == 1 && (s.direct != nil && s.order.DirectInt || s.fields[0].DirectBlob()) {
+		out.Scanner = s
+	}
 	return out, nil
 }
 
@@ -121,13 +126,55 @@ func (s *rowStream) rows(ctx context.Context) func([]driver.Value) error {
 				return err
 			}
 			if s.direct != nil {
-				dest[0] = *s.direct
+				dest[0] = s.directValue()
 				return nil
 			}
 			return s.project(dest)
 		}
 	}
 	return s.read
+}
+
+// Direct scans keep the index key unboxed until the destination is known.
+// Next remains available for ordinary driver and engine consumers.
+func (s *rowStream) NextRow() error {
+	if err := s.advance(s.ctx); err != nil {
+		return Failure("execution", err)
+	}
+	return nil
+}
+
+func (s *rowStream) directValue() any {
+	if s.order.DirectInt {
+		// A destination such as *any may retain the key. Resume the
+		// ordinary batched boxing path for the rest of this cursor.
+		*s.direct = record.Box(s.order.IntValue, s.order.IntValid)
+		s.order.DirectInt = false
+	}
+	return *s.direct
+}
+
+func (s *rowStream) ScanColumn(ctx driver.ScanContext, _ int, dest any) error {
+	if s.direct != nil {
+		if n, ok := dest.(*int64); ok && n != nil && s.order.DirectInt && s.order.IntValid {
+			*n = s.order.IntValue
+			return nil
+		}
+		return sql.ConvertAssign(ctx, dest, s.directValue())
+	}
+	name := s.fields[0].Name
+	// []byte owns the result. Copy directly from storage and leave RawBytes
+	// and user-defined scanners on the private, reusable buffer path.
+	if ptr, ok := dest.(*[]byte); ok && ptr != nil {
+		data, valid := s.reader.Get[codec.Blob](name)
+		if !valid {
+			*ptr = nil
+			return nil
+		}
+		*ptr = append([]byte{}, data.Bytes...)
+		return nil
+	}
+	return sql.ConvertAssign(ctx, dest, s.blob(0, name))
 }
 
 func (s *rowStream) project(dest []driver.Value) error {
@@ -149,7 +196,7 @@ func (s *rowStream) project(dest []driver.Value) error {
 				dest[i] = s.key
 			case s.order != nil && f.Name == "_id":
 				dest[i] = s.id
-			case f.Kind == "blob" && f.Name != "":
+			case f.DirectBlob():
 				dest[i] = s.blob(i, f.Name)
 			default:
 				dest[i] = f.Value(s.reader)

@@ -347,6 +347,23 @@ func (t *Table) loadVersion(ctx context.Context, root tableRoot, v Version) (*Ta
 	}
 }
 
+// One validated page also proves membership for other cached views on
+// that page. A later release still requires a fresh membership check.
+func (t *Table) confirmPins(pins version.Groups, released Version) {
+	s := t.store
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.versions {
+		e := &s.versions[i]
+		if e.id != t.id || e.loading != nil || e.released >= released {
+			continue
+		}
+		if group, _ := pins.Find(uint64(e.version)); group >= 0 {
+			e.released = released
+		}
+	}
+}
+
 func (t *Table) openVersion(ctx context.Context, root tableRoot, v Version, cached *Table) (*Table, error) {
 	c, err := t.readCatalog(ctx, root)
 	if err != nil {
@@ -355,6 +372,9 @@ func (t *Table) openVersion(ctx context.Context, root tableRoot, v Version, cach
 	pins, err := t.readPage(ctx, c, c.Locate(uint64(v)))
 	if err != nil {
 		return nil, err
+	}
+	if root.Released != 0 {
+		t.confirmPins(pins, root.Released)
 	}
 	i, j := pins.Find(uint64(v))
 	if i < 0 {

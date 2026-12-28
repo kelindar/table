@@ -149,8 +149,12 @@ func (s *stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driv
 	if err != nil {
 		return nil, engine.Failure("execution", err)
 	}
-	return &rows{
+	rset := rows{
 		columns: r.Columns, kinds: r.Kinds, values: r.Values,
 		next: r.Next, release: r.Release, statement: &s.sql,
-	}, nil
+	}
+	if r.Scanner != nil {
+		return &directRows{rset, r.Scanner}, nil
+	}
+	return new(rset), nil
 }

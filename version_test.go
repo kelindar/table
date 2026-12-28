@@ -850,3 +850,19 @@ func TestVersionLoaderWait(t *testing.T) {
 	items.store.finishVersion(done, nil)
 	require.ErrorIs(t, <-result, ErrClosed)
 }
+
+func TestSharedMembership(t *testing.T) {
+	server, _ := testBucket(t)
+	a, b := openShards(t, server.URL()), openShards(t, server.URL())
+	first, second, third := pin(t, a), pin(t, a), pin(t, a)
+	one, two := historical(t, b, first), historical(t, b, second)
+	require.NoError(t, a.Unpin(t.Context(), third))
+	require.Same(t, one, historical(t, b, first))
+	before := b.store.Stats()
+	require.Same(t, two, historical(t, b, second))
+	require.Equal(t, before.Gets, b.store.Stats().Gets)
+	require.NoError(t, a.Unpin(t.Context(), second))
+	require.Same(t, one, historical(t, b, first))
+	_, err := b.Version(t.Context(), second)
+	require.ErrorIs(t, err, ErrNotFound)
+}
