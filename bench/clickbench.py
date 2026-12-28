@@ -80,20 +80,24 @@ def run(args, table, duck, lite, schema):
         table.stdin.writelines(line.encode() + b"\n" for line, in batch)
     engines = {"Table": table, "SQLite": lite, "DuckDB": duck}
     print(f"{args.rows:,} rows, median of {args.runs} runs in ms, SQLite {sqlite3.sqlite_version}, DuckDB {duckdb.__version__}")
-    print("query       Table      SQLite      DuckDB", flush=True)
+    print("query       Table      SQLite      DuckDB    Table B/op    allocs/op", flush=True)
     for number, query in QUERIES.items():
         expected, _ = execute(duck, query)
         for name, engine in (("Table", table), ("SQLite", lite)):
             verify(number, name, execute(engine, query)[0], expected)
-        times = []
+        times, memory = [], []
         for name, engine in engines.items():
             samples = []
             for _ in range(args.runs):
-                rows, elapsed = execute(engine, query)
+                rows, elapsed, *stats = execute(engine, query)
+                if stats:
+                    memory.append(stats)
                 verify(number, name, rows, expected)
                 samples.append(elapsed)
             times.append(median(samples))
-        print(f"Q{number:<4}" + "".join(f"{ns/1e6:12.3f}" for ns in times), flush=True)
+        timings = "".join(f"{ns/1e6:12.3f}" for ns in times)
+        size, allocs = map(median, zip(*memory))
+        print(f"Q{number:<4}{timings}{size:14,.0f}{allocs:13,.0f}", flush=True)
 
 
 if __name__ == "__main__":

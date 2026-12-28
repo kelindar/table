@@ -21,9 +21,11 @@ func TestClickBench(t *testing.T) {
 	clickbench(strings.NewReader(stream), &out)
 	in := json.NewDecoder(&out)
 	for _, want := range []string{`[[435090932899640448,"",1],[435090932899640449,"café",2]]`, `[]`} {
-		var got [2]json.RawMessage
+		var got [4]json.RawMessage
 		require.NoError(t, in.Decode(&got))
 		require.Equal(t, want, string(got[0]))
-		require.NotEmpty(t, got[1])
+		for _, metric := range got[1:] {
+			require.NotEmpty(t, metric)
+		}
 	}
 }
