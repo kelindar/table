@@ -32,13 +32,13 @@ const (
 
 // Bind arguments in SQL text order, before entering any scan or write callback.
 type binder struct {
-	seek    string
-	key     scanKey
-	meter   *limit.Meter
-	match   record.Predicate
-	filters []column.Filter
-	push    bool
-	reader  *table.RowReader
+	seek, group string
+	key         scanKey
+	meter       *limit.Meter
+	match       record.Predicate
+	filters     []column.Filter
+	push        bool
+	reader      *table.RowReader
 	// Compiled scalar readers borrow the row only while their runner executes.
 	current       *table.RowReader
 	evalErr       error
@@ -112,6 +112,16 @@ func (b *binder) field(name string) (record.Expression, error) {
 	case typ == "TEXT":
 		return read[string](name, "text"), nil
 	case typ == "INTEGER":
+		// The predicate and the group share one integer until accept advances.
+		if b.group == name {
+			return record.Expression{Name: name, Kind: kindInteger, Integer: func(r *table.RowReader) (int64, bool) {
+				if b.key.name == "" {
+					n, ok := r.Get[codec.BoundInteger](name)
+					b.key.name, b.key.value.Int, b.key.value.Valid = name, int64(n), ok
+				}
+				return b.key.value.Int, b.key.value.Valid
+			}}, nil
+		}
 		return record.Expression{Name: name, Kind: kindInteger, Integer: func(r *table.RowReader) (int64, bool) {
 			n, ok := r.Get[codec.BoundInteger](name)
 			return int64(n), ok

@@ -487,6 +487,10 @@ func TestAggregates(t *testing.T) {
 	check("SELECT count(*),count(qty),sum(qty),avg(price),max(qty),min(price) FROM sales", [][]any{{int64(6), int64(4), int64(10), 2.0, int64(5), 1.0}})
 	check("SELECT count(*),count(qty),count(distinct qty),sum(qty),sum(distinct qty),avg(qty),min(dept),max(price),min(active) FROM sales", [][]any{{int64(6), int64(4), int64(3), int64(10), int64(8), 2.5, "a", 3.5, false}})
 	check("SELECT dept,COUNT(*),sum(qty),avg(price) FROM sales GROUP BY dept ORDER BY dept", [][]any{{nil, int64(2), nil, nil}, {"a", int64(2), int64(4), 2.5}, {"b", int64(2), int64(6), 1.5}})
+	const filtered = "SELECT qty,COUNT(*) AS c FROM sales WHERE qty<>? GROUP BY qty ORDER BY c DESC,qty"
+	check(filtered, [][]any{{int64(2), int64(2)}, {int64(1), int64(1)}, {int64(5), int64(1)}}, 0)
+	check(filtered, [][]any{{int64(1), int64(1)}, {int64(5), int64(1)}}, 2)
+	check("SELECT qty,COUNT(*),SUM(qty) FROM sales WHERE NOT active OR qty>? GROUP BY qty ORDER BY qty", [][]any{{nil, int64(2), nil}, {int64(2), int64(1), int64(2)}, {int64(5), int64(1), int64(5)}}, 2)
 	check("SELECT dept,SUM(qty*price+?) AS revenue FROM sales WHERE qty>=? GROUP BY dept HAVING COUNT(*)>=? AND revenue>? ORDER BY revenue DESC LIMIT ? OFFSET ?", [][]any{{"b", 9.0}}, 1, 1, 2, 5, 1, 1)
 	check("SELECT dept FROM sales GROUP BY dept HAVING sum(qty)>? ORDER BY max(price)", [][]any{{"b"}}, 4)
 	check("SELECT active,dept,COUNT(*) FROM sales GROUP BY active,dept HAVING count(*)>1 ORDER BY dept", [][]any{{false, nil, int64(2)}, {true, "b", int64(2)}})
