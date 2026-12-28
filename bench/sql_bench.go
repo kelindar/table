@@ -35,17 +35,22 @@ func seedItems(ctx context.Context, store *table.Store, count int) (*table.Table
 	return items, id, store.Flush(ctx)
 }
 
-func seedVectors(ctx context.Context, store *table.Store) (*table.Table, error) {
-	vectors, err := store.Open(ctx, "vectors", table.Schema{"embedding": "VECTOR16(64)"})
+func seedVectors(ctx context.Context, store *table.Store, dim int) (*table.Table, error) {
+	vectors, err := store.Open(ctx, "vectors", table.Schema{"embedding": fmt.Sprintf("VECTOR16(%d)", dim), "active": "BOOLEAN"})
 	if err != nil {
 		return nil, err
 	}
-	var v [64]float32
+	v := make([]float32, dim)
 	for i := vectors.Stats().Rows; i < 1000; i++ {
 		for j := range v {
 			v[j] = float32(math.Sin(float64(i*len(v) + j)))
 		}
-		row, receipt := vectors.Insert(ctx, func(r *table.Row) error { return r.Set("embedding", v[:]) })
+		row, receipt := vectors.Insert(ctx, func(r *table.Row) error {
+			if err := r.Set("active", i%10 == 0); err != nil {
+				return err
+			}
+			return r.Set("embedding", v[:])
+		})
 		if row.ID() == "" {
 			return nil, receipt.Wait()
 		}

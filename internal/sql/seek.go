@@ -64,6 +64,8 @@ func (b *binder) bounds(q *seekRequest, x ast.Expr) bool {
 	var bound *column.Bound
 	var slot **column.Bound
 	switch {
+	case n.Op == ast.OR:
+		return b.keyset(q, n)
 	case n.Op == ast.EQ:
 		return b.prefix(&q.Seek, n)
 	case n.Op == ast.AND:
@@ -81,6 +83,51 @@ func (b *binder) bounds(q *seekRequest, x ast.Expr) bool {
 	*slot = bound
 	bound.Inclusive = n.Op == ast.GE || n.Op == ast.LE
 	return b.boundKey(&q.Seek, n.X, n.Y, bound)
+}
+
+// A > ? OR (A = ? AND _id > ?) is a tuple bound only when
+// both parameters denote the same key and both comparisons agree.
+func (b *binder) keyset(q *seekRequest, n *ast.BinaryExpr) bool {
+	first, ok := n.X.(*ast.BinaryExpr)
+	if !ok || q.ReverseID || first.Op != ast.GT && first.Op != ast.LT {
+		return false
+	}
+	eq, id := keysetTie(n.Y, first.Op)
+	if eq == nil || !b.bounds(q, first) {
+		return false
+	}
+	bound := q.Low
+	if first.Op == ast.LT {
+		bound = q.High
+	}
+	var same column.Bound
+	if bound.Tuple || !b.boundColumn(&q.Seek, eq.X, eq.Y, &same) || same.Value != bound.Value {
+		return false
+	}
+	v, err := b.Value(id)
+	bound.ID, bound.Tuple = v.(string)
+	return err == nil && bound.Tuple
+}
+
+// Recognize the equality branch before consuming positional arguments.
+func keysetTie(rhs ast.Expr, op ast.Token) (*ast.BinaryExpr, ast.Expr) {
+	if p, ok := rhs.(*ast.ParenExpr); ok {
+		rhs = p.X
+	}
+	pair, ok := rhs.(*ast.BinaryExpr)
+	if !ok || pair.Op != ast.AND {
+		return nil, nil
+	}
+	eq, equal := pair.X.(*ast.BinaryExpr)
+	tie, ok := pair.Y.(*ast.BinaryExpr)
+	if !equal || eq.Op != ast.EQ || !ok || tie.Op != op {
+		return nil, nil
+	}
+	id, ok := tie.X.(*ast.Ident)
+	if !ok || id.Name != "_id" || !plan.IsValue(tie.Y) {
+		return nil, nil
+	}
+	return eq, tie.Y
 }
 
 func (b *binder) boundKey(q *column.Seek, left, right ast.Expr, out *column.Bound) bool {

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/kelindar/bench"
@@ -18,6 +19,9 @@ import (
 const usage = `Run from table/bench:
   go run .                          compare quick cases with bench.gob
   go run . -bench sql/ -n           filter by prefix without saving
+  go run . scale                    random reads, SQL and vectors by size
+  go run . load                     mixed traffic, contention and recovery
+  go run . cost                     heap, objects, requests and migration
   go run . list                     list cases, packages and SQL fixtures
   go run . go [pattern] [flags]     run Go benchmarks across modules
   go run . sqlite [prefix] [flags]  compare SQL fixtures with SQLite
@@ -29,29 +33,32 @@ func main() {
 	// kelindar/bench reads these flags from the command line.
 	flag.String("bench", "", "quick case prefix")
 	flag.Bool("n", false, "do not save results")
+	samples := flag.Int("samples", 20, "samples per quick case")
 	flag.Parse()
 	args := flag.Args()
 	mode := flag.Arg(0)
-	if len(args) > 1 && mode != "go" && mode != "sqlite" {
+	if *samples < 2 || len(args) > 1 && (mode == "all" || mode == "list") {
 		log.Fatal(usage)
 	}
 	switch mode {
 	case "":
-		quick()
+		quick(*samples)
 		fmt.Println("\nMore benchmarks: go run . list")
 	case "list":
-		fmt.Println("Quick")
+		fmt.Println("Profiles: scale, load, cost\n\nQuick")
 		cases(nil, func(name string, _ func(int), _ ...int) { fmt.Println(" ", name) })
 		for _, dir := range []string{".", ".."} {
 			list(dir)
 		}
 		listSQLite()
+	case "scale", "load", "cost":
+		profile(mode, args[1:])
 	case "go":
 		native(args[1:])
 	case "sqlite":
 		sqlite(args[1:])
 	case "all":
-		quick()
+		quick(*samples)
 		native(nil)
 		sqlite(nil)
 	default:
@@ -59,7 +66,7 @@ func main() {
 	}
 }
 
-func quick() {
+func quick(samples int) {
 	withFixture(func(f *fixture) {
 		bench.Run(func(b *bench.B) {
 			cases(f, func(name string, op func(int), batch ...int) {
@@ -70,8 +77,37 @@ func quick() {
 				}
 				check(f.store.Flush(f.ctx))
 			})
-		})
+		}, bench.WithSamples(samples))
 	})
+}
+
+// Keep package-private benchmarks in their own modules and reuse the same
+// selections as the full Go suite. Fixed counts bound expensive lifecycles.
+func profile(name string, args []string) {
+	run := func(dir, pattern, duration string) {
+		flags := []string{"-run=^$", "-timeout=30m", "-benchmem", "-bench=^Benchmark(" + pattern + ")$"}
+		if !slices.ContainsFunc(args, func(s string) bool { return s == "-benchtime" || strings.HasPrefix(s, "-benchtime=") }) {
+			flags = append(flags, "-benchtime="+duration)
+		}
+		goTest(dir, append(append(flags, "."), args...)...)
+	}
+	switch name {
+	case "scale":
+		if os.Getenv("TABLE_BENCH_ROWS") == "" {
+			check(os.Setenv("TABLE_BENCH_ROWS", "all"))
+		}
+		run(".", "Embedding|SQLScale|CachedPage|GroupedFilter", "200ms")
+		run("../sql", "Ordered|Ordinal|BatchScan|PinnedPage", "200ms")
+	case "load":
+		run(".", "Mixed|Visibility|Converge|Refresh", "1s")
+		run("..", "OrderAfterWrite|ReadTail|Outage|UploadRetry", "1s")
+		run("..", "Sustained|Replication", "1x")
+	case "cost":
+		run(".", "PinOpen|Churn|Width|Upgrade", "3x")
+		run("..", "Catalog", "1x")
+		run("..", "Tenants", "60x")
+		run("..", "PinHistory", "1000x")
+	}
 }
 
 func native(args []string) {

@@ -183,11 +183,18 @@ func (p *Plan) input(f record.Expression, row *table.RowReader) record.Value {
 
 func (p *Plan) lookup(row *table.RowReader, key []record.Value) (int, bool) {
 	if len(key) == 1 {
-		switch f := p.keys[0]; f.Kind {
-		case textKind:
-			return p.index.text(row, f, &key[0], p.fold.At(0) == expr.NoCase)
-		case kindInteger, kindNumber, kindNull, kindBoolean:
-			key[0] = record.ReadValue(f, row)
+		f := &p.keys[0]
+		switch {
+		case f.Integer != nil:
+			key[0].Int, key[0].Valid = f.Integer(row)
+			return p.index.number(key[0])
+		case f.Number != nil:
+			key[0].Real, key[0].Valid = f.Number(row)
+			return p.index.number(key[0])
+		case f.Kind == textKind:
+			return p.index.text(row, *f, &key[0], p.fold.At(0) == expr.NoCase)
+		case f.Kind == kindInteger, f.Kind == kindNumber, f.Kind == kindNull, f.Kind == kindBoolean:
+			key[0] = record.ReadValue(*f, row)
 			return p.index.number(key[0])
 		}
 	}
@@ -206,9 +213,6 @@ func (p *Plan) lookup(row *table.RowReader, key []record.Value) (int, bool) {
 }
 
 func (p *Plan) Add(row *table.RowReader) error {
-	if p.numeric {
-		return p.addNumeric(row)
-	}
 	if p.block != nil {
 		p.addReal(row)
 		return nil
@@ -229,6 +233,9 @@ func (p *Plan) Add(row *table.RowReader) error {
 			p.keyData = append(p.keyData, key...)
 			p.states = slices.Grow(p.states, len(p.aggregates))[:len(p.states)+len(p.aggregates)]
 		}
+	}
+	if p.numeric {
+		return p.addNumeric(row, args, index*len(p.aggregates))
 	}
 	if len(p.aggregates) == 0 {
 		return nil
@@ -360,7 +367,7 @@ func (p *Plan) FrameValue() any { return p.fields[0].Read() }
 // Decode each referenced numeric column once per row, even when
 // several aggregates share it. Keep the existing reducers for overflow and rounding semantics.
 func (p *Plan) canReduceNumeric() bool {
-	if len(p.keys)+len(p.filters) != 0 || len(p.inputs) == 0 {
+	if len(p.aggregates) == 0 {
 		return false
 	}
 	for i := range p.inputs {
@@ -382,9 +389,9 @@ func (p *Plan) canReduceNumeric() bool {
 	return true
 }
 
-func (p *Plan) addNumeric(row *table.RowReader) error {
+func (p *Plan) addNumeric(row *table.RowReader, args []record.Value, base int) error {
 	for i := range p.inputs {
-		f, v := &p.inputs[i], &p.scratch[i]
+		f, v := &p.inputs[i], &args[i]
 		if f.Integer != nil {
 			v.Int, v.Valid = f.Integer(row)
 		} else {
@@ -392,20 +399,24 @@ func (p *Plan) addNumeric(row *table.RowReader) error {
 		}
 	}
 	for i := range p.aggregates {
-		s, a := &p.states[i], &p.aggregates[i]
-		if a.input < 0 { // COUNT(*)
+		s, a := &p.states[base+i], &p.aggregates[i]
+		switch {
+		case a.filter > 0 && !p.filters[a.filter-1](row):
+			continue
+		case a.input < 0: // COUNT(*)
 			s.count++
 			continue
 		}
-		v := input{Value: p.scratch[a.input]}
+		v := input{Value: args[a.input]}
 		if !v.Valid {
 			continue
 		}
 		s.count++
-		if a.step != nil {
-			if err := a.step(s, a, v); err != nil {
-				return err
-			}
+		if a.step == nil {
+			continue
+		}
+		if err := a.step(s, a, v); err != nil {
+			return err
 		}
 	}
 	return nil

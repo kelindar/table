@@ -415,7 +415,9 @@ of a released version return `table.ErrNotFound`. Existing views keep working.
 A store tracks up to eight recently opened versions. Reopening a view
 checks the root in S3 so that a release from another writer takes effect.
 Concurrent opens can share a check that begins after they arrive. Sequential
-opens still check S3. Keep an open view for repeated reads without validation.
+opens use a HEAD request to check the root ETag. An unchanged root needs no
+GET. S3 still bills the HEAD request. Keep an open view for repeated reads
+without any validation requests.
 If the view is still in memory and the table's release counter hasn't
 changed, the store reuses the rows and any ordered index. These are weak
 references. The garbage collector can reclaim a view after the last caller
@@ -491,7 +493,9 @@ From the repository root, run `go test -run '^TestTableCrud$' .` to try the
 [CRUD test](table_test.go) with a local mock S3 server.
 
 Run `go run .` in [bench](bench) for a quick comparison with your previous
-run. Use `go run . list` to find benchmarks or `go run . all` to include
+run. Use `go run . scale` for larger datasets, `go run . load` for mixed
+traffic and `go run . cost` for storage and request counts.
+Use `go run . list` to find benchmarks or `go run . all` to include
 the Go benchmarks and SQLite comparisons.
 
 [Go reference](https://pkg.go.dev/github.com/kelindar/table) · [Store options](options.go)

@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/kelindar/table"
 	"github.com/kelindar/table/internal/expr"
 	"github.com/kelindar/table/internal/sql/record"
 	ast "github.com/rqlite/sql"
@@ -201,11 +202,39 @@ func (p *Plan) aggregate(ctx context.Context, b Binder, c *ast.Call) (groupField
 		if err != nil {
 			return groupField{}, err
 		}
-		p.filters = append(p.filters, match)
+		p.filters = append(p.filters, p.inputFilter(c.Filter.X, a.input, match))
 		a.filter = len(p.filters)
 	}
 	i := p.accumulator(a)
 	return groupField{Kind: a.kind, Read: func() any { return p.states[p.current*len(p.aggregates)+i].result(a) }}, nil
+}
+
+// For SUM(n) FILTER (WHERE n > 0) the typed reducer already has n.
+// Keep the bound predicate for plans that need the general reducer.
+func (p *Plan) inputFilter(x ast.Expr, slot int, match record.Predicate) record.Predicate {
+	test, ok := x.(*ast.BinaryExpr)
+	if !ok || slot < 0 || p.inputs[slot].Integer == nil {
+		return match
+	}
+	if !slices.Contains([]ast.Token{ast.EQ, ast.NE, ast.GT, ast.GE, ast.LT, ast.LE}, test.Op) {
+		return match
+	}
+	field, ok := test.X.(*ast.Ident)
+	if !ok || field.Name != p.inputs[slot].Name {
+		return match
+	}
+	value, err := expr.Literal(test.Y)
+	n, ok := value.(int64)
+	if err != nil || !ok {
+		return match
+	}
+	return func(row *table.RowReader) bool {
+		if !p.numeric {
+			return match(row)
+		}
+		v := &p.scratch[len(p.keys)+slot]
+		return v.Valid && expr.Compare(test.Op, v.Int, n)
+	}
 }
 
 // Percentiles over the same input share one sample set and sort.

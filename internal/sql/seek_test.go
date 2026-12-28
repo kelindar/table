@@ -23,6 +23,8 @@ func TestSeek(t *testing.T) {
 		{"n>=-9223372036854775808 AND n<0 ORDER BY n", []any{int64(math.MinInt64), int64(-1)}},
 		{"(n>1700000000000000000 AND n<=9223372036854775807) ORDER BY n DESC", []any{int64(math.MaxInt64), int64(1700000000000000001)}},
 		{"n>=10 AND n<0 ORDER BY n", []any{}},
+		{"n>1700000000000000001 OR (n=1700000000000000001 AND _id>'') ORDER BY n,_id LIMIT 1", []any{int64(1700000000000000001)}},
+		{"n<0 OR (n=0 AND _id<'z') ORDER BY n DESC,_id DESC LIMIT 1", []any{int64(-1)}},
 		{"label>='a' AND label<'c' ORDER BY label DESC LIMIT 1 OFFSET 2", []any{int64(math.MinInt64)}},
 		{"(n,_id)>=(1700000000000000001,'') ORDER BY n,_id", []any{int64(1700000000000000001), int64(math.MaxInt64)}},
 		{"(n,_id)<=(1700000000000000000,'') ORDER BY n DESC,_id DESC", []any{int64(-1), int64(math.MinInt64)}},
@@ -109,4 +111,24 @@ func TestSeekReuse(t *testing.T) {
 		e.reset()
 	}))
 	require.Zero(t, e.request)
+}
+
+func TestKeysetRebind(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE events(n INTEGER)")
+	mustRun(t, e, "INSERT INTO events(n) VALUES(1),(2),(3),(4)")
+	stmt := mustPrepare(t, "SELECT n FROM events WHERE n>? OR (n=? AND _id>?) ORDER BY n,_id LIMIT ? OFFSET ?")
+	for _, tc := range []struct {
+		left, right, offset int64
+		want                []any
+	}{
+		{1, 1, 0, []any{int64(1), int64(2)}},
+		{2, 2, 1, []any{int64(3), int64(4)}},
+		{3, 1, 0, []any{int64(1), int64(4)}},
+		{4, 4, 0, []any{int64(4)}},
+	} {
+		result, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: tc.left}, {Value: tc.right}, {Value: ""}, {Value: int64(2)}, {Value: tc.offset}}, true)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, pageValues(t, result))
+	}
 }

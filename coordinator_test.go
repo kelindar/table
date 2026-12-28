@@ -600,3 +600,40 @@ func TestSlowUpload(t *testing.T) {
 		require.Zero(t, items.store.longUploads.Load())
 	})
 }
+
+// Inject latency at the segment upload boundary, including retry attempts.
+type delayedUploads struct {
+	objectStore
+	attempts atomic.Int64
+	fail     bool
+}
+
+func (s *delayedUploads) Write(ctx context.Context, key string, data []byte) error {
+	if !upload.Wait(ctx, 5*time.Millisecond) {
+		return ctx.Err()
+	}
+	if n := s.attempts.Add(1); s.fail && n%5 == 1 {
+		return errors.New("temporary upload failure")
+	}
+	return s.objectStore.Write(ctx, key, data)
+}
+
+func BenchmarkUploadRetry(b *testing.B) {
+	for _, fail := range []bool{false, true} {
+		b.Run(fmt.Sprintf("retry=%t", fail), func(b *testing.B) {
+			server, bucket := testBucket(b)
+			server.SetRequestLogging(false)
+			ctx := b.Context()
+			store := mustStore(b, "s3://table-test/retries", WithBucket(bucket), WithFlushInterval(time.Millisecond), WithRefreshInterval(time.Hour))
+			defer func() { assert.NoError(b, store.Close(ctx)) }()
+			items := mustOpen(ctx, b, store, "items", testSchema())
+			slow := &delayedUploads{objectStore: store.storage, fail: fail}
+			store.storage = slow
+			for b.Loop() {
+				_, receipt := items.Insert(ctx, func(row *Row) error { return row.Set(scoreField, 1) })
+				require.NoError(b, receipt.Wait())
+			}
+			b.ReportMetric(float64(slow.attempts.Load())/float64(b.N), "attempts/write")
+		})
+	}
+}

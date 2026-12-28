@@ -17,9 +17,9 @@ type statementCache struct {
 	next   int
 }
 
-// Bound pools share prepared plans. Each execution checks its schema
+// Pools share prepared plans. Each execution checks its schema
 // before reusing readers and never shares a cursor with another query.
-var boundPlans statementCache
+var sharedPlans statementCache
 
 func (c *connector) statement(query string) (*stmt, error) {
 	o := c.engine.Options
@@ -31,13 +31,10 @@ func (c *connector) statement(query string) (*stmt, error) {
 		return cached, nil
 	}
 	keep := len(query) <= 4096
-	if keep {
-		query = strings.Clone(query)
-	}
 	var p engine.Statement
 	var err error
-	if keep && c.engine.Bound != nil {
-		p, err = boundPlans.plan(query)
+	if keep {
+		p, err = sharedPlans.plan(query)
 	} else {
 		p, err = engine.Parse(query)
 	}
@@ -47,20 +44,21 @@ func (c *connector) statement(query string) (*stmt, error) {
 	if err = p.CheckDepth(o.MaxExpressionDepth); err != nil {
 		return nil, engine.Failure("limit", err)
 	}
-	if !keep || c.engine.Bound == nil {
+	if !keep {
 		p.Prepare()
 	}
 	s := &stmt{engine: c.engine, sql: p}
 	if !keep {
 		return s, nil
 	}
-	return cache.put(query, s), nil
+	return cache.put(strings.Clone(query), s), nil
 }
 
 func (cache *statementCache) plan(query string) (engine.Statement, error) {
 	if s := cache.get(query); s != nil {
 		return s.sql, nil
 	}
+	query = strings.Clone(query)
 	p, err := engine.Parse(query)
 	if err != nil {
 		return p, err

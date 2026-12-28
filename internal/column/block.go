@@ -26,7 +26,9 @@ type Seek struct {
 	Offset                *int // Remaining offset after positioning a single sorted run.
 	Projection, ProjectID *any // Optional destination for the current key, owned by one cursor.
 	Field                 string
-	Probe                 bool // Allow a heap scan on first use of a live snapshot.
+	NextKey               func() bool // Available for covered scans over a contiguous range.
+	KeysOnly              bool        // Projection is covered by the ordering key and ID.
+	Probe                 bool        // Allow a heap scan on first use of a live snapshot.
 	Text, Desc, ReverseID bool
 	NullsHigh             bool // Position missing keys above all present keys in ascending order.
 	Low, High             *Bound
