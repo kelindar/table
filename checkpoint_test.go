@@ -81,7 +81,10 @@ func (*movingCheckpoint) List(context.Context, string) ([]fs.DirEntry, error) {
 	return nil, nil
 }
 
-func (s *movingCheckpoint) ReadVersion(context.Context, string) ([]byte, string, error) {
+func (s *movingCheckpoint) ReadVersion(_ context.Context, key string) ([]byte, string, error) {
+	if strings.HasSuffix(key, "/schema.bin") {
+		return s.schema, "schema", nil
+	}
 	s.version++
 	id := fmt.Sprint(s.version)
 	data, err := codec.Pack(version.LiveRootTag, tableRoot{

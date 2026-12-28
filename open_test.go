@@ -199,13 +199,13 @@ type schemaReads struct {
 	calls   atomic.Int32
 }
 
-func (r *schemaReads) Read(ctx context.Context, _ string) ([]byte, error) {
+func (r *schemaReads) ReadVersion(ctx context.Context, _ string) ([]byte, string, error) {
 	r.calls.Add(1)
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, "", ctx.Err()
 	case <-r.release:
-		return r.data, nil
+		return r.data, "", nil
 	}
 }
 

@@ -245,6 +245,16 @@ func TestEnumUpgrade(t *testing.T) {
 	_, receipt := writeValues(t, tbl, ctx, "row", map[string]any{statusField: "new"})
 	require.NoError(t, receipt.Wait())
 	require.NoError(t, tbl.writeCheckpoint(ctx))
+
+	peer := mustStore(t, "s3://table-test/upgrade", WithBucket(bucket))
+	defer func() { assert.NoError(t, peer.Close(ctx)) }()
+	reopened := mustOpen(ctx, t, peer, "items", nil)
+	require.Equal(t, tbl.hash, reopened.hash)
+	require.Empty(t, reopened.fields[statusField].Stored)
+	got := mustRead(ctx, t, reopened, "row")
+	label, ok = got.Get[string](statusField)
+	require.True(t, ok)
+	require.Equal(t, "new", label)
 }
 
 func TestExpressionCheck(t *testing.T) {
@@ -322,8 +332,10 @@ func TestSchemaRoundTrip(t *testing.T) {
 	table := mustOpen(ctx, t, store, "items", schema)
 	object, found := server.GetObject("schema-round-trip/tables/items/schema.bin")
 	require.True(t, found)
-	var persisted Schema
-	require.NoError(t, codec.Unpack(objectSchema, object.Content, &persisted))
+	var disk diskSchema
+	require.NoError(t, codec.Unpack(schemaTag, object.Content, &disk))
+	persisted := disk.Columns
+	require.Equal(t, table.hash, disk.Hash)
 	assert.Equal(t, schema, persisted)
 	assert.Equal(t, schemaHash(persisted), table.hash)
 	delete(schema, nameField)

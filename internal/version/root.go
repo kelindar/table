@@ -10,7 +10,8 @@ import (
 const (
 	objectCheckpointPointer = 4
 	objectRoot              = 8
-	LiveRootTag             = 11
+	previousRoot            = 11
+	LiveRootTag             = 19
 	CoverageTag             = 12
 )
 
@@ -37,22 +38,20 @@ func (root Root[V]) PendingRelease() V {
 	return root.Released
 }
 
-// Encode preserves the original pointer format until the first pin.
+// Encode publishes one layout for both live and versioned tables.
 func (root Root[V]) Encode() ([]byte, error) {
-	switch {
-	case root.Last != 0:
-		return codec.Pack(LiveRootTag, root)
-	case root.Head.Parts != 0:
-		return codec.Pack(checkpoint.ShardedPointerTag, root.Head)
-	default:
-		return codec.Pack(objectCheckpointPointer, root.Head.ID)
-	}
+	return codec.Pack(LiveRootTag, root)
 }
 
 // DecodeRoot accepts pointer-only checkpoints and all published root layouts.
 func DecodeRoot[V ~uint64](data []byte) (Root[V], bool) {
 	var root Root[V]
 	switch {
+	case codec.Unpack(LiveRootTag, data, &root) == nil:
+		if root.Last == 0 {
+			return root, identity.Valid(root.Head.ID) && root == (Root[V]{Head: root.Head})
+		}
+		return root, root.validIndex() && (root.Head == (checkpoint.Pointer{}) || identity.Valid(root.Head.ID))
 	case codec.Unpack(objectCheckpointPointer, data, &root.Head.ID) == nil:
 	case codec.Unpack(checkpoint.ShardedPointerTag, data, &root.Head) == nil && root.Head.Parts > 0:
 	case root.decode(data) && root.validIndex():
@@ -69,7 +68,7 @@ func DecodeRoot[V ~uint64](data []byte) (Root[V], bool) {
 }
 
 func (root *Root[V]) decode(data []byte) bool {
-	if codec.Unpack(LiveRootTag, data, root) == nil {
+	if codec.Unpack(previousRoot, data, root) == nil {
 		return true
 	}
 	// Older live roots ended after Released or Coverage.
@@ -79,7 +78,7 @@ func (root *Root[V]) decode(data []byte) bool {
 		Index, Coverage checkpoint.Pointer
 		Released        V
 	}
-	if codec.Unpack(LiveRootTag, data, &unswept) == nil {
+	if codec.Unpack(previousRoot, data, &unswept) == nil {
 		*root = Root[V]{Head: unswept.Head, Last: unswept.Last, Index: unswept.Index, Coverage: unswept.Coverage, Released: unswept.Released}
 		return true
 	}
@@ -88,7 +87,7 @@ func (root *Root[V]) decode(data []byte) bool {
 		Last            V
 		Index, Coverage checkpoint.Pointer
 	}
-	if codec.Unpack(LiveRootTag, data, &previous) == nil {
+	if codec.Unpack(previousRoot, data, &previous) == nil {
 		*root = Root[V]{Head: previous.Head, Last: previous.Last, Index: previous.Index, Coverage: previous.Coverage}
 		return true
 	}

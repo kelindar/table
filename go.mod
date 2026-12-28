@@ -6,7 +6,7 @@ require (
 	github.com/kelindar/binary v1.2.3
 	github.com/kelindar/bitmap v1.7.0
 	github.com/kelindar/floats v0.3.3
-	github.com/kelindar/s3 v0.4.4
+	github.com/kelindar/s3 v0.4.5
 	github.com/klauspost/compress v1.21.0
 	github.com/rqlite/sql v0.0.0-20261016220845-5c0832fea6e1
 	github.com/stretchr/testify v1.12.1
