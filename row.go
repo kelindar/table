@@ -116,7 +116,7 @@ func (r *Row) stage(field string, value *cell) {
 // Blobs and vectors read directly from their packed columns.
 func (r *Row) Get[T any](field string) (T, bool) {
 	var buf row.Buffer
-	return r.read[T](field, &buf)
+	return r.read[T](field, &buf, false)
 }
 
 func (r *Row) hasEdits() bool {
@@ -137,11 +137,11 @@ func (r *Row) stored() bool {
 }
 
 // Decode native scalar types directly. Edits and conversions use the full cell.
-func (r *Row) read[T any](field string, buf *row.Buffer) (zero T, ok bool) {
-	if r.hasEdits() {
+func (r *Row) read[T any](field string, buf *row.Buffer, bound bool) (zero T, ok bool) {
+	switch b := r.base.Block; {
+	case r.hasEdits():
 		return r.convert[T](field, buf)
-	}
-	if b := r.base.Block; b != nil && b.Scalars != nil {
+	case b != nil && b.Scalars != nil:
 		v, _ := row.ColumnCell(&r.base, field, r.schema[field])
 		return v.As[T](0)
 	}
@@ -149,6 +149,11 @@ func (r *Row) read[T any](field string, buf *row.Buffer) (zero T, ok bool) {
 	if err != nil {
 		return zero, false
 	}
+	return r.readJSON[T](field, buf, doc, bound)
+}
+
+// SQL has already checked the types of bound numeric fields.
+func (r *Row) readJSON[T any](field string, buf *row.Buffer, doc []byte, bound bool) (zero T, ok bool) {
 	switch any(zero).(type) {
 	case string:
 		if r.schema[field].Kind != column.Text {
@@ -157,11 +162,11 @@ func (r *Row) read[T any](field string, buf *row.Buffer) (zero T, ok bool) {
 		input := codec.Lookup(doc, field)
 		return native[T](r.ownedText(input.Str), input.Type == gjson.String)
 	case float64:
-		if r.schema[field].Kind == column.Real {
+		if bound || r.schema[field].Kind == column.Real {
 			return native[T](column.ReadReal(codec.Lookup(doc, field)))
 		}
 	case int64:
-		if r.schema[field].Kind == column.Integer {
+		if bound || r.schema[field].Kind == column.Integer {
 			return native[T](codec.LookupInteger(doc, field))
 		}
 	case bool:

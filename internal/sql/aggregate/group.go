@@ -464,19 +464,20 @@ func (s *accumulator) addNumeric(a *aggregate, v *record.Value) error {
 
 func (p *Plan) addValue(row *table.RowReader, slot int, a *aggregate) error {
 	state := &p.states[slot]
-	v := input{Value: record.Value{Valid: true}, key: a.separator}
+	value := &record.Value{Valid: true}
 	if a.input >= 0 {
-		v.Value = *p.value(row, a.input)
+		value = p.value(row, a.input)
 	}
-	if a.distinct && a.op == countOp && v.Valid {
+	if a.distinct && a.op == countOp && value.Valid {
 		switch a.source {
 		case kindInteger:
-			return p.countDistinct(&p.distinctInts, slot, v.Int, 0)
+			return p.countDistinct(&p.distinctInts, slot, value.Int, 0)
 		case textKind:
-			text := v.Key(a.nocase).Text
+			text := value.Key(a.nocase).Text
 			return p.countDistinct(&p.distinctText, slot, text, len(text))
 		}
 	}
+	v := input{Value: *value, key: a.separator}
 	if a.op == objectOp {
 		key := p.value(row, a.key)
 		if !key.Valid {

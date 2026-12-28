@@ -114,28 +114,6 @@ func (r *RowReader) blob(field string) (codec.Blob, bool) {
 	return codec.Blob{Bytes: data, Private: compressed}, ok
 }
 
-// SQL checks column types when binding the statement. Inline numeric
-// rows can skip the schema map and decompression check on each read.
-func (r *RowReader) boundNumber[T any](field string) (T, bool) {
-	row := &r.row
-	inline := !row.hasEdits() && row.base.Block == nil && len(row.payload) > 0 && row.payload[0] == '{'
-	var zero T
-	if _, integer := any(zero).(codec.BoundInteger); integer {
-		if inline {
-			n, ok := codec.LookupInteger(row.payload, field)
-			return native[T](codec.BoundInteger(n), ok)
-		}
-		n, ok := row.read[int64](field, &r.buf)
-		return native[T](codec.BoundInteger(n), ok)
-	}
-	if inline {
-		n, ok := column.ReadReal(codec.Lookup(row.payload, field))
-		return native[T](codec.BoundReal(n), ok)
-	}
-	n, ok := row.read[float64](field, &r.buf)
-	return native[T](codec.BoundReal(n), ok)
-}
-
 // Get reads a field like Row.Get. A returned []float32 is read-only and
 // valid only until the next Get or Reset. Other results are owned.
 // Get[gjson.Result] shares the last parsed JSON column until Reset.
@@ -148,8 +126,12 @@ func (r *RowReader) Get[T any](field string) (T, bool) {
 			return native[T](codec.IntegerRow(codec.Borrow(row.payload)), true)
 		}
 		return zero, false
-	case codec.BoundInteger, codec.BoundReal:
-		return r.boundNumber[T](field)
+	case codec.BoundInteger:
+		n, ok := row.read[int64](field, &r.buf, true)
+		return native[T](codec.BoundInteger(n), ok)
+	case codec.BoundReal:
+		n, ok := row.read[float64](field, &r.buf, true)
+		return native[T](codec.BoundReal(n), ok)
 	case codec.Blob:
 		data, ok := r.blob(field)
 		result, valid := any(data).(T)
@@ -173,7 +155,7 @@ func (r *RowReader) Get[T any](field string) (T, bool) {
 		v, ok := any(r.doc.value).(T)
 		return v, ok
 	}
-	return row.read[T](field, &r.buf)
+	return row.read[T](field, &r.buf, false)
 }
 
 // Project reads a wide projection in one pass over the current row. Columns

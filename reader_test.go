@@ -231,3 +231,27 @@ func TestBoundFields(t *testing.T) {
 	_, ok := reader.Get[codec.Blob]("data")
 	require.False(t, ok)
 }
+
+func TestBoundCheckpoint(t *testing.T) {
+	var block blocks.Block
+	block.Row.Append(0, 0, []byte(`{"n":-9223372036854775808,"x":2.5}`))
+	block.Row.Append(1, 0, []byte(`{}`))
+	require.True(t, block.Row.Seal(2, 0))
+	defs := mustFields(Schema{"n": integerType, "x": realType})
+	var reader RowReader
+	reader.Reset(Row{schema: defs, base: blocks.Ref{Block: &block}})
+	n, ok := reader.Get[codec.BoundInteger]("n")
+	require.True(t, ok)
+	assert.Equal(t, codec.BoundInteger(math.MinInt64), n)
+	x, ok := reader.Get[codec.BoundReal]("x")
+	require.True(t, ok)
+	assert.Equal(t, codec.BoundReal(2.5), x)
+	_, ok = reader.Get[int64]("x")
+	assert.False(t, ok)
+
+	reader.Reset(Row{schema: defs, base: blocks.Ref{Block: &block, Slot: 1}})
+	_, ok = reader.Get[codec.BoundInteger]("n")
+	assert.False(t, ok)
+	_, ok = reader.Get[codec.BoundReal]("x")
+	assert.False(t, ok)
+}
