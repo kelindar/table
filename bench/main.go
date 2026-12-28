@@ -1,276 +1,129 @@
 package main
 
 import (
-	"context"
-	"encoding/json/jsontext"
+	"bytes"
+	"encoding/json"
+	"flag"
 	"fmt"
 	"log"
-	"sync"
+	"os"
+	"os/exec"
+	"regexp"
+	"strings"
 
 	"github.com/kelindar/bench"
-	"github.com/kelindar/s3"
-	"github.com/kelindar/s3/aws"
-	"github.com/kelindar/s3/mock"
-	"github.com/kelindar/table"
 )
 
-func main() {
-	server := mock.New("table-bench", "us-east-1")
-	defer server.Close()
-	key := aws.DeriveKey(server.URL(), "access", "secret", "us-east-1", "s3")
-	bucket := s3.NewBucket(key, "table-bench")
-	ctx := context.Background()
-	store, err := table.New("s3://table-bench/bench", table.WithBucket(bucket))
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer func() {
-		if err := store.Close(ctx); err != nil {
-			log.Print(err)
-		}
-	}()
-	insertTable, err := store.Open(ctx, "inserts", benchmarkSchema())
-	if err != nil {
-		log.Fatal(err)
-	}
-	multiStore, err := table.New("s3://table-bench/bench-multi", table.WithBucket(bucket))
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer func() {
-		if err := multiStore.Close(ctx); err != nil {
-			log.Print(err)
-		}
-	}()
-	const tableCount = 24
-	multiTables := make([]*table.Table, tableCount)
-	for i := range multiTables {
-		multiTables[i], err = multiStore.Open(ctx, fmt.Sprintf("items-%02d", i), benchmarkSchema())
-		if err != nil {
-			log.Fatal(err)
-		}
-	}
-	t, id, err := seedItems(ctx, store, 1000)
-	if err != nil {
-		log.Fatal(err)
-	}
-	jsonRow, err := t.Read(ctx, id)
-	if err != nil {
-		log.Fatal("seed JSON row: ", err)
-	}
-	jsonName, nameOK := jsonRow.Get[string]("name")
-	jsonScore, scoreOK := jsonRow.Get[float64]("score")
-	if !nameOK || !scoreOK {
-		log.Fatal("seed JSON row: missing fields")
-	}
-	jsonNumber := jsontext.Value(`12.5`)
-	jsonValue := []byte(`{"score":12.5}`)
-	otherStore, err := table.New("s3://table-bench/bench", table.WithBucket(bucket))
-	if err != nil {
-		log.Fatal(err)
-	}
-	other, err := otherStore.Open(ctx, "items", nil)
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer func() {
-		if err := otherStore.Close(ctx); err != nil {
-			log.Print(err)
-		}
-	}()
+const usage = `Run from table/bench:
+  go run .                          compare quick cases with bench.gob
+  go run . -bench sql/ -n           filter by prefix without saving
+  go run . list                     list quick cases and Go benchmarks
+  go run . go [pattern] [flags]     run Go benchmarks across modules
+  go run . sqlite [prefix] [flags]  compare SQL fixtures with SQLite
+  go run . all                      run all three suites`
 
-	drain := func() {
-		if err := store.Flush(ctx); err != nil {
-			panic(err)
-		}
+func main() {
+	log.SetFlags(0)
+	flag.Usage = func() { fmt.Fprintln(os.Stderr, usage) }
+	// kelindar/bench reads these flags from the command line.
+	flag.String("bench", "", "quick case prefix")
+	flag.Bool("n", false, "do not save results")
+	flag.Parse()
+	args := flag.Args()
+	mode := flag.Arg(0)
+	if len(args) > 1 && mode != "go" && mode != "sqlite" {
+		log.Fatal(usage)
 	}
-	drainMulti := func() {
-		if err := multiStore.Flush(ctx); err != nil {
-			panic(err)
+	switch mode {
+	case "":
+		quick()
+		fmt.Println("\nMore benchmarks: go run . list")
+	case "list":
+		fmt.Println("Quick")
+		cases(nil, func(name string, _ func(int), _ ...int) { fmt.Println(" ", name) })
+		for _, dir := range []string{".", ".."} {
+			list(dir)
 		}
+		fmt.Println("\nSQLite fixtures (suite/seed/query)\n  go run . sqlite basics/0/001")
+	case "go":
+		native(args[1:])
+	case "sqlite":
+		sqlite(args[1:])
+	case "all":
+		quick()
+		native(nil)
+		sqlite(nil)
+	default:
+		log.Fatal(usage)
 	}
-	bench.Run(func(b *bench.B) {
-		drain()
-		b.Run("read/hot", func(int) {
-			if _, err := t.Read(ctx, id); err != nil {
-				panic(err)
-			}
-		})
-		b.Run("read/field", func(int) {
-			score, ok := jsonRow.Get[float64]("score")
-			if !ok || score != jsonScore {
-				panic(score)
-			}
-		})
-		b.Run("read/two", func(int) {
-			name, nameOK := jsonRow.Get[string]("name")
-			score, scoreOK := jsonRow.Get[float64]("score")
-			if !nameOK || !scoreOK || name != jsonName || score != jsonScore {
-				panic("row fields changed")
-			}
-		})
-		drain()
-		b.Run("each/1000", func(int) {
-			count := 0
-			for _, err := range t.Each(ctx) {
-				if err != nil {
-					panic(err)
-				}
-				count++
-			}
-			if count != 1000 {
-				panic(count)
-			}
-		})
-		b.Run("each/values", func(int) {
-			count := 0
-			var total float64
-			for row, err := range t.Each(ctx) {
-				if err != nil {
-					panic(err)
-				}
-				name, nameOK := row.Get[string]("name")
-				score, scoreOK := row.Get[float64]("score")
-				if !nameOK || !scoreOK || name == "" || score < 0 || score >= 1000 {
-					panic("invalid row fields")
-				}
-				count++
-				total += score
-			}
-			if count != 1000 || total != 499500 {
-				panic("row values changed")
-			}
-		})
-		b.Run("json/number", func(int) {
-			row := jsonRow
-			if err := row.Set("score", jsonNumber); err != nil {
-				panic(err)
-			}
-		})
-		b.Run("json/unmarshal", func(int) {
-			row := jsonRow
-			if err := row.UnmarshalJSON(jsonValue); err != nil {
-				panic(err)
-			}
-		})
-		drain()
-		// A zero row reports rejection without waiting for an admitted upload.
-		b.Run("insert/admit", func(i int) {
-			admitted, receipt := insertTable.Write(ctx, "", func(row *table.Row) error {
-				return row.Set("score", float64(i))
-			})
-			if admitted.ID() == "" {
-				panic(receipt.Wait())
-			}
-			if (i+1)%128 == 0 {
-				drain()
-			}
-		})
-		drain()
-		b.Run("update/admit", func(i int) {
-			admitted, receipt := t.Write(ctx, id, func(row *table.Row) error {
-				return row.Set("score", float64(i))
-			})
-			if admitted.ID() == "" {
-				panic(receipt.Wait())
-			}
-			if (i+1)%128 == 0 {
-				drain()
-			}
-		})
-		drain()
-		b.Run("update/durable", func(i int) {
-			_, receipt := t.Write(ctx, id, func(row *table.Row) error {
-				return row.Set("score", float64(i))
-			})
-			if err := receipt.Wait(); err != nil {
-				panic(err)
-			}
-		})
-		drain()
-		b.Run("writers/refresh", func(i int) {
-			_, receipt := t.Write(ctx, id, func(row *table.Row) error {
-				return row.Set("score", float64(i))
-			})
-			if err := receipt.Wait(); err != nil {
-				panic(err)
-			}
-			if err := other.Refresh(ctx); err != nil {
-				panic(err)
-			}
-		})
-		drain()
-		b.Run("parallel/readers", func(int) {
-			var wg sync.WaitGroup
-			for worker := 0; worker < 8; worker++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					if _, err := t.Read(ctx, id); err != nil {
-						panic(err)
-					}
-				}()
-			}
-			wg.Wait()
-		})
-		b.RunN("parallel/read-batch", func(int) int {
-			const workers, reads = 8, 256
-			var wg sync.WaitGroup
-			for range workers {
-				wg.Go(func() {
-					for range reads {
-						if _, err := t.Read(ctx, id); err != nil {
-							panic(err)
-						}
-					}
-				})
-			}
-			wg.Wait()
-			return workers * reads
-		})
-		drain()
-		b.Run("parallel/writers", func(i int) {
-			var wg sync.WaitGroup
-			for worker := 0; worker < 4; worker++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					_, receipt := t.Write(ctx, id, func(row *table.Row) error {
-						return row.Set("score", float64(i))
-					})
-					if err := receipt.Wait(); err != nil {
-						panic(err)
-					}
-				}()
-			}
-			wg.Wait()
-		})
-		drain()
-		b.Run("parallel/tables", func(i int) {
-			var wg sync.WaitGroup
-			for _, tbl := range multiTables {
-				tbl := tbl
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					_, receipt := tbl.Write(ctx, "", func(row *table.Row) error {
-						return row.Set("score", float64(i))
-					})
-					if err := receipt.Wait(); err != nil {
-						panic(err)
-					}
-				}()
-			}
-			wg.Wait()
-		})
-		drainMulti()
-		drain()
-	}, bench.WithConfidence(95))
 }
 
-func benchmarkSchema() table.Schema {
-	return table.Schema{
-		"name":  "TEXT",
-		"score": "REAL",
+func quick() {
+	withFixture(func(f *fixture) {
+		bench.Run(func(b *bench.B) {
+			cases(f, func(name string, op func(int), batch ...int) {
+				if len(batch) == 0 {
+					b.Run(name, op)
+				} else {
+					b.RunN(name, func(i int) int { op(i); return batch[0] })
+				}
+				check(f.store.Flush(f.ctx))
+			})
+		})
+	})
+}
+
+func native(args []string) {
+	pattern := "."
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		pattern, args = args[0], args[1:]
+	}
+	for _, dir := range []string{".", ".."} {
+		goTest(dir, append([]string{"-p=1", "-run=^$", "-benchmem", "-timeout=30m", "-bench=" + pattern, "./..."}, args...)...)
+	}
+}
+
+func sqlite(args []string) {
+	// Keep earlier statements in the suite. Writes can depend on their effects.
+	pattern := "^TestSQLite$"
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		suite, _, _ := strings.Cut(args[0], "/")
+		pattern += "/^" + regexp.QuoteMeta(suite)
+		args[0] = "-sqlfilter=" + args[0]
+	}
+	goTest("../internal/sql/test", append([]string{"-run=" + pattern, "-count=1", "-timeout=30m", "-v", "-args", "-sqlbench"}, args...)...)
+}
+
+// Keep Go's native output, including workload-specific metrics for benchstat.
+func goTest(dir string, args ...string) {
+	cmd := exec.Command("go", append([]string{"test"}, args...)...)
+	cmd.Dir, cmd.Stdout, cmd.Stderr = dir, os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		log.Fatalf("go test in %s: %v", dir, err)
+	}
+}
+
+// Ask Go which benchmarks are built on this platform. No second registry.
+func list(dir string) {
+	cmd := exec.Command("go", "test", "-json", "-list=^Benchmark", "./...")
+	cmd.Dir, cmd.Stderr = dir, os.Stderr
+	out, err := cmd.Output()
+	if err != nil {
+		log.Fatalf("%s: %v\n%s", dir, err, out)
+	}
+	dec := json.NewDecoder(bytes.NewReader(out))
+	var prev string
+	for dec.More() {
+		var event struct{ Package, Output string }
+		check(dec.Decode(&event))
+		name, ok := strings.CutPrefix(event.Output, "Benchmark")
+		if !ok {
+			continue
+		}
+		if event.Package != prev {
+			fmt.Println("\n" + strings.TrimPrefix(event.Package, "github.com/kelindar/"))
+			prev = event.Package
+		}
+		fmt.Print("  ", name)
 	}
 }
