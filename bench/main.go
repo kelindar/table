@@ -22,6 +22,7 @@ const usage = `Run from table/bench:
   go run . scale                    random reads, SQL and vectors by size
   go run . load                     mixed traffic, contention and recovery
   go run . cost                     heap, objects, requests and retention
+  go run . clickbench FILE...       compare Parquet hits with SQLite and DuckDB
   go run . compare BASE HEAD        compare two compiled bench test binaries
   go run . list                     list cases, packages and SQL fixtures
   go run . go [pattern] [flags]     run Go benchmarks across modules
@@ -46,7 +47,7 @@ func main() {
 		quick(*samples)
 		fmt.Println("\nMore benchmarks: go run . list")
 	case "list":
-		fmt.Println("Profiles: scale, load, cost\n\nQuick")
+		fmt.Println("Profiles: scale, load, cost, clickbench\n\nQuick")
 		cases(nil, func(name string, _ func(int), _ ...int) { fmt.Println(" ", name) })
 		for _, dir := range []string{".", ".."} {
 			list(dir)
@@ -54,6 +55,14 @@ func main() {
 		listSQLite()
 	case "scale", "load", "cost":
 		profile(mode, args[1:])
+	case "clickbench":
+		cmd := exec.Command("python", append([]string{"clickbench.py", must(os.Executable())}, args[1:]...)...)
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		if err := cmd.Run(); err != nil {
+			log.Fatal(err)
+		}
+	case "clickbench-worker":
+		clickbench(os.Stdin, os.Stdout)
 	case "compare":
 		if len(args) != 3 {
 			log.Fatal(usage)

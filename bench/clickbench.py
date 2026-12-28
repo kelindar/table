@@ -1,0 +1,113 @@
+"""Single-threaded subset of ClickHouse/ClickBench's sqlite/queries.sql."""
+import argparse
+import json
+import math
+import sqlite3
+import subprocess
+from statistics import median
+from time import perf_counter_ns
+
+import duckdb
+
+# Zero-based upstream query numbers. Break ties before LIMIT on every engine.
+QUERIES = {
+    0: "SELECT COUNT(*) FROM hits",
+    1: "SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0",
+    2: "SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits",
+    3: "SELECT AVG(UserID) FROM hits",
+    4: "SELECT COUNT(DISTINCT UserID) FROM hits",
+    5: "SELECT COUNT(DISTINCT SearchPhrase) FROM hits",
+    6: "SELECT MIN(EventDate), MAX(EventDate) FROM hits",
+    7: "SELECT AdvEngineID, COUNT(*) AS c FROM hits WHERE AdvEngineID <> 0 "
+       "GROUP BY AdvEngineID ORDER BY c DESC, AdvEngineID",
+    8: "SELECT RegionID, COUNT(DISTINCT UserID) AS u FROM hits "
+       "GROUP BY RegionID ORDER BY u DESC, RegionID LIMIT 10",
+    9: "SELECT RegionID, SUM(AdvEngineID), COUNT(*) AS c, AVG(ResolutionWidth), "
+       "COUNT(DISTINCT UserID) FROM hits GROUP BY RegionID ORDER BY c DESC, RegionID LIMIT 10",
+    12: "SELECT SearchPhrase, COUNT(*) AS c FROM hits WHERE SearchPhrase <> '' "
+        "GROUP BY SearchPhrase ORDER BY c DESC, SearchPhrase LIMIT 10",
+    14: "SELECT SearchEngineID, SearchPhrase, COUNT(*) AS c FROM hits WHERE SearchPhrase <> '' "
+        "GROUP BY SearchEngineID, SearchPhrase ORDER BY c DESC, SearchEngineID, SearchPhrase LIMIT 10",
+    19: "SELECT UserID FROM hits WHERE UserID = 435090932899640449",
+}
+
+
+def execute(db, query):
+    if isinstance(db, subprocess.Popen):
+        db.stdin.write(json.dumps(query).encode() + b"\n")
+        db.stdin.flush()
+        return json.loads(db.stdout.readline())
+    start = perf_counter_ns()
+    rows = db.execute(query).fetchall()
+    return rows, perf_counter_ns() - start
+
+
+def verify(number, engine, rows, expected):
+    if len(rows) != len(expected):
+        raise ValueError(f"Q{number} {engine} returned {len(rows)} rows, expected {len(expected)}")
+    for row, ref in zip(rows, expected):
+        for a, b in zip(row, ref, strict=True):
+            if type(a) is type(b) and a == b:
+                continue
+            if isinstance(b, float) and math.isclose(a, b, rel_tol=1e-10, abs_tol=1e-12):
+                continue
+            raise ValueError(f"Q{number} {engine} returned {row!r}, expected {ref!r}")
+
+
+def load(args):
+    print(f"Loading {args.rows:,} rows from {args.files}", flush=True)
+    duck = duckdb.connect(config={"threads": 1, "preserve_insertion_order": True})
+    lite = sqlite3.connect(":memory:")
+    schema = dict.fromkeys("AdvEngineID ResolutionWidth UserID RegionID SearchEngineID".split(), "INTEGER")
+    schema.update(SearchPhrase="TEXT", EventDate="TEXT")
+    columns = ", ".join(f"{k} {v}" for k, v in schema.items())
+    lite.execute(f"CREATE TABLE hits ({columns})")
+    duck.execute(f"CREATE TABLE hits ({columns.replace('INTEGER', 'BIGINT')})")
+    duck.execute(f"INSERT INTO hits SELECT {', '.join(schema)} FROM read_parquet(?) LIMIT ?", [args.files, args.rows])
+    if duck.execute("SELECT COUNT(*) FROM hits").fetchone()[0] != args.rows:
+        raise ValueError("Too few rows. Supply another shard or lower --rows.")
+    cursor = duck.execute("SELECT * FROM hits")
+    while batch := cursor.fetchmany(8192):
+        lite.executemany("INSERT INTO hits VALUES (?,?,?,?,?,?,?)", batch)
+    lite.commit()
+    return duck, lite, schema
+
+
+def run(args, table, duck, lite, schema):
+    table.stdin.write(json.dumps(dict(schema=schema, rows=args.rows)).encode() + b"\n")
+    cursor = duck.execute("SELECT to_json(hits) FROM hits")
+    while batch := cursor.fetchmany(8192):
+        table.stdin.writelines(line.encode() + b"\n" for line, in batch)
+    engines = {"Table": table, "SQLite": lite, "DuckDB": duck}
+    print(f"{args.rows:,} rows, median of {args.runs} runs in ms, SQLite {sqlite3.sqlite_version}, DuckDB {duckdb.__version__}")
+    print("query       Table      SQLite      DuckDB", flush=True)
+    for number, query in QUERIES.items():
+        expected, _ = execute(duck, query)
+        for name, engine in (("Table", table), ("SQLite", lite)):
+            verify(number, name, execute(engine, query)[0], expected)
+        times = []
+        for name, engine in engines.items():
+            samples = []
+            for _ in range(args.runs):
+                rows, elapsed = execute(engine, query)
+                verify(number, name, rows, expected)
+                samples.append(elapsed)
+            times.append(median(samples))
+        print(f"Q{number:<4}" + "".join(f"{ns/1e6:12.3f}" for ns in times), flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(prog="go run . clickbench")
+    parser.add_argument("worker", help=argparse.SUPPRESS)
+    parser.add_argument("files", nargs="+")
+    parser.add_argument("--rows", type=int, default=1_000_000)
+    parser.add_argument("--runs", type=int, default=3)
+    args = parser.parse_args()
+    if min(args.rows, args.runs) < 1:
+        parser.error("--rows and --runs must be positive")
+    duck, lite, schema = load(args)
+    with subprocess.Popen([args.worker, "clickbench-worker"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+        run(args, process, duck, lite, schema)
+        print("Closing Table and writing the final checkpoint...", flush=True)
+    if process.returncode:
+        raise SystemExit(process.returncode)

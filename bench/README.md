@@ -9,6 +9,7 @@ Run these commands from `table/bench` on Windows, macOS or Linux.
 | `go run . scale` | Random reads, SQL at 1K, 100K and 1M rows, and 768/1536-dimensional vector search |
 | `go run . load` | Mixed traffic, indexed reads after writes, replication, retries and backpressure |
 | `go run . cost` | Heap, stored bytes, request counts, pin history, cleanup and migration |
+| `go run . clickbench FILE...` | Compare 13 ClickBench queries on Table, SQLite and DuckDB |
 | `go run . list` | Quick names, Go benchmarks by package, and SQLite suites with seeds and query counts |
 | `go run . go` | All Go benchmarks with allocations and workload metrics |
 | `go run . go PinnedPage -count=5` | One Go benchmark repeated five times |
@@ -16,6 +17,38 @@ Run these commands from `table/bench` on Windows, macOS or Linux.
 | `go run . sqlite basics/0/001` | One query against Table and SQLite |
 | `go run . sqlite` | All timed [SQLite fixtures](../internal/sql/test/README.md) |
 | `go run . all` | Quick, Go and SQLite suites in sequence |
+
+## ClickBench
+
+This opt-in profile uses the first million hits in file order. It loads the
+seven columns used by [13 queries](clickbench.py) from the
+[ClickBench SQLite suite](https://github.com/ClickHouse/ClickBench/blob/main/sqlite/queries.sql).
+It measures local SQL execution. The subset and warm runs aren't comparable
+to official ClickBench scores.
+
+Use Python 3.10+ as `python` with SQLite support. From `bench`, download the
+first two [Parquet shards](https://github.com/ClickHouse/ClickBench#data-loading)
+once and reuse them across revisions.
+
+```sh
+python -m pip install duckdb==1.4.4
+curl -fLO https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_0.parquet
+curl -fLO https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_1.parquet
+go run . clickbench hits_0.parquet hits_1.parquet
+```
+
+For a smoke test, run `go run . clickbench --rows 1000 --runs 1 hits_0.parquet`.
+The runner rejects short inputs. It loads identical rows into Table with mock
+S3, in-memory SQLite and in-memory DuckDB. IDs use signed 64-bit integers and
+dates use text. Query numbers start at Q0. Group keys break ordering ties.
+
+Each engine warms up once per query. Results must agree with DuckDB before
+timing and on every repeat. Only floating-point averages allow rounding error.
+Times are medians of three single-threaded executions including fetching all
+rows through Go's `database/sql` or the Python drivers. Loading, process
+communication, validation and the final checkpoint are excluded. Allow several
+GB of RAM for a million rows, especially during shutdown. The default suites need
+neither Python nor the data files.
 
 ## Quick comparisons
 
