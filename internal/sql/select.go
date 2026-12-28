@@ -193,12 +193,26 @@ func (s *selection) run(ctx context.Context, b *binder, t *table.Table, n *ast.S
 
 // Use the same decoded row for filtering, ordering and projection.
 func (s *selection) scan(ctx context.Context, b *binder, t *table.Table, reader *table.RowReader, ids []string) error {
-	if s.counting && t != nil && ids == nil && b.match == nil {
+	full := t != nil && ids == nil && b.match == nil
+	switch {
+	case s.counting && full:
 		total, err := t.Count(ctx)
 		s.count = int64(total)
 		return err
-	}
-	if s.ranked != nil {
+	// Unfiltered aggregates can feed the accumulator directly. Keep the
+	// regular scan for ID lookups, DISTINCT pagination and instrumentation.
+	case full && s.groups != nil && b.meter == nil && !s.distinct:
+		for row, err := range t.Each(ctx) {
+			if err != nil {
+				return err
+			}
+			reader.Reset(row)
+			if err := s.groups.Add(reader); err != nil || b.evalErr != nil {
+				return cmp.Or(b.evalErr, err)
+			}
+		}
+		return nil
+	case s.ranked != nil:
 		if err := s.ranked.init(ctx, b, t, ids != nil, s.keep); err != nil {
 			return err
 		}

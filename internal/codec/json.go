@@ -187,6 +187,12 @@ func readString(tail string, off int) (gjson.Result, bool) {
 	return gjson.Result{}, false
 }
 
+// BoundInteger marks an INTEGER column checked by the SQL binder.
+type BoundInteger int64
+
+// BoundReal marks a REAL column checked by the SQL binder.
+type BoundReal float64
+
 // LookupInteger reads a signed decimal directly from a validated row.
 // Escaped keys and noncompact documents use the regular path lookup.
 func LookupInteger(data []byte, field string) (int64, bool) {

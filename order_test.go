@@ -3,6 +3,7 @@ package table
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -537,4 +538,20 @@ func TestCoveredRange(t *testing.T) {
 		require.Equal(t, want, id)
 	}
 	require.False(t, q.NextKey())
+}
+
+func TestDenseOrder(t *testing.T) {
+	for _, keys := range [][]int64{
+		nil, {9}, {-10, 0, 30}, {-2, -3, -4}, {3, 1, 3, 4}, {4, 1, 1, 2}, {1<<63 - 1, -1 << 63}, {-1<<63 + 1, -1 << 63}, {1<<63 - 1, 1<<63 - 3, 1<<63 - 2},
+	} {
+		var idx orderedIndex
+		var entries []entry[int64]
+		for i, k := range keys {
+			idx.delta = append(idx.delta, viewRow{id: fmt.Sprintf("row-%d", len(keys)-i)})
+			entries = append(entries, entry[int64]{k, location{slot: uint32(i)}})
+		}
+		want := slices.Clone(entries)
+		slices.SortFunc(want, func(a, b entry[int64]) int { return compareEntry(a, &idx, b, &idx) })
+		require.Equal(t, want, sortGroups(&idx, entries, nil))
+	}
 }

@@ -167,6 +167,10 @@ func addMode(s *accumulator, a *aggregate, v input) error {
 	return nil
 }
 func addSum(s *accumulator, a *aggregate, v input) error {
+	return s.sum(a, &v.Value)
+}
+
+func (s *accumulator) sum(a *aggregate, v *record.Value) error {
 	if a.kind == kindInteger {
 		z := s.Int + v.Int
 		if (v.Int >= 0) != (z >= s.Int) {

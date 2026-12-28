@@ -158,7 +158,7 @@ func (f *Expression) Borrow(r *table.RowReader) Value {
 		return Value{Int: n, Valid: ok}
 	case f.Kind == blobKind && f.Name != "":
 		if raw, ok := r.Get[codec.Blob](f.Name); ok {
-			return Value{Text: string(raw), Tag: BlobTag, Valid: true}
+			return Value{Text: codec.Borrow(raw.Bytes), Tag: BlobTag, Valid: true}
 		}
 		return Value{}
 	case f.Kind == textKind && f.Name != "":

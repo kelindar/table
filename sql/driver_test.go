@@ -1660,3 +1660,44 @@ func TestWideBlobs(t *testing.T) {
 		require.NoError(t, rows.Err())
 	}
 }
+
+func TestSharedFilters(t *testing.T) {
+	db, _ := database(t)
+	execSQL(t, db, "CREATE TABLE samples(i INTEGER,f REAL)")
+	execSQL(t, db, "INSERT INTO samples(i,f) VALUES (9007199254740993,1.5),(42,2.0)")
+	execSQL(t, db, "INSERT INTO samples(i) VALUES(0)")
+	const query = "SELECT count(*) FILTER(WHERE f>1.5),sum(i) FILTER(WHERE f>=1.5),avg(f),count(*) FILTER(WHERE i>9007199254740992.0),count(*) FILTER(WHERE f>?) FROM samples"
+	for i, limit := range []float64{1.0, 1.5, 2.0} {
+		var count, total, exact, bound int64
+		var avg float64
+		require.NoError(t, db.QueryRow(query, limit).Scan(&count, &total, &avg, &exact, &bound))
+		require.Equal(t, []int64{1, 9007199254741035, 1, int64(2 - i)}, []int64{count, total, exact, bound})
+		require.Equal(t, 1.75, avg)
+	}
+}
+
+func TestBlobScratch(t *testing.T) {
+	db, _ := database(t)
+	execSQL(t, db, "CREATE TABLE docs(n INTEGER, data BLOB)")
+	payload := []byte(strings.Repeat("x", 20000))
+	execSQL(t, db, "INSERT INTO docs(n,data) VALUES(1,?),(2,?),(3,?)", payload, payload, []byte("y"))
+	for range 2 {
+		rows := querySQL(t, db, "SELECT data FROM docs ORDER BY n")
+		for _, want := range [][]byte{payload, payload, []byte("y")} {
+			require.True(t, rows.Next())
+			var raw sql.RawBytes
+			require.NoError(t, rows.Scan(&raw))
+			require.Equal(t, want, []byte(raw))
+			raw[0] = 'z'
+		}
+		require.False(t, rows.Next())
+		require.NoError(t, rows.Err())
+	}
+	rows := querySQL(t, db, "SELECT data,data FROM docs WHERE n=1")
+	require.True(t, rows.Next())
+	var a, b sql.RawBytes
+	require.NoError(t, rows.Scan(&a, &b))
+	a[0] = 'z'
+	require.Equal(t, payload, []byte(b))
+	require.NoError(t, rows.Close())
+}

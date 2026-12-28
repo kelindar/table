@@ -193,7 +193,7 @@ func TestReaderBlob(t *testing.T) {
 	reader.Reset(r)
 	data, ok := reader.Get[codec.Blob]("data")
 	require.True(t, ok)
-	assert.Equal(t, []byte{0, 255}, []byte(data))
+	assert.Equal(t, []byte{0, 255}, data.Bytes)
 	_, ok = reader.Get[codec.Blob]("thumbnail")
 	assert.False(t, ok)
 }

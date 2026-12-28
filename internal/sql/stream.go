@@ -19,6 +19,8 @@ type rowStream struct {
 	read          func([]driver.Value) error
 	order         *column.Seek
 	key, id       any
+	direct        *any
+	borrowed      any
 	fields        []record.Expression
 	limit, offset int
 	next          func() (table.Row, bool)
@@ -94,6 +96,12 @@ func (s *rowStream) open(ctx context.Context, t *table.Table, out Result, size i
 		// A successful seek covers the entire predicate. The heap fallback
 		// above still needs the ordinary filter.
 		s.match = nil
+		if s.order.NextKey != nil && len(s.fields) == 1 {
+			s.direct = s.order.Projection
+			if s.direct == nil {
+				s.direct = s.order.ProjectID
+			}
+		}
 		if s.meter != nil {
 			s.meter.Index = s.order.IndexName()
 		}
@@ -111,6 +119,10 @@ func (s *rowStream) rows(ctx context.Context) func([]driver.Value) error {
 		s.read = func(dest []driver.Value) error {
 			if err := s.advance(s.ctx); err != nil {
 				return err
+			}
+			if s.direct != nil {
+				dest[0] = *s.direct
+				return nil
 			}
 			return s.project(dest)
 		}
@@ -156,9 +168,18 @@ func (s *rowStream) project(dest []driver.Value) error {
 // database/sql borrows driver bytes until Next. Reuse a private slice and
 // its boxed header for equal-sized values. Never expose a block's bytes.
 func (s *rowStream) blob(i int, name string) any {
-	raw, ok := s.reader.Get[codec.Blob](name)
+	data, ok := s.reader.Get[codec.Blob](name)
 	if !ok {
 		return nil
+	}
+	raw := data.Bytes
+	// A single projection cannot alias a sibling column. Limit the
+	// borrowed slice to this value, including its capacity.
+	if data.Private && len(s.fields) == 1 && len(raw) > 0 {
+		if prev, ok := s.borrowed.([]byte); !ok || len(prev) != len(raw) || &prev[0] != &raw[0] {
+			s.borrowed = raw[:len(raw):len(raw)]
+		}
+		return s.borrowed
 	}
 	if len(s.values) != 2*len(s.fields) {
 		s.values = make([]any, 2*len(s.fields))
@@ -206,6 +227,16 @@ func (s *rowStream) advance(ctx context.Context) error {
 		row, ok := s.next()
 		if !ok {
 			break
+		}
+		if s.order != nil && s.meter == nil {
+			if s.offset > 0 {
+				s.offset--
+				continue
+			}
+			s.reader.Reset(row)
+			s.binder.key.name = ""
+			s.limit--
+			return nil
 		}
 		matched, err := s.accept(s.reader, &row)
 		switch {

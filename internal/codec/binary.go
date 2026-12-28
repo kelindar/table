@@ -10,7 +10,10 @@ import (
 )
 
 // Blob borrows a stored BLOB until the row reader advances.
-type Blob string
+type Blob struct {
+	Bytes   []byte
+	Private bool // Backed by this reader's decompression scratch.
+}
 
 // Span identifies a binary field, including any length prefix.
 type Span struct{ Offset, Size, Header int }

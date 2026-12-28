@@ -214,8 +214,8 @@ func (s *Store) finishVersion(done chan struct{}, view *Table) {
 	close(done)
 }
 
-// Callers arriving during a GET can share the next GET, never the one
-// already in flight. An Unpin may have completed after that GET began.
+// Callers can share only a check started after they arrived. An Unpin
+// may have completed while the preceding request was in flight.
 type versionCheck struct {
 	done    chan struct{}
 	started bool
@@ -255,6 +255,7 @@ func (t *Table) versionRoot(ctx context.Context) (tableRoot, string, error) {
 		check.err = wait.For(ctx, prev.done)
 		s.mu.Lock()
 		check.started = true
+		cached = t.validated
 		s.mu.Unlock()
 	}
 	if check.err == nil {

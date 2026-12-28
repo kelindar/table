@@ -172,7 +172,7 @@ func (r *Row) read[T any](field string, buf *row.Buffer) (zero T, ok bool) {
 	return r.convert[T](field, buf)
 }
 
-func native[T any, V string | float64 | int64 | bool](value V, ok bool) (T, bool) {
+func native[T any, V string | ~float64 | ~int64 | bool](value V, ok bool) (T, bool) {
 	out, valid := any(value).(T)
 	return out, ok && valid
 }

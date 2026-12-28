@@ -45,9 +45,16 @@ func (t *Table) publishRoot(ctx context.Context, etag string, root tableRoot) (b
 	}
 	var ok bool
 	if etag == "" {
-		_, ok, err = t.store.storage.Create(ctx, t.key("checkpoint.bin"), data)
+		etag, ok, err = t.store.storage.Create(ctx, t.key("checkpoint.bin"), data)
 	} else {
-		_, ok, err = t.store.storage.Replace(ctx, t.key("checkpoint.bin"), etag, data)
+		etag, ok, err = t.store.storage.Replace(ctx, t.key("checkpoint.bin"), etag, data)
+	}
+	// A successful conditional write gives us the exact root for the
+	// next HEAD check, even after compaction or a local release.
+	if ok && err == nil && root.Last != 0 && etag != "" {
+		t.store.mu.Lock()
+		t.validated = &versionCheck{root: root, etag: etag}
+		t.store.mu.Unlock()
 	}
 	return ok, err
 }
