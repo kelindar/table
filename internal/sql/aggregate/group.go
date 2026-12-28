@@ -42,11 +42,14 @@ type Plan struct {
 	index   groupIndex
 	scratch []record.Value
 	// Store keys and accumulators in flat slices indexed by group number.
-	Rows    int
-	keyData []record.Value
-	states  []accumulator
-	current int
-	err     error
+	Rows         int
+	keyData      []record.Value
+	states       []accumulator
+	counts       []int64 // Grouped COUNT(*) only, without a full accumulator per key.
+	distinctInts distinctSet[int64]
+	distinctText distinctSet[string]
+	current      int
+	err          error
 }
 
 // A grouped output either reads a key directly or computes a result.
@@ -223,6 +226,66 @@ func (p *Plan) lookupFields(row *table.RowReader, key []record.Value) (int, bool
 	return index, fresh
 }
 
+func (p *Plan) newGroup(key []record.Value) error {
+	p.Rows++
+	if p.meter != nil {
+		size := int64(96*len(p.aggregates)) + record.KeyBytes(key)
+		if err := p.meter.Group(p.Rows, size); err != nil {
+			return err
+		}
+	}
+	// Double large key buffers to avoid repeatedly copying wide groups.
+	if n := len(p.keyData); n >= 1024 && n+len(key) > cap(p.keyData) {
+		p.keyData = slices.Grow(p.keyData, n+len(key))
+	}
+	p.keyData = append(p.keyData, key...)
+	if p.counts != nil {
+		p.counts = append(p.counts, 0)
+	} else {
+		p.states = slices.Grow(p.states, len(p.aggregates))[:len(p.states)+len(p.aggregates)]
+	}
+	return nil
+}
+
+// Share one set across groups. The accumulator slot separates both
+// groups and DISTINCT expressions, including differently filtered counts.
+type distinctKey[T comparable] struct {
+	slot  int
+	value T
+}
+
+type distinctSet[T comparable] map[distinctKey[T]]struct{}
+
+func (s *distinctSet[T]) add(slot int, value T) bool {
+	if *s == nil {
+		*s = make(distinctSet[T])
+	}
+	n := len(*s)
+	(*s)[distinctKey[T]{slot, value}] = struct{}{}
+	return len(*s) != n
+}
+
+func (p *Plan) countDistinct(slot int, a *aggregate, row *table.RowReader) error {
+	v := p.value(row, a.input)
+	if !v.Valid {
+		return nil
+	}
+	var fresh bool
+	var size int
+	if a.source == textKind {
+		text := v.Key(a.nocase).Text
+		fresh = p.distinctText.add(slot, text)
+		size = len(text)
+	} else {
+		fresh = p.distinctInts.add(slot, v.Int)
+	}
+	if !fresh {
+		return nil
+	}
+	p.states[slot].count++
+	return p.meter.Key(int(p.states[slot].count), int64(48+size))
+}
+
 func (p *Plan) Add(row *table.RowReader) error {
 	if p.block != nil {
 		p.addReal(row)
@@ -239,15 +302,13 @@ func (p *Plan) Add(row *table.RowReader) error {
 		var fresh bool
 		index, fresh = p.lookup(row, key)
 		if fresh {
-			p.Rows++
-			if p.meter != nil {
-				size := int64(96*len(p.aggregates)) + record.KeyBytes(key)
-				if err := p.meter.Group(p.Rows, size); err != nil {
-					return err
-				}
+			if err := p.newGroup(key); err != nil {
+				return err
 			}
-			p.keyData = append(p.keyData, key...)
-			p.states = slices.Grow(p.states, len(p.aggregates))[:len(p.states)+len(p.aggregates)]
+		}
+		if p.counts != nil {
+			p.counts[index]++
+			return nil
 		}
 	}
 	for i := range p.aggregates {
@@ -256,9 +317,12 @@ func (p *Plan) Add(row *table.RowReader) error {
 			continue
 		}
 
-		state := &p.states[index*len(p.aggregates)+i]
+		slot := index*len(p.aggregates) + i
+		state := &p.states[slot]
 		var err error
 		switch {
+		case a.distinct && a.op == countOp && (a.source == kindInteger || a.source == textKind):
+			err = p.countDistinct(slot, a, row)
 		case !p.numeric:
 			err = p.addValue(row, state, a)
 		case a.input < 0:
@@ -280,6 +344,8 @@ func (p *Plan) Reset() {
 		p.block.n = 0
 	}
 	p.err = nil
+	p.distinctInts = nil
+	p.distinctText = nil
 	p.meter = nil
 	p.current = 0
 	p.index.stored.Reset()
@@ -308,6 +374,7 @@ func (p *Plan) Reset() {
 		p.sortKeys = nil
 		p.index = groupIndex{}
 		p.states = nil
+		p.counts = nil
 		p.keyData = nil
 	} else {
 		clear(p.index.pairs)
@@ -318,6 +385,7 @@ func (p *Plan) Reset() {
 		clear(p.states)
 		p.keyData = p.keyData[:0]
 		p.states = p.states[:0]
+		p.counts = p.counts[:0]
 	}
 	p.Rows = 0
 }
@@ -335,6 +403,9 @@ type Binder interface {
 
 func (p *Plan) Init(m *limit.Meter) error {
 	p.meter = m
+	if len(p.keys) > 0 && len(p.aggregates) == 1 && p.aggregates[0].input < 0 && p.aggregates[0].filter == 0 && p.counts == nil {
+		p.counts = make([]int64, 0)
+	}
 	if p.block == nil && p.canBatch() {
 		p.block = new(extremaBlock)
 	}
@@ -365,7 +436,7 @@ func (p *Plan) canReduceNumeric() bool {
 			return false
 		}
 		switch a.op {
-		case "sum", "avg", "total", "count", "min", "max":
+		case "sum", "avg", "total", countOp, "min", "max":
 		default:
 			return false
 		}
