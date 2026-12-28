@@ -94,12 +94,12 @@ func listSQLite() {
 		Queries []struct{}
 	}
 	check(yaml.Unmarshal(must(os.ReadFile(referenceDir+"/testdata/queries.yaml")), &suites))
-	fmt.Println("\nSQLite (suite/seed/query)")
+	fmt.Printf("\n  %-20s %7s  %s\n", "SQLite suite", "Queries", "Seeds")
 	for _, s := range suites {
 		if len(s.Seeds) == 0 {
 			s.Seeds = []uint64{0}
 		}
-		fmt.Printf("  %-20s %3d queries  seeds %v\n", s.Name, len(s.Queries), s.Seeds)
+		fmt.Printf("  %-20s %7d  %v\n", s.Name, len(s.Queries), s.Seeds)
 	}
 }
 
