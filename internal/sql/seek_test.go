@@ -45,7 +45,7 @@ func TestSeekFallback(t *testing.T) {
 	mustRun(t, e, "CREATE TABLE positions(n INTEGER,label TEXT)")
 	mustRun(t, e, "INSERT INTO positions(n,label) VALUES (1,'a')")
 	for _, q := range []string{
-		"n>0.5 ORDER BY n", "n>0 AND n>0 ORDER BY n", "n>0 ORDER BY n,label", "n>0 ORDER BY n,label,_id DESC", "n>0 ORDER BY n,_id COLLATE NOCASE",
+		"n>0 OR n<0 ORDER BY n", "n>0 OR (n=0 AND _id<'a') ORDER BY n", "n>0 OR (n=0 AND label>'a') ORDER BY n", "n>0.5 ORDER BY n", "n>0 AND n>0 ORDER BY n", "n>0 ORDER BY n,label", "n>0 ORDER BY n,label,_id DESC", "n>0 ORDER BY n,_id COLLATE NOCASE",
 		"label>='a' ORDER BY label COLLATE NOCASE", "n>0 ORDER BY n+1", "(n,label)>(0,'a') ORDER BY n", "(n,_id)>(0,'') ORDER BY n DESC", "n=1 ORDER BY n", "n>0 ORDER BY _id",
 	} {
 		r := mustRun(t, e, "SELECT n FROM positions WHERE "+q)
@@ -130,5 +130,22 @@ func TestKeysetRebind(t *testing.T) {
 		result, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: tc.left}, {Value: tc.right}, {Value: ""}, {Value: int64(2)}, {Value: tc.offset}}, true)
 		require.NoError(t, err)
 		require.Equal(t, tc.want, pageValues(t, result))
+	}
+}
+
+// A reusable range plan may see a new mutable table with no index yet.
+func TestColdRange(t *testing.T) {
+	stmt := mustPrepare(t, "SELECT n FROM feed WHERE n>=? ORDER BY n LIMIT ?")
+	for _, n := range []int64{1, 7, 13} {
+		e, _ := testEngine(t)
+		mustRun(t, e, "CREATE TABLE feed(n INTEGER)")
+		insert := mustPrepare(t, "INSERT INTO feed(n) VALUES(0),(?)")
+		_, err := insert.Run(t.Context(), e, []driver.NamedValue{{Value: n}}, false)
+		require.NoError(t, err)
+		for range 2 {
+			result, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: n}, {Value: int64(1)}}, true)
+			require.NoError(t, err)
+			require.Equal(t, []any{n}, pageValues(t, result))
+		}
 	}
 }

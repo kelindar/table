@@ -518,3 +518,23 @@ func BenchmarkOrderAfterWrite(b *testing.B) {
 	}
 	b.ReportMetric(float64(scans), "fallbacks")
 }
+
+func TestCoveredRange(t *testing.T) {
+	items := benchmarkReadTable()
+	items.initColumns()
+	var key, id any
+	offset := 1
+	q := &column.Seek{Field: nameField, Text: true, Desc: true, KeysOnly: true, Offset: &offset,
+		Low: &column.Bound{Value: "row-0001"}, High: &column.Bound{Value: "row-0005"}, Projection: &key, ProjectID: &id}
+	next, release, err := items.orderedCursor(t.Context(), q)
+	require.NoError(t, err)
+	require.Nil(t, next)
+	require.Nil(t, release)
+	require.NotNil(t, q.NextKey)
+	for _, want := range []string{"row-0003", "row-0002"} {
+		require.True(t, q.NextKey())
+		require.Equal(t, want, key)
+		require.Equal(t, want, id)
+	}
+	require.False(t, q.NextKey())
+}

@@ -67,6 +67,7 @@ const orderedConcat = "group_concat(n,__table_order() OVER (ORDER BY n))"
 
 // Bind a single integer column to exercise the plan independently of storage.
 type numbers struct {
+	named bool
 	Binder
 	n int64
 }
@@ -96,7 +97,11 @@ func (b *numbers) Expr(_ context.Context, x ast.Expr) (record.Expression, error)
 	case "label":
 		return record.Expression{Kind: "text", Read: func(*table.RowReader) any { return "x" }}, nil
 	}
-	return record.Expression{Kind: "integer", Integer: func(*table.RowReader) (int64, bool) { return b.n, true }}, nil
+	var name string
+	if b.named {
+		name = id.Name
+	}
+	return record.Expression{Name: name, Kind: "integer", Integer: func(*table.RowReader) (int64, bool) { return b.n, true }}, nil
 }
 func (*numbers) Has(name string) bool { return name == "n" }
 func (*numbers) Value(x ast.Expr) (any, error) {
@@ -326,5 +331,18 @@ func TestGroupRanks(t *testing.T) {
 
 			}
 		})
+	}
+}
+
+func TestSharedFilter(t *testing.T) {
+	b := &numbers{named: true}
+	for _, query := range []string{"sum(n) FILTER (WHERE n>1)", "sum(n) FILTER (WHERE n>1),mode(n)", "sum(n) FILTER (WHERE n>1.0)", "sum(n) FILTER (WHERE n+0>1)"} {
+		p, err := b.plan(t, query)
+		require.NoError(t, err)
+		require.NoError(t, p.Init(nil))
+		for b.n = 1; b.n <= 3; b.n++ {
+			require.NoError(t, p.Add(nil))
+		}
+		require.Equal(t, int64(5), p.FrameValue(), query)
 	}
 }
