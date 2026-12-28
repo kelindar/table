@@ -197,3 +197,32 @@ func TestReaderBlob(t *testing.T) {
 	_, ok = reader.Get[codec.Blob]("thumbnail")
 	assert.False(t, ok)
 }
+
+func TestBoundFields(t *testing.T) {
+	defs := mustFields(Schema{"n": integerType, "x": realType, "data": blobType})
+	r := Row{schema: defs, payload: []byte(`{"n":9007199254740993,"x":2.5,"data":0}`), data: []byte{2, 0, 255}}
+	var reader RowReader
+	for _, edited := range []bool{false, true} {
+		if edited {
+			require.NoError(t, r.Set("x", 3.5))
+		}
+		reader.Reset(r)
+		n, ok := reader.Get[codec.BoundInteger]("n")
+		require.True(t, ok)
+		require.Equal(t, codec.BoundInteger(9007199254740993), n)
+		x, ok := reader.Get[codec.BoundReal]("x")
+		require.True(t, ok)
+		want, ok := r.Get[float64]("x")
+		require.True(t, ok)
+		require.Equal(t, want, float64(x))
+		data, ok := reader.Get[codec.Blob]("data")
+		require.True(t, ok)
+		require.Equal(t, []byte{0, 255}, data.Bytes)
+		require.False(t, data.Private)
+		_, ok = reader.Get[codec.Blob]("x")
+		require.False(t, ok)
+	}
+	reader.Reset(Row{schema: defs, payload: []byte{255}})
+	_, ok := reader.Get[codec.Blob]("data")
+	require.False(t, ok)
+}

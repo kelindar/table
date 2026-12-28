@@ -555,3 +555,19 @@ func TestDenseOrder(t *testing.T) {
 		require.Equal(t, want, sortGroups(&idx, entries, nil))
 	}
 }
+
+func TestDirectIntegerCursor(t *testing.T) {
+	run := orderRun[int64]{entries: []entry[int64]{
+		{location: location{page: missingPage}}, {key: 0}, {key: 1<<53 + 1},
+	}}
+	q := &column.Seek{DirectInt: true, Desc: true}
+	next := run.keyCursor(q)
+	for _, want := range []int64{1<<53 + 1, 0} {
+		require.True(t, next())
+		require.True(t, q.IntValid)
+		require.Equal(t, want, q.IntValue)
+	}
+	require.True(t, next())
+	require.False(t, q.IntValid)
+	require.False(t, next())
+}
