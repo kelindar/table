@@ -231,16 +231,25 @@ func TestMigrationUploads(t *testing.T) {
 	checkMigration(t, items, head, shards)
 }
 
-// Frozen mock S3 objects written by v0.6.2 with seedShards. Pin 1 precedes
+// Frozen mock S3 objects written by each release with seedShards. Pin 1 precedes
 // an edit, pin 2 was released, pin 3 captures a delete. The live restore
 // was flushed after compaction. Never regenerate with the current encoder.
 func TestReleasedStorage(t *testing.T) {
+	for _, release := range []string{"v0.1.0", "v0.6.2"} {
+		t.Run(release, func(t *testing.T) {
+			checkReleasedStorage(t, release)
+		})
+	}
+}
+
+func checkReleasedStorage(t *testing.T, release string) {
+	t.Helper()
 	var fixture struct {
 		Objects map[string][]byte
 		Scores  map[string]int64
 		ID      string
 	}
-	data, err := os.ReadFile("testdata/v0.6.2.json")
+	data, err := os.ReadFile("testdata/" + release + ".json")
 	require.NoError(t, err)
 	require.NoError(t, json.Unmarshal(data, &fixture))
 	ctx := t.Context()
@@ -256,7 +265,18 @@ func TestReleasedStorage(t *testing.T) {
 	check := func(items *Table) {
 		t.Helper()
 		checkScores(t, ctx, items, live)
-		checkScores(t, ctx, historical(t, items, 1), fixture.Scores)
+		first := historical(t, items, 1)
+		checkScores(t, ctx, first, fixture.Scores)
+		// v0.1.0 wrote a separate name edit before the first pin.
+		for _, view := range []*Table{first, items} {
+			row, err := view.Read(ctx, fixture.ID)
+			require.NoError(t, err)
+			name, ok := row.Get[string]("name")
+			require.Equal(t, release == "v0.1.0", ok)
+			if ok {
+				require.Equal(t, "original", name)
+			}
+		}
 		_, err := items.Version(ctx, 2)
 		require.ErrorIs(t, err, ErrNotFound)
 		checkScores(t, ctx, historical(t, items, 3), deleted)

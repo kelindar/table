@@ -361,6 +361,18 @@ func TestOrderProjection(t *testing.T) {
 	}
 }
 
+func TestProjectID(t *testing.T) {
+	items := benchmarkReadTable()
+	items.initColumns()
+	var id any
+	next, release, err := items.orderedCursor(t.Context(), &column.Seek{Field: nameField, Text: true, Limit: 1, ProjectID: &id})
+	require.NoError(t, err)
+	defer release()
+	row, ok := next()
+	require.True(t, ok)
+	require.Equal(t, row.ID(), id)
+}
+
 func TestProjectionBatch(t *testing.T) {
 	items := benchmarkReadTable()
 	items.initColumns()
