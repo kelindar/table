@@ -22,7 +22,7 @@ Run these commands from `table/bench` on Windows, macOS or Linux.
 The default run takes 20 samples per case against local mock S3. Use
 `go run . -n -samples 2` for a smoke test. Renamed cases start a new history.
 
-- Point reads, scans and pinned SQL use 1,000 rows. Random reads, filters
+- Point reads and full scans use 1,000 rows. Random reads, filters
   and live SQL use 10,000 events. Both filters match 10%. Vector search
   uses 1,000 64-dimensional vectors.
 - `sql/page` reads 20 rows by keyset. `sql/batch` scans 150 BLOBs of 128 bytes.
@@ -35,6 +35,40 @@ The default run takes 20 samples per case against local mock S3. Use
 - `write/recycle` times a delete and restore together. `write/batch` reports
   per update for 128 writes and a flush. Parallel writes report per write.
   `parallel/read` times eight reads together and `parallel/batch` reports per read.
+
+## Read regression checks
+
+These quick cases share their measured operations with the native benchmarks
+in the scale profile. The last column gives the allocation limit per operation
+in the uninstrumented Linux test.
+
+| Quick case | Go benchmark | Workload | Allocations |
+| --- | --- | --- | ---: |
+| `read/directory` | `Directory` | Look up a row in a compact 1,024-row directory | 0 |
+| `sql/pinned` | `CachedPage` | Fetch 20 keys from 10,000 pinned events with a changing cursor | 16 |
+| `sql/results` | `Experiment/20` | Fetch position, payload, ID and active flag | 16 |
+| `sql/trials` | `Experiment/1000` | Scan positions and decode 1,000 borrowed payloads | 16 |
+| `sql/blob` | `BlobDecode/owned` | Decode 1,000 owned 128-byte BLOBs | 1,016 |
+| `sql/raw` | `BlobDecode/borrowed` | Decode the same BLOBs with `sql.RawBytes` | 16 |
+| `sql/filter-avg` | `GroupedFilter` | Group 1,000 rows by one integer and run COUNT, SUM and filtered AVG | 20 |
+| `sql/arm-bucket` | `ArmBucket` | Run those aggregates with two integer keys | 20 |
+
+Run `go test -run TestReadBudgets -count=1` from this directory without
+`-race`. The check uses the lowest of three warmed batches to tolerate
+background allocations. The root package's `TestVersionCache` checks that
+each warm reopen uses one HEAD and zero GETs and that remote unpinning
+invalidates future opens.
+
+On pull requests to main, CI builds both revisions with the same benchmark
+code. It alternates which binary runs first across 12 pairs on one runner.
+The job summary reports the median paired change in time per operation.
+A warning requires a slowdown above 10% in at least 11 pairs (one-sided
+sign test, p ≤ 0.0032). Timing warnings are advisory. Allocation, request
+and correctness checks fail CI on regressions.
+
+To reproduce locally, compile each revision with `go test -c -o PATH .`
+from its bench directory using identical benchmark files, then run
+`go run . compare PATH_TO_BASE PATH_TO_HEAD` with absolute paths.
 
 ## Workload profiles
 
@@ -59,7 +93,7 @@ your provider's prices. Set `TABLE_BENCH_TABLES` to vary the tenant count
 
 ## SQL and pin targets
 
-Run `go run . go 'CachedPage|GroupedFilter|PinOpen|BatchScan' -count=5`
+Run `go run . go 'CachedPage|GroupedFilter|ArmBucket|Experiment|BlobDecode|Directory|PinOpen|BatchScan' -count=5`
 (use double quotes in Windows Command Prompt). The same benchmarks are
 included in the profiles.
 

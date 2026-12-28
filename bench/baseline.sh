@@ -21,7 +21,7 @@ for n in 2 8 32; do
   TABLE_BENCH_WRITERS=$n run "writers$n" table '^BenchmarkReplication$' 1x 3
 done
 run core table '^Benchmark(ReadHot|ParallelRead|Each|Outage|Sustained|ScanWriter|WriteAdmission|ColumnFind)$' 200ms 3
-run sql bench '^Benchmark(SQL|Refresh|Durable|CheckpointRefresh)$' 200ms 3
+run sql bench '^Benchmark(SQL|Refresh|Durable|CheckpointRefresh|CachedPage|GroupedFilter|BlobDecode|Experiment|ArmBucket|Directory)$' 200ms 3
 run idle table '^BenchmarkIdleWriter$' 1s 3
 run tail table '^BenchmarkScanWriter$/^100000$' 1s 3
 run reads table '^BenchmarkReadTail$' 2s 3

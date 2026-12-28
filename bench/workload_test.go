@@ -2,12 +2,9 @@ package main
 
 import (
 	"context"
-	"database/sql"
-	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -150,158 +147,47 @@ func BenchmarkEmbedding(b *testing.B) {
 	}
 }
 
-func BenchmarkCachedPage(b *testing.B) {
-	ctx := b.Context()
-	store := storeFor(b, serverFor(b))
-	events, ids := seedEvents(ctx, store, 10000)
-	view := must(events.Version(ctx, must(events.Pin(ctx))))
-	db := tablesql.OpenTable(view)
-	defer db.Close()
-	const query = "SELECT n FROM events WHERE (n,_id)>(?,?) ORDER BY n,_id LIMIT 20"
-	var score int64
-	drain(must(db.Query(query, 500, ids[500])), 20, &score)
+func measure(b *testing.B, op func(int)) {
+	op(0) // Build lazy indexes and bind the statement outside the timer.
 	for i := 0; b.Loop(); i++ {
-		rows, err := db.Query(query, 500+i%100, ids[500+i%100])
-		if err != nil {
-			b.Fatal(err)
-		}
-		n := 0
-		for rows.Next() {
-			if err := rows.Scan(&score); err != nil {
-				b.Fatal(err)
-			}
-			n++
-		}
-		if rows.Err() != nil || n != 20 || score != int64(520+i%100) {
-			b.Fatal(n, score, rows.Err())
-		}
+		op(i)
 	}
+}
+
+func BenchmarkDirectory(b *testing.B) { measure(b, directoryRead()) }
+
+func BenchmarkCachedPage(b *testing.B) {
+	events, ids := seedEvents(b.Context(), storeFor(b, serverFor(b)), 10000)
+	db := pinnedDB(b.Context(), events)
+	defer db.Close()
+	measure(b, cachedPage(db, ids))
 }
 
 func BenchmarkGroupedFilter(b *testing.B) {
 	db := tablesql.Open(storeFor(b, serverFor(b)))
 	defer db.Close()
-	must(db.Exec("CREATE TABLE samples(k INTEGER, n INTEGER)"))
-	must(db.Exec("INSERT INTO samples(k,n) VALUES " + strings.Repeat("(1,0),(1,2),(2,0),(2,3),", 249) + "(1,0),(1,2),(2,0),(2,3)"))
-	const query = "SELECT k,count(*),sum(n),avg(n) FILTER(WHERE n>1) FROM samples GROUP BY k"
-	var k, count, total int64
-	var avg float64
-	for b.Loop() {
-		rows, err := db.Query(query)
-		if err != nil {
-			b.Fatal(err)
-		}
-		n := 0
-		for rows.Next() {
-			if err := rows.Scan(&k, &count, &total, &avg); err != nil || count != 500 || total != (k+1)*250 || avg != float64(k+1) {
-				b.Fatal(err, k, count, total, avg)
-			}
-			n++
-		}
-		if rows.Err() != nil || n != 2 {
-			b.Fatal(n, rows.Err())
-		}
-	}
+	measure(b, groupedFilter(db))
 }
 
-// Scan 1,000 indexed 128-byte records and decode their first uint64.
-// RawBytes borrows the driver's buffer. []byte keeps an owned copy.
 func BenchmarkBlobDecode(b *testing.B) {
-	ctx := b.Context()
-	items, _ := seedEvents(ctx, storeFor(b, serverFor(b)), 1000)
-	db := tablesql.OpenTable(must(items.Version(ctx, must(items.Pin(ctx)))))
+	items, _ := seedEvents(b.Context(), storeFor(b, serverFor(b)), 1000)
+	db := pinnedDB(b.Context(), items)
 	defer db.Close()
-	const query = "SELECT payload FROM events WHERE n>=? AND n<? ORDER BY n"
-	var owned []byte
-	var borrowed sql.RawBytes
-	for _, name := range []string{"owned", "borrowed"} {
-		b.Run(name, func(b *testing.B) {
-			var dest any = &owned
-			if name == "borrowed" {
-				dest = &borrowed
-			}
-			drain(must(db.Query(query, 0, 1000)), 1000, dest)
-			for b.Loop() {
-				rows := must(db.Query(query, 0, 1000))
-				n := 0
-				var sum uint64
-				for rows.Next() {
-					check(rows.Scan(dest))
-					data := owned
-					if name == "borrowed" {
-						data = borrowed
-					}
-					sum += binary.LittleEndian.Uint64(data)
-					n++
-				}
-				if rows.Err() != nil || n != 1000 || sum != 0 {
-					b.Fatal(n, sum, rows.Err())
-				}
-			}
-		})
-	}
+	b.Run("owned", func(b *testing.B) { measure(b, blobDecode(db, false)) })
+	b.Run("borrowed", func(b *testing.B) { measure(b, blobDecode(db, true)) })
 }
 
-// Compare a small result page and a full trial scan on the same pinned data.
 func BenchmarkExperiment(b *testing.B) {
-	ctx := b.Context()
-	events, _ := seedEvents(ctx, storeFor(b, serverFor(b)), 1000)
-	db := tablesql.OpenTable(must(events.Version(ctx, must(events.Pin(ctx)))))
+	items, _ := seedEvents(b.Context(), storeFor(b, serverFor(b)), 1000)
+	db := pinnedDB(b.Context(), items)
 	defer db.Close()
 	for _, size := range []int{20, 1000} {
-		b.Run(fmt.Sprint(size), func(b *testing.B) {
-			query := "SELECT n,payload FROM events WHERE n>=? ORDER BY n LIMIT ?"
-			var n int64
-			var payload sql.RawBytes
-			args := []any{&n, &payload}
-			if size == 20 {
-				query = "SELECT n,payload,_id,active FROM events WHERE n>=? ORDER BY n LIMIT ?"
-				args = append(args, new(string), new(bool))
-			}
-			warm := must(db.Query(query, 0, size))
-			for warm.Next() {
-				check(warm.Scan(args...))
-			}
-			check(warm.Err())
-			for b.Loop() {
-				rows := must(db.Query(query, 0, size))
-				count := 0
-				for rows.Next() {
-					check(rows.Scan(args...))
-					if n != int64(count) || binary.LittleEndian.Uint64(payload) != 0 {
-						b.Fatal(n)
-					}
-					count++
-				}
-				check(rows.Err())
-				if count != size {
-					b.Fatal(count)
-				}
-			}
-		})
+		b.Run(fmt.Sprint(size), func(b *testing.B) { measure(b, experiment(db, size)) })
 	}
 }
 
 func BenchmarkArmBucket(b *testing.B) {
 	db := tablesql.Open(storeFor(b, serverFor(b)))
 	defer db.Close()
-	must(db.Exec("CREATE TABLE trials(arm INTEGER,bucket INTEGER,n INTEGER)"))
-	must(db.Exec("INSERT INTO trials(arm,bucket,n) VALUES " + strings.TrimSuffix(strings.Repeat("(0,0,1),(0,1,2),(1,0,3),(1,1,4),", 250), ",")))
-	var arm, bucket, count, sum int64
-	var avg float64
-	for b.Loop() {
-		rows := must(db.Query("SELECT arm,bucket,count(*),sum(n),avg(n) FILTER(WHERE n>0) FROM trials GROUP BY arm,bucket"))
-		groups := 0
-		for rows.Next() {
-			check(rows.Scan(&arm, &bucket, &count, &sum, &avg))
-			if count != 250 || sum != 250*(2*arm+bucket+1) || avg != float64(sum)/250 {
-				b.Fatal(arm, bucket, count, sum, avg)
-			}
-			groups++
-		}
-		check(rows.Err())
-		if groups != 4 {
-			b.Fatal(groups)
-		}
-	}
+	measure(b, armBucket(db))
 }

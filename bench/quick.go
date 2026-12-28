@@ -27,6 +27,7 @@ func must[T any](v T, err error) T { check(err); return v }
 func benchmarkSchema() table.Schema { return table.Schema{"name": "TEXT", "score": "REAL"} }
 
 type fixture struct {
+	hotCases
 	live                                *sql.DB
 	ctx                                 context.Context
 	store, remote, multi                *table.Store
@@ -94,12 +95,27 @@ func withFixture(run func(*fixture)) {
 	defer f.group.Close()
 	defer f.top.Close()
 	defer f.filtered.Close()
+	f.directory = directoryRead()
+	pages := pinnedDB(ctx, f.events)
+	defer pages.Close()
+	f.pinned = cachedPage(pages, f.ids)
+	small, _ := seedEvents(ctx, multi, 1000)
+	scans := pinnedDB(ctx, small)
+	defer scans.Close()
+	f.results, f.trials = experiment(scans, 20), experiment(scans, 1000)
+	f.owned, f.raw = blobDecode(scans, false), blobDecode(scans, true)
+	f.aggregate, f.pairs = groupedFilter(live), armBucket(live)
 	run(f)
 }
 
 // Listing walks the same registrations without opening a store.
 func cases(f *fixture, run func(string, func(int), ...int)) {
 	ctx := context.Background()
+	var hot hotCases
+	if f != nil {
+		hot = f.hotCases
+	}
+	run("read/directory", hot.directory)
 	run("read/row", func(int) { must(f.items.Read(ctx, f.id)) })
 	rng := rand.New(rand.NewPCG(1, 2))
 	run("read/random", func(int) { must(f.events.Read(ctx, f.ids[rng.IntN(len(f.ids))])) })
@@ -200,6 +216,13 @@ func cases(f *fixture, run func(string, func(int), ...int)) {
 		}
 	})
 	run("sql/group", func(int) { verify(f.group.QueryRow(), 9000) })
+	run("sql/pinned", hot.pinned)
+	run("sql/results", hot.results)
+	run("sql/trials", hot.trials)
+	run("sql/blob", hot.owned)
+	run("sql/raw", hot.raw)
+	run("sql/filter-avg", hot.aggregate)
+	run("sql/arm-bucket", hot.pairs)
 	run("sql/update", func(i int) {
 		rank := int64(10000 + i)
 		update(ctx, f.events, f.ids[9999], rank)
