@@ -13,6 +13,8 @@
 Each process queries its own local copy. To share tables across services,
 point them at the same bucket and prefix.
 
+For the design behind this library, see [Building an In-Memory Database Backed by S3](https://kelindar.dev/posts/2026/12/s3-backed-tables/).
+
 ## Features
 
 - **Concurrent writers** merge changes by field. One service can update a
