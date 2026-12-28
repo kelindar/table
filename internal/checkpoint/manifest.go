@@ -2,9 +2,7 @@
 package checkpoint
 
 import (
-	"errors"
 	"fmt"
-	"io"
 	"math"
 	"math/bits"
 	"slices"
@@ -16,8 +14,6 @@ import (
 )
 
 const (
-	// ShardedPointerTag identifies a multipart pointer.
-	ShardedPointerTag = 6
 	// ManifestTag identifies the shard list and metadata.
 	ManifestTag = 7
 	// Target is the preferred maximum shard size in bytes.
@@ -32,9 +28,8 @@ type Pointer struct {
 
 // Manifest lists the ranges covered by a checkpoint.
 type Manifest struct {
-	Meta   codec.Checkpoint // Only single-object snapshots carry rows here.
-	Shards []Shard
-	// Appended so earlier readers can still decode the original fields.
+	Meta     codec.Checkpoint // Only single-object snapshots carry rows here.
+	Shards   []Shard
 	ParentID string
 }
 
@@ -79,19 +74,11 @@ func (p Pointer) Part(i uint32) string {
 	return fmt.Sprintf("%s.%d.bin", p.ID, i)
 }
 
-// Decode reads current and legacy manifest layouts.
+// Decode reads a sharded checkpoint manifest.
 func Decode(data []byte) (Manifest, error) {
 	var m Manifest
 	if err := codec.Unpack(ManifestTag, data, &m); err != nil {
-		// Original v9 manifests end immediately after the shard list.
-		var legacy struct {
-			Meta   codec.Checkpoint
-			Shards []Shard
-		}
-		if !errors.Is(err, io.EOF) || codec.Unpack(ManifestTag, data, &legacy) != nil {
-			return Manifest{}, fmt.Errorf("table: decode checkpoint manifest: %w", err)
-		}
-		m = Manifest{Meta: legacy.Meta, Shards: legacy.Shards}
+		return Manifest{}, fmt.Errorf("table: decode checkpoint manifest: %w", err)
 	}
 	return m, nil
 }

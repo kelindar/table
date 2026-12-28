@@ -5,7 +5,6 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/kelindar/table/internal/codec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -21,14 +20,9 @@ func TestRowSizeLimit(t *testing.T) {
 	}
 }
 
-func TestStoredColumns(t *testing.T) {
-	stored := map[string]string{"s": "ENUM('b','a')", "n": "NUMBER", "d": "DATE"}
-	data, err := codec.Pack(ObjectTag, stored)
+func TestDictionary(t *testing.T) {
+	_, defs, err := Compile(map[string]string{"s": "TEXT IN ('b','a')"})
 	require.NoError(t, err)
-	canonical, defs, err := Decode(data)
-	require.NoError(t, err)
-	assert.Equal(t, map[string]string{"s": "TEXT CHECK (s IN ('b','a'))", "n": "REAL", "d": "DATETIME"}, canonical)
-	assert.Equal(t, Hash(map[string]string{"d": "DATETIME", "n": "REAL", "s": stored["s"]}, nil), Hash(canonical, defs))
 	d := defs["s"]
 	value, ok := d.TextCell("a")
 	require.True(t, ok)
@@ -38,43 +32,14 @@ func TestStoredColumns(t *testing.T) {
 	assert.Equal(t, "a", d.Resolve(value).Text)
 	_, ok = d.TextCell("c")
 	assert.False(t, ok)
-	// Compile stops at the first invalid column. Check every stored alias.
-	for id, decl := range stored {
-		_, _, err := Compile(map[string]string{id: decl})
-		assert.ErrorIs(t, err, ErrInvalid, decl)
-	}
 }
 
-func TestDecode(t *testing.T) {
-	for _, kind := range []Type{Text, Real, DateTime, Dictionary} {
-		data, err := codec.Pack(legacyTag, map[string]Type{"x": kind})
-		require.NoError(t, err)
-		_, defs, err := Decode(data)
-		if kind == Dictionary {
-			assert.ErrorIs(t, err, ErrInvalid)
-		} else {
-			require.NoError(t, err)
-			assert.Equal(t, kind, defs["x"].Kind)
-		}
-		_, _, err = Decode(data[:len(data)-1])
-		assert.Error(t, err)
+func TestInvalidSchema(t *testing.T) {
+	for _, decl := range []string{"ENUM('b','a')", "NUMBER", "DATE"} {
+		_, _, err := Compile(map[string]string{"s": decl})
+		require.ErrorIs(t, err, ErrInvalid)
 	}
-	_, _, err := Decode(nil)
-	assert.Error(t, err)
-	_, _, err = Compile(nil)
-	assert.ErrorIs(t, err, ErrInvalid)
+	_, _, err := Compile(nil)
+	require.ErrorIs(t, err, ErrInvalid)
 	assert.Positive(t, RowSizeLimit(map[string]string{"x": "TEXT"}, 32))
-}
-
-func TestVectorMigration(t *testing.T) {
-	for _, decl := range []string{"VECTOR8(30)", "VECTOR32(30)", "VECTOR(30)", "VECTOR16(30)", "TEXT"} {
-		data, err := codec.Pack(previousTag, map[string]string{"v": decl})
-		require.NoError(t, err)
-		_, _, err = Decode(data)
-		if decl == "TEXT" || decl == "VECTOR16(30)" {
-			require.NoError(t, err)
-		} else {
-			require.ErrorIs(t, err, ErrInvalid)
-		}
-	}
 }

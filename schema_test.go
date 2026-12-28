@@ -51,20 +51,6 @@ func TestSchemaTypes(t *testing.T) {
 			assert.ErrorIs(t, err, ErrInvalidSchema)
 		})
 	}
-	for _, k := range []Type{TypeText, TypeReal, TypeDateTime, 4} {
-		data, err := codec.Pack(1, map[string]Type{"a": k})
-		require.NoError(t, err)
-		s, _, err := decodeSchemaObject(data)
-		if k == 4 {
-			assert.ErrorIs(t, err, ErrInvalidSchema)
-			continue
-		}
-		require.NoError(t, err)
-		assert.Equal(t, []string{"", textType, realType, dateTimeType}[k], s["a"])
-		data[10]++
-		_, _, err = decodeSchemaObject(data)
-		assert.Error(t, err)
-	}
 }
 
 func TestTypedRows(t *testing.T) {
@@ -153,24 +139,6 @@ func TestTypedValidation(t *testing.T) {
 	assert.ErrorIs(t, err, ErrInvalidValue)
 }
 
-func TestStoredSchema(t *testing.T) {
-	stored := Schema{"s": "ENUM('on','off')"}
-	canonical, defs, err := decodeSchemaObject(mustPackSchema(t, stored))
-	require.NoError(t, err)
-	assert.Equal(t, Schema{"s": "TEXT CHECK (s IN ('on','off'))"}, canonical)
-
-	wire := Schema{"s": stored["s"]}
-	assert.Equal(t, schemaHash(wire), defs.hash(canonical))
-	for _, name := range stored {
-		_, _, err := Schema{"x": name}.compile()
-		assert.ErrorIs(t, err, ErrInvalidSchema, name)
-	}
-	for _, bad := range []string{"ENUM('a','a')", "VECTOR(0)"} {
-		_, _, err := decodeSchemaObject(mustPackSchema(t, Schema{"x": bad}))
-		assert.ErrorIs(t, err, ErrInvalidSchema, bad)
-	}
-}
-
 func TestColumnChecks(t *testing.T) {
 	for _, tc := range []struct {
 		decl    string
@@ -225,11 +193,14 @@ func TestCheckEdits(t *testing.T) {
 	assert.JSONEq(t, `{"x":2}`, string(raw))
 }
 
-func TestEnumUpgrade(t *testing.T) {
+func TestPreservedHash(t *testing.T) {
 	ctx := t.Context()
 	server, bucket := testBucket(t)
 	legacy := Schema{statusField: "ENUM('new','done')"}
-	server.PutObject("upgrade/tables/items/schema.bin", mustPackSchema(t, legacy))
+	canonical := Schema{statusField: "TEXT CHECK (status IN ('new','done'))"}
+	raw, err := codec.Pack(schemaTag, diskSchema{canonical, schemaHash(legacy)})
+	require.NoError(t, err)
+	server.PutObject("upgrade/tables/items/schema.bin", raw)
 	m := mutation{ID: "row", Stamp: stamp{Physical: 1, Actor: "old"}, Existence: existenceVisible, Field: statusField, Value: cell{Type: 4, Number: 1}}
 	data, err := codec.Pack(objectSegment, segment{ID: "old", SchemaHash: schemaHash(legacy), Mutations: []mutation{m}})
 	require.NoError(t, err)
@@ -250,7 +221,7 @@ func TestEnumUpgrade(t *testing.T) {
 	defer func() { assert.NoError(t, peer.Close(ctx)) }()
 	reopened := mustOpen(ctx, t, peer, "items", nil)
 	require.Equal(t, tbl.hash, reopened.hash)
-	require.Empty(t, reopened.fields[statusField].Stored)
+	require.Equal(t, schemaHash(legacy), reopened.hash)
 	got := mustRead(ctx, t, reopened, "row")
 	label, ok = got.Get[string](statusField)
 	require.True(t, ok)
@@ -306,9 +277,6 @@ func BenchmarkColumnCheck(b *testing.B) {
 	}
 }
 
-func schemaHash(s Schema) uint64                             { return column.Hash(s, nil) }
-func decodeSchemaObject(data []byte) (Schema, fields, error) { return column.Decode(data) }
-
 func TestSchemaHash(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -347,14 +315,6 @@ func TestSchemaRoundTrip(t *testing.T) {
 	require.NoError(t, store.Close(ctx))
 }
 
-func TestSchemaVersion(t *testing.T) {
-	data, err := codec.Pack(objectSchema, testSchema())
-	require.NoError(t, err)
-	data[4] = 8
-	_, _, err = decodeSchemaObject(data)
-	assert.Error(t, err, "obsolete schemas must be rejected")
-}
-
 func BenchmarkSchemaHash(b *testing.B) {
 	for _, width := range []int{2, 16, 64} {
 		b.Run(fmt.Sprintf("fields-%d", width), func(b *testing.B) {
@@ -388,20 +348,17 @@ func TestSchemaValidation(t *testing.T) {
 }
 
 func TestSchemaCorruption(t *testing.T) {
-	badVersion, err := codec.Pack(objectSchema, testSchema())
-	require.NoError(t, err)
+	badVersion := mustPackSchema(t, testSchema())
 	badVersion[4]++
-	_, _, err = decodeSchemaObject(badVersion)
+	_, _, err := decodeSchemaObject(badVersion)
 	assert.Error(t, err)
 
-	badHash, err := codec.Pack(objectSchema, testSchema())
-	require.NoError(t, err)
+	badHash := mustPackSchema(t, testSchema())
 	badHash[10]++
 	_, _, err = decodeSchemaObject(badHash)
 	assert.Error(t, err)
 
-	invalidSchema, err := codec.Pack(objectSchema, Schema{})
-	require.NoError(t, err)
+	invalidSchema := mustPackSchema(t, Schema{})
 	_, _, err = decodeSchemaObject(invalidSchema)
 	assert.ErrorIs(t, err, ErrInvalidSchema)
 }

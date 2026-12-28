@@ -484,7 +484,11 @@ func TestVersionIndex(t *testing.T) {
 	for _, pins := range []map[Version]snapshot{
 		{0: {}}, {2: {}}, {1: {Head: checkpoint.Pointer{ID: ".."}}}, {1: {Segments: []string{"../escape.bin"}}},
 	} {
-		data, err := codec.Pack(version.LegacyTag, pins)
+		var c version.Catalog
+		for v, p := range pins {
+			c.Tail = c.Tail.Add(uint64(v), p.Head, checkpoint.Pointer{}, p.Segments)
+		}
+		data, err := codec.Pack(version.HistoryTag, c)
 		require.NoError(t, err)
 		head := checkpoint.Pointer{ID: "bad", Parts: 1}
 		server.PutObject(items.key("checkpoints/"+head.Part(0)), data)

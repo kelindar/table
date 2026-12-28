@@ -8,7 +8,6 @@ import (
 	"maps"
 
 	"github.com/kelindar/table/internal/codec"
-	column "github.com/kelindar/table/internal/schema"
 )
 
 func (t *Table) maxValueBytes() int {
@@ -28,9 +27,8 @@ type diskSchema struct {
 }
 
 type layout struct {
-	fields  fields
-	hash    uint64
-	upgrade string
+	fields fields
+	hash   uint64
 }
 
 func (t *Table) loadSchema(ctx context.Context) error {
@@ -48,23 +46,23 @@ func (s *Store) readSchema(ctx context.Context, id string) (Schema, layout, erro
 	if err := ctx.Err(); err != nil {
 		return nil, layout{}, err
 	}
-	data, etag, err := s.storage.ReadVersion(ctx, s.key(id, "schema.bin"))
+	data, _, err := s.storage.ReadVersion(ctx, s.key(id, "schema.bin"))
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return nil, layout{}, ErrNotFound
 	case err != nil:
 		return nil, layout{}, fmt.Errorf("table: read schema: %w", err)
 	}
-	if len(data) > 5 && data[5] == schemaTag {
-		var disk diskSchema
-		if err := codec.Unpack(schemaTag, data, &disk); err != nil {
-			return nil, layout{}, err
-		}
-		schema, defs, err := disk.Columns.compile()
-		return schema, layout{fields: defs, hash: disk.Hash}, err
+	return decodeSchemaObject(data)
+}
+
+func decodeSchemaObject(data []byte) (Schema, layout, error) {
+	var disk diskSchema
+	if err := codec.Unpack(schemaTag, data, &disk); err != nil {
+		return nil, layout{}, storageError(data, err, 1, 6, 17)
 	}
-	schema, defs, err := column.Decode(data)
-	return schema, layout{fields: defs, hash: column.Hash(schema, defs), upgrade: etag}, err
+	schema, defs, err := disk.Columns.compile()
+	return schema, layout{fields: defs, hash: disk.Hash}, err
 }
 
 // If another creator wins, use the persisted schema for validation.
@@ -73,7 +71,7 @@ func (s *Store) openSchema(ctx context.Context, id string, schema Schema, defs f
 	if schema == nil || !errors.Is(err, ErrNotFound) {
 		return stored, compiled, err
 	}
-	hash := defs.hash(schema)
+	hash := schemaHash(schema)
 	data, err := codec.Pack(schemaTag, diskSchema{schema, hash})
 	switch {
 	case err != nil:

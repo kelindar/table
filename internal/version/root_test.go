@@ -13,30 +13,6 @@ const (
 	testIndexID = "index"
 )
 
-func TestRootUpgrade(t *testing.T) {
-	data, err := codec.Pack(11, struct {
-		Head            checkpoint.Pointer
-		Last            uint64
-		Index, Coverage checkpoint.Pointer
-	}{checkpoint.Pointer{ID: testHeadID}, 5, checkpoint.Pointer{ID: testIndexID, Parts: 1}, checkpoint.Pointer{ID: "coverage", Parts: 2}})
-	require.NoError(t, err)
-	var root Root[uint64]
-	require.True(t, root.decode(data))
-	require.True(t, root.validIndex())
-	require.EqualValues(t, 5, root.Last)
-	require.EqualValues(t, 2, root.Coverage.Parts)
-	require.Zero(t, root.Released)
-	data, err = codec.Pack(11, struct {
-		Head            checkpoint.Pointer
-		Last            uint64
-		Index, Coverage checkpoint.Pointer
-		Released        uint64
-	}{root.Head, root.Last, root.Index, root.Coverage, 2})
-	require.NoError(t, err)
-	require.True(t, root.decode(data))
-	require.EqualValues(t, 2, root.PendingRelease())
-}
-
 func TestRootBytes(t *testing.T) {
 	type number uint64
 	type live struct {
@@ -70,9 +46,8 @@ func TestRootBytes(t *testing.T) {
 			decoded, ok := DecodeRoot[number](got)
 			require.True(t, ok)
 			require.Equal(t, tc.root, decoded)
-			root, ok := DecodeRoot[number](want)
-			require.True(t, ok)
-			require.Equal(t, tc.root, root)
+			_, ok = DecodeRoot[number](want)
+			require.False(t, ok)
 		})
 	}
 	old, err := codec.Pack(8, struct {
@@ -81,10 +56,8 @@ func TestRootBytes(t *testing.T) {
 		Index checkpoint.Pointer
 	}{head, 3, index})
 	require.NoError(t, err)
-	root, ok := DecodeRoot[number](old)
-	require.True(t, ok)
-	require.Equal(t, Root[number]{Head: head, Last: 3, Index: index}, root)
-	require.Zero(t, root.PendingRelease())
+	_, ok := DecodeRoot[number](old)
+	require.False(t, ok)
 }
 
 func TestRootInvalid(t *testing.T) {

@@ -866,8 +866,7 @@ func TestStorageDirectBranches(t *testing.T) {
 	assert.ErrorIs(t, err, context.Canceled)
 
 	otherSchema := Schema{"other": "TEXT"}
-	otherData, err := codec.Pack(objectSchema, otherSchema)
-	require.NoError(t, err)
+	otherData := mustPackSchema(t, otherSchema)
 	server.PutObject("direct/tables/items/schema.bin", otherData)
 	assert.ErrorIs(t, table.loadSchema(ctx), ErrInvalidSchema)
 
@@ -957,14 +956,6 @@ func TestStorageTransportFailures(t *testing.T) {
 	_, err = badList.Open(ctx, "items", nil)
 	assert.Error(t, err)
 
-	versioned, err := codec.Pack(objectSchema, testSchema())
-	require.NoError(t, err)
-	versioned[4]++
-	_, _, err = decodeSchemaObject(versioned)
-	assert.Error(t, err)
-	_, _, err = decodeSchemaObject([]byte("bad"))
-	assert.Error(t, err)
-
 	assert.NoError(t, readerStore.Close(ctx))
 	assert.NoError(t, readStore.Close(ctx))
 	assert.NoError(t, writeStore.Close(ctx))
@@ -974,7 +965,7 @@ func TestStorageTransportFailures(t *testing.T) {
 
 func mustPackSchema(t *testing.T, schema Schema) []byte {
 	t.Helper()
-	data, err := codec.Pack(objectSchema, schema)
+	data, err := codec.Pack(schemaTag, diskSchema{schema, schemaHash(schema)})
 	require.NoError(t, err)
 	return data
 }

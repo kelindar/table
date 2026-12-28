@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
+
+	"github.com/kelindar/table/internal/codec"
 )
 
 type objectStore interface {
@@ -39,4 +41,14 @@ func (s *Store) key(id, suffix string) string {
 
 func (t *Table) key(suffix string) string {
 	return t.store.key(t.id, suffix)
+}
+
+// Only suggest upgrading a recognized, checksum-valid older object.
+func storageError(data []byte, err error, previous ...byte) error {
+	for _, tag := range previous {
+		if codec.Validate(tag, data) == nil {
+			return fmt.Errorf("table: open this table with v0.7.1 to upgrade its storage before using v0.8.0 or later: %w", err)
+		}
+	}
+	return err
 }

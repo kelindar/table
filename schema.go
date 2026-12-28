@@ -4,8 +4,6 @@ import (
 	column "github.com/kelindar/table/internal/schema"
 )
 
-const objectSchema = column.ObjectTag
-
 // Schema maps field IDs to TEXT, REAL, INTEGER, BOOLEAN, DATETIME, BLOB,
 // JSON, VECTOR4(n), VECTOR8(n) or VECTOR16(n).
 // Type names ignore case. Use a column CHECK or shorthand such as
@@ -48,6 +46,6 @@ func (s Schema) compile() (Schema, fields, error) {
 	return column.Compile(s)
 }
 
-func (defs fields) hash(s Schema) uint64 {
-	return column.Hash(s, defs)
+func schemaHash(s Schema) uint64 {
+	return column.Hash(s)
 }

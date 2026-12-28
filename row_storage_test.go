@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/kelindar/table/internal/checkpoint"
-	"github.com/kelindar/table/internal/codec"
 	rows "github.com/kelindar/table/internal/row"
 	column "github.com/kelindar/table/internal/schema"
 	"github.com/kelindar/table/internal/simd"
@@ -421,12 +420,6 @@ func TestRenamedFields(t *testing.T) {
 		_, _, err := Schema{"x": decl}.compile()
 		assert.ErrorIs(t, err, ErrInvalidSchema)
 	}
-	data, err := codec.Pack(objectSchema, Schema{"z": "NUMBER", "a": "DATE"})
-	require.NoError(t, err)
-	schema, defs, err := decodeSchemaObject(data)
-	require.NoError(t, err)
-	assert.Equal(t, Schema{"z": realType, "a": dateTimeType}, schema)
-	assert.Equal(t, uint64(0x82bf67602b1d2cd), defs.hash(schema))
 }
 
 func checkMergedRow(t *testing.T, row Row, schema Schema, value string, maxBytes int64) {

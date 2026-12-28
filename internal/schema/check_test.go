@@ -57,7 +57,7 @@ func FuzzColumnCheck(f *testing.F) {
 		if name == "" {
 			return
 		}
-		again, stored := storedColumn(id, name)
+		again, stored := parseColumn(id, name)
 		require.Equal(t, name, again)
 		assert.Equal(t, def.Kind, stored.Kind)
 		assert.Equal(t, def.Labels, stored.Labels)

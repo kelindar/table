@@ -2,9 +2,9 @@ package main
 
 import (
 	"context"
-	"encoding/json"
+
 	"fmt"
-	"os"
+
 	"runtime"
 	"testing"
 	"time"
@@ -165,37 +165,6 @@ func BenchmarkPinOpen(b *testing.B) {
 			b.ReportMetric(float64(gets)/float64(b.N), "gets/open")
 		})
 	}
-}
-
-func BenchmarkUpgrade(b *testing.B) {
-	ctx := b.Context()
-	var fixture struct {
-		Objects map[string][]byte
-		ID      string
-	}
-	check(json.Unmarshal(must(os.ReadFile("../testdata/v0.6.2.json")), &fixture))
-	server := serverFor(b)
-	var gets, puts uint64
-	for b.Loop() {
-		b.StopTimer()
-		server.Clear()
-		for key, data := range fixture.Objects {
-			server.PutObject(key, data)
-		}
-		s := must(table.New("s3://table-bench/sharded", table.WithBucket(bucketFor(server)), table.WithMaxObjectBytes(512)))
-		b.StartTimer()
-		items := must(s.Open(ctx, "items", nil))
-		b.StopTimer()
-		stats := s.Stats()
-		gets += uint64(stats.Gets)
-		puts += uint64(stats.Puts)
-		view := must(items.Version(ctx, 1))
-		must(view.Read(ctx, fixture.ID))
-		check(s.Close(ctx))
-		b.StartTimer()
-	}
-	b.ReportMetric(float64(gets)/float64(b.N), "gets/open")
-	b.ReportMetric(float64(puts)/float64(b.N), "puts/open")
 }
 
 // Include the local object server in process heap figures. Report its payload

@@ -51,48 +51,6 @@ func TestVersionGrowth(t *testing.T) {
 	}
 }
 
-func TestVersionLegacy(t *testing.T) {
-	ctx := t.Context()
-	server, _ := testBucket(t)
-	server.SetRequestLogging(false)
-	items := openShards(t, server.URL())
-	legacy := make(map[Version]snapshot)
-	var id string
-	for _, v := range []Version{1, 3, 5} {
-		row, _ := writeValues(t, items, ctx, id, map[string]any{scoreField: int(v)})
-		id = row.ID()
-		require.NoError(t, items.store.Flush(ctx))
-		names, err := items.segmentNames(ctx)
-		require.NoError(t, err)
-		legacy[v] = snapshot{Segments: names}
-	}
-	// A valid frame containing a truncated map must fail before migration.
-	bad, err := items.writeParts(ctx, version.LegacyTag, uint8(1))
-	require.NoError(t, err)
-	_, err = items.readCatalog(ctx, tableRoot{Last: 5, Index: bad})
-	require.Error(t, err)
-	index, err := items.writeParts(ctx, version.LegacyTag, legacy)
-	require.NoError(t, err)
-	data, err := codec.Pack(8, struct {
-		Head  checkpoint.Pointer
-		Last  Version
-		Index checkpoint.Pointer
-	}{Last: 5, Index: index})
-	require.NoError(t, err)
-	server.PutObject(items.key("checkpoint.bin"), data)
-	peer := openShards(t, server.URL())
-	checkScores(t, ctx, historical(t, peer, 3), map[string]int64{id: 3})
-	_, err = peer.Version(ctx, 4)
-	assert.ErrorIs(t, err, ErrNotFound)
-	require.NoError(t, peer.Unpin(ctx, 3))
-	require.EqualValues(t, 6, pin(t, peer))
-	require.NoError(t, peer.compact(ctx))
-	again := openShards(t, server.URL())
-	for v, score := range map[Version]int64{1: 1, 5: 5, 6: 5} {
-		checkScores(t, ctx, historical(t, again, v), map[string]int64{id: score})
-	}
-}
-
 func TestVersionSuffix(t *testing.T) {
 	ctx := t.Context()
 	server, _ := testBucket(t)
