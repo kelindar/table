@@ -126,6 +126,7 @@ type projection struct {
 	groups           *aggregate.Plan
 	counting, stream bool
 	wide             *widePlan
+	direct           scanPlan
 	seek             *column.Seek
 }
 
@@ -158,9 +159,6 @@ func (s *selection) run(ctx context.Context, b *binder, t *table.Table, n *ast.S
 		ctx = context.WithValue(ctx, column.Filters{}, b.filters)
 	}
 	reader := b.rowReader()
-	if s.order != nil {
-		ctx = context.WithValue(ctx, column.SeekKey{}, s.order)
-	}
 	if s.stream || s.order != nil {
 		// The driver owns the bound readers until Close. Release the input
 		// arguments and vector search cache once binding is complete.
@@ -329,6 +327,9 @@ func (s *selection) project(ctx context.Context, b *binder, n *ast.SelectStateme
 		}
 	default:
 		s.fields, err = b.Project(ctx, n.Columns, &s.out)
+		if b.schema != nil && b.mode == directSelect {
+			s.direct = planScan(s.fields)
+		}
 		if b.schema != nil && b.mode == directSelect && len(n.OrderingTerms) == 0 && stmt.Access.IDs == nil {
 			s.stream = true
 			s.wide = planWide(s.fields)

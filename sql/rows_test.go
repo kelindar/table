@@ -103,3 +103,32 @@ func TestIndexedScan(t *testing.T) {
 		require.Equal(t, int64(1<<53+1), saved)
 	}
 }
+
+func TestTrialGroups(t *testing.T) {
+	db, _ := database(t)
+	execSQL(t, db, "CREATE TABLE trials(arm INTEGER,bucket INTEGER,n INTEGER)")
+	const large = int64(1<<53 + 1)
+	execSQL(t, db, "INSERT INTO trials(arm,bucket,n) VALUES(?,0,2),(?,0,4),(?,0,5),(?,1,7)", large, large, large-1, large)
+	execSQL(t, db, "INSERT INTO trials(arm,n) VALUES(?,6)", large)
+	const q = "SELECT arm,bucket,count(*),sum(n),avg(n) FILTER(WHERE n>?) FROM trials GROUP BY arm,bucket ORDER BY arm,bucket"
+	for _, cut := range []int64{1, 3, 1} {
+		avg := 3.0
+		if cut == 3 {
+			avg = 4
+		}
+		rows := querySQL(t, db, q, cut)
+		for _, want := range [][5]any{
+			{large - 1, int64(0), int64(1), int64(5), float64(5)},
+			{large, nil, int64(1), int64(6), float64(6)},
+			{large, int64(0), int64(2), int64(6), avg},
+			{large, int64(1), int64(1), int64(7), float64(7)},
+		} {
+			require.True(t, rows.Next())
+			var got [5]any
+			require.NoError(t, rows.Scan(&got[0], &got[1], &got[2], &got[3], &got[4]))
+			assert.Equal(t, want, got)
+		}
+		assert.False(t, rows.Next())
+		require.NoError(t, rows.Err())
+	}
+}

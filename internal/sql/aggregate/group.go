@@ -198,6 +198,17 @@ func (p *Plan) lookup(row *table.RowReader, key []record.Value) (int, bool) {
 			return p.index.number(key[0])
 		}
 	}
+	if len(key) == 2 && p.keys[0].Integer != nil && p.keys[1].Integer != nil {
+		var k integerPair
+		k.left, k.hasLeft = p.keys[0].Integer(row)
+		k.right, k.hasRight = p.keys[1].Integer(row)
+		if i, ok := p.index.pairs[k]; ok {
+			return i, false
+		}
+		key[0] = record.Value{Int: k.left, Valid: k.hasLeft}
+		key[1] = record.Value{Int: k.right, Valid: k.hasRight}
+		return p.index.add(&p.index.pairs, k)
+	}
 	for i := range p.keys {
 		key[i] = p.keys[i].Borrow(row)
 	}
@@ -327,6 +338,7 @@ func (p *Plan) Reset() {
 		p.states = nil
 		p.keyData = nil
 	} else {
+		clear(p.index.pairs)
 		clear(p.index.numeric)
 		clear(p.index.multi)
 		p.index.missing = 0

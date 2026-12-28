@@ -20,13 +20,15 @@ type rowStream struct {
 	read          func([]driver.Value) error
 	order         *column.Seek
 	key, id       any
-	direct        *any
+	seek          seekContext
 	borrowed      any
+	raw           []byte
 	fields        []record.Expression
 	limit, offset int
 	next          func() (table.Row, bool)
 	reader        *table.RowReader
 	wide          *widePlan
+	scan          scanPlan
 	values        []any
 	projected     []any
 }
@@ -39,6 +41,7 @@ func (b *binder) streamFor(plan *selection, reader *table.RowReader) *rowStream 
 		s = &b.execution.stream
 	}
 	s.binder, s.reader = b, reader
+	s.scan = plan.direct
 	s.fields, s.order, s.wide = plan.fields, plan.order, plan.wide
 	s.limit, s.offset = plan.limit, plan.offset
 	return s
@@ -65,51 +68,81 @@ func (s *rowStream) reset() {
 		projected = nil
 	}
 	clear(projected)
-	*s = rowStream{values: values, read: s.read, projected: projected}
+	if cap(s.raw) > 64<<10 {
+		s.raw = nil
+	}
+	*s = rowStream{values: values, read: s.read, projected: projected, raw: s.raw}
+}
+
+// Cursor reads the seek only while opening. Keep the context wrapper
+// in the pooled stream and clear it with the rest of the cursor.
+type seekContext struct {
+	context.Context
+	order *column.Seek
+}
+
+func (c *seekContext) Value(key any) any {
+	if _, ok := key.(column.SeekKey); ok {
+		return c.order
+	}
+	return c.Context.Value(key)
+}
+
+func (s *rowStream) bindOrder() {
+	s.order.Offset = &s.offset
+	s.order.Limit = s.limit
+	s.order.KeysOnly = s.meter == nil
+	for i, f := range s.fields {
+		switch f.Name {
+		case s.order.Field:
+			s.order.Projection = &s.key
+			if s.scan.enabled {
+				s.scan.columns[i] = scanKeyValue
+			}
+		case "_id":
+			s.order.ProjectID = &s.id
+			if s.scan.enabled {
+				s.scan.columns[i] = scanID
+			}
+		default:
+			s.order.KeysOnly = false
+		}
+	}
+
+	// Projecting IDs already batches the keys and IDs together.
+	q := s.order
+	q.DirectInt = s.scan.enabled && s.meter == nil && !q.Text && q.Projection != nil && q.ProjectID == nil
+}
+
+func (s *rowStream) cursor(ctx context.Context, t *table.Table, out *Result, size int) error {
+	var err error
+	switch {
+	case s.order != nil:
+		s.bindOrder()
+		s.seek = seekContext{ctx, s.order}
+		s.next, out.Release, err = t.Cursor(&s.seek)
+	case s.match == nil && size > 0 && size <= 64:
+		s.next, err = t.Snapshot(ctx, size)
+	default:
+		s.next, out.Release, err = t.Cursor(ctx)
+	}
+	return err
 }
 
 func (s *rowStream) open(ctx context.Context, t *table.Table, out Result, size int) (Result, error) {
-	var err error
-	if s.order != nil {
-		s.order.Offset = &s.offset
-		s.order.Limit = s.limit
-		s.order.KeysOnly = s.meter == nil
-		for _, f := range s.fields {
-			switch f.Name {
-			case s.order.Field:
-				s.order.Projection = &s.key
-				s.order.DirectInt = len(s.fields) == 1 && !s.order.Text && s.meter == nil
-			case "_id":
-				s.order.ProjectID = &s.id
-			default:
-				s.order.KeysOnly = false
-			}
-		}
-	}
-	if s.order == nil && s.match == nil && size > 0 && size <= 64 {
-		s.next, err = t.Snapshot(ctx, size)
-	} else {
-		s.next, out.Release, err = t.Cursor(ctx)
-	}
-	if err != nil || s.next == nil && (s.order == nil || s.order.NextKey == nil) {
+	if err := s.cursor(ctx, t, &out, size); err != nil || s.next == nil && (s.order == nil || s.order.NextKey == nil) {
 		return Result{}, err
 	}
 	if s.order != nil {
 		// A successful seek covers the entire predicate. The heap fallback
 		// above still needs the ordinary filter.
 		s.match = nil
-		if s.order.NextKey != nil && len(s.fields) == 1 {
-			s.direct = s.order.Projection
-			if s.direct == nil {
-				s.direct = s.order.ProjectID
-			}
-		}
 		if s.meter != nil {
 			s.meter.Index = s.order.IndexName()
 		}
 	}
 	out.Next = s.rows(ctx)
-	if s.meter == nil && len(s.fields) == 1 && (s.direct != nil && s.order.DirectInt || s.fields[0].DirectBlob()) {
+	if s.meter == nil && s.scan.enabled {
 		out.Scanner = s
 	}
 	return out, nil
@@ -124,10 +157,6 @@ func (s *rowStream) rows(ctx context.Context) func([]driver.Value) error {
 		s.read = func(dest []driver.Value) error {
 			if err := s.advance(s.ctx); err != nil {
 				return err
-			}
-			if s.direct != nil {
-				dest[0] = s.directValue()
-				return nil
 			}
 			return s.project(dest)
 		}
@@ -148,23 +177,94 @@ func (s *rowStream) directValue() any {
 	if s.order.DirectInt {
 		// A destination such as *any may retain the key. Resume the
 		// ordinary batched boxing path for the rest of this cursor.
-		*s.direct = record.Box(s.order.IntValue, s.order.IntValid)
+		s.key = record.Box(s.order.IntValue, s.order.IntValid)
 		s.order.DirectInt = false
 	}
-	return *s.direct
+	return s.key
 }
 
-func (s *rowStream) ScanColumn(ctx driver.ScanContext, _ int, dest any) error {
-	if s.direct != nil {
-		if n, ok := dest.(*int64); ok && n != nil && s.order.DirectInt && s.order.IntValid {
-			*n = s.order.IntValue
-			return nil
+// Only simple columns can defer decoding to Scan. Expressions must still
+// run during Next so their errors are visible even when callers skip Scan.
+type scanKind uint8
+
+const cosineDistance = "cosine_distance"
+
+const (
+	_ scanKind = iota
+	scanKeyValue
+	scanID
+	scanBlob
+	scanInteger
+	scanReal
+)
+
+type scanPlan struct {
+	columns [7]scanKind
+	blobs   int8
+	enabled bool
+}
+
+func planScan(fields []record.Expression) (p scanPlan) {
+	if len(fields) == 0 || len(fields) > len(p.columns) {
+		return p
+	}
+	for i, f := range fields {
+		switch {
+		case f.Name == "" || f.Kind == kindVector || f.Kind == kindJSON || f.Name == cosineDistance:
+			return scanPlan{}
+		case f.DirectBlob():
+			p.columns[i] = scanBlob
+			p.blobs++
+		case f.Integer != nil:
+			p.columns[i] = scanInteger
+		case f.Number != nil:
+			p.columns[i] = scanReal
+		}
+	}
+	p.enabled = true
+	return p
+}
+
+func assignNumber[T int64 | float64](ctx driver.ScanContext, dest any, v T, valid bool) error {
+	if ptr, ok := dest.(*T); ok && ptr != nil && valid {
+		*ptr = v
+		return nil
+	}
+	return sql.ConvertAssign(ctx, dest, record.Box(v, valid))
+}
+
+func (s *rowStream) ScanColumn(ctx driver.ScanContext, i int, dest any) error {
+	f := &s.fields[i]
+	switch s.scan.columns[i] {
+	case scanKeyValue:
+		if n, ok := dest.(*int64); ok && n != nil {
+			if s.order.DirectInt && s.order.IntValid {
+				*n = s.order.IntValue
+				return nil
+			}
+			if v, valid := s.key.(int64); valid {
+				*n = v
+				return nil
+			}
 		}
 		return sql.ConvertAssign(ctx, dest, s.directValue())
+	case scanID:
+		return sql.ConvertAssign(ctx, dest, s.id)
+	case scanInteger:
+		v, ok := f.Integer(s.reader)
+		return assignNumber(ctx, dest, v, ok)
+	case scanReal:
+		v, ok := f.Number(s.reader)
+		return assignNumber(ctx, dest, v, ok)
+	case scanBlob:
+		return s.scanBlob(ctx, i, dest)
+	default:
+		return sql.ConvertAssign(ctx, dest, f.Value(s.reader))
 	}
-	name := s.fields[0].Name
-	// []byte owns the result. Copy directly from storage and leave RawBytes
-	// and user-defined scanners on the private, reusable buffer path.
+}
+
+func (s *rowStream) scanBlob(ctx driver.ScanContext, i int, dest any) error {
+	name := s.fields[i].Name
 	if ptr, ok := dest.(*[]byte); ok && ptr != nil {
 		data, valid := s.reader.Get[codec.Blob](name)
 		if !valid {
@@ -174,7 +274,25 @@ func (s *rowStream) ScanColumn(ctx driver.ScanContext, _ int, dest any) error {
 		*ptr = append([]byte{}, data.Bytes...)
 		return nil
 	}
-	return sql.ConvertAssign(ctx, dest, s.blob(0, name))
+	if ptr, ok := dest.(*sql.RawBytes); ok && ptr != nil && s.scan.blobs == 1 {
+		data, valid := s.reader.Get[codec.Blob](name)
+		switch {
+		case !valid:
+			*ptr = nil
+		case data.Private:
+			raw := data.Bytes
+			*ptr = raw[:len(raw):len(raw)]
+		default:
+			// Keep shared storage immutable, even if the caller edits RawBytes.
+			if s.raw == nil {
+				s.raw = []byte{}
+			}
+			s.raw = append(s.raw[:0], data.Bytes...)
+			*ptr = s.raw[:len(s.raw):len(s.raw)]
+		}
+		return nil
+	}
+	return sql.ConvertAssign(ctx, dest, s.blob(i, name))
 }
 
 func (s *rowStream) project(dest []driver.Value) error {
@@ -193,7 +311,7 @@ func (s *rowStream) project(dest []driver.Value) error {
 		for i, f := range s.fields {
 			switch {
 			case s.order != nil && f.Name == s.order.Field:
-				dest[i] = s.key
+				dest[i] = s.directValue()
 			case s.order != nil && f.Name == "_id":
 				dest[i] = s.id
 			case f.DirectBlob():
@@ -220,9 +338,9 @@ func (s *rowStream) blob(i int, name string) any {
 		return nil
 	}
 	raw := data.Bytes
-	// A single projection cannot alias a sibling column. Limit the
+	// A single BLOB cannot alias a sibling BLOB. Limit the
 	// borrowed slice to this value, including its capacity.
-	if data.Private && len(s.fields) == 1 && len(raw) > 0 {
+	if data.Private && (len(s.fields) == 1 || s.scan.blobs == 1) && len(raw) > 0 {
 		if prev, ok := s.borrowed.([]byte); !ok || len(prev) != len(raw) || &prev[0] != &raw[0] {
 			s.borrowed = raw[:len(raw):len(raw)]
 		}
@@ -322,7 +440,7 @@ func planWide(fields []record.Expression) *widePlan {
 			p.id = i
 			continue
 		}
-		if _, dup := p.columns[f.Name]; dup || f.Name == "" || f.Name == "cosine_distance" || f.Kind == "json" {
+		if _, dup := p.columns[f.Name]; dup || f.Name == "" || f.Name == cosineDistance || f.Kind == kindJSON {
 			return nil
 		}
 		if f.Kind == "blob" {
