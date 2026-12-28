@@ -1,14 +1,10 @@
-// Package search implements text matching and nearest-first result ordering.
+// Package search implements text matching.
 package search
 
 import (
-	"iter"
 	"regexp"
 	"strings"
 	"unicode/utf8"
-
-	"github.com/kelindar/table/internal/column"
-	"github.com/kelindar/table/internal/heap"
 )
 
 // Text compiles a case-sensitive substring or a whole-string wildcard pattern.
@@ -54,25 +50,6 @@ func wildcard(pattern, many, one string) (func(string) bool, error) {
 	quoted = strings.ReplaceAll(quoted, regexp.QuoteMeta(many), ".*")
 	quoted = strings.ReplaceAll(quoted, regexp.QuoteMeta(one), ".")
 	return matcher("(?s)^" + quoted + "$")
-}
-
-// Hit keeps the immutable block reference or delta payload, never the decoded vector.
-type Hit struct {
-	Base     *column.Ref
-	ID       string
-	Payload  []byte
-	Distance float64
-}
-
-// Nearest consumes hits in place. Heap construction is linear, and each
-// requested result costs log(n). An early break leaves the rest unordered.
-func Nearest(hits []Hit) iter.Seq[Hit] {
-	return heap.Ordered(hits, func(i, j int) bool {
-		if hits[i].Distance == hits[j].Distance {
-			return hits[i].ID < hits[j].ID
-		}
-		return hits[i].Distance < hits[j].Distance
-	})
 }
 
 // Pattern compiles LIKE with an optional escape character and case folding.

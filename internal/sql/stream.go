@@ -89,6 +89,9 @@ func (c *seekContext) Value(key any) any {
 }
 
 func (s *rowStream) bindOrder() {
+	if s.execution != nil {
+		s.order.Scratch = &s.execution.cursor
+	}
 	s.order.Offset = &s.offset
 	s.order.Limit = s.limit
 	s.order.KeysOnly = s.meter == nil
@@ -109,9 +112,11 @@ func (s *rowStream) bindOrder() {
 		}
 	}
 
-	// Projecting IDs already batches the keys and IDs together.
 	q := s.order
-	q.DirectInt = s.scan.enabled && s.meter == nil && !q.Text && q.Projection != nil && q.ProjectID == nil
+	if !q.KeysOnly && s.scan.enabled && s.meter == nil {
+		q.Reader = s.reader
+	}
+	q.DirectInt = s.scan.enabled && s.meter == nil && !q.Text && q.Projection != nil
 }
 
 func (s *rowStream) cursor(ctx context.Context, t *table.Table, out *Result, size int) error {
@@ -130,7 +135,7 @@ func (s *rowStream) cursor(ctx context.Context, t *table.Table, out *Result, siz
 }
 
 func (s *rowStream) open(ctx context.Context, t *table.Table, out Result, size int) (Result, error) {
-	if err := s.cursor(ctx, t, &out, size); err != nil || s.next == nil && (s.order == nil || s.order.NextKey == nil) {
+	if err := s.cursor(ctx, t, &out, size); err != nil || s.next == nil && (s.order == nil || s.order.NextDirect == nil) {
 		return Result{}, err
 	}
 	if s.order != nil {
@@ -167,20 +172,24 @@ func (s *rowStream) rows(ctx context.Context) func([]driver.Value) error {
 // Direct scans keep the index key unboxed until the destination is known.
 // Next remains available for ordinary driver and engine consumers.
 func (s *rowStream) NextRow() error {
+	s.raw = s.raw[:0]
 	if err := s.advance(s.ctx); err != nil {
 		return Failure("execution", err)
 	}
 	return nil
 }
 
-func (s *rowStream) directValue() any {
+func (s *rowStream) directValue(value *any) any {
 	if s.order.DirectInt {
 		// A destination such as *any may retain the key. Resume the
 		// ordinary batched boxing path for the rest of this cursor.
 		s.key = record.Box(s.order.IntValue, s.order.IntValid)
+		if s.order.ProjectID != nil {
+			s.id = s.order.IDValue
+		}
 		s.order.DirectInt = false
 	}
-	return s.key
+	return *value
 }
 
 // Only simple columns can defer decoding to Scan. Expressions must still
@@ -225,37 +234,75 @@ func planScan(fields []record.Expression) (p scanPlan) {
 	return p
 }
 
-func assignNumber[T int64 | float64](ctx driver.ScanContext, dest any, v T, valid bool) error {
-	if ptr, ok := dest.(*T); ok && ptr != nil && valid {
-		*ptr = v
-		return nil
+// Check the sign as well as the round trip. A negative int64 can round
+// trip through uint64. Let database/sql report all conversion errors.
+func storeInteger[T int | int8 | int16 | int32 | int64 | uint | uint8 | uint16 | uint32 | uint64](ptr *T, v int64) bool {
+	n := T(v)
+	if ptr == nil || int64(n) != v || (n < 0) != (v < 0) {
+		return false
 	}
-	return sql.ConvertAssign(ctx, dest, record.Box(v, valid))
+	*ptr = n
+	return true
+}
+
+func scanIntegerValue(dest any, v int64) bool {
+	if ptr, ok := dest.(*int64); ok {
+		return storeInteger(ptr, v)
+	}
+	return scanOtherInteger(dest, v)
+}
+
+func scanOtherInteger(dest any, v int64) bool {
+	switch ptr := dest.(type) {
+	case *int:
+		return storeInteger(ptr, v)
+	case *uint32:
+		return storeInteger(ptr, v)
+	case *uint64:
+		return storeInteger(ptr, v)
+	case *int32:
+		return storeInteger(ptr, v)
+	case *uint:
+		return storeInteger(ptr, v)
+	case *int8:
+		return storeInteger(ptr, v)
+	case *int16:
+		return storeInteger(ptr, v)
+	case *uint8:
+		return storeInteger(ptr, v)
+	case *uint16:
+		return storeInteger(ptr, v)
+	}
+	return false
 }
 
 func (s *rowStream) ScanColumn(ctx driver.ScanContext, i int, dest any) error {
 	f := &s.fields[i]
 	switch s.scan.columns[i] {
 	case scanKeyValue:
-		if n, ok := dest.(*int64); ok && n != nil {
-			if s.order.DirectInt && s.order.IntValid {
-				*n = s.order.IntValue
-				return nil
-			}
-			if v, valid := s.key.(int64); valid {
-				*n = v
-				return nil
-			}
+		if s.order.DirectInt && s.order.IntValid && scanIntegerValue(dest, s.order.IntValue) {
+			return nil
 		}
-		return sql.ConvertAssign(ctx, dest, s.directValue())
+		return sql.ConvertAssign(ctx, dest, s.directValue(&s.key))
 	case scanID:
-		return sql.ConvertAssign(ctx, dest, s.id)
+		if id, ok := dest.(*string); ok && id != nil && s.order.DirectInt {
+			*id = s.order.IDValue
+			return nil
+		}
+		return sql.ConvertAssign(ctx, dest, s.directValue(&s.id))
 	case scanInteger:
 		v, ok := f.Integer(s.reader)
-		return assignNumber(ctx, dest, v, ok)
+		if ok && scanIntegerValue(dest, v) {
+			return nil
+		}
+		return sql.ConvertAssign(ctx, dest, record.Box(v, ok))
 	case scanReal:
 		v, ok := f.Number(s.reader)
-		return assignNumber(ctx, dest, v, ok)
+		if ptr, valid := dest.(*float64); valid && ptr != nil && ok {
+			*ptr = v
+			return nil
+		}
+		return sql.ConvertAssign(ctx, dest, record.Box(v, ok))
 	case scanBlob:
 		return s.scanBlob(ctx, i, dest)
 	default:
@@ -274,12 +321,12 @@ func (s *rowStream) scanBlob(ctx driver.ScanContext, i int, dest any) error {
 		*ptr = append([]byte{}, data.Bytes...)
 		return nil
 	}
-	if ptr, ok := dest.(*sql.RawBytes); ok && ptr != nil && s.scan.blobs == 1 {
+	if ptr, ok := dest.(*sql.RawBytes); ok && ptr != nil {
 		data, valid := s.reader.Get[codec.Blob](name)
 		switch {
 		case !valid:
 			*ptr = nil
-		case data.Private:
+		case data.Private && s.scan.blobs == 1:
 			raw := data.Bytes
 			*ptr = raw[:len(raw):len(raw)]
 		default:
@@ -287,8 +334,9 @@ func (s *rowStream) scanBlob(ctx driver.ScanContext, i int, dest any) error {
 			if s.raw == nil {
 				s.raw = []byte{}
 			}
-			s.raw = append(s.raw[:0], data.Bytes...)
-			*ptr = s.raw[:len(s.raw):len(s.raw)]
+			start := len(s.raw)
+			s.raw = append(s.raw, data.Bytes...)
+			*ptr = s.raw[start:len(s.raw):len(s.raw)]
 		}
 		return nil
 	}
@@ -311,9 +359,9 @@ func (s *rowStream) project(dest []driver.Value) error {
 		for i, f := range s.fields {
 			switch {
 			case s.order != nil && f.Name == s.order.Field:
-				dest[i] = s.directValue()
+				dest[i] = s.directValue(&s.key)
 			case s.order != nil && f.Name == "_id":
-				dest[i] = s.id
+				dest[i] = s.directValue(&s.id)
 			case f.DirectBlob():
 				dest[i] = s.blob(i, f.Name)
 			default:
@@ -353,28 +401,26 @@ func (s *rowStream) blob(i int, name string) any {
 	// headers can share storage because Next ends the previous borrow.
 	i *= 2
 	buf, ok := s.values[i].([]byte)
-	if !ok || len(buf) != len(raw) {
-		prev, valid := s.values[i+1].([]byte)
-		if valid && len(prev) == len(raw) {
-			s.values[i], s.values[i+1] = s.values[i+1], s.values[i]
-			buf = prev
-		} else {
-			buf = resizeBlob(buf, prev, len(raw))
-			s.values[i+1], s.values[i] = s.values[i], buf
-		}
+	if ok && len(buf) == len(raw) {
+		copy(buf, raw)
+		return s.values[i]
 	}
-	copy(buf, raw)
-	return s.values[i]
-}
-
-func resizeBlob(buf, prev []byte, size int) []byte {
+	prev, valid := s.values[i+1].([]byte)
+	if valid && len(prev) == len(raw) {
+		copy(prev, raw)
+		s.values[i], s.values[i+1] = s.values[i+1], s.values[i]
+		return s.values[i]
+	}
 	if cap(prev) > cap(buf) {
 		buf = prev
 	}
-	if buf == nil || cap(buf) < size {
-		return make([]byte, size)
+	if buf == nil || cap(buf) < len(raw) {
+		buf = make([]byte, len(raw))
 	}
-	return buf[:size]
+	buf = buf[:len(raw)]
+	copy(buf, raw)
+	s.values[i+1], s.values[i] = s.values[i], buf
+	return s.values[i]
 }
 
 func (s *rowStream) advance(ctx context.Context) error {
@@ -382,8 +428,8 @@ func (s *rowStream) advance(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if s.order != nil && s.order.NextKey != nil {
-			if !s.order.NextKey() {
+		if s.order != nil && s.order.NextDirect != nil {
+			if !s.order.NextDirect() {
 				break
 			}
 			s.limit--
@@ -392,16 +438,6 @@ func (s *rowStream) advance(ctx context.Context) error {
 		row, ok := s.next()
 		if !ok {
 			break
-		}
-		if s.order != nil && s.meter == nil {
-			if s.offset > 0 {
-				s.offset--
-				continue
-			}
-			s.reader.Reset(row)
-			s.binder.key.name = ""
-			s.limit--
-			return nil
 		}
 		matched, err := s.accept(s.reader, &row)
 		switch {

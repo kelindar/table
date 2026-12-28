@@ -7,6 +7,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kelindar/s3"
+	"github.com/kelindar/s3/aws"
+	"github.com/kelindar/s3/mock"
 	"github.com/kelindar/table"
 	"github.com/kelindar/table/internal/sql/limit"
 	"github.com/kelindar/table/internal/sql/record"
@@ -22,6 +25,7 @@ func TestGroupAllocations(t *testing.T) {
 		inputs:     []record.Expression{{Kind: "number", Number: func(*table.RowReader) (float64, bool) { return score, true }}},
 		aggregates: []aggregate{{reducer: reducers.Lookup("count"), kind: "integer", input: -1}, {reducer: reducers.Lookup("sum"), kind: "number", input: 0}, {reducer: reducers.Lookup("max"), kind: "number", input: 0}},
 		scratch:    make([]record.Value, 2),
+		loaded:     make([]bool, 2),
 	}
 	for i := range 10 {
 		score = float64(i)
@@ -83,6 +87,10 @@ func (b *numbers) Expr(_ context.Context, x ast.Expr) (record.Expression, error)
 		return record.Expression{}, errors.New("expected column")
 	}
 	switch id.Name {
+	case "price":
+		return record.Expression{Name: id.Name, Kind: kindNumber, Number: func(*table.RowReader) (float64, bool) {
+			return float64(b.n) / 2, b.n != 4
+		}}, nil
 	case "missing":
 		return record.Expression{}, errors.New(unknownColumn)
 	case "v":
@@ -366,8 +374,14 @@ func TestIntegerPairs(t *testing.T) {
 		}}
 	}
 	p := Plan{keys: []record.Expression{field(&left), field(&right)}, scratch: make([]record.Value, 2)}
+	// Cross the small-group threshold and look up the original keys again.
+	pairs := [][2]*int64{
+		{nil, nil}, {nil, new(int64(0))}, {new(int64(0)), nil}, {new(int64(0)), new(int64(0))},
+		{new(int64(1 << 53)), new(int64(-1))}, {new(int64(1<<53 + 1)), new(int64(-1))},
+		{new(int64(2)), nil}, {new(int64(3)), nil}, {new(int64(4)), nil}, {new(int64(5)), nil},
+	}
 	for range 2 {
-		for i, pair := range [][2]*int64{{nil, nil}, {nil, new(int64(0))}, {new(int64(0)), nil}, {new(int64(0)), new(int64(0))}, {new(int64(1 << 53)), new(int64(-1))}, {new(int64(1<<53 + 1)), new(int64(-1))}} {
+		for i, pair := range pairs {
 			left, right = pair[0], pair[1]
 			for range 2 {
 				require.NoError(t, p.Add(nil))
@@ -376,8 +390,121 @@ func TestIntegerPairs(t *testing.T) {
 			assert.Equal(t, left != nil, p.keyData[2*i].Valid)
 			assert.Equal(t, right != nil, p.keyData[2*i+1].Valid)
 		}
-		assert.Len(t, p.index.pairs, 6)
+		for _, pair := range pairs {
+			left, right = pair[0], pair[1]
+			require.NoError(t, p.Add(nil))
+		}
+		require.Equal(t, len(pairs), p.Rows)
+		assert.Len(t, p.index.pairs, len(pairs))
 		assert.Empty(t, p.index.multi)
 		p.Reset()
+	}
+}
+
+func TestFilterReuse(t *testing.T) {
+	for _, numeric := range []bool{true, false} {
+		b := &numbers{named: numeric}
+		p, err := b.plan(t, "count(*) FILTER(WHERE n+0>1),sum(n) FILTER(WHERE n+0>1),avg(n) FILTER(WHERE n+0>1)")
+		require.NoError(t, err)
+		require.Len(t, p.filters, 1)
+		calls, reads := 0, 0
+		p.filters[0].match = func(*table.RowReader) bool { calls++; return b.n > 1 }
+		p.inputs[0].Integer = func(*table.RowReader) (int64, bool) { reads++; return b.n, true }
+		for range 2 {
+			require.NoError(t, p.Init(nil))
+			require.Equal(t, numeric, p.numeric)
+			for _, b.n = range []int64{0, 2, 1, 8} {
+				require.NoError(t, p.Add(nil))
+			}
+			require.Equal(t, int64(2), p.FrameValue())
+			require.Equal(t, int64(10), p.fields[1].Read())
+			require.Equal(t, 5.0, p.fields[2].Read())
+			p.Reset()
+		}
+		require.Equal(t, 8, calls)
+		require.Equal(t, 4, reads)
+	}
+}
+
+func TestFilterParameters(t *testing.T) {
+	b := &numbers{named: true}
+	p, err := b.plan(t, "sum(n) FILTER(WHERE n>?),sum(n) FILTER(WHERE n>?)")
+	require.NoError(t, err)
+	require.Len(t, p.filters, 2)
+}
+
+func TestRealFilter(t *testing.T) {
+	b := &numbers{}
+	p, err := b.plan(t, "count(*) FILTER(WHERE price>1.0),sum(price) FILTER(WHERE price>1.0)")
+	require.NoError(t, err)
+	require.NoError(t, p.Init(nil))
+	for _, b.n = range []int64{2, 3, 4, 5} {
+		require.NoError(t, p.Add(nil))
+	}
+	require.Equal(t, int64(2), p.FrameValue())
+	require.Equal(t, 4.0, p.fields[1].Read())
+}
+
+func TestIntegerColumns(t *testing.T) {
+	field := func(name string) record.Expression {
+		return record.Expression{Name: name, Integer: func(*table.RowReader) (int64, bool) { return 0, true }}
+	}
+	p := Plan{keys: []record.Expression{field("a"), field("b")}, inputs: []record.Expression{field("n")}, aggregates: []aggregate{{input: 0, filter: 1}}}
+	require.Nil(t, p.integerColumns())
+	p.aggregates = append(p.aggregates, aggregate{input: 0})
+	require.Equal(t, []string{`"a":`, `"b":`, `"n":`}, p.integerColumns())
+	p.keys[1] = field(`a"b`)
+	require.Nil(t, p.integerColumns())
+}
+
+func TestIntegerProjection(t *testing.T) {
+	server := mock.New("example", "us-east-1")
+	defer server.Close()
+	key := aws.DeriveKey(server.URL(), "access", "secret", "us-east-1", "s3")
+	store, err := table.New("s3://example/projection", table.WithBucket(s3.NewBucket(key, "example")))
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, store.Close(context.Background())) }()
+	ctx := t.Context()
+	const integer = "INTEGER"
+	items, err := store.Open(ctx, "readings", table.Schema{"a": integer, "b": integer, "n": integer})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		doc   string
+		keys  int
+		reads int
+	}{
+		{`{"n":9,"a":1}`, 1, 0},
+		{`{"n":9,"b":2,"a":1}`, 2, 0},
+		{`{"a":1,"b":2}`, 2, 2},
+	} {
+		r, receipt := items.Insert(ctx, func(r *table.Row) error { return r.UnmarshalJSON([]byte(tc.doc)) })
+		require.NoError(t, receipt.Wait())
+		stored, err := items.Read(ctx, r.ID())
+		require.NoError(t, err)
+		var reader table.RowReader
+		reader.Reset(stored)
+		reads := 0
+		field := func(name string) record.Expression {
+			return record.Expression{Name: name, Kind: kindInteger, Integer: func(r *table.RowReader) (int64, bool) {
+				reads++
+				return r.Get[int64](name)
+			}}
+		}
+		p := Plan{
+			keys:       []record.Expression{field("a"), field("b")}[:tc.keys],
+			inputs:     []record.Expression{field("n")},
+			aggregates: []aggregate{{input: 0}},
+			scratch:    make([]record.Value, tc.keys+1),
+			loaded:     make([]bool, 1),
+		}
+		p.integerFields = p.integerColumns()
+		_, fresh := p.lookup(&reader, p.scratch[:tc.keys])
+		require.True(t, fresh)
+		require.Equal(t, tc.reads, reads)
+		require.Equal(t, tc.reads == 0, p.loaded[0])
+		require.Equal(t, int64(1), p.scratch[0].Int)
+		if p.loaded[0] {
+			require.Equal(t, int64(9), p.scratch[tc.keys].Int)
+		}
 	}
 }

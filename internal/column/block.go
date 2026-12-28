@@ -19,17 +19,20 @@ type Filter struct {
 // Filters is the private context key for query-local []Filter hints.
 type Filters struct{}
 
-// Seek carries an exact SQL range to a snapshot cursor. Missing values
+// Seek carries an exact SQL range or a full scan (empty Field) to a cursor. Missing values
 // never match a range. A bound may include the row ID for keyset pages.
 type Seek struct {
+	Scratch               *any // Cursor storage owned by one pooled SQL execution.
 	DirectInt             bool // Ordered integer projected through the SQL driver.
+	IDValue               string
 	IntValue              int64
 	IntValid              bool
 	Limit                 int  // Projection batch hint. Zero leaves the batch unrestricted.
 	Offset                *int // Remaining offset after positioning a single sorted run.
 	Projection, ProjectID *any // Optional destination for the current key, owned by one cursor.
 	Field                 string
-	NextKey               func() bool // Available for covered scans over a contiguous range.
+	NextDirect            func() bool // Advances a contiguous range without returning a Row.
+	Reader                any         // Optional *table.RowReader for direct projections.
 	KeysOnly              bool        // Projection is covered by the ordering key and ID.
 	Probe                 bool        // Allow a heap scan on first use of a live snapshot.
 	Text, Desc, ReverseID bool
@@ -65,13 +68,13 @@ func (b *Bound) Set(value any, text bool) bool {
 	return ok
 }
 
-// SeekKey identifies the internal ordered cursor request.
+// SeekKey identifies the internal SQL cursor request.
 type SeekKey struct{}
 
 // Block stores scalars in the built-in _row column and extracts blobs and
 // vectors into Fields. A user field called _row remains unambiguous.
 type Block struct {
-	// Dense scalar blocks in a resident view store fixed-width IDs back to back.
+	// Compact blocks in a resident view store fixed-width IDs back to back.
 	IDWidth int                `binary:"-"`
 	IDs     string             `binary:"-"`
 	Scalars map[string]*Values `binary:"-"`

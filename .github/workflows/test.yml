@@ -15,6 +15,35 @@ env:
   COVER_FAIL_UNDER: "90"
 
 jobs:
+  performance:
+    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.x"
+          cache-dependency-path: bench/go.sum
+      - name: Compare read workloads against main
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Use the PR's benchmark code for both builds.
+          mkdir "$RUNNER_TEMP/base"
+          git archive "$BASE" | tar -x --exclude=bench -C "$RUNNER_TEMP/base"
+          cp -R bench "$RUNNER_TEMP/base/"
+          (cd "$RUNNER_TEMP/base/bench" && go test -c -o "$RUNNER_TEMP/base.test" .)
+          cd bench
+          go test -c -o "$RUNNER_TEMP/head.test" .
+          go run . compare "$RUNNER_TEMP/base.test" "$RUNNER_TEMP/head.test" | tee -a "$GITHUB_STEP_SUMMARY"
+
   sql-reference:
     runs-on: ubuntu-latest
     steps:
@@ -118,6 +147,10 @@ jobs:
         if: runner.os == 'Windows'
         run: go test -race -count=1 ./...
 
+      - name: Check read allocation budgets
+        if: runner.os == 'Linux'
+        working-directory: bench
+        run: go test -count=1 -run '^TestReadBudgets$' .
       - name: Check benchmark module
         working-directory: bench
         run: |

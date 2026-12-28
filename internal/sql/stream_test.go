@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"reflect"
 	"testing"
 
 	"github.com/kelindar/table"
@@ -226,6 +227,11 @@ func TestMixedScan(t *testing.T) {
 			require.Equal(t, i-1, arm)
 			require.Equal(t, float64(i)+0.5, x)
 			require.NotEmpty(t, id)
+			var boxed any
+			require.NoError(t, out.Scanner.ScanColumn(ctx, 5, &boxed))
+			require.Equal(t, id, boxed)
+			require.NoError(t, out.Scanner.ScanColumn(ctx, 0, &boxed))
+			require.Equal(t, i, boxed)
 			require.Equal(t, sql.RawBytes{byte(96 + i)}, a)
 			a[0] = 0
 			require.Equal(t, sql.RawBytes{byte(96 + i)}, b)
@@ -263,6 +269,49 @@ func TestTrialScan(t *testing.T) {
 			}
 		}
 		require.ErrorIs(t, out.Scanner.NextRow(), io.EOF)
+		out.Release()
+	}
+}
+
+func TestIntegerScan(t *testing.T) {
+	for _, dest := range []any{new(int), new(int8), new(int16), new(int32), new(int64), new(uint), new(uint8), new(uint16), new(uint32), new(uint64)} {
+		for _, n := range []int64{math.MinInt64, math.MinInt32, -129, -128, -1, 0, 127, 128, 255, 256, math.MaxUint16, math.MaxInt32, math.MaxUint32, math.MaxUint32 + 1, math.MaxInt64} {
+			want := reflect.New(reflect.TypeOf(dest).Elem()).Interface()
+			err := sql.ConvertAssign(driver.ScanContext{}, want, n)
+			require.Equal(t, err == nil, scanIntegerValue(dest, n), "%T %d", dest, n)
+			if err == nil {
+				require.Equal(t, want, dest)
+			}
+		}
+	}
+	require.False(t, scanIntegerValue((*int)(nil), 0))
+	require.False(t, scanIntegerValue(new(string), 0))
+}
+
+func TestMultiBlob(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE files(n INTEGER,a BLOB,b BLOB)")
+	mustRun(t, e, "INSERT INTO files(n,a,b) VALUES(1,x'01',x'0203')")
+	mustRun(t, e, "INSERT INTO files(n,a) VALUES(2,x'')")
+	mustRun(t, e, "INSERT INTO files(n,b) VALUES(3,x'')")
+	const q = "SELECT a,b,a FROM files WHERE n>=1 ORDER BY n"
+	pageValues(t, mustRun(t, e, q))
+	for range 2 {
+		out := mustRun(t, e, q)
+		var a, b, c sql.RawBytes
+		for i, want := range []sql.RawBytes{{1}, {}, nil} {
+			require.NoError(t, out.Scanner.NextRow())
+			for j, d := range []*sql.RawBytes{&a, &b, &c} {
+				require.NoError(t, out.Scanner.ScanColumn(driver.ScanContext{}, j, d))
+			}
+			require.Equal(t, want, a)
+			require.Equal(t, len(a), cap(a))
+			if i == 0 {
+				a[0] = 9
+			}
+			require.Equal(t, want, c)
+			require.Equal(t, []sql.RawBytes{{2, 3}, nil, {}}[i], b)
+		}
 		out.Release()
 	}
 }

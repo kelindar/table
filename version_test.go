@@ -681,14 +681,19 @@ func TestVersionCache(t *testing.T) {
 	ctx := t.Context()
 	server, _ := testBucket(t)
 	a, b := openShards(t, server.URL()), openShards(t, server.URL())
-	writeValues(t, a, ctx, "", map[string]any{scoreField: 1})
+	row, _ := writeValues(t, a, ctx, "", map[string]any{scoreField: 1})
 	first := pin(t, a)
 	view := historical(t, b, first)
 	server.SetRequestLogging(true)
 	gets, heads := len(server.GetRequestsWithMethod("GET")), len(server.GetRequestsWithMethod("HEAD"))
-	require.Same(t, view, historical(t, b, first))
+	// Every independent reopen validates once. Reading the held view is local.
+	const opens = 5
+	for range opens {
+		require.Same(t, view, historical(t, b, first))
+		mustRead(ctx, t, view, row.ID())
+	}
 	require.Len(t, server.GetRequestsWithMethod("GET"), gets)
-	require.Len(t, server.GetRequestsWithMethod("HEAD"), heads+1)
+	require.Len(t, server.GetRequestsWithMethod("HEAD"), heads+opens)
 	other := pin(t, a)
 	before := b.store.Stats()
 	require.Same(t, view, historical(t, b, first))

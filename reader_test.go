@@ -207,6 +207,11 @@ func TestBoundFields(t *testing.T) {
 			require.NoError(t, r.Set("x", 3.5))
 		}
 		reader.Reset(r)
+		raw, inline := reader.Get[codec.IntegerRow]("")
+		require.Equal(t, !edited, inline)
+		if inline {
+			require.Equal(t, string(r.payload), string(raw))
+		}
 		n, ok := reader.Get[codec.BoundInteger]("n")
 		require.True(t, ok)
 		require.Equal(t, codec.BoundInteger(9007199254740993), n)

@@ -276,6 +276,9 @@ func (t *Table) Snapshot(ctx context.Context, limit int) (func() (Row, bool), er
 // Context controls opening only. Do not call next and close concurrently.
 func (t *Table) Cursor(ctx context.Context) (next func() (Row, bool), close func(), err error) {
 	if q, ok := ctx.Value(column.SeekKey{}).(*column.Seek); ok {
+		if reader, direct := q.Reader.(*RowReader); direct && q.Field == "" && q.Scratch != nil {
+			return t.directCursor(ctx, q, reader)
+		}
 		return t.orderedCursor(ctx, q)
 	}
 	s, err := t.scan(ctx, 0)

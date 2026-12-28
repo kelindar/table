@@ -530,14 +530,15 @@ func TestCoveredRange(t *testing.T) {
 	next, release, err := items.orderedCursor(t.Context(), q)
 	require.NoError(t, err)
 	require.Nil(t, next)
-	require.Nil(t, release)
-	require.NotNil(t, q.NextKey)
+	require.NotNil(t, release)
+	defer release()
+	require.NotNil(t, q.NextDirect)
 	for _, want := range []string{"row-0003", "row-0002"} {
-		require.True(t, q.NextKey())
+		require.True(t, q.NextDirect())
 		require.Equal(t, want, key)
 		require.Equal(t, want, id)
 	}
-	require.False(t, q.NextKey())
+	require.False(t, q.NextDirect())
 }
 
 func TestDenseOrder(t *testing.T) {
@@ -552,7 +553,8 @@ func TestDenseOrder(t *testing.T) {
 		}
 		want := slices.Clone(entries)
 		slices.SortFunc(want, func(a, b entry[int64]) int { return compareEntry(a, &idx, b, &idx) })
-		require.Equal(t, want, sortGroups(&idx, entries, nil))
+		sortEntries(&idx, entries, 0)
+		require.Equal(t, want, entries)
 	}
 }
 
@@ -561,7 +563,8 @@ func TestDirectIntegerCursor(t *testing.T) {
 		{location: location{page: missingPage}}, {key: 0}, {key: 1<<53 + 1},
 	}}
 	q := &column.Seek{DirectInt: true, Desc: true}
-	next := run.keyCursor(q)
+	cursor := orderCursor[int64]{edits: run, seek: q}
+	next := cursor.nextDirect
 	for _, want := range []int64{1<<53 + 1, 0} {
 		require.True(t, next())
 		require.True(t, q.IntValid)
@@ -570,4 +573,52 @@ func TestDirectIntegerCursor(t *testing.T) {
 	require.True(t, next())
 	require.False(t, q.IntValid)
 	require.False(t, next())
+}
+
+func TestOrderScratch(t *testing.T) {
+	items := benchmarkReadTable()
+	items.initColumns()
+	var scratch any
+	var key any
+	var offset int
+	q := &column.Seek{Field: nameField, Text: true, Scratch: &scratch, Offset: &offset, Projection: &key}
+	for _, covered := range []bool{false, true, false} {
+		q.KeysOnly = covered
+		q.NextDirect = nil
+		next, release, err := items.orderedCursor(t.Context(), q)
+		require.NoError(t, err)
+		if covered {
+			require.True(t, q.NextDirect())
+		} else {
+			_, ok := next()
+			require.True(t, ok)
+		}
+		release()
+		c, ok := scratch.(*orderCursor[string])
+		require.True(t, ok)
+		require.Nil(t, c.table)
+		require.Nil(t, c.seek)
+		require.Nil(t, c.reader)
+		require.Zero(t, c.edits)
+		require.Zero(t, c.base)
+	}
+}
+
+func TestDirectReader(t *testing.T) {
+	items := benchmarkReadTable()
+	items.initColumns()
+	var reader RowReader
+	offset := 1
+	q := &column.Seek{Field: nameField, Text: true, Desc: true, Offset: &offset, Reader: &reader}
+	next, release, err := items.orderedCursor(t.Context(), q)
+	require.NoError(t, err)
+	defer release()
+	require.Nil(t, next)
+	for i := 1022; i >= 0; i-- {
+		require.True(t, q.NextDirect())
+		score, ok := reader.Get[float64](scoreField)
+		require.True(t, ok)
+		require.Equal(t, float64(i), score)
+	}
+	require.False(t, q.NextDirect())
 }

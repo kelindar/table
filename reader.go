@@ -143,6 +143,11 @@ func (r *RowReader) Get[T any](field string) (T, bool) {
 	var zero T
 	row := &r.row
 	switch any(zero).(type) {
+	case codec.IntegerRow:
+		if row.base.Block == nil && row.stored() && row.payload[0] == '{' {
+			return native[T](codec.IntegerRow(codec.Borrow(row.payload)), true)
+		}
+		return zero, false
 	case codec.BoundInteger, codec.BoundReal:
 		return r.boundNumber[T](field)
 	case codec.Blob:

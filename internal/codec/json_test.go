@@ -151,3 +151,21 @@ func TestLookupInteger(t *testing.T) {
 		assert.False(t, ok, raw)
 	}
 }
+
+func TestIntegerRow(t *testing.T) {
+	fields := []string{`"arm":`, `"a":`, `"n":`}
+	var got [3]int64
+	require.False(t, IntegerRow(`{"x":7}`).Decode(append(fields, `"x":`), &got))
+	for _, n := range []int64{math.MinInt64, -1, 0, 9, 10, 1<<53 + 1, math.MaxInt64} {
+		row := IntegerRow(`{"n":` + strconv.FormatInt(n, 10) + `,"arm":2,"a":7}`)
+		require.True(t, row.Decode(fields, &got))
+		require.Equal(t, [3]int64{2, 7, n}, got)
+	}
+	for _, raw := range []string{"1.5", "1e2", "null", "9223372036854775808", "-9223372036854775809", "01", "", " 9"} {
+		row := IntegerRow(`{"arm":1,"a":2,"n":` + raw + "}")
+		assert.False(t, row.Decode(fields, &got), raw)
+	}
+	for _, row := range []IntegerRow{"", `{ "a":1}`, `{"other":1}`, `{"a":1,"a":2,"n":3}`, `{"arm":1,"a":2}`, `{"a":1,"arm":3,"another":4}`} {
+		assert.False(t, row.Decode(fields, &got), row)
+	}
+}

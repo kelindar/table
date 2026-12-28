@@ -51,7 +51,7 @@ func (d *directory) find(id string) column.Ref {
 	return column.Ref{}
 }
 
-// Compact converts full, dense scalar blocks before publishing a newly
+// Compact packs fixed-width IDs and dense scalar columns before publishing a newly
 // loaded view. It never changes a block that readers can already see.
 func (x *Index) Compact(defs map[string]schema.Definition) {
 	if len(x.Packed) < BlockRows || len(x.Pages) > math.MaxUint16 || x.cold.count != 0 {
@@ -59,7 +59,8 @@ func (x *Index) Compact(defs map[string]schema.Definition) {
 	}
 	for _, d := range defs {
 		if d.Kind != schema.Real && d.Kind != schema.Text && d.Kind != schema.Integer {
-			return
+			defs = nil
+			break
 		}
 	}
 	for b, p := range x.Pages {
@@ -91,7 +92,7 @@ func (d *directory) build(packed map[string]*column.Ref) map[string]*column.Ref 
 	hot := make(map[string]*column.Ref, len(packed)-d.count)
 	if len(packed) > d.count {
 		for id, ref := range packed {
-			if ref.Block.Scalars == nil {
+			if ref.Block.IDs == "" {
 				hot[id] = ref
 			}
 		}
@@ -112,16 +113,19 @@ func compactBlock(b *column.Block, defs map[string]schema.Definition) bool {
 	for _, ref := range b.Refs {
 		ids.WriteString(ref.ID)
 	}
+	b.IDWidth, b.IDs = width, ids.String()
+	if len(defs) == 0 {
+		return true
+	}
 	cols := make(map[string]*column.Values, len(defs))
 	for name, d := range defs {
 		c := compactColumn(b, name, d)
 		if c == nil {
-			return false
+			return true
 		}
 		cols[name] = c
 	}
 	b.Row = column.Values{}
-	b.IDWidth, b.IDs = width, ids.String()
 	b.Scalars = cols
 	return true
 }

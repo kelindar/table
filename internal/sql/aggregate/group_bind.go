@@ -75,12 +75,11 @@ func (p *Plan) Bind(ctx context.Context, b Binder, n *ast.SelectStatement) error
 		p.states = make([]accumulator, len(p.aggregates))
 	}
 	p.scratch = make([]record.Value, len(p.keys)+len(p.inputs))
-	if len(p.filters) > 0 {
-		p.loaded = make([]bool, len(p.inputs))
-		if p.canReduceNumeric() {
-			for i := range p.filters {
-				p.filters[i].bind(p)
-			}
+	p.loaded = make([]bool, len(p.inputs))
+	if p.canReduceNumeric() {
+		p.integerFields = p.integerColumns()
+		for i := range p.filters {
+			p.filters[i].bind(p)
 		}
 	}
 	return nil
@@ -207,11 +206,32 @@ func (p *Plan) aggregate(ctx context.Context, b Binder, c *ast.Call) (groupField
 		if err != nil {
 			return groupField{}, err
 		}
-		p.filters = append(p.filters, inputFilter{c.Filter.X, match})
-		a.filter = len(p.filters)
+		a.filter = p.filter(c.Filter.X, match)
 	}
 	i := p.accumulator(a)
 	return groupField{Kind: a.kind, Read: func() any { return p.states[p.current*len(p.aggregates)+i].result(a) }}, nil
+}
+
+// Each positional placeholder has its own argument, even if the printed
+// predicates look identical. The first reducer evaluates the shared test.
+func (p *Plan) filter(x ast.Expr, match record.Predicate) int {
+	name := x.String()
+	if !strings.Contains(name, "?") {
+		for i := range p.filters {
+			if p.filters[i].name == name {
+				return i + 1
+			}
+		}
+	}
+	p.filters = append(p.filters, inputFilter{x: x, name: name, match: match, first: len(p.aggregates)})
+	return len(p.filters)
+}
+
+func (f *inputFilter) accepts(row *table.RowReader, i int) bool {
+	if i == f.first {
+		f.keep = f.match(row)
+	}
+	return f.keep
 }
 
 // Bind after all aggregate inputs are known. Even COUNT(*) can reuse
@@ -219,7 +239,10 @@ func (p *Plan) aggregate(ctx context.Context, b Binder, c *ast.Call) (groupField
 // comparator so large integers are never rounded to float64.
 type inputFilter struct {
 	x     ast.Expr
+	name  string
 	match record.Predicate
+	first int
+	keep  bool
 }
 
 func (f *inputFilter) bind(p *Plan) {
@@ -239,15 +262,20 @@ func (f *inputFilter) bind(p *Plan) {
 	if err != nil {
 		return
 	}
-	v := &p.scratch[len(p.keys)+slot]
 	switch n := value.(type) {
 	case int64:
 		if p.inputs[slot].Integer != nil {
-			f.match = func(*table.RowReader) bool { return v.Valid && expr.Compare(test.Op, v.Int, n) }
+			f.match = func(row *table.RowReader) bool {
+				v := p.value(row, slot)
+				return v.Valid && expr.Compare(test.Op, v.Int, n)
+			}
 		}
 	case float64:
 		if p.inputs[slot].Number != nil {
-			f.match = func(*table.RowReader) bool { return v.Valid && expr.Compare(test.Op, v.Real, n) }
+			f.match = func(row *table.RowReader) bool {
+				v := p.value(row, slot)
+				return v.Valid && expr.Compare(test.Op, v.Real, n)
+			}
 		}
 	}
 }
@@ -355,4 +383,25 @@ func (a *aggregate) option(b Binder, x ast.Expr) error {
 		return fmt.Errorf("percentile out of range")
 	}
 	return nil
+}
+
+// A filtered input must stay lazy unless another reducer always uses it.
+func (p *Plan) integerColumns() []string {
+	if len(p.keys) == 0 || len(p.keys) > 2 || len(p.inputs) != 1 || !slices.ContainsFunc(p.aggregates, func(a aggregate) bool {
+		return a.input == 0 && a.filter == 0
+	}) {
+		return nil
+	}
+	fields := make([]string, len(p.keys)+1)
+	for i := range fields {
+		f := &p.inputs[0]
+		if i < len(p.keys) {
+			f = &p.keys[i]
+		}
+		if f.Integer == nil || f.Name == "" || strings.ContainsAny(f.Name, `"\`) {
+			return nil
+		}
+		fields[i] = `"` + f.Name + `":`
+	}
+	return fields
 }
