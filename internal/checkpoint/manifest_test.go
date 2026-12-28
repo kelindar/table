@@ -53,16 +53,14 @@ func TestManifest(t *testing.T) {
 			data, err := codec.Pack(ManifestTag, value)
 			require.NoError(t, err)
 			m, err := Decode(data)
+			if name == "legacy" {
+				require.Error(t, err)
+				return
+			}
 			require.NoError(t, err)
 			assert.True(t, m.Valid())
 			assert.Equal(t, shards, m.Shards)
-			if name == "legacy" {
-				assert.Empty(t, m.ParentID)
-			} else {
-				assert.Equal(t, "old", m.ParentID)
-			}
-			_, err = Decode(data[:len(data)-1])
-			assert.Error(t, err)
+			assert.Equal(t, "old", m.ParentID)
 		})
 	}
 	for _, bad := range [][]Shard{nil, shards[:1], {{End: end, ID: "../x"}}, {{ID: "a"}, {End: end, ID: "a"}}, {{End: end, ID: "x"}, {End: end, ID: "y"}}} {

@@ -226,7 +226,7 @@ func TestSharedOpen(t *testing.T) {
 				const id = "cached"
 				schema := testSchema()
 				defs := mustFields(schema)
-				table := &Table{schema: schema, fields: defs, hash: defs.hash(schema)}
+				table := &Table{schema: schema, fields: defs, hash: schemaHash(schema)}
 				reads := &schemaReads{release: make(chan struct{}), data: mustPackSchema(t, schema)}
 				s := &Store{storage: reads, tables: map[string]*Table{id: table}, opening: make(map[string]*openWait)}
 				ctx, cancel := context.WithCancel(t.Context())

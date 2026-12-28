@@ -378,7 +378,7 @@ func TestShardParallelism(t *testing.T) {
 	checkScores(t, ctx, reader, scores)
 }
 
-func TestManifestCompatibility(t *testing.T) {
+func TestOldManifest(t *testing.T) {
 	ctx := t.Context()
 	server, _ := testBucket(t)
 	server.SetRequestLogging(false)
@@ -392,17 +392,8 @@ func TestManifestCompatibility(t *testing.T) {
 	require.NoError(t, err)
 	head := checkpoint.Pointer{ID: "old", Parts: 1}
 	require.NoError(t, items.createPart(ctx, head.Part(0), data))
-	m, err := items.readManifest(ctx, head, keepFrames)
-	require.NoError(t, err)
-	assert.False(t, items.coversCheckpoint(m))
-	assert.Equal(t, original.Shards, m.Shards)
-	m.ParentID = head.ID
-	data, err = codec.Pack(checkpoint.ManifestTag, m)
-	require.NoError(t, err)
-	var decoded legacy
-	require.NoError(t, codec.Unpack(checkpoint.ManifestTag, data, &decoded))
-	assert.Equal(t, original.Shards, decoded.Shards)
-	assert.Equal(t, items.hash, decoded.Meta.SchemaHash)
+	_, err = items.readManifest(ctx, head, keepFrames)
+	require.Error(t, err)
 }
 
 func TestManifestCorruption(t *testing.T) {

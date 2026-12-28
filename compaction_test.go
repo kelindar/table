@@ -259,8 +259,8 @@ func TestCheckpointInvalid(t *testing.T) {
 			assert.ErrorIs(t, items.writeShard(ctx, &m, 0, meta.Records, false), ErrInvalidSegment)
 		})
 	}
-	for _, head := range []checkpoint.Pointer{{ID: "wrong-count"}, {ID: "../outside", Parts: 1}} {
-		data, err := codec.Pack(checkpoint.ShardedPointerTag, head)
+	for _, head := range []checkpoint.Pointer{{Parts: 1}, {ID: "../outside", Parts: 1}} {
+		data, err := (tableRoot{Head: head}).Encode()
 		require.NoError(t, err)
 		require.NoError(t, items.store.storage.Write(ctx, items.key("checkpoint.bin"), data))
 		assert.ErrorIs(t, items.writeCheckpoint(ctx), ErrInvalidSegment)

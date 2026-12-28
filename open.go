@@ -64,11 +64,6 @@ func (s *Store) loadTable(ctx context.Context, id string, existing *Table, schem
 	if err != nil {
 		return nil, err
 	}
-	if defs.upgrade != "" {
-		if err := t.migrateSchema(ctx, defs.upgrade); err != nil {
-			return nil, t.discard(err)
-		}
-	}
 	t.start()
 	return t, nil
 }

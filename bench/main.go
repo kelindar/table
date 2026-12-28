@@ -21,7 +21,7 @@ const usage = `Run from table/bench:
   go run . -bench sql/ -n           filter by prefix without saving
   go run . scale                    random reads, SQL and vectors by size
   go run . load                     mixed traffic, contention and recovery
-  go run . cost                     heap, objects, requests and migration
+  go run . cost                     heap, objects, requests and retention
   go run . list                     list cases, packages and SQL fixtures
   go run . go [pattern] [flags]     run Go benchmarks across modules
   go run . sqlite [prefix] [flags]  compare SQL fixtures with SQLite
@@ -103,7 +103,7 @@ func profile(name string, args []string) {
 		run("..", "OrderAfterWrite|ReadTail|Outage|UploadRetry", "1s")
 		run("..", "Sustained|Replication", "1x")
 	case "cost":
-		run(".", "PinOpen|Churn|Width|Upgrade", "3x")
+		run(".", "PinOpen|Churn|Width", "3x")
 		run("..", "Catalog", "1x")
 		run("..", "Tenants", "60x")
 		run("..", "PinHistory", "1000x")

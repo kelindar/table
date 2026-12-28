@@ -9,6 +9,20 @@ import (
 	"github.com/kelindar/table/internal/identity"
 )
 
+// Object tags identify immutable history catalogs, pages and segment lists.
+const (
+	HistoryTag = 14
+	PageTag    = 15
+	ChunkTag   = 16
+)
+
+// Chunk links immutable batches of segment names for one checkpoint.
+// Every pin in a generation includes the entire prefix.
+type Chunk struct {
+	Previous checkpoint.Pointer
+	Segments []string
+}
+
 // Generation shares a checkpoint and a growing segment list across pins.
 type Generation struct {
 	Head     checkpoint.Pointer

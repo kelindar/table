@@ -2,7 +2,6 @@
 package schema
 
 import (
-	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -11,23 +10,16 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/kelindar/table/internal/codec"
 	"github.com/zeebo/xxh3"
 )
 
 // ErrInvalid reports missing or malformed column declarations.
 var ErrInvalid = errors.New("table: invalid schema")
 
-// ObjectTag identifies persisted declaration maps.
-const ObjectTag = 17
-const previousTag = 6
-const legacyTag = 1
-
 // Definition holds the compiled constraints and storage layout of a column.
 type Definition struct {
 	Kind   Type
 	check  predicate
-	Stored string // Original declaration for legacy enum hashes.
 	Labels []string
 	IDs    map[string]int
 	Dims   int
@@ -36,17 +28,13 @@ type Definition struct {
 
 // Compile validates declarations and returns canonical names and immutable definitions.
 func Compile(s map[string]string) (map[string]string, map[string]Definition, error) {
-	return compile(s, parseColumn)
-}
-
-func compile(s map[string]string, parse func(string, string) (string, Definition)) (map[string]string, map[string]Definition, error) {
 	if len(s) == 0 {
 		return nil, nil, ErrInvalid
 	}
 	canonical := make(map[string]string, len(s))
 	defs := make(map[string]Definition, len(s))
 	for id, decl := range s {
-		name, d := parse(id, decl)
+		name, d := parseColumn(id, decl)
 		if id == "" || d.Kind == 0 {
 			return nil, nil, fmt.Errorf("%w: field %q", ErrInvalid, id)
 		}
@@ -54,28 +42,6 @@ func compile(s map[string]string, parse func(string, string) (string, Definition
 	}
 	return canonical, defs, nil
 }
-
-// Persisted aliases are read-only. Keep the original hash spelling for
-// preexisting WAL entries and segments, but expose the current type name.
-func storedColumn(id, decl string) (string, Definition) {
-	switch {
-	case decl == "NUMBER":
-		return parseType(legacyNames[Real])
-	case decl == "DATE":
-		return parseType(legacyNames[DateTime])
-	case strings.HasPrefix(decl, "ENUM("):
-		name, d := parseColumn(id, "TEXT IN "+decl[len("ENUM"):])
-		if d.Kind != Dictionary {
-			return "", Definition{}
-		}
-		d.Stored = decl
-		return name, d
-	}
-	return parseColumn(id, decl)
-}
-
-// The original schema format stored just these three scalar type codes.
-var legacyNames = map[Type]string{Text: "TEXT", Real: "REAL", DateTime: "DATETIME"}
 
 // The encoded value bound is fixed + scale * MaxValueBytes. JSON has no
 // scalar CHECK input. A dictionary column starts out as ordinary TEXT.
@@ -164,8 +130,8 @@ func RowSizeLimit(schema map[string]string, maxValueBytes int) int64 {
 	return size
 }
 
-// Hash preserves the wire spelling of legacy declarations.
-func Hash(schema map[string]string, defs map[string]Definition) uint64 {
+// Hash computes the storage identity of a new canonical schema.
+func Hash(schema map[string]string) uint64 {
 	ids := make([]string, 0, len(schema))
 	size := binary.MaxVarintLen64
 	for id, decl := range schema {
@@ -186,46 +152,10 @@ func Hash(schema map[string]string, defs map[string]Definition) uint64 {
 			payload = append(payload, byte(kind))
 			continue
 		}
-		decl = cmp.Or(defs[id].Stored, decl)
+
 		payload = append(payload, 0)
 		payload = binary.AppendUvarint(payload, uint64(len(decl)))
 		payload = append(payload, decl...)
 	}
 	return xxh3.Hash(payload)
-}
-
-// Decode reads a current or legacy schema object and compiles its declarations.
-func Decode(data []byte) (map[string]string, map[string]Definition, error) {
-	if len(data) > 5 && data[5] == legacyTag {
-		var old map[string]Type
-		if err := codec.Unpack(legacyTag, data, &old); err != nil {
-			return nil, nil, err
-		}
-		schema := make(map[string]string, len(old))
-		for id, k := range old {
-			schema[id] = legacyNames[k]
-			if schema[id] == "" {
-				return nil, nil, fmt.Errorf("%w: legacy field %q requires migration", ErrInvalid, id)
-			}
-		}
-		return Compile(schema)
-	}
-	var schema map[string]string
-	tag := byte(ObjectTag)
-	if len(data) > 5 && data[5] == previousTag {
-		tag = previousTag
-	}
-	if err := codec.Unpack(tag, data, &schema); err != nil {
-		return nil, nil, fmt.Errorf("table: decode schema: %w", err)
-	}
-	canonical, defs, err := compile(schema, storedColumn)
-	// Old VECTOR8 had a single float32 scale. Its length can coincide with Q8.
-	if tag == previousTag {
-		for id, d := range defs {
-			if d.Kind == Vector8 {
-				return nil, nil, fmt.Errorf("%w: legacy VECTOR8 field %q requires migration", ErrInvalid, id)
-			}
-		}
-	}
-	return canonical, defs, err
 }
