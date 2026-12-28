@@ -205,15 +205,58 @@ func LookupInteger(data []byte, field string) (int64, bool) {
 		}
 		return ParseInteger(v.Raw)
 	}
-	tail := raw[off:]
+	n, size := integerToken(raw[off:])
+	return n, size != 0
+}
+
+// IntegerRow borrows a compact JSON object for a single scan step.
+type IntegerRow string
+
+// Decode matches up to three quoted keys in any order. The caller
+// must ignore the output and use ordinary lookup on a mismatch.
+func (r IntegerRow) Decode(fields []string, out *[3]int64) bool {
+	if len(fields) > len(out) {
+		return false
+	}
+	raw := string(r)
+	var seen uint
+	for range fields {
+		i, tail := matchInteger(raw, fields)
+		if i < 0 || seen&(1<<i) != 0 {
+			return false
+		}
+		seen |= 1 << i
+		n, size := integerToken(tail)
+		if size == 0 {
+			return false
+		}
+		out[i] = n
+		raw = tail[size:]
+	}
+	return true
+}
+
+// Reject different initials before comparing entire quoted names.
+func matchInteger(raw string, fields []string) (int, string) {
+	if len(raw) >= 6 && (raw[0] == '{' || raw[0] == ',') {
+		for i, f := range fields {
+			if len(f) > 1 && raw[2] == f[1] && strings.HasPrefix(raw[1:], f) {
+				return i, raw[1+len(f):]
+			}
+		}
+	}
+	return -1, ""
+}
+
+func integerToken(tail string) (int64, int) {
 	if len(tail) > 1 && tail[0]-'0' <= 9 && (tail[1] == ',' || tail[1] == '}') {
-		return int64(tail[0] - '0'), true
+		return int64(tail[0] - '0'), 1
 	}
 	n, i := decimal(tail)
-	if i == 0 || i < len(tail) && tail[i] != ',' && tail[i] != '}' && tail[i] > ' ' {
-		return 0, false
+	if i < len(tail) && tail[i] != ',' && tail[i] != '}' && tail[i] > ' ' {
+		return 0, 0
 	}
-	return n, true
+	return n, i
 }
 
 // ParseInteger requires the entire token to be a signed decimal.

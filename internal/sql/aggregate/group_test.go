@@ -7,6 +7,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kelindar/s3"
+	"github.com/kelindar/s3/aws"
+	"github.com/kelindar/s3/mock"
 	"github.com/kelindar/table"
 	"github.com/kelindar/table/internal/sql/limit"
 	"github.com/kelindar/table/internal/sql/record"
@@ -440,4 +443,68 @@ func TestRealFilter(t *testing.T) {
 	}
 	require.Equal(t, int64(2), p.FrameValue())
 	require.Equal(t, 4.0, p.fields[1].Read())
+}
+
+func TestIntegerColumns(t *testing.T) {
+	field := func(name string) record.Expression {
+		return record.Expression{Name: name, Integer: func(*table.RowReader) (int64, bool) { return 0, true }}
+	}
+	p := Plan{keys: []record.Expression{field("a"), field("b")}, inputs: []record.Expression{field("n")}, aggregates: []aggregate{{input: 0, filter: 1}}}
+	require.Nil(t, p.integerColumns())
+	p.aggregates = append(p.aggregates, aggregate{input: 0})
+	require.Equal(t, []string{`"a":`, `"b":`, `"n":`}, p.integerColumns())
+	p.keys[1] = field(`a"b`)
+	require.Nil(t, p.integerColumns())
+}
+
+func TestIntegerProjection(t *testing.T) {
+	server := mock.New("example", "us-east-1")
+	defer server.Close()
+	key := aws.DeriveKey(server.URL(), "access", "secret", "us-east-1", "s3")
+	store, err := table.New("s3://example/projection", table.WithBucket(s3.NewBucket(key, "example")))
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, store.Close(context.Background())) }()
+	ctx := t.Context()
+	const integer = "INTEGER"
+	items, err := store.Open(ctx, "readings", table.Schema{"a": integer, "b": integer, "n": integer})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		doc   string
+		keys  int
+		reads int
+	}{
+		{`{"n":9,"a":1}`, 1, 0},
+		{`{"n":9,"b":2,"a":1}`, 2, 0},
+		{`{"a":1,"b":2}`, 2, 2},
+	} {
+		r, receipt := items.Insert(ctx, func(r *table.Row) error { return r.UnmarshalJSON([]byte(tc.doc)) })
+		require.NoError(t, receipt.Wait())
+		stored, err := items.Read(ctx, r.ID())
+		require.NoError(t, err)
+		var reader table.RowReader
+		reader.Reset(stored)
+		reads := 0
+		field := func(name string) record.Expression {
+			return record.Expression{Name: name, Kind: kindInteger, Integer: func(r *table.RowReader) (int64, bool) {
+				reads++
+				return r.Get[int64](name)
+			}}
+		}
+		p := Plan{
+			keys:       []record.Expression{field("a"), field("b")}[:tc.keys],
+			inputs:     []record.Expression{field("n")},
+			aggregates: []aggregate{{input: 0}},
+			scratch:    make([]record.Value, tc.keys+1),
+			loaded:     make([]bool, 1),
+		}
+		p.integerFields = p.integerColumns()
+		_, fresh := p.lookup(&reader, p.scratch[:tc.keys])
+		require.True(t, fresh)
+		require.Equal(t, tc.reads, reads)
+		require.Equal(t, tc.reads == 0, p.loaded[0])
+		require.Equal(t, int64(1), p.scratch[0].Int)
+		if p.loaded[0] {
+			require.Equal(t, int64(9), p.scratch[tc.keys].Int)
+		}
+	}
 }

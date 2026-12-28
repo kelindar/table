@@ -152,3 +152,24 @@ func TestBatchGroups(t *testing.T) {
 		require.Equal(t, 2.0, avg)
 	}
 }
+
+func TestIntegerLayout(t *testing.T) {
+	db, _ := database(t)
+	execSQL(t, db, "CREATE TABLE readings(a INTEGER,b INTEGER,n INTEGER)")
+	execSQL(t, db, "INSERT INTO readings(a,b,n) VALUES(1,2,3),(1,3,9)")
+	execSQL(t, db, "INSERT INTO readings(n,b,a) VALUES(5,2,1),(7,3,1)")
+	execSQL(t, db, "INSERT INTO readings(a,b) VALUES(1,2)")
+	execSQL(t, db, "INSERT INTO readings(a,n) VALUES(1,11)")
+	const q = "SELECT a,b,count(*),sum(n),avg(n) FILTER(WHERE n>4) FROM readings GROUP BY a,b ORDER BY b"
+	for range 2 {
+		rows := querySQL(t, db, q)
+		for _, want := range [][5]any{{int64(1), nil, int64(1), int64(11), 11.0}, {int64(1), int64(2), int64(3), int64(8), 5.0}, {int64(1), int64(3), int64(2), int64(16), 8.0}} {
+			var got [5]any
+			require.True(t, rows.Next())
+			require.NoError(t, rows.Scan(&got[0], &got[1], &got[2], &got[3], &got[4]))
+			require.Equal(t, want, got)
+		}
+		require.False(t, rows.Next())
+		require.NoError(t, rows.Err())
+	}
+}

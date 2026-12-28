@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/kelindar/table"
+	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/expr"
 	"github.com/kelindar/table/internal/sql/limit"
 	"github.com/kelindar/table/internal/sql/record"
@@ -17,6 +18,7 @@ import (
 // to the current group, never to an arbitrary input row.
 type Plan struct {
 	numeric        bool
+	integerFields  []string
 	block          *extremaBlock
 	Columns, Kinds []string
 	Collations     record.Collations
@@ -172,40 +174,40 @@ type groupOrder struct {
 }
 
 func (p *Plan) lookup(row *table.RowReader, key []record.Value) (int, bool) {
-	if len(key) == 1 {
+	if p.integerFields == nil || row == nil {
+		return p.lookupFields(row, key)
+	}
+	raw, ok := row.Get[codec.IntegerRow]("")
+	var nums [3]int64
+	if !ok || !raw.Decode(p.integerFields, &nums) {
+		return p.lookupFields(row, key)
+	}
+	// The final slot is the shared aggregate input, after the group keys.
+	in := &p.scratch[len(key)]
+	in.Int, in.Valid, p.loaded[0] = nums[len(key)], true, true
+	if len(key) == 2 {
+		return p.pair(key, integerPair{nums[0], nums[1], true, true})
+	}
+	key[0].Int, key[0].Valid = nums[0], true
+	return p.index.number(key[0])
+}
+
+func (p *Plan) lookupFields(row *table.RowReader, key []record.Value) (int, bool) {
+	switch {
+	case len(key) == 1:
 		f := &p.keys[0]
-		switch {
-		case f.Integer != nil:
-			key[0].Int, key[0].Valid = f.Integer(row)
-			return p.index.number(key[0])
-		case f.Number != nil:
-			key[0].Real, key[0].Valid = f.Number(row)
-			return p.index.number(key[0])
-		case f.Kind == textKind:
+		switch f.Kind {
+		case textKind:
 			return p.index.text(row, *f, &key[0], p.fold.At(0) == expr.NoCase)
-		case f.Kind == kindInteger, f.Kind == kindNumber, f.Kind == kindNull, f.Kind == kindBoolean:
-			key[0] = record.ReadValue(*f, row)
+		case kindInteger, kindNumber, kindNull, kindBoolean:
+			key[0] = f.Borrow(row)
 			return p.index.number(key[0])
 		}
-	}
-	if len(key) == 2 && p.keys[0].Integer != nil && p.keys[1].Integer != nil {
+	case len(key) == 2 && p.keys[0].Integer != nil && p.keys[1].Integer != nil:
 		var k integerPair
 		k.left, k.hasLeft = p.keys[0].Integer(row)
 		k.right, k.hasRight = p.keys[1].Integer(row)
-		// For a handful of groups, compare the retained keys directly.
-		if p.Rows <= 8 {
-			for i := 0; i < len(p.keyData); i += 2 {
-				x, y := &p.keyData[i], &p.keyData[i+1]
-				if x.Int == k.left && y.Int == k.right && x.Valid == k.hasLeft && y.Valid == k.hasRight {
-					return i / 2, false
-				}
-			}
-		} else if i, ok := p.index.pairs[k]; ok {
-			return i, false
-		}
-		key[0] = record.Value{Int: k.left, Valid: k.hasLeft}
-		key[1] = record.Value{Int: k.right, Valid: k.hasRight}
-		return p.index.add(&p.index.pairs, k)
+		return p.pair(key, k)
 	}
 	for i := range p.keys {
 		key[i] = p.keys[i].Borrow(row)
@@ -226,6 +228,11 @@ func (p *Plan) Add(row *table.RowReader) error {
 		p.addReal(row)
 		return nil
 	}
+	if len(p.loaded) == 1 {
+		p.loaded[0] = false
+	} else {
+		clear(p.loaded)
+	}
 	key := p.scratch[:len(p.keys)]
 	index := 0
 	if len(key) > 0 {
@@ -243,7 +250,6 @@ func (p *Plan) Add(row *table.RowReader) error {
 			p.states = slices.Grow(p.states, len(p.aggregates))[:len(p.states)+len(p.aggregates)]
 		}
 	}
-	clear(p.loaded)
 	for i := range p.aggregates {
 		a := &p.aggregates[i]
 		if a.filter > 0 && !p.filters[a.filter-1].accepts(row, i) {
@@ -252,10 +258,13 @@ func (p *Plan) Add(row *table.RowReader) error {
 
 		state := &p.states[index*len(p.aggregates)+i]
 		var err error
-		if p.numeric {
-			err = p.addNumeric(row, state, a)
-		} else {
+		switch {
+		case !p.numeric:
 			err = p.addValue(row, state, a)
+		case a.input < 0:
+			state.count++
+		default:
+			err = state.addNumeric(a, p.value(row, a.input))
 		}
 		if err != nil {
 			return err
@@ -390,12 +399,7 @@ func (p *Plan) decode(row *table.RowReader, slot int) {
 	p.loaded[slot] = true
 }
 
-func (p *Plan) addNumeric(row *table.RowReader, s *accumulator, a *aggregate) error {
-	if a.input < 0 { // COUNT(*)
-		s.count++
-		return nil
-	}
-	v := p.value(row, a.input)
+func (s *accumulator) addNumeric(a *aggregate, v *record.Value) error {
 	if !v.Valid {
 		return nil
 	}
@@ -431,4 +435,21 @@ func (p *Plan) addValue(row *table.RowReader, state *accumulator, a *aggregate) 
 	default:
 		return state.add(a, v, p.meter)
 	}
+}
+
+func (p *Plan) pair(key []record.Value, k integerPair) (int, bool) {
+	// For a handful of groups, compare the retained keys directly.
+	if p.Rows <= 8 {
+		for i := 0; i < len(p.keyData); i += 2 {
+			x, y := &p.keyData[i], &p.keyData[i+1]
+			if x.Int == k.left && y.Int == k.right && x.Valid == k.hasLeft && y.Valid == k.hasRight {
+				return i / 2, false
+			}
+		}
+	} else if i, ok := p.index.pairs[k]; ok {
+		return i, false
+	}
+	key[0] = record.Value{Int: k.left, Valid: k.hasLeft}
+	key[1] = record.Value{Int: k.right, Valid: k.hasRight}
+	return p.index.add(&p.index.pairs, k)
 }

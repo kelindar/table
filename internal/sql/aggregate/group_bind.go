@@ -76,7 +76,8 @@ func (p *Plan) Bind(ctx context.Context, b Binder, n *ast.SelectStatement) error
 	}
 	p.scratch = make([]record.Value, len(p.keys)+len(p.inputs))
 	p.loaded = make([]bool, len(p.inputs))
-	if len(p.filters) > 0 && p.canReduceNumeric() {
+	if p.canReduceNumeric() {
+		p.integerFields = p.integerColumns()
 		for i := range p.filters {
 			p.filters[i].bind(p)
 		}
@@ -382,4 +383,25 @@ func (a *aggregate) option(b Binder, x ast.Expr) error {
 		return fmt.Errorf("percentile out of range")
 	}
 	return nil
+}
+
+// A filtered input must stay lazy unless another reducer always uses it.
+func (p *Plan) integerColumns() []string {
+	if len(p.keys) == 0 || len(p.keys) > 2 || len(p.inputs) != 1 || !slices.ContainsFunc(p.aggregates, func(a aggregate) bool {
+		return a.input == 0 && a.filter == 0
+	}) {
+		return nil
+	}
+	fields := make([]string, len(p.keys)+1)
+	for i := range fields {
+		f := &p.inputs[0]
+		if i < len(p.keys) {
+			f = &p.keys[i]
+		}
+		if f.Integer == nil || f.Name == "" || strings.ContainsAny(f.Name, `"\`) {
+			return nil
+		}
+		fields[i] = `"` + f.Name + `":`
+	}
+	return fields
 }
