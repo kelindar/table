@@ -25,6 +25,7 @@ type rowStream struct {
 	reader        *table.RowReader
 	wide          *widePlan
 	values        []any
+	projected     []any
 }
 
 func (b *binder) streamFor(plan *selection, reader *table.RowReader) *rowStream {
@@ -44,12 +45,9 @@ func (b *binder) streamFor(plan *selection, reader *table.RowReader) *rowStream 
 // and bounded private scratch, never the previous cursor, context or rows.
 func (s *rowStream) reset() {
 	values := s.values
-	switch {
-	case len(values) > 128:
+	if len(values) > 128 {
 		values = nil
-	case s.wide != nil:
-		clear(values)
-	default:
+	} else {
 		budget := 64 << 10
 		for i, v := range values {
 			if buf, ok := v.([]byte); ok && cap(buf) <= budget {
@@ -59,7 +57,12 @@ func (s *rowStream) reset() {
 			}
 		}
 	}
-	*s = rowStream{values: values, read: s.read}
+	projected := s.projected
+	if len(projected) > 128 {
+		projected = nil
+	}
+	clear(projected)
+	*s = rowStream{values: values, read: s.read, projected: projected}
 }
 
 func (s *rowStream) open(ctx context.Context, t *table.Table, out Result, size int) (Result, error) {
@@ -67,13 +70,24 @@ func (s *rowStream) open(ctx context.Context, t *table.Table, out Result, size i
 	if s.order != nil {
 		s.order.Offset = &s.offset
 		s.order.Limit = s.limit
+		s.order.KeysOnly = s.meter == nil
+		for _, f := range s.fields {
+			switch f.Name {
+			case s.order.Field:
+				s.order.Projection = &s.key
+			case "_id":
+				s.order.ProjectID = &s.id
+			default:
+				s.order.KeysOnly = false
+			}
+		}
 	}
 	if s.order == nil && s.match == nil && size > 0 && size <= 64 {
 		s.next, err = t.Snapshot(ctx, size)
 	} else {
 		s.next, out.Release, err = t.Cursor(ctx)
 	}
-	if err != nil || s.next == nil {
+	if err != nil || s.next == nil && (s.order == nil || s.order.NextKey == nil) {
 		return Result{}, err
 	}
 	if s.order != nil {
@@ -83,22 +97,14 @@ func (s *rowStream) open(ctx context.Context, t *table.Table, out Result, size i
 		if s.meter != nil {
 			s.meter.Index = s.order.IndexName()
 		}
-		for _, f := range s.fields {
-			switch f.Name {
-			case s.order.Field:
-				s.order.Projection = &s.key
-			case "_id":
-				s.order.ProjectID = &s.id
-			}
-		}
 	}
 	out.Next = s.rows(ctx)
 	return out, nil
 }
 
 func (s *rowStream) rows(ctx context.Context) func([]driver.Value) error {
-	if s.wide != nil && len(s.values) != len(s.fields) {
-		s.values = make([]any, len(s.fields))
+	if s.wide != nil && len(s.projected) != len(s.fields) {
+		s.projected = make([]any, len(s.fields))
 	}
 	s.ctx = ctx
 	if s.read == nil {
@@ -114,11 +120,14 @@ func (s *rowStream) rows(ctx context.Context) func([]driver.Value) error {
 
 func (s *rowStream) project(dest []driver.Value) error {
 	if s.wide != nil {
-		s.reader.Project(s.wide.columns, s.values)
-		if s.wide.id >= 0 {
-			s.values[s.wide.id] = s.reader.ID()
+		s.reader.Project(s.wide.columns, s.projected)
+		for _, i := range s.wide.blobs {
+			s.projected[i] = s.blob(i, s.fields[i].Name)
 		}
-		for i, v := range s.values {
+		if s.wide.id >= 0 {
+			s.projected[s.wide.id] = s.reader.ID()
+		}
+		for i, v := range s.projected {
 			dest[i] = v
 		}
 	} else {
@@ -187,6 +196,13 @@ func (s *rowStream) advance(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if s.order != nil && s.order.NextKey != nil {
+			if !s.order.NextKey() {
+				break
+			}
+			s.limit--
+			return nil
+		}
 		row, ok := s.next()
 		if !ok {
 			break
@@ -210,6 +226,7 @@ func (s *rowStream) advance(ctx context.Context) error {
 // Short projections use the individual SIMD field readers. Wide projections
 // with distinct column names can dispatch all cells in one pass.
 type widePlan struct {
+	blobs   []int
 	columns map[string]int
 	id      int
 }
@@ -230,7 +247,12 @@ func planWide(fields []record.Expression) *widePlan {
 		if _, dup := p.columns[f.Name]; dup || f.Name == "" || f.Name == "cosine_distance" || f.Kind == "json" {
 			return nil
 		}
-		p.columns[f.Name] = i
+		if f.Kind == "blob" {
+			p.blobs = append(p.blobs, i)
+			p.columns[f.Name] = -1 // Skip owned conversion in RowReader.Project.
+		} else {
+			p.columns[f.Name] = i
+		}
 	}
 	return p
 }

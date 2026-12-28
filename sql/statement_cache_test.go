@@ -158,8 +158,10 @@ func TestBoundPlanSchemas(t *testing.T) {
 		require.NoError(t, err)
 		pool := tablesql.OpenTable(items)
 		var got any
-		require.NoError(t, pool.QueryRow("SELECT val FROM source").Scan(&got))
-		assert.Equal(t, tc.want, got)
+		for _, conn := range []*sql.DB{db, pool} {
+			require.NoError(t, conn.QueryRow("SELECT val FROM source WHERE val=?", tc.want).Scan(&got))
+			assert.Equal(t, tc.want, got)
+		}
 		require.NoError(t, pool.Close())
 	}
 }

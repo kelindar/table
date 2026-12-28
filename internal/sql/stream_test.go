@@ -108,6 +108,10 @@ func TestStreamBlob(t *testing.T) {
 	_, err := ins.Run(t.Context(), e, []driver.NamedValue{{Value: []byte("ab")}, {Value: []byte("cd")}, {Value: []byte{}}, {Value: []byte("efg")}, {Value: []byte{}}, {Value: []byte("hi")}}, false)
 	require.NoError(t, err)
 	mustRun(t, e, "INSERT INTO files(n) VALUES (3)")
+	mustRun(t, e, "CREATE TABLE wide(a INTEGER,b INTEGER,c INTEGER,d INTEGER,e INTEGER,f INTEGER,g INTEGER,data BLOB)")
+	mustRun(t, e, "INSERT INTO wide(a) VALUES(1)")
+	wide := mustRun(t, e, "SELECT * FROM wide")
+	require.Len(t, pageValues(t, wide), 9)
 	const q = "SELECT data FROM files WHERE n>=1 ORDER BY n"
 	pageValues(t, mustRun(t, e, q))
 	result := mustRun(t, e, q)
@@ -139,9 +143,11 @@ func TestStreamScratch(t *testing.T) {
 	s.values[0] = "borrowed"
 	e.reset()
 	require.Nil(t, s.values[0])
+	s.projected = make([]any, 129)
 	s.values = make([]any, 129)
 	e.reset()
 	require.Nil(t, s.values)
+	require.Nil(t, s.projected)
 	require.Zero(t, testing.AllocsPerRun(50, func() {
 		b.streamFor(plan, &e.reader).rows(t.Context())
 		e.reset()

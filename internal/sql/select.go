@@ -126,6 +126,7 @@ type projection struct {
 	groups           *aggregate.Plan
 	counting, stream bool
 	wide             *widePlan
+	seek             *column.Seek
 }
 
 type selection struct {
@@ -145,6 +146,7 @@ func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectSt
 }
 
 func (s *selection) run(ctx context.Context, b *binder, t *table.Table, n *ast.SelectStatement, stmt *Statement) (Result, error) {
+	args := b.args
 	ids, err := s.bind(ctx, b, n, stmt, new([1]string))
 	if s.ranked != nil {
 		defer s.ranked.release()
@@ -168,7 +170,19 @@ func (s *selection) run(ctx context.Context, b *binder, t *table.Table, n *ast.S
 		if out.Next != nil || err != nil {
 			return out, err
 		}
-		// First use on a mutable snapshot keeps the existing heap scan.
+		// A cached seek may encounter a new mutable snapshot without an
+		// index. Bind the ordinary filter and ranking only on that miss.
+		if s.order != nil && s.ranked == nil {
+			b.args = args
+			if _, err = b.bindAccess(ctx, stmt.Access, new([1]string)); err != nil {
+				return Result{}, err
+			}
+			err = s.bindOrder(ctx, b, n.OrderingTerms)
+			defer s.ranked.release()
+			if err != nil {
+				return Result{}, err
+			}
+		}
 	}
 	err = s.scan(ctx, b, t, reader, ids)
 	if err = cmp.Or(ctx.Err(), err); err != nil {
@@ -236,6 +250,18 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 	}
 	optimize := b.meter == nil || b.meter.Observe
 	b.push = stmt.Access.IDs == nil && optimize && b.catalog == nil
+	// Only the order shape is retained. Rebind bounds and page arguments
+	// for each call, falling back for different types and NULLs.
+	if reuse && s.seek != nil && b.push && !b.validate && b.mode == directSelect {
+		q := &cache.request
+		q.Seek = *s.seek
+		input := binder{schema: b.schema, args: b.args}
+		if input.bounds(q, n.WhereExpr) {
+			b.push, b.seek = false, ""
+			s.order, b.args = &q.Seek, input.args
+			return nil, s.page(b, n)
+		}
+	}
 	filterArgs := b.args
 	ids, err := b.bindAccess(ctx, stmt.Access, scratch)
 	b.push = false
@@ -260,6 +286,10 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 		err = s.bindOrder(ctx, b, n.OrderingTerms)
 		if err == nil && b.mode == directSelect && b.schema != nil && optimize && ids == nil {
 			s.order = s.ranked.seek(n.WhereExpr, filterArgs, b)
+			if s.order != nil && cache != nil && cache.projection.seek == nil {
+				q := s.order
+				cache.projection.seek = &column.Seek{Probe: true, Field: q.Field, Text: q.Text, Desc: q.Desc, ReverseID: q.ReverseID, NullsHigh: q.NullsHigh}
+			}
 		}
 	}
 	if err == nil {

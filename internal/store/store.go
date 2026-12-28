@@ -39,6 +39,20 @@ func (s Store) Read(ctx context.Context, key string) ([]byte, error) {
 	return data, err
 }
 
+// Matches validates a cached object without downloading its contents.
+// Lazy changes OpenContext to HEAD. Never mutate a shared bucket.
+func (s Store) Matches(ctx context.Context, key, tag string) bool {
+	bucket := *s.bucket
+	bucket.Lazy = true
+	f, err := bucket.OpenContext(ctx, key)
+	if err != nil {
+		return false
+	}
+	file, ok := f.(*s3.File)
+	matches := ok && tag != "" && file.ETag == tag
+	return f.Close() == nil && matches
+}
+
 // ReadVersion fetches an object and its ETag for conditional replacement.
 func (s Store) ReadVersion(ctx context.Context, key string) ([]byte, string, error) {
 	s.Gets.Add(1)

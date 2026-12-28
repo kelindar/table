@@ -150,7 +150,7 @@ func (e *execution) reset() {
 	e.stream.reset()
 	e.request = seekRequest{}
 	e.binding = binder{}
-	e.reader = table.RowReader{}
+	e.reader.Reset(table.Row{})
 	if e.projection.groups != nil {
 		e.projection.groups.Reset()
 	}
@@ -271,7 +271,7 @@ func (s *Statement) execute(ctx context.Context, b binder, t *table.Table) (Resu
 	// Bound plans span connections and stores. A matching table name
 	// alone does not guarantee compatible field readers or SELECT *.
 	// Compare map identity first so repeated queries on one pool stay O(1).
-	if b.engine.Bound != nil && reflect.ValueOf(state.schema) != reflect.ValueOf(b.schema) {
+	if reflect.ValueOf(state.schema) != reflect.ValueOf(b.schema) {
 		if !maps.Equal(state.schema, b.schema) {
 			clear(state.entries)
 			state.projection = projection{}

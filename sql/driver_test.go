@@ -1621,3 +1621,42 @@ func TestBlobKeys(t *testing.T) {
 		require.Equal(t, [][]byte{{}, {0, 1}, {255, 0}}, got)
 	}
 }
+
+func TestNumericGroups(t *testing.T) {
+	db, _ := database(t)
+	execSQL(t, db, "CREATE TABLE points(k INTEGER,n INTEGER)")
+	execSQL(t, db, "INSERT INTO points(k,n) VALUES (1,1),(1,3)")
+	execSQL(t, db, "INSERT INTO points(k) VALUES(1),(2)")
+	const q = "SELECT k,COUNT(*) FILTER(WHERE n>1),COUNT(n),SUM(n),AVG(n) FILTER(WHERE n<3) FROM points GROUP BY k ORDER BY k"
+	for range 3 {
+		rows, err := db.Query(q)
+		require.NoError(t, err)
+		for _, want := range [][]any{{int64(1), int64(1), int64(2), int64(4), float64(1)}, {int64(2), int64(0), int64(0), nil, nil}} {
+			require.True(t, rows.Next())
+			var got [5]any
+			require.NoError(t, rows.Scan(&got[0], &got[1], &got[2], &got[3], &got[4]))
+			require.Equal(t, want, got[:])
+		}
+		require.False(t, rows.Next())
+		require.NoError(t, rows.Err())
+	}
+}
+
+func TestWideBlobs(t *testing.T) {
+	db, _ := database(t)
+	execSQL(t, db, "CREATE TABLE docs(a INTEGER,b INTEGER,c INTEGER,d INTEGER,e INTEGER,f INTEGER,g INTEGER,data BLOB)")
+	execSQL(t, db, "INSERT INTO docs(a,data) VALUES(1,?),(2,?)", []byte("abc"), []byte("def"))
+	for range 2 {
+		rows, err := db.Query("SELECT a,b,c,d,e,f,g,data FROM docs")
+		require.NoError(t, err)
+		var n int
+		var discard any
+		var raw sql.RawBytes
+		for rows.Next() {
+			require.NoError(t, rows.Scan(&n, &discard, &discard, &discard, &discard, &discard, &discard, &raw))
+			require.Equal(t, []string{"abc", "def"}[n-1], string(raw))
+			raw[0] = 'X'
+		}
+		require.NoError(t, rows.Err())
+	}
+}

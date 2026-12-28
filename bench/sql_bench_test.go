@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"os"
 	"strconv"
 	"strings"
@@ -519,7 +520,7 @@ func BenchmarkSQL(b *testing.B) {
 	})
 
 	b.Run("vector-metrics", func(b *testing.B) {
-		_, err := seedVectors(ctx, store)
+		_, err := seedVectors(ctx, store, 64)
 		require.NoError(b, err)
 		stmt, err := db.Prepare("SELECT SUM(dot_product(embedding,?)),SUM(vector_norm(embedding)) FROM vectors")
 		require.NoError(b, err)
@@ -535,7 +536,7 @@ func BenchmarkSQL(b *testing.B) {
 		}
 	})
 	b.Run("vector-top10", func(b *testing.B) {
-		vectors, err := seedVectors(ctx, store)
+		vectors, err := seedVectors(ctx, store, 64)
 		require.NoError(b, err)
 		query := make([]float32, 64)
 		query[0] = 1
@@ -630,18 +631,41 @@ func compareQueries(b *testing.B, db *sql.DB, query string, arg any, native func
 // unbounded sorting. Setup and statement preparation are outside b.Loop.
 func BenchmarkSQLScale(b *testing.B) {
 	n := 1000
-	if value := os.Getenv("TABLE_BENCH_ROWS"); value != "" {
+	value := os.Getenv("TABLE_BENCH_ROWS")
+	if value == "all" {
+		for _, size := range []int{1000, 100000, 1000000} {
+			b.Run(strconv.Itoa(size), func(b *testing.B) { benchScale(b, size) })
+		}
+		return
+	}
+	if value != "" {
 		size, err := strconv.Atoi(value)
 		require.NoError(b, err)
 		require.GreaterOrEqual(b, size, 10)
 		n = size
 	}
+	benchScale(b, n)
+}
+
+func benchScale(b *testing.B, n int) {
 	ctx := b.Context()
 	store := storeFor(b, serverFor(b), table.WithFlushInterval(time.Hour))
 	db := tablesql.Open(store)
 	defer db.Close()
-	_, id, err := seedItems(ctx, store, n)
+	items, id, err := seedItems(ctx, store, n)
 	require.NoError(b, err)
+	b.Run("random", func(b *testing.B) {
+		ids := make([]string, 0, n)
+		for row, err := range items.Each(ctx) {
+			check(err)
+			ids = append(ids, row.ID())
+		}
+		require.Len(b, ids, n)
+		rng := rand.New(rand.NewPCG(1, 2))
+		for b.Loop() {
+			must(items.Read(ctx, ids[rng.IntN(n)]))
+		}
+	})
 	for _, tc := range []struct {
 		name, query string
 		args        []any

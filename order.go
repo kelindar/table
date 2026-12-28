@@ -393,6 +393,18 @@ func projectionBatch[T any](values *[32]T, n int) reflect.Value {
 	}
 }
 
+// The contiguous range needs no row payload or delta merge.
+func (r *orderRun[T]) keyCursor(q *column.Seek) func() bool {
+	return func() bool {
+		if len(r.entries) == 0 {
+			return false
+		}
+		r.project(q)
+		r.skip(1, q.Desc)
+		return true
+	}
+}
+
 func orderedRange[T cmp.Ordered](t *Table, idx *orderedIndex, q *column.Seek, keys func(*orderedIndex) []entry[T]) (func() (Row, bool), func(), error) {
 	var runs [2]orderRun[T]
 	edits, base := &runs[0], &runs[1]
@@ -404,6 +416,10 @@ func orderedRange[T cmp.Ordered](t *Table, idx *orderedIndex, q *column.Seek, ke
 		// applies OFFSET after merging and discarding superseded rows.
 		edits.skip(*q.Offset, q.Desc)
 		*q.Offset = 0
+		if q.KeysOnly {
+			q.NextKey = edits.keyCursor(q)
+			return nil, nil, nil
+		}
 	}
 	desc := q.Desc
 	next := func() (Row, bool) {

@@ -123,3 +123,20 @@ func TestReadVersionLimits(t *testing.T) {
 		})
 	}
 }
+
+func TestMatches(t *testing.T) {
+	ctx := t.Context()
+	s := testStore(t, 16)
+	tag, created, err := s.Create(ctx, "root", []byte("one"))
+	require.NoError(t, err)
+	require.True(t, created)
+	require.True(t, s.Matches(ctx, "root", tag))
+	require.False(t, s.Matches(ctx, "root", ""))
+	require.False(t, s.bucket.Lazy)
+	require.NoError(t, s.Write(ctx, "root", []byte("two")))
+	require.False(t, s.Matches(ctx, "root", tag))
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	require.False(t, s.Matches(canceled, "root", tag))
+	require.Zero(t, s.Gets.Load())
+}

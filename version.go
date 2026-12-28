@@ -247,6 +247,7 @@ func (t *Table) versionRoot(ctx context.Context) (tableRoot, string, error) {
 		}
 		check.done = make(chan struct{})
 	}
+	cached := t.validated
 	t.validation = check
 	s.mu.Unlock()
 
@@ -257,9 +258,12 @@ func (t *Table) versionRoot(ctx context.Context) (tableRoot, string, error) {
 		s.mu.Unlock()
 	}
 	if check.err == nil {
-		check.root, check.etag, check.err = t.readRoot(ctx)
+		check.root, check.etag, check.err = t.validateRoot(ctx, cached)
 	}
 	s.mu.Lock()
+	if check.err == nil && check.etag != "" {
+		t.validated = check
+	}
 	if t.validation == check {
 		t.validation = nil
 	}
@@ -268,6 +272,19 @@ func (t *Table) versionRoot(ctx context.Context) (tableRoot, string, error) {
 	}
 	s.mu.Unlock()
 	return check.root, check.etag, check.err
+}
+
+// A remote Unpin can invalidate membership at any time. A matching
+// checkpoint ETag proves that the cached release generation still applies.
+func (t *Table) validateRoot(ctx context.Context, cached *versionCheck) (tableRoot, string, error) {
+	if cached != nil {
+		if s, ok := t.store.storage.(interface {
+			Matches(context.Context, string, string) bool
+		}); ok && s.Matches(ctx, t.key("checkpoint.bin"), cached.etag) {
+			return cached.root, cached.etag, ctx.Err()
+		}
+	}
+	return t.readRoot(ctx)
 }
 
 // Version loads v as a read-only table. A missing or released version

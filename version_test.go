@@ -659,6 +659,18 @@ func BenchmarkPinHistory(b *testing.B) {
 		_, err = view.Read(ctx, row.ID())
 		require.NoError(b, err)
 	}
+	retained := storedBytes(server)
+	start := time.Now()
+	for v := Version(1); v <= last; v++ {
+		require.NoError(b, items.Unpin(ctx, v))
+	}
+	require.NoError(b, items.runActive(ctx, items.compact))
+	b.ReportMetric(float64(time.Since(start).Microseconds())/n, "cleanup-us/pin")
+	b.ReportMetric(float64(storedBytes(server)-retained)/n, "cleanup-delta-B/pin")
+	_, err := items.Version(ctx, last)
+	require.ErrorIs(b, err, ErrNotFound)
+	_, err = items.Read(ctx, row.ID())
+	require.NoError(b, err)
 }
 
 func TestVersionCache(t *testing.T) {
@@ -668,6 +680,11 @@ func TestVersionCache(t *testing.T) {
 	writeValues(t, a, ctx, "", map[string]any{scoreField: 1})
 	first := pin(t, a)
 	view := historical(t, b, first)
+	server.SetRequestLogging(true)
+	gets, heads := len(server.GetRequestsWithMethod("GET")), len(server.GetRequestsWithMethod("HEAD"))
+	require.Same(t, view, historical(t, b, first))
+	require.Len(t, server.GetRequestsWithMethod("GET"), gets)
+	require.Len(t, server.GetRequestsWithMethod("HEAD"), heads+1)
 	other := pin(t, a)
 	before := b.store.Stats()
 	require.Same(t, view, historical(t, b, first))
@@ -734,10 +751,13 @@ func (c versionWait) Done() <-chan struct{} {
 }
 
 func TestVersionBatch(t *testing.T) {
-	items := orderedTable(t)
+	server, _ := testBucket(t)
+	items := openShards(t, server.URL())
+	server.SetRequestLogging(true)
 	v := pin(t, items)
 	view := historical(t, items, v)
 	before := items.store.Stats().Gets
+	heads := len(server.GetRequestsWithMethod("HEAD"))
 	// Hold a preceding check open while all readers queue behind it.
 	barrier := make(chan struct{})
 	items.validation = &versionCheck{started: true, done: barrier}
@@ -763,7 +783,8 @@ func TestVersionBatch(t *testing.T) {
 	for range cap(results) {
 		require.Same(t, view, <-results)
 	}
-	require.EqualValues(t, 1, items.store.Stats().Gets-before)
+	require.Equal(t, before, items.store.Stats().Gets)
+	require.Len(t, server.GetRequestsWithMethod("HEAD"), heads+1)
 	require.NoError(t, items.Unpin(t.Context(), v))
 	_, err = items.Version(t.Context(), v)
 	require.ErrorIs(t, err, ErrNotFound)

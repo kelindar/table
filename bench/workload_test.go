@@ -1,0 +1,203 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kelindar/table"
+	tablesql "github.com/kelindar/table/sql"
+	"github.com/stretchr/testify/require"
+)
+
+// A round contains 800 random reads, 100 admissions and 100 indexed reads.
+// Keep the most recent complete rounds so sampling space stays bounded.
+func BenchmarkMixed(b *testing.B) {
+	for _, workers := range []int{1, 8} {
+		b.Run(fmt.Sprintf("workers-%d", workers), func(b *testing.B) {
+			ctx := b.Context()
+			store := storeFor(b, serverFor(b))
+			items, ids := seedEvents(ctx, store, 10000)
+			v := must(items.Pin(ctx))
+			db := tablesql.Open(store)
+			defer db.Close()
+			top := must(db.Prepare("SELECT n FROM events ORDER BY n DESC LIMIT 1"))
+			defer top.Close()
+			verify(top.QueryRow(), 9999)
+			const rounds = 32
+			var reads [rounds * 800]time.Duration
+			var writes, queries [rounds * 100]time.Duration
+			random := make([]*rand.Rand, workers)
+			for i := range random {
+				random[i] = rand.New(rand.NewPCG(42, uint64(i)))
+			}
+			for round := 0; b.Loop(); round++ {
+				parallel(workers, func(worker int) {
+					rng := random[worker]
+					for group := worker; group < 100; group += workers {
+						slot := round%rounds*100 + group
+						id := ids[rng.IntN(len(ids))]
+						rank := int64(len(ids) + round*100 + group)
+						start := time.Now()
+						update(ctx, items, id, rank)
+						writes[slot] = time.Since(start)
+						var got int64
+						start = time.Now()
+						check(top.QueryRow().Scan(&got))
+						queries[slot] = time.Since(start)
+						if got < int64(len(ids)+round*100) || workers == 1 && got != rank {
+							panic("stale index")
+						}
+						for j := range 8 {
+							id := ids[rng.IntN(len(ids))]
+							start = time.Now()
+							must(items.Read(ctx, id))
+							reads[slot*8+j] = time.Since(start)
+						}
+					}
+				})
+				check(store.Flush(ctx))
+			}
+			n := min(b.N, rounds) * 100
+			for name, samples := range map[string][]time.Duration{"read": reads[:n*8], "write": writes[:n], "query": queries[:n]} {
+				slices.Sort(samples)
+				for _, p := range []int{50, 95, 99} {
+					b.ReportMetric(float64(samples[len(samples)*p/100-1])/1000, fmt.Sprintf("%s-p%d-us", name, p))
+				}
+			}
+			b.ReportMetric(float64(b.N*1000)/b.Elapsed().Seconds(), "ops/s")
+			view := must(items.Version(ctx, v))
+			row := must(view.Read(ctx, ids[9999]))
+			got, ok := row.Get[int64]("n")
+			require.True(b, ok)
+			require.EqualValues(b, 9999, got)
+		})
+	}
+}
+
+func BenchmarkConverge(b *testing.B) {
+	ctx := b.Context()
+	server := serverFor(b)
+	a, peer := storeFor(b, server), storeFor(b, server)
+	x, id, err := seedItems(ctx, a, 1)
+	require.NoError(b, err)
+	y := must(peer.Open(ctx, "items", nil))
+	for i := 1; b.Loop(); i++ {
+		converge(ctx, a, peer, x, y, id, i)
+	}
+}
+
+func BenchmarkVisibility(b *testing.B) {
+	for _, name := range []string{"delete", "restore"} {
+		b.Run(name, func(b *testing.B) {
+			ctx := b.Context()
+			s := storeFor(b, serverFor(b))
+			t, ids := seedEvents(ctx, s, 128)
+			op, undo := t.Delete, t.Restore
+			if name == "restore" {
+				op, undo = undo, op
+			}
+			batch := func(change func(context.Context, string) table.Receipt) {
+				var receipts [128]table.Receipt
+				for i, id := range ids {
+					receipts[i] = change(ctx, id)
+				}
+				check(s.Flush(ctx))
+				for _, r := range receipts {
+					check(r.Wait())
+				}
+			}
+			for i := 0; b.Loop(); i++ {
+				if i > 0 || name == "restore" {
+					b.StopTimer()
+					batch(undo)
+					b.StartTimer()
+				}
+				batch(op)
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*len(ids)), "ns/row")
+		})
+	}
+}
+
+func BenchmarkEmbedding(b *testing.B) {
+	for _, dim := range []int{768, 1536} {
+		b.Run(fmt.Sprint(dim), func(b *testing.B) {
+			ctx := b.Context()
+			t := must(seedVectors(ctx, storeFor(b, serverFor(b)), dim))
+			query := make([]float32, dim)
+			query[0] = 1
+			for b.Loop() {
+				n := 0
+				for _, err := range t.Find(ctx, "embedding", query) {
+					check(err)
+					n++
+					if n == 10 {
+						break
+					}
+				}
+				if n != 10 {
+					b.Fatal(n)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkCachedPage(b *testing.B) {
+	ctx := b.Context()
+	store := storeFor(b, serverFor(b))
+	events, ids := seedEvents(ctx, store, 10000)
+	view := must(events.Version(ctx, must(events.Pin(ctx))))
+	db := tablesql.OpenTable(view)
+	defer db.Close()
+	const query = "SELECT n FROM events WHERE (n,_id)>(?,?) ORDER BY n,_id LIMIT 20"
+	var score int64
+	drain(must(db.Query(query, 500, ids[500])), 20, &score)
+	for i := 0; b.Loop(); i++ {
+		rows, err := db.Query(query, 500+i%100, ids[500+i%100])
+		if err != nil {
+			b.Fatal(err)
+		}
+		n := 0
+		for rows.Next() {
+			if err := rows.Scan(&score); err != nil {
+				b.Fatal(err)
+			}
+			n++
+		}
+		if rows.Err() != nil || n != 20 || score != int64(520+i%100) {
+			b.Fatal(n, score, rows.Err())
+		}
+	}
+}
+
+func BenchmarkGroupedFilter(b *testing.B) {
+	db := tablesql.Open(storeFor(b, serverFor(b)))
+	defer db.Close()
+	must(db.Exec("CREATE TABLE samples(k INTEGER, n INTEGER)"))
+	must(db.Exec("INSERT INTO samples(k,n) VALUES " + strings.Repeat("(1,0),(1,2),(2,0),(2,3),", 249) + "(1,0),(1,2),(2,0),(2,3)"))
+	const query = "SELECT k,count(*),sum(n),avg(n) FILTER(WHERE n>1) FROM samples GROUP BY k"
+	var k, count, total int64
+	var avg float64
+	for b.Loop() {
+		rows, err := db.Query(query)
+		if err != nil {
+			b.Fatal(err)
+		}
+		n := 0
+		for rows.Next() {
+			if err := rows.Scan(&k, &count, &total, &avg); err != nil || count != 500 || total != (k+1)*250 || avg != float64(k+1) {
+				b.Fatal(err, k, count, total, avg)
+			}
+			n++
+		}
+		if rows.Err() != nil || n != 2 {
+			b.Fatal(n, rows.Err())
+		}
+	}
+}
