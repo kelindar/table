@@ -161,7 +161,7 @@ func TestMigrationDamage(t *testing.T) {
 	server, _ := testBucket(t)
 	server.SetRequestLogging(false)
 	items := openShards(t, server.URL())
-	missing := checkpoint.Pointer{ID: "missing", Parts: 1}
+	missing := checkpoint.Pointer{ID: "absent-migration-part", Parts: 1}
 	invalid, err := items.writeParts(ctx, checkpoint.ManifestTag, uint8(1))
 	require.NoError(t, err)
 	groups := version.Groups{{Head: missing, Pins: []version.Boundary{{Number: 1}}}}
