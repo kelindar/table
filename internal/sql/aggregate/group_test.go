@@ -336,7 +336,15 @@ func TestGroupRanks(t *testing.T) {
 
 func TestSharedFilter(t *testing.T) {
 	b := &numbers{named: true}
-	for _, query := range []string{"sum(n) FILTER (WHERE n>1)", "sum(n) FILTER (WHERE n>1),mode(n)", "sum(n) FILTER (WHERE n>1.0)", "sum(n) FILTER (WHERE n+0>1)"} {
+	for _, query := range []string{
+		"sum(n) FILTER (WHERE n>1)",
+		"sum(n) FILTER (WHERE n>1),mode(n)",
+		"sum(n) FILTER (WHERE n>1.0)",
+		"sum(n) FILTER (WHERE n+0>1)",
+		"sum(n) FILTER (WHERE n>1),min(n),max(n)",
+		"sum(n) FILTER (WHERE n>0+1)",
+		"sum(n) FILTER (WHERE n BETWEEN 2 AND 3)",
+	} {
 		p, err := b.plan(t, query)
 		require.NoError(t, err)
 		require.NoError(t, p.Init(nil))

@@ -10,7 +10,10 @@ import (
 )
 
 // Blob borrows a stored BLOB until the row reader advances.
-type Blob string
+type Blob struct {
+	Bytes   []byte
+	Private bool // Backed by this reader's decompression scratch.
+}
 
 // Span identifies a binary field, including any length prefix.
 type Span struct{ Offset, Size, Header int }
@@ -45,6 +48,23 @@ func BinaryRange(ref gjson.Result, width int, data []byte) (Span, bool) {
 	if width > 0 {
 		return Span{Offset: off, Size: width}, true
 	}
+	return blobSpan(data, off)
+}
+
+// LookupBlob decodes the byte offset directly from a validated row.
+func LookupBlob(doc, data []byte, name string) ([]byte, bool) {
+	off, ok := LookupInteger(doc, name)
+	if !ok || uint64(off) >= uint64(len(data)) {
+		return nil, false
+	}
+	span, ok := blobSpan(data, int(off))
+	if !ok {
+		return nil, false
+	}
+	return data[span.Offset+span.Header : span.Offset+span.Size], true
+}
+
+func blobSpan(data []byte, off int) (Span, bool) {
 	n, k := binary.Uvarint(data[off:])
 	if k <= 0 || n > uint64(len(data)-off-k) {
 		return Span{}, false

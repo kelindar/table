@@ -222,6 +222,9 @@ func prefixValue(reader *RowReader, q *column.Seek) (any, bool) {
 func sortGroups[T cmp.Ordered](v *orderedIndex, entries []entry[T], groups map[any][]entry[T]) []entry[T] {
 	compare := func(a, b entry[T]) int { return compareEntry(a, v, b, v) }
 	if groups == nil {
+		if numbers, ok := any(entries).([]entry[int64]); ok && v.missing == 0 && orderIntegers(numbers) {
+			return entries
+		}
 		slices.SortFunc(entries, compare)
 		return entries
 	}
@@ -239,6 +242,42 @@ func sortGroups[T cmp.Ordered](v *orderedIndex, entries []entry[T], groups map[a
 		v.groups[k] = part
 	}
 	return entries
+}
+
+// Strictly increasing keys need no tie-breaking. For a dense permutation,
+// swap each entry into its final slot. A duplicate or gap falls back to
+// comparison sorting with every key and location still paired.
+func orderIntegers(entries []entry[int64]) bool {
+	if len(entries) < 2 {
+		return true
+	}
+	low, high := entries[0].key, entries[0].key
+	sorted := true
+	for _, e := range entries[1:] {
+		if e.key <= high {
+			sorted = false
+		}
+		low, high = min(low, e.key), max(high, e.key)
+	}
+	if sorted {
+		return true
+	}
+	if uint64(high)-uint64(low) != uint64(len(entries)-1) {
+		return false
+	}
+	for i := range entries {
+		for {
+			j := int(entries[i].key - low)
+			if i == j {
+				break
+			}
+			if entries[j].key == entries[i].key {
+				return false
+			}
+			entries[i], entries[j] = entries[j], entries[i]
+		}
+	}
+	return true
 }
 
 func compareEntry[T cmp.Ordered](a entry[T], left *orderedIndex, b entry[T], right *orderedIndex) int {
@@ -399,27 +438,36 @@ func (r *orderRun[T]) keyCursor(q *column.Seek) func() bool {
 		if len(r.entries) == 0 {
 			return false
 		}
-		r.project(q)
+		if q.DirectInt {
+			e := r.head(q.Desc)
+			q.IntValue, q.IntValid = any(e.key).(int64)
+			q.IntValid = q.IntValid && e.page&missingPage == 0
+		} else {
+			r.project(q)
+		}
 		r.skip(1, q.Desc)
 		return true
 	}
 }
 
 func orderedRange[T cmp.Ordered](t *Table, idx *orderedIndex, q *column.Seek, keys func(*orderedIndex) []entry[T]) (func() (Row, bool), func(), error) {
+	entries := restrict(idx, q, keys(idx))
+	// Only a contiguous range can skip directly to OFFSET.
+	if idx.base == nil && q.Offset != nil && q.KeysOnly {
+		run := orderRun[T]{index: idx, entries: entries}
+		run.skip(*q.Offset, q.Desc)
+		*q.Offset = 0
+		q.NextKey = run.keyCursor(q)
+		return nil, nil, nil
+	}
 	var runs [2]orderRun[T]
 	edits, base := &runs[0], &runs[1]
-	*edits = orderRun[T]{index: idx, entries: restrict(idx, q, keys(idx))}
+	*edits = orderRun[T]{index: idx, entries: entries}
 	if b := idx.base; b != nil {
 		*base = orderRun[T]{index: b, entries: restrict(b, q, keys(b))}
 	} else if q.Offset != nil {
-		// The exact range is contiguous. With pending edits the stream
-		// applies OFFSET after merging and discarding superseded rows.
 		edits.skip(*q.Offset, q.Desc)
 		*q.Offset = 0
-		if q.KeysOnly {
-			q.NextKey = edits.keyCursor(q)
-			return nil, nil, nil
-		}
 	}
 	desc := q.Desc
 	next := func() (Row, bool) {

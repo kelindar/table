@@ -2,6 +2,7 @@ package sql
 
 import (
 	"database/sql/driver"
+	"fmt"
 	"io"
 	"math"
 	"testing"
@@ -152,4 +153,50 @@ func TestStreamScratch(t *testing.T) {
 		b.streamFor(plan, &e.reader).rows(t.Context())
 		e.reset()
 	}))
+}
+
+func TestDirectScan(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE samples(n INTEGER, data BLOB)")
+	mustRun(t, e, "INSERT INTO samples(n,data) VALUES (1,x'61'),(3,x'62')")
+	mustRun(t, e, "INSERT INTO samples(n) VALUES(2)")
+	open := func(field string) record.ColumnScanner {
+		t.Helper()
+		q := "SELECT " + field + " FROM samples WHERE n>=1 ORDER BY n"
+		pageValues(t, mustRun(t, e, q))
+		out := mustRun(t, e, q)
+		require.NotNil(t, out.Scanner)
+		t.Cleanup(out.Release)
+		return out.Scanner
+	}
+	var ctx driver.ScanContext
+	keys := open("n")
+	for i := int64(1); i <= 3; i++ {
+		require.NoError(t, keys.NextRow())
+		var n int64
+		require.NoError(t, keys.ScanColumn(ctx, 0, &n))
+		require.Equal(t, i, n)
+		var s string
+		require.NoError(t, keys.ScanColumn(ctx, 0, &s))
+		require.Equal(t, fmt.Sprint(i), s)
+	}
+	require.ErrorIs(t, keys.NextRow(), io.EOF)
+
+	blobs := open("data")
+	var owned []byte
+	for i, want := range [][]byte{{'a'}, nil, {'b'}} {
+		require.NoError(t, blobs.NextRow())
+		var data []byte
+		require.NoError(t, blobs.ScanColumn(ctx, 0, &data))
+		require.Equal(t, want, data)
+		if i == 0 {
+			owned = data
+			owned[0] = 'x'
+			var s string
+			require.NoError(t, blobs.ScanColumn(ctx, 0, &s))
+			require.Equal(t, "a", s)
+		}
+	}
+	require.ErrorIs(t, blobs.NextRow(), io.EOF)
+	require.Equal(t, []byte("x"), owned)
 }

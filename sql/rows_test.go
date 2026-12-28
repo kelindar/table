@@ -70,3 +70,36 @@ func TestScanTypes(t *testing.T) {
 		})
 	}
 }
+
+// A caller may scan the same row twice, retain a value in any, or
+// change the destination type between calls to Next.
+func TestIndexedScan(t *testing.T) {
+	db, _ := database(t)
+	execSQL(t, db, "CREATE TABLE samples(n INTEGER, payload BLOB)")
+	execSQL(t, db, "INSERT INTO samples(n,payload) VALUES(?,?),(?,?),(?,?)", int64(1<<53+1), []byte("a"), int64(1<<53+2), []byte{}, int64(1<<53+3), []byte("c"))
+	execSQL(t, db, "INSERT INTO samples(payload) VALUES(?)", []byte("d"))
+	const query = "SELECT n FROM samples ORDER BY n NULLS LAST LIMIT 4"
+	for range 3 {
+		rows := querySQL(t, db, query)
+		require.True(t, rows.Next())
+		var n int64
+		require.NoError(t, rows.Scan(&n))
+		require.Equal(t, int64(1<<53+1), n)
+		var saved any
+		require.NoError(t, rows.Scan(&saved))
+		require.True(t, rows.Next())
+		var text string
+		require.NoError(t, rows.Scan(&text))
+		require.Equal(t, "9007199254740994", text)
+		require.True(t, rows.Next())
+		require.NoError(t, rows.Scan(&n))
+		require.Equal(t, int64(1<<53+3), n)
+		require.True(t, rows.Next())
+		var nullable sql.NullInt64
+		require.NoError(t, rows.Scan(&nullable))
+		require.False(t, nullable.Valid)
+		require.False(t, rows.Next())
+		require.NoError(t, rows.Err())
+		require.Equal(t, int64(1<<53+1), saved)
+	}
+}

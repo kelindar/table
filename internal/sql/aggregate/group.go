@@ -26,7 +26,7 @@ type Plan struct {
 	inputNames     []string
 	aggregates     []aggregate
 	orders         []orderedAggregate
-	filters        []record.Predicate
+	filters        []inputFilter
 	loaded         []bool
 	fields         []groupField
 	having         groupField
@@ -249,7 +249,7 @@ func (p *Plan) Add(row *table.RowReader) error {
 	}
 	for i := range p.aggregates {
 		a := &p.aggregates[i]
-		if a.filter > 0 && !p.filters[a.filter-1](row) {
+		if a.filter > 0 && !p.filters[a.filter-1].match(row) {
 			continue
 		}
 
@@ -401,22 +401,28 @@ func (p *Plan) addNumeric(row *table.RowReader, args []record.Value, base int) e
 	for i := range p.aggregates {
 		s, a := &p.states[base+i], &p.aggregates[i]
 		switch {
-		case a.filter > 0 && !p.filters[a.filter-1](row):
+		case a.filter > 0 && !p.filters[a.filter-1].match(row):
 			continue
 		case a.input < 0: // COUNT(*)
 			s.count++
 			continue
 		}
-		v := input{Value: args[a.input]}
+		v := &args[a.input]
 		if !v.Valid {
 			continue
 		}
 		s.count++
-		if a.step == nil {
+		switch {
+		case a.step == nil: // COUNT(column)
 			continue
-		}
-		if err := a.step(s, a, v); err != nil {
-			return err
+		case a.reducer.input == numericInput: // SUM, TOTAL and AVG
+			if err := s.sum(a, v); err != nil {
+				return err
+			}
+		default: // MIN and MAX
+			if err := addExtremum(s, a, input{Value: *v}); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

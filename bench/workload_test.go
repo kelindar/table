@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"database/sql"
+	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
 	"slices"
@@ -199,5 +201,43 @@ func BenchmarkGroupedFilter(b *testing.B) {
 		if rows.Err() != nil || n != 2 {
 			b.Fatal(n, rows.Err())
 		}
+	}
+}
+
+// Scan 1,000 indexed 128-byte records and decode their first uint64.
+// RawBytes borrows the driver's buffer. []byte keeps an owned copy.
+func BenchmarkBlobDecode(b *testing.B) {
+	ctx := b.Context()
+	items, _ := seedEvents(ctx, storeFor(b, serverFor(b)), 1000)
+	db := tablesql.OpenTable(must(items.Version(ctx, must(items.Pin(ctx)))))
+	defer db.Close()
+	const query = "SELECT payload FROM events WHERE n>=? AND n<? ORDER BY n"
+	var owned []byte
+	var borrowed sql.RawBytes
+	for _, name := range []string{"owned", "borrowed"} {
+		b.Run(name, func(b *testing.B) {
+			var dest any = &owned
+			if name == "borrowed" {
+				dest = &borrowed
+			}
+			drain(must(db.Query(query, 0, 1000)), 1000, dest)
+			for b.Loop() {
+				rows := must(db.Query(query, 0, 1000))
+				n := 0
+				var sum uint64
+				for rows.Next() {
+					check(rows.Scan(dest))
+					data := owned
+					if name == "borrowed" {
+						data = borrowed
+					}
+					sum += binary.LittleEndian.Uint64(data)
+					n++
+				}
+				if rows.Err() != nil || n != 1000 || sum != 0 {
+					b.Fatal(n, sum, rows.Err())
+				}
+			}
+		})
 	}
 }

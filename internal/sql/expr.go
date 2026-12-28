@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/kelindar/table"
+	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/column"
 	"github.com/kelindar/table/internal/expr"
 	"github.com/kelindar/table/internal/sql/limit"
@@ -108,7 +109,10 @@ func (b *binder) field(name string) (record.Expression, error) {
 	case typ == "TEXT":
 		return read[string](name, "text"), nil
 	case typ == "INTEGER":
-		return record.Expression{Name: name, Kind: "integer", Integer: func(r *table.RowReader) (int64, bool) { return r.Get[int64](name) }}, nil
+		return record.Expression{Name: name, Kind: kindInteger, Integer: func(r *table.RowReader) (int64, bool) {
+			n, ok := r.Get[codec.BoundInteger](name)
+			return int64(n), ok
+		}}, nil
 	case typ == "BOOLEAN":
 		return read[bool](name, "boolean"), nil
 	case typ == "BLOB":
@@ -116,7 +120,10 @@ func (b *binder) field(name string) (record.Expression, error) {
 	case typ == "JSON":
 		return read[[]byte](name, "json"), nil
 	case typ == "REAL":
-		return record.Expression{Name: name, Kind: "number", Number: func(r *table.RowReader) (float64, bool) { return r.Get[float64](name) }}, nil
+		return record.Expression{Name: name, Kind: kindNumber, Number: func(r *table.RowReader) (float64, bool) {
+			n, ok := r.Get[codec.BoundReal](name)
+			return float64(n), ok
+		}}, nil
 	case typ == "DATETIME":
 		return read[time.Time](name, "date"), nil
 	case strings.HasPrefix(typ, "VECTOR"):

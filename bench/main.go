@@ -96,7 +96,7 @@ func profile(name string, args []string) {
 		if os.Getenv("TABLE_BENCH_ROWS") == "" {
 			check(os.Setenv("TABLE_BENCH_ROWS", "all"))
 		}
-		run(".", "Embedding|SQLScale|CachedPage|GroupedFilter", "200ms")
+		run(".", "Embedding|SQLScale|CachedPage|GroupedFilter|BlobDecode", "200ms")
 		run("../sql", "Ordered|Ordinal|BatchScan|PinnedPage", "200ms")
 	case "load":
 		run(".", "Mixed|Visibility|Converge|Refresh", "1s")

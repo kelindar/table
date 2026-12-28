@@ -89,6 +89,53 @@ func (r *RowReader) readVector[T any](field string, d definition) (zero T, ok bo
 	return out, ok
 }
 
+// Only the reader's decompression buffer can be lent to a mutable
+// destination. Blocks and uncompressed delta rows belong to the snapshot.
+func (r *RowReader) blob(field string) (codec.Blob, bool) {
+	row := &r.row
+	d := row.schema[field]
+	if d.Kind != column.Blob {
+		return codec.Blob{}, false
+	}
+	if row.hasEdits() {
+		v, ok := row.field(field, &r.buf)
+		return codec.Blob{Bytes: []byte(v.Text)}, ok
+	}
+	if block := row.base.Block; block != nil {
+		data, ok := block.Fields[field].At(row.base.Slot)
+		return codec.Blob{Bytes: data}, ok
+	}
+	compressed := len(row.payload) > 0 && row.payload[0] != '{' && row.payload[0] != codec.BinaryRowTag
+	doc, err := row.unpack(&r.buf)
+	if err != nil {
+		return codec.Blob{}, false
+	}
+	data, ok := codec.LookupBlob(doc, row.data, field)
+	return codec.Blob{Bytes: data, Private: compressed}, ok
+}
+
+// SQL checks column types when binding the statement. Inline numeric
+// rows can skip the schema map and decompression check on each read.
+func (r *RowReader) boundNumber[T any](field string) (T, bool) {
+	row := &r.row
+	inline := !row.hasEdits() && row.base.Block == nil && len(row.payload) > 0 && row.payload[0] == '{'
+	var zero T
+	if _, integer := any(zero).(codec.BoundInteger); integer {
+		if inline {
+			n, ok := codec.LookupInteger(row.payload, field)
+			return native[T](codec.BoundInteger(n), ok)
+		}
+		n, ok := row.read[int64](field, &r.buf)
+		return native[T](codec.BoundInteger(n), ok)
+	}
+	if inline {
+		n, ok := column.ReadReal(codec.Lookup(row.payload, field))
+		return native[T](codec.BoundReal(n), ok)
+	}
+	n, ok := row.read[float64](field, &r.buf)
+	return native[T](codec.BoundReal(n), ok)
+}
+
 // Get reads a field like Row.Get. A returned []float32 is read-only and
 // valid only until the next Get or Reset. Other results are owned.
 // Get[gjson.Result] shares the last parsed JSON column until Reset.
@@ -96,16 +143,12 @@ func (r *RowReader) Get[T any](field string) (T, bool) {
 	var zero T
 	row := &r.row
 	switch any(zero).(type) {
+	case codec.BoundInteger, codec.BoundReal:
+		return r.boundNumber[T](field)
 	case codec.Blob:
-		d := row.schema[field]
-		if d.Kind == column.Blob {
-			v, ok := row.field(field, &r.buf)
-			if ok {
-				result, valid := any(codec.Blob(v.Text)).(T)
-				return result, valid
-			}
-		}
-		return zero, false
+		data, ok := r.blob(field)
+		result, valid := any(data).(T)
+		return result, ok && valid
 	case []float32, simd.Packed:
 		d := row.schema[field]
 		if d.Dims > 0 && !row.hasEdits() {

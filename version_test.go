@@ -722,8 +722,11 @@ func TestReleaseValidation(t *testing.T) {
 	_, err = a.Version(ctx, second)
 	require.ErrorIs(t, err, ErrNotFound)
 	require.Equal(t, before, a.store.Stats().Gets)
+	server.SetRequestLogging(true)
+	heads := len(server.GetRequestsWithMethod("HEAD"))
 	require.Same(t, view, historical(t, a, first))
-	require.EqualValues(t, 1, a.store.Stats().Gets-before)
+	require.Equal(t, before, a.store.Stats().Gets)
+	require.Len(t, server.GetRequestsWithMethod("HEAD"), heads+1)
 	third := pin(t, a)
 	require.NoError(t, b.Unpin(ctx, first))
 	require.NoError(t, a.Unpin(ctx, third))
@@ -846,4 +849,20 @@ func TestVersionLoaderWait(t *testing.T) {
 	require.NoError(t, items.store.Close(t.Context()))
 	items.store.finishVersion(done, nil)
 	require.ErrorIs(t, <-result, ErrClosed)
+}
+
+func TestSharedMembership(t *testing.T) {
+	server, _ := testBucket(t)
+	a, b := openShards(t, server.URL()), openShards(t, server.URL())
+	first, second, third := pin(t, a), pin(t, a), pin(t, a)
+	one, two := historical(t, b, first), historical(t, b, second)
+	require.NoError(t, a.Unpin(t.Context(), third))
+	require.Same(t, one, historical(t, b, first))
+	before := b.store.Stats()
+	require.Same(t, two, historical(t, b, second))
+	require.Equal(t, before.Gets, b.store.Stats().Gets)
+	require.NoError(t, a.Unpin(t.Context(), second))
+	require.Same(t, one, historical(t, b, first))
+	_, err := b.Version(t.Context(), second)
+	require.ErrorIs(t, err, ErrNotFound)
 }

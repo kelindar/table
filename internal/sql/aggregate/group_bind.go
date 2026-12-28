@@ -77,6 +77,11 @@ func (p *Plan) Bind(ctx context.Context, b Binder, n *ast.SelectStatement) error
 	p.scratch = make([]record.Value, len(p.keys)+len(p.inputs))
 	if len(p.filters) > 0 {
 		p.loaded = make([]bool, len(p.inputs))
+		if p.canReduceNumeric() {
+			for i := range p.filters {
+				p.filters[i].bind(p)
+			}
+		}
 	}
 	return nil
 }
@@ -202,38 +207,48 @@ func (p *Plan) aggregate(ctx context.Context, b Binder, c *ast.Call) (groupField
 		if err != nil {
 			return groupField{}, err
 		}
-		p.filters = append(p.filters, p.inputFilter(c.Filter.X, a.input, match))
+		p.filters = append(p.filters, inputFilter{c.Filter.X, match})
 		a.filter = len(p.filters)
 	}
 	i := p.accumulator(a)
 	return groupField{Kind: a.kind, Read: func() any { return p.states[p.current*len(p.aggregates)+i].result(a) }}, nil
 }
 
-// For SUM(n) FILTER (WHERE n > 0) the typed reducer already has n.
-// Keep the bound predicate for plans that need the general reducer.
-func (p *Plan) inputFilter(x ast.Expr, slot int, match record.Predicate) record.Predicate {
-	test, ok := x.(*ast.BinaryExpr)
-	if !ok || slot < 0 || p.inputs[slot].Integer == nil {
-		return match
-	}
-	if !slices.Contains([]ast.Token{ast.EQ, ast.NE, ast.GT, ast.GE, ast.LT, ast.LE}, test.Op) {
-		return match
+// Bind after all aggregate inputs are known. Even COUNT(*) can reuse
+// a column decoded for a later SUM or AVG. Mixed types keep the SQL
+// comparator so large integers are never rounded to float64.
+type inputFilter struct {
+	x     ast.Expr
+	match record.Predicate
+}
+
+func (f *inputFilter) bind(p *Plan) {
+	test, ok := f.x.(*ast.BinaryExpr)
+	if !ok || !slices.Contains([]ast.Token{ast.EQ, ast.NE, ast.GT, ast.GE, ast.LT, ast.LE}, test.Op) {
+		return
 	}
 	field, ok := test.X.(*ast.Ident)
-	if !ok || field.Name != p.inputs[slot].Name {
-		return match
+	if !ok {
+		return
+	}
+	slot := slices.IndexFunc(p.inputs, func(in record.Expression) bool { return in.Name == field.Name })
+	if slot < 0 {
+		return
 	}
 	value, err := expr.Literal(test.Y)
-	n, ok := value.(int64)
-	if err != nil || !ok {
-		return match
+	if err != nil {
+		return
 	}
-	return func(row *table.RowReader) bool {
-		if !p.numeric {
-			return match(row)
+	v := &p.scratch[len(p.keys)+slot]
+	switch n := value.(type) {
+	case int64:
+		if p.inputs[slot].Integer != nil {
+			f.match = func(*table.RowReader) bool { return v.Valid && expr.Compare(test.Op, v.Int, n) }
 		}
-		v := &p.scratch[len(p.keys)+slot]
-		return v.Valid && expr.Compare(test.Op, v.Int, n)
+	case float64:
+		if p.inputs[slot].Number != nil {
+			f.match = func(*table.RowReader) bool { return v.Valid && expr.Compare(test.Op, v.Real, n) }
+		}
 	}
 }
 
