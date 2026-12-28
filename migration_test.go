@@ -1,0 +1,157 @@
+package table
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/kelindar/table/internal/checkpoint"
+	"github.com/kelindar/table/internal/codec"
+	"github.com/kelindar/table/internal/version"
+	"github.com/stretchr/testify/require"
+)
+
+type interruptedUpgrade struct {
+	objectStore
+	key   string
+	after bool
+}
+
+var errInterruptedUpgrade = errors.New("interrupted upgrade")
+
+func (s interruptedUpgrade) Replace(ctx context.Context, key, etag string, data []byte) (string, bool, error) {
+	if key == s.key && !s.after {
+		return "", false, errInterruptedUpgrade
+	}
+	tag, ok, err := s.objectStore.Replace(ctx, key, etag, data)
+	if key == s.key && ok {
+		return "", false, errInterruptedUpgrade
+	}
+	return tag, ok, err
+}
+
+func TestMigrationRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name, key string
+		after     bool
+	}{
+		{"before root", "checkpoint.bin", false},
+		{"after root", "checkpoint.bin", true},
+		{"before schema", "schema.bin", false},
+		{"after schema", "schema.bin", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			server, bucket := testBucket(t)
+			server.SetRequestLogging(false)
+			items := openShards(t, server.URL())
+			scores := seedShards(t, items)
+			raw, head, shards := legacyHistory(t, items)
+			server.PutObject(items.key("checkpoint.bin"), raw)
+			server.PutObject(items.key("schema.bin"), mustPackSchema(t, testSchema()))
+			failed := mustStore(t, "s3://table-test/sharded", WithBucket(bucket), WithMaxObjectBytes(512))
+			failed.storage = interruptedUpgrade{failed.storage, items.key(tc.key), tc.after}
+			_, err = failed.Open(ctx, "items", nil)
+			require.ErrorIs(t, err, errInterruptedUpgrade)
+			t.Cleanup(func() { require.NoError(t, failed.Close(context.Background())) })
+
+			peer := openShards(t, server.URL())
+			checkMigration(t, peer, head, shards)
+			again := openShards(t, server.URL())
+			require.Zero(t, again.store.Stats().Puts)
+			checkScores(t, ctx, again, scores)
+			require.NoError(t, again.compact(ctx))
+			for _, v := range []Version{1, 3} {
+				checkScores(t, ctx, historical(t, again, v), scores)
+			}
+			_, err = again.Version(ctx, 2)
+			require.ErrorIs(t, err, ErrNotFound)
+			require.Equal(t, Version(4), pin(t, again))
+		})
+	}
+}
+
+func legacyHistory(t *testing.T, items *Table) ([]byte, checkpoint.Pointer, []checkpoint.Shard) {
+	t.Helper()
+	ctx := t.Context()
+	root, _, err := items.readRoot(ctx)
+	require.NoError(t, err)
+	m, err := items.readManifest(ctx, root.Head, keepFrames)
+	require.NoError(t, err)
+	require.NotEmpty(t, m.Shards)
+	head, err := items.writeParts(ctx, checkpoint.ManifestTag, struct {
+		Meta   diskCheckpoint
+		Shards []checkpoint.Shard
+	}{m.Meta, m.Shards})
+	require.NoError(t, err)
+	// The sealed page, tail and live table all share a pre-ParentID manifest.
+	type group struct {
+		Head     checkpoint.Pointer
+		Segments []string
+		Pins     []version.Boundary
+	}
+	page, err := items.writeParts(ctx, 13, []group{{Head: head, Pins: []version.Boundary{{Number: 1}}}})
+	require.NoError(t, err)
+	index, err := items.writeParts(ctx, 10, struct {
+		Pages []version.Page
+		Tail  []group
+	}{[]version.Page{{Last: 2, Data: page}}, []group{{Head: head, Pins: []version.Boundary{{Number: 3}}}}})
+	require.NoError(t, err)
+	raw, err := codec.Pack(11, tableRoot{Head: head, Index: index, Last: 3, Released: 1, Swept: 1})
+	require.NoError(t, err)
+	return raw, head, m.Shards
+}
+
+func checkMigration(t *testing.T, peer *Table, head checkpoint.Pointer, shards []checkpoint.Shard) {
+	t.Helper()
+	ctx := t.Context()
+	root, _, err := peer.readRoot(ctx)
+	require.NoError(t, err)
+	require.NotEqual(t, head, root.Head)
+	require.Equal(t, Version(1), root.Swept)
+	require.Equal(t, root.Swept, root.Released)
+	manifest, err := peer.readParts(ctx, root.Head)
+	require.NoError(t, err)
+	var current checkpoint.Manifest
+	require.NoError(t, codec.Unpack(checkpoint.ManifestTag, manifest, &current))
+	require.Equal(t, shards, current.Shards)
+	data, err := peer.readParts(ctx, root.Index)
+	require.NoError(t, err)
+	var catalog version.Catalog
+	require.NoError(t, codec.Unpack(version.HistoryTag, data, &catalog))
+	require.Equal(t, root.Head, catalog.Tail[0].Head)
+	data, err = peer.readParts(ctx, catalog.Pages[0].Data)
+	require.NoError(t, err)
+	var sealed version.Groups
+	require.NoError(t, codec.Unpack(version.PageTag, data, &sealed))
+	require.Equal(t, root.Head, sealed[0].Head)
+}
+
+func TestMigrationRace(t *testing.T) {
+	ctx := t.Context()
+	server, bucket := testBucket(t)
+	server.SetRequestLogging(false)
+	items := openShards(t, server.URL())
+	row, _ := writeValues(t, items, ctx, "", map[string]any{scoreField: 1})
+	first := pin(t, items)
+	root, _, err := items.readRoot(ctx)
+	require.NoError(t, err)
+	raw, err := codec.Pack(11, root)
+	require.NoError(t, err)
+	server.PutObject(items.key("checkpoint.bin"), raw)
+	server.PutObject(items.key("schema.bin"), mustPackSchema(t, testSchema()))
+
+	// Retire the original catalog after the first opener read its root.
+	a := mustStore(t, "s3://table-test/sharded", WithBucket(bucket))
+	t.Cleanup(func() { require.NoError(t, a.Close(context.Background())) })
+	var second Version
+	a.storage = staleIndex{a.storage, items.key("checkpoints/" + root.Index.Part(0)), func() {
+		peer := openShards(t, server.URL())
+		writeValues(t, peer, ctx, row.ID(), map[string]any{scoreField: 2})
+		second = pin(t, peer)
+	}}
+	got := mustOpen(ctx, t, a, "items", nil)
+	require.Equal(t, Version(2), second)
+	checkScores(t, ctx, historical(t, got, first), map[string]int64{row.ID(): 1})
+	checkScores(t, ctx, historical(t, got, second), map[string]int64{row.ID(): 2})
+}

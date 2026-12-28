@@ -34,6 +34,10 @@ func (t *Table) readManifest(ctx context.Context, head checkpoint.Pointer, mode 
 	if err != nil {
 		return checkpoint.Manifest{}, err
 	}
+	return t.decodeManifest(data)
+}
+
+func (t *Table) decodeManifest(data []byte) (checkpoint.Manifest, error) {
 	m, err := checkpoint.Decode(data)
 	if err != nil {
 		return checkpoint.Manifest{}, err

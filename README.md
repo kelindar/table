@@ -435,6 +435,25 @@ Call `Unpin` when you no longer need to reopen a version.
 If S3 bucket versioning is enabled, configure a lifecycle rule for
 noncurrent objects. S3 can keep those even after the table deletes them.
 
+## Storage upgrades
+
+Before upgrading from v0.6.2 or earlier, flush and stop all writers. Keep a
+backup if you need to roll back. Older binaries cannot open upgraded tables.
+
+The first `Store.Open` upgrades each table automatically and needs write
+access. It checks the live checkpoint and retained version metadata once.
+Versions keep their numbers, and the upgrade reuses the original segments
+and data shards. A large pin history can make this first open slower.
+
+If the process stops, reopen the table to retry. A conditional root update
+publishes the new metadata together. The schema upgrade preserves the same
+storage hash and can finish independently. Normal checkpoint cleanup can
+reclaim abandoned uploads.
+
+Only formats readable by v0.6.2 can be upgraded. Drain unscoped WALs with
+the original writer and bucket first. The old single-scale VECTOR8 format
+requires a separate conversion.
+
 ## Pending Writes and Recovery
 
 If your context expires while you wait, an accepted upload continues.

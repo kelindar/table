@@ -21,19 +21,29 @@ func (t *Table) readCheckpointPointer(ctx context.Context) (checkpoint.Pointer, 
 }
 
 func (t *Table) readRoot(ctx context.Context) (tableRoot, string, error) {
-	data, etag, err := t.store.storage.ReadVersion(ctx, t.key("checkpoint.bin"))
-	var root tableRoot
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		return root, "", nil
-	case err != nil:
-		return root, "", fmt.Errorf("table: read checkpoint: %w", err)
+	for attempt := 0; ; attempt++ {
+		if err := publicationAttempt(ctx, attempt); err != nil {
+			return tableRoot{}, "", err
+		}
+		data, etag, err := t.store.storage.ReadVersion(ctx, t.key("checkpoint.bin"))
+		var root tableRoot
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return root, "", nil
+		case err != nil:
+			return root, "", fmt.Errorf("table: read checkpoint: %w", err)
+		}
+		root, ok := version.DecodeRoot[Version](data)
+		if !ok {
+			return tableRoot{}, "", ErrInvalidSegment
+		}
+		if data[5] == version.LiveRootTag {
+			return root, etag, nil
+		}
+		if err := t.migrateRoot(ctx, root, etag); err != nil {
+			return tableRoot{}, "", err
+		}
 	}
-	root, ok := version.DecodeRoot[Version](data)
-	if !ok {
-		return tableRoot{}, "", ErrInvalidSegment
-	}
-	return root, etag, nil
 }
 
 func (t *Table) publishRoot(ctx context.Context, etag string, root tableRoot) (bool, error) {

@@ -53,16 +53,21 @@ func (s *Store) loadTable(ctx context.Context, id string, existing *Table, schem
 		return nil, err
 	case schema != nil && !maps.Equal(stored, schema):
 		return nil, ErrInvalidSchema
-	case existing != nil && (!maps.Equal(stored, existing.schema) || defs.hash(stored) != existing.hash):
+	case existing != nil && (!maps.Equal(stored, existing.schema) || defs.hash != existing.hash):
 		return nil, ErrInvalidSchema
 	case existing != nil:
 		return existing, nil
 	}
 
-	config := Table{fields: defs, store: s, id: id, hash: defs.hash(stored), schema: stored, maxRowBytes: column.RowSizeLimit(stored, s.options.MaxValueBytes)}
+	config := Table{fields: defs.fields, store: s, id: id, hash: defs.hash, schema: stored, maxRowBytes: column.RowSizeLimit(stored, s.options.MaxValueBytes)}
 	t, err := config.load(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if defs.upgrade != "" {
+		if err := t.migrateSchema(ctx, defs.upgrade); err != nil {
+			return nil, t.discard(err)
+		}
 	}
 	t.start()
 	return t, nil

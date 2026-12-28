@@ -20,11 +20,15 @@ func (t *Table) readCatalog(ctx context.Context, root tableRoot) (version.Catalo
 	if err != nil {
 		return version.Catalog{}, err
 	}
+	return decodeCatalog(data, root.Last)
+}
+
+func decodeCatalog(data []byte, last Version) (version.Catalog, error) {
 	c, err := version.DecodeCatalog(data)
 	if err != nil {
 		return version.Catalog{}, err
 	}
-	if !c.Valid(uint64(root.Last)) {
+	if !c.Valid(uint64(last)) {
 		return version.Catalog{}, ErrInvalidSegment
 	}
 	return c, nil
@@ -39,6 +43,10 @@ func (t *Table) readPage(ctx context.Context, c version.Catalog, i int) (version
 	if err != nil {
 		return nil, err
 	}
+	return decodePage(data, c, i)
+}
+
+func decodePage(data []byte, c version.Catalog, i int) (version.Groups, error) {
 	pins, err := version.DecodePage(data)
 	if err != nil {
 		return nil, err

@@ -322,8 +322,10 @@ func TestSchemaRoundTrip(t *testing.T) {
 	table := mustOpen(ctx, t, store, "items", schema)
 	object, found := server.GetObject("schema-round-trip/tables/items/schema.bin")
 	require.True(t, found)
-	var persisted Schema
-	require.NoError(t, codec.Unpack(objectSchema, object.Content, &persisted))
+	var disk diskSchema
+	require.NoError(t, codec.Unpack(schemaTag, object.Content, &disk))
+	persisted := disk.Columns
+	require.Equal(t, table.hash, disk.Hash)
 	assert.Equal(t, schema, persisted)
 	assert.Equal(t, schemaHash(persisted), table.hash)
 	delete(schema, nameField)
