@@ -73,25 +73,12 @@ func (t *Table) migrateCatalog(ctx context.Context, root *tableRoot, heads map[c
 	}
 	changed := data[5] != version.HistoryTag
 	for i, page := range c.Pages {
-		raw, err := t.readParts(ctx, page.Data)
+		next, err := t.migratePage(ctx, c, i, heads)
 		if err != nil {
 			return err
 		}
-		pins, err := decodePage(raw, c, i)
-		if err != nil {
-			return err
-		}
-		rewrite, err := t.migrateGroups(ctx, pins, heads)
-		if err != nil {
-			return err
-		}
-		if rewrite || raw[5] != version.PageTag {
-			changed = true
-			c.Pages[i].Data, err = t.writeParts(ctx, version.PageTag, pins)
-			if err != nil {
-				return err
-			}
-		}
+		changed = changed || next != page.Data
+		c.Pages[i].Data = next
 	}
 	tail, err := t.migrateGroups(ctx, c.Tail, heads)
 	if err != nil {
@@ -101,6 +88,23 @@ func (t *Table) migrateCatalog(ctx context.Context, root *tableRoot, heads map[c
 		root.Index, err = t.writeParts(ctx, version.HistoryTag, c)
 	}
 	return err
+}
+
+func (t *Table) migratePage(ctx context.Context, c version.Catalog, i int, heads map[checkpoint.Pointer]checkpoint.Pointer) (checkpoint.Pointer, error) {
+	page := c.Pages[i].Data
+	raw, err := t.readParts(ctx, page)
+	if err != nil {
+		return page, err
+	}
+	pins, err := decodePage(raw, c, i)
+	if err != nil {
+		return page, err
+	}
+	changed, err := t.migrateGroups(ctx, pins, heads)
+	if err != nil || !changed && raw[5] == version.PageTag {
+		return page, err
+	}
+	return t.writeParts(ctx, version.PageTag, pins)
 }
 
 func (t *Table) migrateGroups(ctx context.Context, pins version.Groups, heads map[checkpoint.Pointer]checkpoint.Pointer) (bool, error) {

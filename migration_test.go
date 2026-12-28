@@ -155,3 +155,75 @@ func TestMigrationRace(t *testing.T) {
 	checkScores(t, ctx, historical(t, got, first), map[string]int64{row.ID(): 1})
 	checkScores(t, ctx, historical(t, got, second), map[string]int64{row.ID(): 2})
 }
+
+func TestMigrationDamage(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	items := openShards(t, server.URL())
+	missing := checkpoint.Pointer{ID: "missing", Parts: 1}
+	invalid, err := items.writeParts(ctx, checkpoint.ManifestTag, uint8(1))
+	require.NoError(t, err)
+	groups := version.Groups{{Head: missing, Pins: []version.Boundary{{Number: 1}}}}
+	broken, err := items.writeParts(ctx, version.PageTag, groups)
+	require.NoError(t, err)
+	for name, page := range map[string]checkpoint.Pointer{"missing page": missing, "invalid page": invalid, "missing page head": broken, "missing tail head": {}} {
+		t.Run(name, func(t *testing.T) {
+			c := version.Catalog{Tail: groups}
+			if page.ID != "" {
+				c = version.Catalog{Pages: []version.Page{{Last: 1, Data: page}}}
+			}
+			index, err := items.writeParts(ctx, version.HistoryTag, c)
+			require.NoError(t, err)
+			raw, err := codec.Pack(11, tableRoot{Index: index, Last: 1})
+			require.NoError(t, err)
+			server.PutObject(items.key("checkpoint.bin"), raw)
+			_, _, err = items.readRoot(ctx)
+			require.Error(t, err)
+			got, err := items.store.storage.Read(ctx, items.key("checkpoint.bin"))
+			require.NoError(t, err)
+			require.Equal(t, raw, got)
+		})
+	}
+	for _, root := range []tableRoot{{Head: invalid}, {Last: 1, Index: missing}, {Last: 1, Index: invalid}} {
+		raw, err := codec.Pack(11, root)
+		require.NoError(t, err)
+		server.PutObject(items.key("checkpoint.bin"), raw)
+		_, _, err = items.readRoot(ctx)
+		require.Error(t, err)
+	}
+}
+
+type failedPart struct {
+	objectStore
+	tag byte
+}
+
+func (s failedPart) Create(ctx context.Context, key string, data []byte) (string, bool, error) {
+	if len(data) > 5 && data[5] == s.tag {
+		return "", false, errInterruptedUpgrade
+	}
+	return s.objectStore.Create(ctx, key, data)
+}
+
+func TestMigrationUploads(t *testing.T) {
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	items := openShards(t, server.URL())
+	seedShards(t, items)
+	raw, head, shards := legacyHistory(t, items)
+	server.PutObject(items.key("checkpoint.bin"), raw)
+	storage := items.store.storage
+	defer func() { items.store.storage = storage }()
+	for _, tag := range []byte{checkpoint.ManifestTag, version.PageTag, version.HistoryTag} {
+		items.store.storage = failedPart{storage, tag}
+		_, _, err := items.readRoot(ctx)
+		require.ErrorIs(t, err, errInterruptedUpgrade)
+		got, err := storage.Read(ctx, items.key("checkpoint.bin"))
+		require.NoError(t, err)
+		require.Equal(t, raw, got)
+	}
+	items.store.storage = storage
+	checkMigration(t, items, head, shards)
+}
