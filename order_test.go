@@ -530,7 +530,8 @@ func TestCoveredRange(t *testing.T) {
 	next, release, err := items.orderedCursor(t.Context(), q)
 	require.NoError(t, err)
 	require.Nil(t, next)
-	require.Nil(t, release)
+	require.NotNil(t, release)
+	defer release()
 	require.NotNil(t, q.NextKey)
 	for _, want := range []string{"row-0003", "row-0002"} {
 		require.True(t, q.NextKey())
@@ -562,7 +563,8 @@ func TestDirectIntegerCursor(t *testing.T) {
 		{location: location{page: missingPage}}, {key: 0}, {key: 1<<53 + 1},
 	}}
 	q := &column.Seek{DirectInt: true, Desc: true}
-	next := run.keyCursor(q)
+	cursor := orderCursor[int64]{edits: run, seek: q}
+	next := cursor.nextKey
 	for _, want := range []int64{1<<53 + 1, 0} {
 		require.True(t, next())
 		require.True(t, q.IntValid)
@@ -571,4 +573,32 @@ func TestDirectIntegerCursor(t *testing.T) {
 	require.True(t, next())
 	require.False(t, q.IntValid)
 	require.False(t, next())
+}
+
+func TestOrderScratch(t *testing.T) {
+	items := benchmarkReadTable()
+	items.initColumns()
+	var scratch any
+	var key any
+	var offset int
+	q := &column.Seek{Field: nameField, Text: true, Scratch: &scratch, Offset: &offset, Projection: &key}
+	for _, covered := range []bool{false, true, false} {
+		q.KeysOnly = covered
+		q.NextKey = nil
+		next, release, err := items.orderedCursor(t.Context(), q)
+		require.NoError(t, err)
+		if covered {
+			require.True(t, q.NextKey())
+		} else {
+			_, ok := next()
+			require.True(t, ok)
+		}
+		release()
+		c, ok := scratch.(*orderCursor[string])
+		require.True(t, ok)
+		require.Nil(t, c.table)
+		require.Nil(t, c.seek)
+		require.Zero(t, c.edits)
+		require.Zero(t, c.base)
+	}
 }

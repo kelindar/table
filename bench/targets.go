@@ -16,6 +16,7 @@ import (
 
 type hotCases struct {
 	directory, pinned, results, trials, owned, raw, aggregate, pairs func(int)
+	native, multiBlob, sharedFilter                                  func(int)
 }
 
 // Build a compact directory explicitly so a change in checkpoint timing
@@ -157,6 +158,57 @@ func armBucket(db *sql.DB) func(int) {
 		check(rows.Err())
 		if groups != 4 {
 			panic(groups)
+		}
+	}
+}
+
+func nativePage(db *sql.DB) func(int) {
+	var n int
+	var copyN uint32
+	return func(int) {
+		rows := must(db.Query("SELECT n,n FROM events WHERE n>=500 ORDER BY n LIMIT 20"))
+		i := 500
+		for rows.Next() {
+			check(rows.Scan(&n, &copyN))
+			if n != i || int(copyN) != i {
+				panic(n)
+			}
+			i++
+		}
+		check(rows.Err())
+		if i != 520 {
+			panic(i)
+		}
+	}
+}
+
+func multiBlob(db *sql.DB) func(int) {
+	var a, b sql.RawBytes
+	return func(int) {
+		rows := must(db.Query("SELECT payload,payload FROM events ORDER BY n"))
+		count := 0
+		for rows.Next() {
+			check(rows.Scan(&a, &b))
+			if len(a) != 128 || len(b) != 128 || &a[0] == &b[0] {
+				panic(count)
+			}
+			count++
+		}
+		check(rows.Err())
+		if count != 1000 {
+			panic(count)
+		}
+	}
+}
+
+func sharedFilter(db *sql.DB) func(int) {
+	const q = "SELECT count(*) FILTER(WHERE active),sum(n) FILTER(WHERE active),avg(n) FILTER(WHERE active) FROM events"
+	var count, sum int64
+	var avg float64
+	return func(int) {
+		check(db.QueryRow(q).Scan(&count, &sum, &avg))
+		if count != 100 || sum != 49500 || avg != 495 {
+			panic(count)
 		}
 	}
 }

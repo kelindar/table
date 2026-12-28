@@ -381,3 +381,35 @@ func TestIntegerPairs(t *testing.T) {
 		p.Reset()
 	}
 }
+
+func TestFilterReuse(t *testing.T) {
+	for _, numeric := range []bool{true, false} {
+		b := &numbers{named: numeric}
+		p, err := b.plan(t, "count(*) FILTER(WHERE n+0>1),sum(n) FILTER(WHERE n+0>1),avg(n) FILTER(WHERE n+0>1)")
+		require.NoError(t, err)
+		require.Len(t, p.filters, 1)
+		calls, reads := 0, 0
+		p.filters[0].match = func(*table.RowReader) bool { calls++; return b.n > 1 }
+		p.inputs[0].Integer = func(*table.RowReader) (int64, bool) { reads++; return b.n, true }
+		for range 2 {
+			require.NoError(t, p.Init(nil))
+			require.Equal(t, numeric, p.numeric)
+			for _, b.n = range []int64{0, 2, 1, 8} {
+				require.NoError(t, p.Add(nil))
+			}
+			require.Equal(t, int64(2), p.FrameValue())
+			require.Equal(t, int64(10), p.fields[1].Read())
+			require.Equal(t, 5.0, p.fields[2].Read())
+			p.Reset()
+		}
+		require.Equal(t, 8, calls)
+		require.Equal(t, 4, reads)
+	}
+}
+
+func TestFilterParameters(t *testing.T) {
+	b := &numbers{named: true}
+	p, err := b.plan(t, "sum(n) FILTER(WHERE n>?),sum(n) FILTER(WHERE n>?)")
+	require.NoError(t, err)
+	require.Len(t, p.filters, 2)
+}

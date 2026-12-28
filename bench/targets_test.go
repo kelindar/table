@@ -12,14 +12,17 @@ import (
 // uninstrumented CI step, with room for fixed database/sql setup costs.
 func TestReadBudgets(t *testing.T) {
 	limits := map[string]float64{
-		"read/directory": 0,
-		"sql/pinned":     16,
-		"sql/results":    16,
-		"sql/trials":     16,
-		"sql/raw":        16,
-		"sql/blob":       1016, // one owned copy per row
-		"sql/filter-avg": 20,
-		"sql/arm-bucket": 20,
+		"read/directory":   0,
+		"sql/pinned":       16,
+		"sql/results":      12,
+		"sql/native":       12,
+		"sql/multi-blob":   12,
+		"sql/filter-share": 18,
+		"sql/trials":       16,
+		"sql/raw":          16,
+		"sql/blob":         1016, // one owned copy per row
+		"sql/filter-avg":   20,
+		"sql/arm-bucket":   20,
 	}
 	withFixture(func(f *fixture) {
 		cases(f, func(name string, op func(int), _ ...int) {

@@ -129,6 +129,7 @@ type execution struct {
 	schema     table.Schema
 	stream     rowStream
 	request    seekRequest
+	cursor     any
 	release    func()
 	recycle    func()
 	binding    binder

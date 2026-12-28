@@ -78,6 +78,15 @@ func (p *Plan) Bind(ctx context.Context, b Binder, n *ast.SelectStatement) error
 	if len(p.filters) > 0 {
 		p.loaded = make([]bool, len(p.inputs))
 		if p.canReduceNumeric() {
+			// If every input is needed unconditionally, decode in a tight loop.
+			for _, a := range p.aggregates {
+				if a.filter == 0 && a.input >= 0 {
+					p.loaded[a.input] = true
+				}
+			}
+			if !slices.Contains(p.loaded, false) {
+				p.loaded = nil
+			}
 			for i := range p.filters {
 				p.filters[i].bind(p)
 			}
@@ -207,11 +216,32 @@ func (p *Plan) aggregate(ctx context.Context, b Binder, c *ast.Call) (groupField
 		if err != nil {
 			return groupField{}, err
 		}
-		p.filters = append(p.filters, inputFilter{c.Filter.X, match})
-		a.filter = len(p.filters)
+		a.filter = p.filter(c.Filter.X, match)
 	}
 	i := p.accumulator(a)
 	return groupField{Kind: a.kind, Read: func() any { return p.states[p.current*len(p.aggregates)+i].result(a) }}, nil
+}
+
+// Each positional placeholder has its own argument, even if the printed
+// predicates look identical. The first reducer evaluates the shared test.
+func (p *Plan) filter(x ast.Expr, match record.Predicate) int {
+	name := x.String()
+	if !strings.Contains(name, "?") {
+		for i := range p.filters {
+			if p.filters[i].name == name {
+				return i + 1
+			}
+		}
+	}
+	p.filters = append(p.filters, inputFilter{x: x, name: name, match: match, first: len(p.aggregates)})
+	return len(p.filters)
+}
+
+func (f *inputFilter) accepts(row *table.RowReader, i int) bool {
+	if i == f.first {
+		f.keep = f.match(row)
+	}
+	return f.keep
 }
 
 // Bind after all aggregate inputs are known. Even COUNT(*) can reuse
@@ -219,7 +249,10 @@ func (p *Plan) aggregate(ctx context.Context, b Binder, c *ast.Call) (groupField
 // comparator so large integers are never rounded to float64.
 type inputFilter struct {
 	x     ast.Expr
+	name  string
 	match record.Predicate
+	first int
+	keep  bool
 }
 
 func (f *inputFilter) bind(p *Plan) {
@@ -243,11 +276,21 @@ func (f *inputFilter) bind(p *Plan) {
 	switch n := value.(type) {
 	case int64:
 		if p.inputs[slot].Integer != nil {
-			f.match = func(*table.RowReader) bool { return v.Valid && expr.Compare(test.Op, v.Int, n) }
+			f.match = func(row *table.RowReader) bool {
+				if p.loaded != nil {
+					p.loadNumber(row, slot)
+				}
+				return v.Valid && expr.Compare(test.Op, v.Int, n)
+			}
 		}
 	case float64:
 		if p.inputs[slot].Number != nil {
-			f.match = func(*table.RowReader) bool { return v.Valid && expr.Compare(test.Op, v.Real, n) }
+			f.match = func(row *table.RowReader) bool {
+				if p.loaded != nil {
+					p.loadNumber(row, slot)
+				}
+				return v.Valid && expr.Compare(test.Op, v.Real, n)
+			}
 		}
 	}
 }

@@ -246,6 +246,7 @@ func (p *Plan) Add(row *table.RowReader) error {
 		}
 	}
 	if p.numeric {
+		p.prepareNumbers(row, args)
 		return p.addNumeric(row, args, index*len(p.aggregates))
 	}
 	if len(p.aggregates) == 0 {
@@ -260,7 +261,7 @@ func (p *Plan) Add(row *table.RowReader) error {
 	}
 	for i := range p.aggregates {
 		a := &p.aggregates[i]
-		if a.filter > 0 && !p.filters[a.filter-1].match(row) {
+		if a.filter > 0 && !p.filters[a.filter-1].accepts(row, i) {
 			continue
 		}
 
@@ -401,7 +402,11 @@ func (p *Plan) canReduceNumeric() bool {
 	return true
 }
 
-func (p *Plan) addNumeric(row *table.RowReader, args []record.Value, base int) error {
+func (p *Plan) prepareNumbers(row *table.RowReader, args []record.Value) {
+	if p.loaded != nil {
+		clear(p.loaded)
+		return
+	}
 	for i := range p.inputs {
 		f, v := &p.inputs[i], &args[i]
 		if f.Integer != nil {
@@ -410,14 +415,27 @@ func (p *Plan) addNumeric(row *table.RowReader, args []record.Value, base int) e
 			v.Real, v.Valid = f.Number(row)
 		}
 	}
+}
+
+// Only filtered plans with conditional inputs need a per-row cache.
+func (p *Plan) loadNumber(row *table.RowReader, slot int) {
+	if !p.loaded[slot] {
+		p.scratch[len(p.keys)+slot] = p.inputs[slot].Borrow(row)
+		p.loaded[slot] = true
+	}
+}
+
+func (p *Plan) addNumeric(row *table.RowReader, args []record.Value, base int) error {
 	for i := range p.aggregates {
 		s, a := &p.states[base+i], &p.aggregates[i]
 		switch {
-		case a.filter > 0 && !p.filters[a.filter-1].match(row):
+		case a.filter > 0 && !p.filters[a.filter-1].accepts(row, i):
 			continue
 		case a.input < 0: // COUNT(*)
 			s.count++
 			continue
+		case p.loaded != nil:
+			p.loadNumber(row, a.input)
 		}
 		v := &args[a.input]
 		if !v.Valid {

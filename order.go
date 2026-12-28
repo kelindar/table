@@ -464,62 +464,84 @@ func projectionBatch[T any](values *[32]T, n int) reflect.Value {
 	}
 }
 
-// The contiguous range needs no row payload or delta merge.
-func (r *orderRun[T]) keyCursor(q *column.Seek) func() bool {
-	return func() bool {
-		if len(r.entries) == 0 {
-			return false
-		}
-		r.project(q)
-		r.skip(1, q.Desc)
-		return true
-	}
+// The statement owns this cursor through Close. Keep its callbacks across
+// executions, and drop both snapshots and the bound arguments on release.
+type orderCursor[T cmp.Ordered] struct {
+	edits, base orderRun[T]
+	table       *Table
+	seek        *column.Seek
+	next        func() (Row, bool)
+	key         func() bool
+	release     func()
 }
 
 func orderedRange[T cmp.Ordered](t *Table, idx *orderedIndex, q *column.Seek, keys func(*orderedIndex) []entry[T]) (func() (Row, bool), func(), error) {
-	entries := restrict(idx, q, keys(idx))
-	// Only a contiguous range can skip directly to OFFSET.
-	if idx.base == nil && q.Offset != nil && q.KeysOnly {
-		run := orderRun[T]{index: idx, entries: entries}
-		run.skip(*q.Offset, q.Desc)
-		*q.Offset = 0
-		q.NextKey = run.keyCursor(q)
-		return nil, nil, nil
+	var c *orderCursor[T]
+	if q.Scratch != nil {
+		if cached, ok := (*q.Scratch).(*orderCursor[T]); ok {
+			c = cached
+		}
 	}
-	var runs [2]orderRun[T]
-	edits, base := &runs[0], &runs[1]
-	*edits = orderRun[T]{index: idx, entries: entries}
+	if c == nil {
+		c = new(orderCursor[T])
+		c.next, c.key, c.release = c.nextRow, c.nextKey, c.close
+		if q.Scratch != nil {
+			*q.Scratch = c
+		}
+	}
+	c.table, c.seek = t, q
+	c.edits = orderRun[T]{index: idx, entries: restrict(idx, q, keys(idx))}
 	if b := idx.base; b != nil {
-		*base = orderRun[T]{index: b, entries: restrict(b, q, keys(b))}
+		c.base = orderRun[T]{index: b, entries: restrict(b, q, keys(b))}
 	} else if q.Offset != nil {
-		edits.skip(*q.Offset, q.Desc)
+		c.edits.skip(*q.Offset, q.Desc)
 		*q.Offset = 0
+		if q.KeysOnly {
+			q.NextKey = c.key
+			return nil, c.release, nil
+		}
 	}
+	return c.next, c.release, nil
+}
+
+func (c *orderCursor[T]) close() {
+	c.edits, c.base = orderRun[T]{}, orderRun[T]{}
+	c.table, c.seek = nil, nil
+}
+
+func (c *orderCursor[T]) nextKey() bool {
+	if len(c.edits.entries) == 0 {
+		return false
+	}
+	c.edits.project(c.seek)
+	c.edits.skip(1, c.seek.Desc)
+	return true
+}
+
+func (c *orderCursor[T]) nextRow() (Row, bool) {
+	edits, base, q := &c.edits, &c.base, c.seek
 	desc := q.Desc
-	next := func() (Row, bool) {
-		for len(base.entries) > 0 {
-			old := base.head(desc)
-			if _, changed := edits.index.changed[base.index.id(old.location)]; !changed {
-				break
-			}
-			base.skip(1, desc)
+	for len(base.entries) > 0 {
+		old := base.head(desc)
+		if _, changed := edits.index.changed[base.index.id(old.location)]; !changed {
+			break
 		}
-		r := edits
-		switch {
-		case len(base.entries) == 0:
-			if len(edits.entries) == 0 {
-				return Row{}, false
-			}
-		case len(edits.entries) == 0 || (compareEntry(base.head(desc), base.index, edits.head(desc), edits.index) < 0) != desc:
-			r = base
-		}
-		if q.Projection != nil || q.ProjectID != nil {
-			r.project(q)
-		}
-		row := t.row("", nil)
-		row.base, row.payload = r.index.at(r.head(desc).location)
-		r.skip(1, desc)
-		return row, true
+		base.skip(1, desc)
 	}
-	return next, func() { runs = [2]orderRun[T]{} }, nil
+	r := edits
+	switch {
+	case len(base.entries) == 0:
+		if len(edits.entries) == 0 {
+			return Row{}, false
+		}
+	case len(edits.entries) == 0 || (compareEntry(base.head(desc), base.index, edits.head(desc), edits.index) < 0) != desc:
+		r = base
+	}
+	if q.Projection != nil || q.ProjectID != nil {
+		r.project(q)
+	}
+	row := c.table.row("", nil)
+	row.base, row.payload = r.index.at(r.head(desc).location)
+	r.skip(1, desc)
+	return row, true
 }

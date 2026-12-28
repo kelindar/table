@@ -191,3 +191,12 @@ func BenchmarkArmBucket(b *testing.B) {
 	defer db.Close()
 	measure(b, armBucket(db))
 }
+
+func BenchmarkDirect(b *testing.B) {
+	items, _ := seedEvents(b.Context(), storeFor(b, serverFor(b)), 1000)
+	db := pinnedDB(b.Context(), items)
+	defer db.Close()
+	b.Run("native", func(b *testing.B) { measure(b, nativePage(db)) })
+	b.Run("multi-blob", func(b *testing.B) { measure(b, multiBlob(db)) })
+	b.Run("filter-share", func(b *testing.B) { measure(b, sharedFilter(db)) })
+}

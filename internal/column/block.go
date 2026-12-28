@@ -22,6 +22,7 @@ type Filters struct{}
 // Seek carries an exact SQL range to a snapshot cursor. Missing values
 // never match a range. A bound may include the row ID for keyset pages.
 type Seek struct {
+	Scratch               *any // Cursor storage owned by one pooled SQL execution.
 	DirectInt             bool // Ordered integer projected through the SQL driver.
 	IDValue               string
 	IntValue              int64
