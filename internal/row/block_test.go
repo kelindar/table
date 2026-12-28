@@ -45,7 +45,7 @@ func TestInvalidBlock(t *testing.T) {
 func TestBinaryOffset(t *testing.T) {
 	defs := map[string]schema.Definition{"payload": {Kind: schema.Blob}}
 	raw := Payload{JSON: []byte(`{"payload":56}`), Data: []byte{0, 0, 0, 0}}
-	require.ErrorIs(t, appendColumns(new(column.Block), defs, 0, raw, 1), ErrInvalidSegment)
+	require.ErrorIs(t, raw.appendColumns(new(column.Block), defs, 0, 1, 1), ErrInvalidSegment)
 }
 
 func testFields(names ...string) codec.Fields {

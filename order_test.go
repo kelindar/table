@@ -552,7 +552,8 @@ func TestDenseOrder(t *testing.T) {
 		}
 		want := slices.Clone(entries)
 		slices.SortFunc(want, func(a, b entry[int64]) int { return compareEntry(a, &idx, b, &idx) })
-		require.Equal(t, want, sortGroups(&idx, entries, nil))
+		sortEntries(&idx, entries, 0)
+		require.Equal(t, want, entries)
 	}
 }
 

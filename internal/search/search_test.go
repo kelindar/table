@@ -1,8 +1,6 @@
 package search
 
 import (
-	"slices"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -22,16 +20,6 @@ func TestText(t *testing.T) {
 		match, err := Text(tc.query)
 		require.NoError(t, err)
 		assert.Equal(t, tc.want, match(tc.input), tc)
-	}
-}
-
-func TestNearest(t *testing.T) {
-	hits := []Hit{{ID: "b", Distance: 1}, {ID: "z", Distance: 2}, {ID: "a", Distance: 1}, {ID: "f"}}
-	assert.Equal(t, []Hit{{ID: "f"}, {ID: "a", Distance: 1}, {ID: "b", Distance: 1}, {ID: "z", Distance: 2}}, slices.Collect(Nearest(hits)))
-	assert.Empty(t, slices.Collect(Nearest(nil)))
-	for hit := range Nearest(hits) {
-		assert.Equal(t, "f", hit.ID)
-		break
 	}
 }
 
@@ -95,26 +83,4 @@ func TestGlob(t *testing.T) {
 	}
 	_, err := Glob("[z-a]")
 	assert.Error(t, err)
-}
-
-func BenchmarkNearest(b *testing.B) {
-	const count = 1024
-	input := make([]Hit, count)
-	for i := range input {
-		input[i] = Hit{ID: strconv.Itoa(i), Distance: float64(i * 157 % count)}
-	}
-	for _, n := range []int{1, 10, count} {
-		b.Run(strconv.Itoa(n), func(b *testing.B) {
-			hits := make([]Hit, count)
-			b.ReportAllocs()
-			for b.Loop() {
-				copy(hits, input)
-				for hit := range Nearest(hits) {
-					if hit.Distance == float64(n-1) {
-						break
-					}
-				}
-			}
-		})
-	}
 }

@@ -8,6 +8,7 @@ import (
 	"github.com/kelindar/floats"
 	"github.com/kelindar/table/internal/codec"
 	blocks "github.com/kelindar/table/internal/column"
+	"github.com/kelindar/table/internal/heap"
 	"github.com/kelindar/table/internal/row"
 	column "github.com/kelindar/table/internal/schema"
 	"github.com/kelindar/table/internal/search"
@@ -53,30 +54,30 @@ func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Mat
 			yield(Match{}, invalidField(field))
 			return
 		}
+		s, err := t.scan(ctx, 0)
+		if err != nil {
+			yield(Match{}, err)
+			return
+		}
 		if match == nil {
-			hits, err := t.vectorHits(ctx, field, d, vector)
+			hits, err := s.vectorHits(ctx, field, d, vector)
 			if err != nil {
 				yield(Match{}, err)
 				return
 			}
-			for hit := range search.Nearest(hits) {
+			for hit := range s.nearest(hits) {
 				if err := ctx.Err(); err != nil {
 					yield(Match{}, err)
 					return
 				}
-				if !yield(Match{Row: t.recordRow(hit.ID, hit.Payload, hit.Base), Distance: hit.Distance}, nil) {
+				ref, payload := s.at(hit.location)
+				if !yield(Match{Row: t.recordRow(ref.ID, payload, &ref), Distance: hit.key}, nil) {
 					return
 				}
 			}
 			return
 		}
 		var buf row.Buffer
-
-		s, err := t.scan(ctx, 0)
-		if err != nil {
-			yield(Match{}, err)
-			return
-		}
 		if d.Kind == column.Boolean {
 			f := blocks.Filter{Name: field}
 			if match(cell{Type: column.Boolean, Integer: 1}) {
@@ -112,72 +113,66 @@ func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Mat
 	}
 }
 
-func (t *Table) vectorHits(ctx context.Context, field string, d definition, q simd.Cosine) ([]search.Hit, error) {
+func (s scan) vectorHits(ctx context.Context, field string, d definition, q simd.Cosine) ([]entry[float64], error) {
+	s.vector = field
+	count := len(s.delta)
+	for _, p := range s.pages {
+		if values := p.block.Fields[field]; values != nil {
+			count += min(p.visible.Count(), values.Valid.Count())
+		}
+	}
+	hits := make([]entry[float64], 0, count)
 	switch d.Kind.VectorWidth() {
 	case 4:
-		return t.scanVectors(ctx, field, d, q, floats.NewQ4)
+		return s.scanVectors(ctx, hits, d, q, floats.NewQ4)
 	case 8:
-		return t.scanVectors(ctx, field, d, q, floats.NewQ8)
+		return s.scanVectors(ctx, hits, d, q, floats.NewQ8)
 	default:
-		return t.scanVectors(ctx, field, d, q, floats.NewFP16)
+		return s.scanVectors(ctx, hits, d, q, floats.NewFP16)
 	}
 }
 
-func (t *Table) scanVectors[V floats.Vector](ctx context.Context, field string, d definition, q simd.Cosine, newRow func(int, ...[]byte) V) ([]search.Hit, error) {
+func (s *scan) scanVectors[V floats.Vector](ctx context.Context, hits []entry[float64], d definition, q simd.Cosine, newRow func(int, ...[]byte) V) ([]entry[float64], error) {
 	const batchSize = 256
-	width := d.Kind.VectorWidth()
-	query := q.Query(int(width))
+	query := q.Query(int(d.Kind.VectorWidth()))
 	var rows [batchSize]V
 	var scores [batchSize]float32
-	s, err := t.scan(ctx, 0)
-	if err != nil {
-		return nil, err
-	}
-	var hits []search.Hit
-	if len(s.pages) > 0 {
-		s.vector = field
-		n := len(s.delta)
-		for _, p := range s.pages {
-			if values := p.block.Fields[field]; values != nil {
-				n += min(p.visible.Count(), values.Valid.Count())
-			}
-		}
-		hits = make([]search.Hit, 0, n)
-	}
-
+	var locations [batchSize]location
+	// advance consumes the scan slices. Locations refer to the original snapshot.
+	pages, tail := len(s.pages), len(s.delta)
 	n := 0
 	flush := func() {
 		floats.CosineBatch(scores[:n], rows[:n], query)
-		hits = scoreHits(hits, scores[:n])
+		hits = appendScores(hits, locations[:n], scores[:n])
 		n = 0
 	}
 	var buf row.Buffer
 	var src [1][]byte
-	row := t.row("", nil)
+	row := s.table.row("", nil)
 	for s.advance(&row) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		var packed []byte
+		var loc location
 		if s.packed != nil {
+			loc = location{uint32(pages - len(s.pages) + 1), row.base.Slot}
 			packed, _ = s.packed.At(row.base.Slot)
 		} else {
+			loc.slot = uint32(tail - len(s.delta) - 1)
+			var err error
 			view := row
-			_, packed, err = view.lookup(field, d, &buf)
+			_, packed, err = view.lookup(s.vector, d, &buf)
 			if err != nil {
 				return nil, err
 			}
-			if len(packed) == 0 {
-				continue
-			}
+		}
+		if len(packed) == 0 {
+			continue
 		}
 		src[0] = packed
 		rows[n] = newRow(len(query), src[:]...)
-		hit := search.Hit{ID: row.ID(), Payload: row.payload}
-		if b := row.base.Block; b != nil {
-			hit.Base = &b.Refs[row.base.Slot]
-		}
-		hits = append(hits, hit)
+		locations[n] = loc
 		n++
 		// Compressed delta data borrows buf until the next lookup. Column
 		// blocks and uncompressed binary payloads are immutable.
@@ -189,18 +184,24 @@ func (t *Table) scanVectors[V floats.Vector](ctx context.Context, field string, 
 	return hits, ctx.Err()
 }
 
-// scoreHits applies scores to the last batch, dropping zero-norm rows.
-func scoreHits(hits []search.Hit, scores []float32) []search.Hit {
-	start := len(hits) - len(scores)
-	out := hits[:start]
+func appendScores(hits []entry[float64], locations []location, scores []float32) []entry[float64] {
 	for i, score := range scores {
 		if !math.IsNaN(float64(score)) {
-			hit := hits[start+i]
-			hit.Distance = 1 - float64(score)
-			out = append(out, hit)
+			hits = append(hits, entry[float64]{1 - float64(score), locations[i]})
 		}
 	}
-	return out
+	return hits
+}
+
+// Heapify in place. Only ties and yielded rows need to resolve their IDs.
+func (v *snapshotRows) nearest(hits []entry[float64]) iter.Seq[entry[float64]] {
+	return heap.Ordered(hits, func(i, j int) bool {
+		a, b := hits[i], hits[j]
+		if a.key == b.key {
+			return v.id(a.location) < v.id(b.location)
+		}
+		return a.key < b.key
+	})
 }
 
 func prepareFind(d definition, query any) (func(cell) bool, simd.Cosine, bool) {

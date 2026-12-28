@@ -461,16 +461,19 @@ func TestVectorBatches(t *testing.T) {
 		tbl := &Table{store: &Store{started: time.Now()}, fields: fields, records: make(map[string]recordState)}
 		stamps := testFields(map[string]stamp{"v": {Physical: 1, Actor: "batch-test"}})
 		v := make([]float32, dims)
-		for i := range 519 {
+		for i := range 2052 {
 			v[dims-1] = float32(i%3 - 1)
 			packed, ok := w.Encode(v, dims)
 			require.True(t, ok)
 			row := codec.JoinRow([]byte(`{"v":0}`), []byte(packed))
-			tbl.records[strconv.Itoa(i)] = recordState{Exists: true, Fields: stamps, Payload: codec.Compress(row)}
+			tbl.records[fmt.Sprintf("%04d", i)] = recordState{Exists: true, Fields: stamps, Payload: codec.Compress(row)}
 		}
 		for _, columns := range []bool{false, true} {
 			if columns {
 				tbl.initColumns()
+				tbl.columns.Compact(fields)
+				require.Empty(t, tbl.columns.Packed)
+				require.Equal(t, 2*blockRows, tbl.columns.PackedLen())
 			}
 			count := 0
 			for hit, err := range tbl.Find(t.Context(), "v", v) {
@@ -481,7 +484,7 @@ func TestVectorBatches(t *testing.T) {
 				require.InDelta(t, 2-id%3, hit.Distance, 1e-6)
 				count++
 			}
-			require.Equal(t, 346, count)
+			require.Equal(t, 1368, count)
 		}
 	}
 }

@@ -23,7 +23,7 @@ var ErrInvalidSegment = errors.New("table: invalid segment")
 // to the input frame, so only their referenced bytes survive the split.
 // Input is validated on admission or load. Check the field count against
 // the stamps without parsing the finished document a second time.
-func appendColumns(b *column.Block, defs map[string]schema.Definition, slot uint32, raw Payload, remaining int) error {
+func (raw Payload) appendColumns(b *column.Block, defs map[string]schema.Definition, slot uint32, remaining, rows int) error {
 	sep := byte('{')
 	var err error
 	gjson.Parse(codec.Borrow(raw.JSON)).ForEach(func(k, v gjson.Result) bool {
@@ -48,7 +48,8 @@ func appendColumns(b *column.Block, defs map[string]schema.Definition, slot uint
 			b.IndexBool(name, slot, value.Integer)
 		}
 		if b.Row.Data == nil {
-			b.Row.Data = make([]byte, 0, min(len(raw.JSON), InlineLimit)*BlockRows)
+			b.Row.Data = make([]byte, 0, min(len(raw.JSON), InlineLimit)*rows)
+			b.Row.Ends = make([]uint32, 0, rows)
 		}
 		b.Row.Data = append(b.Row.Data, sep)
 		sep = ','
@@ -148,7 +149,7 @@ func fillBlock(b *column.Block, defs map[string]schema.Definition, n int, at fun
 		if r.Base != nil && r.Base.Block.Scalars == nil {
 			continue
 		}
-		if err := appendColumns(b, defs, uint32(i), raw, r.Fields); err != nil {
+		if err := raw.appendColumns(b, defs, uint32(i), r.Fields, min(n, BlockRows)); err != nil {
 			return err
 		}
 	}

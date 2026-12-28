@@ -23,6 +23,7 @@ type Filters struct{}
 // never match a range. A bound may include the row ID for keyset pages.
 type Seek struct {
 	DirectInt             bool // Ordered integer projected through the SQL driver.
+	IDValue               string
 	IntValue              int64
 	IntValid              bool
 	Limit                 int  // Projection batch hint. Zero leaves the batch unrestricted.
@@ -71,7 +72,7 @@ type SeekKey struct{}
 // Block stores scalars in the built-in _row column and extracts blobs and
 // vectors into Fields. A user field called _row remains unambiguous.
 type Block struct {
-	// Dense scalar blocks in a resident view store fixed-width IDs back to back.
+	// Compact blocks in a resident view store fixed-width IDs back to back.
 	IDWidth int                `binary:"-"`
 	IDs     string             `binary:"-"`
 	Scalars map[string]*Values `binary:"-"`

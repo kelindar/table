@@ -57,6 +57,9 @@ type binder struct {
 func (b *binder) accept(reader *table.RowReader, row *table.Row) (bool, error) {
 	reader.Reset(*row)
 	b.key.name = ""
+	if b.meter == nil && b.match == nil {
+		return true, b.evalErr
+	}
 	if err := b.meter.Scan(); err != nil {
 		return false, err
 	}

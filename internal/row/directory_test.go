@@ -63,7 +63,8 @@ func TestDirectoryFallback(t *testing.T) {
 	for i := range b.Refs {
 		b.Refs[i].Block = b
 	}
-	require.False(t, compactBlock(b, defs))
+	require.True(t, compactBlock(b, defs))
+	require.Equal(t, "ab", b.IDs)
 	require.Nil(t, b.Scalars)
 	require.Len(t, b.Refs, 2)
 }
@@ -84,8 +85,6 @@ func TestMixedDirectory(t *testing.T) {
 			x.add(ref.ID, codec.Record{Base: ref, Exists: true})
 		}
 	}
-	x.Compact(map[string]schema.Definition{"v": {Kind: schema.Blob}})
-	require.Zero(t, x.cold.count)
 	x.Compact(defs)
 	require.Equal(t, BlockRows, x.cold.count)
 	require.Equal(t, 2*BlockRows-1, x.PackedLen())
@@ -98,4 +97,24 @@ func TestMixedDirectory(t *testing.T) {
 		value, _ := ColumnCell(&ref, name, defs[name])
 		require.Equal(t, want, value.Value())
 	}
+}
+
+func TestBooleanDirectory(t *testing.T) {
+	defs := map[string]schema.Definition{"ok": {Kind: schema.Boolean}, "n": {Kind: schema.Integer}}
+	records := make(map[string]codec.Record, BlockRows)
+	for i := range BlockRows {
+		records[fmt.Sprintf("%04d", i)] = codec.Record{Exists: true, Payload: []byte(`{"ok":true,"n":42}`), Fields: testFields("ok", "n")}
+	}
+	x := NewIndex(records, defs)
+	batch := x.Freeze(records, defs)
+	require.NoError(t, batch.Build(defs))
+	batch.Install(records, &x)
+	x.Compact(defs)
+	require.Empty(t, x.Packed)
+	ref := x.Location("0042")
+	require.Same(t, batch.Block, ref.Block)
+	require.Nil(t, ref.Block.Refs)
+	require.True(t, ref.Block.Bools["ok"][1].Contains(ref.Slot))
+	n, _ := ColumnCell(&ref, "n", defs["n"])
+	require.Equal(t, int64(42), n.Integer)
 }

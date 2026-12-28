@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 
 	"github.com/kelindar/table/internal/column"
+	"github.com/kelindar/table/internal/row"
 )
 
 // Store a location in the captured view, not a Row or a second ID string.
@@ -37,7 +38,7 @@ type orderedIndex struct {
 	missing   int
 	field     string
 	prefix    string
-	groups    map[any]partition
+	group     func(any) partition
 	reverseID bool
 	numbers   []entry[int64]
 	labels    []entry[string]
@@ -173,27 +174,41 @@ func (v *readView) indexFor(ctx context.Context, t *Table, q *column.Seek, count
 }
 
 func buildOrder[T cmp.Ordered](ctx context.Context, t *Table, v *orderedIndex, q *column.Seek, count int) []entry[T] {
-	entries := make([]entry[T], 0, count)
-	var groups map[any][]entry[T]
-	if q.Prefix != "" {
-		groups = make(map[any][]entry[T])
+	if _, text := q.Equal.(string); text {
+		return collectOrder[T, string](ctx, t, v, q, count)
 	}
-	var reader RowReader
-	row := t.row("", nil)
+	return collectOrder[T, int64](ctx, t, v, q, count)
+}
+
+func collectOrder[T cmp.Ordered, K string | int64](ctx context.Context, t *Table, v *orderedIndex, q *column.Seek, count int) []entry[T] {
+	entries := make([]entry[T], 0, count)
+	var groups map[K]partition
+	var prefixes []K
+	if q.Prefix != "" {
+		groups = make(map[K]partition)
+		prefixes = make([]K, 0, count)
+	}
+	var buf row.Buffer
+	r := t.row("", nil)
 	add := func(loc location) {
-		row.base, row.payload = v.at(loc)
-		reader.Reset(row)
-		key, ok := reader.Get[T](q.Field)
+		r.base, r.payload = v.at(loc)
+		r.data = nil
+		key, ok := r.read[T](q.Field, &buf)
 		if !ok {
 			loc.page |= missingPage
 			v.missing++
 		}
-		e := entry[T]{key, loc}
-		if groups == nil {
-			entries = append(entries, e)
-		} else if prefix, valid := prefixValue(&reader, q); valid {
-			groups[prefix] = append(groups[prefix], e)
+		if groups != nil {
+			prefix, valid := r.read[K](q.Prefix, &buf)
+			if !valid {
+				return
+			}
+			part := groups[prefix]
+			part.end++
+			groups[prefix] = part
+			prefixes = append(prefixes, prefix)
 		}
+		entries = append(entries, entry[T]{key, loc})
 	}
 	for i, p := range v.pages {
 		if ctx.Err() != nil {
@@ -207,50 +222,58 @@ func buildOrder[T cmp.Ordered](ctx context.Context, t *Table, v *orderedIndex, q
 		}
 		add(location{0, uint32(i)})
 	}
-	return sortGroups(v, entries, groups)
+	return packOrder(v, entries, groups, prefixes)
 }
 
-func prefixValue(reader *RowReader, q *column.Seek) (any, bool) {
-	if _, ok := q.Equal.(string); ok {
-		return reader.Get[string](q.Prefix)
-	}
-	return reader.Get[int64](q.Prefix)
-}
-
-// Pack all equality values into one index so changing the bound parameter
-// needs only a map lookup and a binary search within that partition.
-func sortGroups[T cmp.Ordered](v *orderedIndex, entries []entry[T], groups map[any][]entry[T]) []entry[T] {
-	compare := func(a, b entry[T]) int { return compareEntry(a, v, b, v) }
+func packOrder[T cmp.Ordered, K comparable](v *orderedIndex, entries []entry[T], groups map[K]partition, prefixes []K) []entry[T] {
 	if groups == nil {
-		if numbers, ok := any(entries).([]entry[int64]); ok && v.missing == 0 && orderIntegers(numbers) {
-			return entries
-		}
-		slices.SortFunc(entries, compare)
+		sortEntries(v, entries, v.missing)
 		return entries
 	}
-	v.groups = make(map[any]partition, len(groups))
-	for k, group := range groups {
-		slices.SortFunc(group, compare)
-		part := partition{start: len(entries)}
-		for _, e := range group {
-			if e.page&missingPage != 0 {
-				part.missing++
-			}
-		}
-		entries = append(entries, group...)
-		part.end = len(entries)
-		v.groups[k] = part
+	// Reserve contiguous ranges, then scatter once without allocating a
+	// slice per distinct prefix. Each end advances as its range fills.
+	offset := 0
+	for k, p := range groups {
+		groups[k] = partition{start: offset, end: offset}
+		offset += p.end
 	}
-	return entries
+	out := make([]entry[T], len(entries))
+	for i, k := range prefixes {
+		p := groups[k]
+		if entries[i].page&missingPage != 0 {
+			p.missing++
+		}
+		out[p.end] = entries[i]
+		p.end++
+		groups[k] = p
+	}
+	for _, p := range groups {
+		sortEntries(v, out[p.start:p.end], p.missing)
+	}
+	v.group = func(key any) partition {
+		k, ok := key.(K)
+		if !ok {
+			return partition{}
+		}
+		return groups[k]
+	}
+	return out
+}
+
+func sortEntries[T cmp.Ordered](v *orderedIndex, entries []entry[T], missing int) {
+	if len(entries) < 2 {
+		return
+	}
+	if numbers, ok := any(entries).([]entry[int64]); ok && missing == 0 && orderIntegers(numbers) {
+		return
+	}
+	slices.SortFunc(entries, func(a, b entry[T]) int { return compareEntry(a, v, b, v) })
 }
 
 // Strictly increasing keys need no tie-breaking. For a dense permutation,
 // swap each entry into its final slot. A duplicate or gap falls back to
 // comparison sorting with every key and location still paired.
 func orderIntegers(entries []entry[int64]) bool {
-	if len(entries) < 2 {
-		return true
-	}
 	low, high := entries[0].key, entries[0].key
 	sorted := true
 	for _, e := range entries[1:] {
@@ -299,8 +322,8 @@ func compareEntry[T cmp.Ordered](a entry[T], left *orderedIndex, b entry[T], rig
 
 func restrict[T cmp.Ordered](v *orderedIndex, q *column.Seek, entries []entry[T]) []entry[T] {
 	missing := v.missing
-	if v.groups != nil {
-		part := v.groups[q.Equal]
+	if v.group != nil {
+		part := v.group(q.Equal)
 		entries = entries[part.start:part.end]
 		missing = part.missing
 	}
@@ -365,6 +388,9 @@ func (r *orderRun[T]) skip(n int, desc bool) {
 func (r *orderRun[T]) project(q *column.Seek) {
 	if q.DirectInt {
 		e := r.head(q.Desc)
+		if q.ProjectID != nil {
+			q.IDValue = r.index.id(e.location)
+		}
 		q.IntValue, q.IntValid = any(e.key).(int64)
 		q.IntValid = q.IntValid && e.page&missingPage == 0
 		return

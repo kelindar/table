@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -277,5 +278,40 @@ func TestEmbedderDisabled(t *testing.T) {
 	assert.ErrorIs(t, receipt.Wait(), ErrInvalidValue)
 	for _, err := range tbl.Find(ctx, "e", "text") {
 		assert.ErrorIs(t, err, ErrInvalidValue)
+	}
+}
+
+func TestNearest(t *testing.T) {
+	v := snapshotRows{delta: []viewRow{{id: "b"}, {id: "z"}, {id: "a"}, {id: "f"}}}
+	hits := []entry[float64]{{1, location{}}, {2, location{slot: 1}}, {1, location{slot: 2}}, {0, location{slot: 3}}}
+	want := []entry[float64]{hits[3], hits[2], hits[0], hits[1]}
+	assert.Equal(t, want, slices.Collect(v.nearest(hits)))
+	assert.Empty(t, slices.Collect(v.nearest(nil)))
+	for hit := range v.nearest(hits) {
+		assert.Equal(t, "f", v.id(hit.location))
+		break
+	}
+}
+
+func BenchmarkNearest(b *testing.B) {
+	const count = 1024
+	v := snapshotRows{delta: make([]viewRow, count)}
+	input := make([]entry[float64], count)
+	for i := range input {
+		input[i] = entry[float64]{float64(i * 157 % count), location{slot: uint32(i)}}
+	}
+	for _, n := range []int{1, 10, count} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			hits := make([]entry[float64], count)
+			b.ReportAllocs()
+			for b.Loop() {
+				copy(hits, input)
+				for hit := range v.nearest(hits) {
+					if hit.key == float64(n-1) {
+						break
+					}
+				}
+			}
+		})
 	}
 }

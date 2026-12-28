@@ -226,6 +226,11 @@ func TestMixedScan(t *testing.T) {
 			require.Equal(t, i-1, arm)
 			require.Equal(t, float64(i)+0.5, x)
 			require.NotEmpty(t, id)
+			var boxed any
+			require.NoError(t, out.Scanner.ScanColumn(ctx, 5, &boxed))
+			require.Equal(t, id, boxed)
+			require.NoError(t, out.Scanner.ScanColumn(ctx, 0, &boxed))
+			require.Equal(t, i, boxed)
 			require.Equal(t, sql.RawBytes{byte(96 + i)}, a)
 			a[0] = 0
 			require.Equal(t, sql.RawBytes{byte(96 + i)}, b)
