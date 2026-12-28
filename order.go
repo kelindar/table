@@ -329,11 +329,12 @@ func (r *orderRun[T]) project(q *column.Seek) {
 		if q.ProjectID != nil {
 			*q.ProjectID = r.index.id(e.location)
 		}
-		if q.Projection != nil {
-			*q.Projection = nil
-			if e.page&missingPage == 0 {
-				*q.Projection = e.key
-			}
+		if q.Projection == nil {
+			return
+		}
+		*q.Projection = nil
+		if e.page&missingPage == 0 {
+			*q.Projection = e.key
 		}
 		return
 	}

@@ -1601,7 +1601,11 @@ func BenchmarkNumericScan(b *testing.B) {
 func TestBlobKeys(t *testing.T) {
 	db, _ := database(t)
 	execSQL(t, db, "CREATE TABLE files(n INTEGER, data BLOB)")
-	execSQL(t, db, "INSERT INTO files(n,data) VALUES(1,?),(2,?),(3,?),(4,?),(5,NULL)", []byte{255, 0}, []byte{0, 1}, []byte{255, 0}, []byte{})
+	execSQL(t, db, "INSERT INTO files(n,data) VALUES(1,?),(2,?),(3,?),(4,?)", []byte{255, 0}, []byte{0, 1}, []byte{255, 0}, []byte{})
+	execSQL(t, db, "INSERT INTO files(n) VALUES(5)")
+	var count int
+	require.NoError(t, db.QueryRow("SELECT count(DISTINCT data) FROM files").Scan(&count))
+	require.Equal(t, 3, count)
 	for _, query := range []string{
 		"SELECT data FROM files WHERE data IS NOT NULL ORDER BY data LIMIT 3",
 		"SELECT data FROM files WHERE data IS NOT NULL GROUP BY data ORDER BY data",

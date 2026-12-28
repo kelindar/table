@@ -1,9 +1,12 @@
 package sql
 
 import (
+	"database/sql/driver"
 	"math"
 	"testing"
 
+	"github.com/kelindar/table/internal/sql/record"
+	ast "github.com/rqlite/sql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -88,4 +91,22 @@ func TestSeekPartition(t *testing.T) {
 	require.Equal(t, []any{int64(4), int64(1)}, pageValues(t, mustRun(t, e, query)))
 	require.Equal(t, []any{int64(3), int64(2)}, pageValues(t, mustRun(t, e, "SELECT n FROM events WHERE team='b' ORDER BY n DESC")))
 	require.Equal(t, []any{"a"}, pageValues(t, mustRun(t, e, "SELECT team FROM events WHERE n=1 ORDER BY team")))
+}
+
+func TestSeekReuse(t *testing.T) {
+	stmt := mustPrepare(t, "SELECT n FROM feed WHERE n>=? AND n<? ORDER BY n LIMIT 1")
+	node, ok := stmt.Node.(*ast.SelectStatement)
+	require.True(t, ok)
+	r := ranking{terms: record.Order{{Expression: record.Expression{Name: "n", Kind: kindInteger}}}}
+	e := new(execution)
+	b := binder{execution: e}
+	args := []driver.NamedValue{{Value: int64(300)}, {Value: int64(400)}}
+	require.Zero(t, testing.AllocsPerRun(50, func() {
+		q := r.seek(node.WhereExpr, args, &b)
+		if q == nil || q.Low.Value != args[0].Value || q.High.Value != args[1].Value {
+			t.Fatal("incorrect seek bounds")
+		}
+		e.reset()
+	}))
+	require.Zero(t, e.request)
 }

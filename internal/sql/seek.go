@@ -44,34 +44,41 @@ func (r *ranking) seek(where ast.Expr, args []driver.NamedValue, b *binder) *col
 		return nil
 	}
 	input := binder{args: args, schema: b.schema}
-	if where != nil && !input.bounds(q, where) {
+	if !input.bounds(q, where) {
 		return nil
 	}
 	return &q.Seek
 }
 
 func (b *binder) bounds(q *seekRequest, x ast.Expr) bool {
+	if x == nil {
+		return true
+	}
 	if p, ok := x.(*ast.ParenExpr); ok {
 		return b.bounds(q, p.X)
 	}
 	n, ok := x.(*ast.BinaryExpr)
-	var bound *column.Bound
-	switch {
-	case !ok:
+	if !ok {
 		return false
+	}
+	var bound *column.Bound
+	var slot **column.Bound
+	switch {
 	case n.Op == ast.EQ:
 		return b.prefix(&q.Seek, n)
 	case n.Op == ast.AND:
 		return b.bounds(q, n.X) && b.bounds(q, n.Y)
-	case (n.Op == ast.GT || n.Op == ast.GE) && q.Low == nil:
-		q.Low = &q.low
-		bound = q.Low
-	case (n.Op == ast.LT || n.Op == ast.LE) && q.High == nil:
-		q.High = &q.high
-		bound = q.High
+	case n.Op == ast.GT, n.Op == ast.GE:
+		slot, bound = &q.Low, &q.low
+	case n.Op == ast.LT, n.Op == ast.LE:
+		slot, bound = &q.High, &q.high
 	default:
 		return false
 	}
+	if *slot != nil {
+		return false
+	}
+	*slot = bound
 	bound.Inclusive = n.Op == ast.GE || n.Op == ast.LE
 	return b.boundKey(&q.Seek, n.X, n.Y, bound)
 }
