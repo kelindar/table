@@ -199,17 +199,8 @@ func (s *selection) scan(ctx context.Context, b *binder, t *table.Table, reader 
 		return err
 	// Unfiltered aggregates can feed the accumulator directly. Keep the
 	// regular scan for ID lookups, DISTINCT pagination and instrumentation.
-	case full && s.groups != nil && b.meter == nil && !s.distinct:
-		for row, err := range t.Each(ctx) {
-			if err != nil {
-				return err
-			}
-			reader.Reset(row)
-			if err := s.groups.Add(reader); err != nil || b.evalErr != nil {
-				return cmp.Or(b.evalErr, err)
-			}
-		}
-		return nil
+	case full && s.groups != nil && b.meter == nil && !s.distinct && b.execution != nil:
+		return s.reduce(ctx, b, t, reader)
 	case s.ranked != nil:
 		if err := s.ranked.init(ctx, b, t, ids != nil, s.keep); err != nil {
 			return err
@@ -239,6 +230,31 @@ func (s *selection) scan(ctx context.Context, b *binder, t *table.Table, reader 
 		}
 	}
 	return nil
+}
+
+// Consume the snapshot in bounded batches. Each reducer sees the current
+// reader before advancing, preserving input order and borrowed lifetimes.
+func (s *selection) reduce(ctx context.Context, b *binder, t *table.Table, reader *table.RowReader) error {
+	e := b.execution
+	q := &e.request.Seek
+	*q = column.Seek{Reader: reader, Scratch: &e.cursor}
+	e.stream.seek = seekContext{ctx, q}
+	_, release, err := t.Cursor(&e.stream.seek)
+	if err != nil {
+		return err
+	}
+	defer release()
+	for ctx.Err() == nil {
+		for range 64 {
+			if !q.NextDirect() {
+				return ctx.Err()
+			}
+			if err := s.groups.Add(reader); err != nil || b.evalErr != nil {
+				return cmp.Or(b.evalErr, err)
+			}
+		}
+	}
+	return ctx.Err()
 }
 
 // Keep parameter binding in SQL order: projection, filter, grouping and order.

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kelindar/table/internal/column"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -159,4 +160,39 @@ func checkCanceledScan(ctx context.Context, t *testing.T, table *Table) {
 	cancel()
 	assert.ErrorIs(t, canceled.Err(), context.Canceled)
 
+}
+
+func TestDirectScan(t *testing.T) {
+	items := benchmarkReadTable()
+	items.initColumns()
+	reader := RowReader{doc: new(jsonField)}
+	var scratch any
+	q := &column.Seek{Reader: &reader, Scratch: &scratch}
+	ctx := context.WithValue(t.Context(), column.SeekKey{}, q)
+	for _, tc := range []struct {
+		name string
+		size int
+	}{{"early close", 1}, {"reuse", 1024}} {
+		t.Run(tc.name, func(t *testing.T) {
+			next, release, err := items.Cursor(ctx)
+			require.NoError(t, err)
+			require.Nil(t, next)
+			for range tc.size {
+				require.True(t, q.NextDirect())
+				require.Empty(t, reader.row.data)
+				require.Empty(t, reader.doc.name)
+				reader.doc.name = "prior"
+				reader.row.data = []byte{1}
+			}
+			release()
+			c, ok := scratch.(*directCursor)
+			require.True(t, ok)
+			require.Nil(t, c.reader)
+			require.Zero(t, c.scan)
+		})
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, _, err := items.Cursor(canceled)
+	require.ErrorIs(t, err, context.Canceled)
 }

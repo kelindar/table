@@ -3,6 +3,8 @@ package table
 import (
 	"context"
 	"iter"
+
+	"github.com/kelindar/table/internal/column"
 )
 
 // Each scans a consistent local view in unspecified order. Callbacks run
@@ -32,4 +34,38 @@ func (s *scan) each(ctx context.Context, yield func(Row, error) bool) {
 	if err := ctx.Err(); err != nil {
 		yield(Row{}, err)
 	}
+}
+
+// A full SQL scan advances the reader in place. The pooled cursor keeps
+// its callbacks between queries, but releases all snapshot references.
+type directCursor struct {
+	scan
+	reader  *RowReader
+	next    func() bool
+	release func()
+}
+
+func (t *Table) directCursor(ctx context.Context, q *column.Seek, reader *RowReader) (func() (Row, bool), func(), error) {
+	s, err := t.scan(ctx, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	c, ok := (*q.Scratch).(*directCursor)
+	if !ok {
+		c = new(directCursor)
+		c.next = func() bool {
+			r := c.reader
+			r.row.data = nil
+			if r.doc != nil {
+				*r.doc = jsonField{}
+			}
+			return c.advance(&r.row)
+		}
+		c.release = func() { c.scan, c.reader = scan{}, nil }
+		*q.Scratch = c
+	}
+	c.scan, c.reader = s, reader
+	c.reader.Reset(t.row("", nil))
+	q.NextDirect = c.next
+	return nil, c.release, nil
 }

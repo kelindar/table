@@ -3,6 +3,7 @@ package sql_test
 import (
 	"database/sql"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -130,5 +131,24 @@ func TestTrialGroups(t *testing.T) {
 		}
 		assert.False(t, rows.Next())
 		require.NoError(t, rows.Err())
+	}
+}
+
+func TestBatchGroups(t *testing.T) {
+	db, _ := database(t)
+	execSQL(t, db, "CREATE TABLE batches(k INTEGER,n INTEGER)")
+	stmt := prepareSQL(t, db, "SELECT k,count(*),sum(n),avg(n) FILTER(WHERE n>1) FROM batches GROUP BY k")
+	defer func() { require.NoError(t, stmt.Close()) }()
+	total := 0
+	for _, n := range []int{63, 1, 1, 63, 1} {
+		execSQL(t, db, "INSERT INTO batches(k,n) VALUES "+strings.TrimSuffix(strings.Repeat("(1,2),", n), ","))
+		total += n
+		var key, count, sum int
+		var avg float64
+		require.NoError(t, stmt.QueryRow().Scan(&key, &count, &sum, &avg))
+		require.Equal(t, 1, key)
+		require.Equal(t, total, count)
+		require.Equal(t, 2*total, sum)
+		require.Equal(t, 2.0, avg)
 	}
 }
