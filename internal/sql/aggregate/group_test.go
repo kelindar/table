@@ -22,6 +22,7 @@ func TestGroupAllocations(t *testing.T) {
 		inputs:     []record.Expression{{Kind: "number", Number: func(*table.RowReader) (float64, bool) { return score, true }}},
 		aggregates: []aggregate{{reducer: reducers.Lookup("count"), kind: "integer", input: -1}, {reducer: reducers.Lookup("sum"), kind: "number", input: 0}, {reducer: reducers.Lookup("max"), kind: "number", input: 0}},
 		scratch:    make([]record.Value, 2),
+		loaded:     make([]bool, 2),
 	}
 	for i := range 10 {
 		score = float64(i)
@@ -83,6 +84,10 @@ func (b *numbers) Expr(_ context.Context, x ast.Expr) (record.Expression, error)
 		return record.Expression{}, errors.New("expected column")
 	}
 	switch id.Name {
+	case "price":
+		return record.Expression{Name: id.Name, Kind: kindNumber, Number: func(*table.RowReader) (float64, bool) {
+			return float64(b.n) / 2, b.n != 4
+		}}, nil
 	case "missing":
 		return record.Expression{}, errors.New(unknownColumn)
 	case "v":
@@ -366,8 +371,14 @@ func TestIntegerPairs(t *testing.T) {
 		}}
 	}
 	p := Plan{keys: []record.Expression{field(&left), field(&right)}, scratch: make([]record.Value, 2)}
+	// Cross the small-group threshold and look up the original keys again.
+	pairs := [][2]*int64{
+		{nil, nil}, {nil, new(int64(0))}, {new(int64(0)), nil}, {new(int64(0)), new(int64(0))},
+		{new(int64(1 << 53)), new(int64(-1))}, {new(int64(1<<53 + 1)), new(int64(-1))},
+		{new(int64(2)), nil}, {new(int64(3)), nil}, {new(int64(4)), nil}, {new(int64(5)), nil},
+	}
 	for range 2 {
-		for i, pair := range [][2]*int64{{nil, nil}, {nil, new(int64(0))}, {new(int64(0)), nil}, {new(int64(0)), new(int64(0))}, {new(int64(1 << 53)), new(int64(-1))}, {new(int64(1<<53 + 1)), new(int64(-1))}} {
+		for i, pair := range pairs {
 			left, right = pair[0], pair[1]
 			for range 2 {
 				require.NoError(t, p.Add(nil))
@@ -376,7 +387,12 @@ func TestIntegerPairs(t *testing.T) {
 			assert.Equal(t, left != nil, p.keyData[2*i].Valid)
 			assert.Equal(t, right != nil, p.keyData[2*i+1].Valid)
 		}
-		assert.Len(t, p.index.pairs, 6)
+		for _, pair := range pairs {
+			left, right = pair[0], pair[1]
+			require.NoError(t, p.Add(nil))
+		}
+		require.Equal(t, len(pairs), p.Rows)
+		assert.Len(t, p.index.pairs, len(pairs))
 		assert.Empty(t, p.index.multi)
 		p.Reset()
 	}
@@ -412,4 +428,16 @@ func TestFilterParameters(t *testing.T) {
 	p, err := b.plan(t, "sum(n) FILTER(WHERE n>?),sum(n) FILTER(WHERE n>?)")
 	require.NoError(t, err)
 	require.Len(t, p.filters, 2)
+}
+
+func TestRealFilter(t *testing.T) {
+	b := &numbers{}
+	p, err := b.plan(t, "count(*) FILTER(WHERE price>1.0),sum(price) FILTER(WHERE price>1.0)")
+	require.NoError(t, err)
+	require.NoError(t, p.Init(nil))
+	for _, b.n = range []int64{2, 3, 4, 5} {
+		require.NoError(t, p.Add(nil))
+	}
+	require.Equal(t, int64(2), p.FrameValue())
+	require.Equal(t, 4.0, p.fields[1].Read())
 }

@@ -206,6 +206,9 @@ func LookupInteger(data []byte, field string) (int64, bool) {
 		return ParseInteger(v.Raw)
 	}
 	tail := raw[off:]
+	if len(tail) > 1 && tail[0]-'0' <= 9 && (tail[1] == ',' || tail[1] == '}') {
+		return int64(tail[0] - '0'), true
+	}
 	n, i := decimal(tail)
 	if i == 0 || i < len(tail) && tail[i] != ',' && tail[i] != '}' && tail[i] > ' ' {
 		return 0, false

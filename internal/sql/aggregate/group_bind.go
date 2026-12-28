@@ -75,21 +75,10 @@ func (p *Plan) Bind(ctx context.Context, b Binder, n *ast.SelectStatement) error
 		p.states = make([]accumulator, len(p.aggregates))
 	}
 	p.scratch = make([]record.Value, len(p.keys)+len(p.inputs))
-	if len(p.filters) > 0 {
-		p.loaded = make([]bool, len(p.inputs))
-		if p.canReduceNumeric() {
-			// If every input is needed unconditionally, decode in a tight loop.
-			for _, a := range p.aggregates {
-				if a.filter == 0 && a.input >= 0 {
-					p.loaded[a.input] = true
-				}
-			}
-			if !slices.Contains(p.loaded, false) {
-				p.loaded = nil
-			}
-			for i := range p.filters {
-				p.filters[i].bind(p)
-			}
+	p.loaded = make([]bool, len(p.inputs))
+	if len(p.filters) > 0 && p.canReduceNumeric() {
+		for i := range p.filters {
+			p.filters[i].bind(p)
 		}
 	}
 	return nil
@@ -272,23 +261,18 @@ func (f *inputFilter) bind(p *Plan) {
 	if err != nil {
 		return
 	}
-	v := &p.scratch[len(p.keys)+slot]
 	switch n := value.(type) {
 	case int64:
 		if p.inputs[slot].Integer != nil {
 			f.match = func(row *table.RowReader) bool {
-				if p.loaded != nil {
-					p.loadNumber(row, slot)
-				}
+				v := p.value(row, slot)
 				return v.Valid && expr.Compare(test.Op, v.Int, n)
 			}
 		}
 	case float64:
 		if p.inputs[slot].Number != nil {
 			f.match = func(row *table.RowReader) bool {
-				if p.loaded != nil {
-					p.loadNumber(row, slot)
-				}
+				v := p.value(row, slot)
 				return v.Valid && expr.Compare(test.Op, v.Real, n)
 			}
 		}

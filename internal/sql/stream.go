@@ -113,6 +113,9 @@ func (s *rowStream) bindOrder() {
 	}
 
 	q := s.order
+	if !q.KeysOnly && s.scan.enabled && s.meter == nil {
+		q.Reader = s.reader
+	}
 	q.DirectInt = s.scan.enabled && s.meter == nil && !q.Text && q.Projection != nil
 }
 
@@ -132,7 +135,7 @@ func (s *rowStream) cursor(ctx context.Context, t *table.Table, out *Result, siz
 }
 
 func (s *rowStream) open(ctx context.Context, t *table.Table, out Result, size int) (Result, error) {
-	if err := s.cursor(ctx, t, &out, size); err != nil || s.next == nil && (s.order == nil || s.order.NextKey == nil) {
+	if err := s.cursor(ctx, t, &out, size); err != nil || s.next == nil && (s.order == nil || s.order.NextDirect == nil) {
 		return Result{}, err
 	}
 	if s.order != nil {
@@ -425,8 +428,8 @@ func (s *rowStream) advance(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if s.order != nil && s.order.NextKey != nil {
-			if !s.order.NextKey() {
+		if s.order != nil && s.order.NextDirect != nil {
+			if !s.order.NextDirect() {
 				break
 			}
 			s.limit--

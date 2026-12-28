@@ -55,6 +55,7 @@ func TestNumericInput(t *testing.T) {
 			return 1.5, n <= 0
 		}}},
 		scratch: make([]record.Value, 2),
+		loaded:  make([]bool, 2),
 		aggregates: []aggregate{
 			{reducer: reducers.Lookup("sum"), kind: kindInteger},
 			{reducer: reducers.Lookup("count"), kind: kindInteger},

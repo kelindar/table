@@ -31,7 +31,8 @@ type Seek struct {
 	Offset                *int // Remaining offset after positioning a single sorted run.
 	Projection, ProjectID *any // Optional destination for the current key, owned by one cursor.
 	Field                 string
-	NextKey               func() bool // Available for covered scans over a contiguous range.
+	NextDirect            func() bool // Advances a contiguous range without returning a Row.
+	Reader                any         // Optional *table.RowReader for direct projections.
 	KeysOnly              bool        // Projection is covered by the ordering key and ID.
 	Probe                 bool        // Allow a heap scan on first use of a live snapshot.
 	Text, Desc, ReverseID bool

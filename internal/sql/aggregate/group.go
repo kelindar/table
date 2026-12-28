@@ -171,16 +171,6 @@ type groupOrder struct {
 	record.Direction
 }
 
-// Ordered groups retain their text inputs until sorting. Pack the strings
-// into growing blocks instead of allocating a copy for every row.
-func (p *Plan) input(f record.Expression, row *table.RowReader) record.Value {
-	if len(p.orders) == 0 || !f.DirectText() {
-		return record.ReadValue(f, row)
-	}
-	s, ok := row.BorrowText(f.Name)
-	return record.Value{Valid: ok, Text: p.index.save([]byte(s))}
-}
-
 func (p *Plan) lookup(row *table.RowReader, key []record.Value) (int, bool) {
 	if len(key) == 1 {
 		f := &p.keys[0]
@@ -202,7 +192,15 @@ func (p *Plan) lookup(row *table.RowReader, key []record.Value) (int, bool) {
 		var k integerPair
 		k.left, k.hasLeft = p.keys[0].Integer(row)
 		k.right, k.hasRight = p.keys[1].Integer(row)
-		if i, ok := p.index.pairs[k]; ok {
+		// For a handful of groups, compare the retained keys directly.
+		if p.Rows <= 8 {
+			for i := 0; i < len(p.keyData); i += 2 {
+				x, y := &p.keyData[i], &p.keyData[i+1]
+				if x.Int == k.left && y.Int == k.right && x.Valid == k.hasLeft && y.Valid == k.hasRight {
+					return i / 2, false
+				}
+			}
+		} else if i, ok := p.index.pairs[k]; ok {
 			return i, false
 		}
 		key[0] = record.Value{Int: k.left, Valid: k.hasLeft}
@@ -228,7 +226,7 @@ func (p *Plan) Add(row *table.RowReader) error {
 		p.addReal(row)
 		return nil
 	}
-	key, args := p.scratch[:len(p.keys)], p.scratch[len(p.keys):]
+	key := p.scratch[:len(p.keys)]
 	index := 0
 	if len(key) > 0 {
 		var fresh bool
@@ -245,55 +243,19 @@ func (p *Plan) Add(row *table.RowReader) error {
 			p.states = slices.Grow(p.states, len(p.aggregates))[:len(p.states)+len(p.aggregates)]
 		}
 	}
-	if p.numeric {
-		p.prepareNumbers(row, args)
-		return p.addNumeric(row, args, index*len(p.aggregates))
-	}
-	if len(p.aggregates) == 0 {
-		return nil
-	} // DISTINCT needs only the key.
-	if p.loaded == nil {
-		for i, f := range p.inputs {
-			args[i] = p.input(f, row)
-		}
-	} else {
-		clear(p.loaded)
-	}
+	clear(p.loaded)
 	for i := range p.aggregates {
 		a := &p.aggregates[i]
 		if a.filter > 0 && !p.filters[a.filter-1].accepts(row, i) {
 			continue
 		}
 
-		// Filtered aggregates share inputs, but only read them after a match.
-		if p.loaded != nil {
-			for _, slot := range [...]int{a.input, a.key} {
-				if slot >= 0 && !p.loaded[slot] {
-					args[slot] = p.input(p.inputs[slot], row)
-					p.loaded[slot] = true
-				}
-			}
-		}
-		v := input{Value: record.Value{Valid: true}, key: a.separator}
-		if a.input >= 0 {
-			v.Value = args[a.input]
-		}
 		state := &p.states[index*len(p.aggregates)+i]
-		if a.op == objectOp {
-			key := args[a.key]
-			if !key.Valid {
-				continue
-			}
-			v.key = key.Text
-		}
 		var err error
-		switch {
-		case a.reducer.input == pairInput:
-			err = state.pair(a, v.Value, args[a.key])
-		case a.order > 0:
-			err = state.enqueue(row, p.orders[a.order-1].keys, v, p.meter)
-		default:
-			err = state.add(a, v, p.meter)
+		if p.numeric {
+			err = p.addNumeric(row, state, a)
+		} else {
+			err = p.addValue(row, state, a)
 		}
 		if err != nil {
 			return err
@@ -402,58 +364,71 @@ func (p *Plan) canReduceNumeric() bool {
 	return true
 }
 
-func (p *Plan) prepareNumbers(row *table.RowReader, args []record.Value) {
-	if p.loaded != nil {
-		clear(p.loaded)
-		return
-	}
-	for i := range p.inputs {
-		f, v := &p.inputs[i], &args[i]
-		if f.Integer != nil {
-			v.Int, v.Valid = f.Integer(row)
-		} else {
-			v.Real, v.Valid = f.Number(row)
-		}
-	}
-}
-
-// Only filtered plans with conditional inputs need a per-row cache.
-func (p *Plan) loadNumber(row *table.RowReader, slot int) {
+// Decode on first use so rejected filters skip their inputs and matching
+// reducers share the same value, including NULL.
+func (p *Plan) value(row *table.RowReader, slot int) *record.Value {
 	if !p.loaded[slot] {
-		p.scratch[len(p.keys)+slot] = p.inputs[slot].Borrow(row)
-		p.loaded[slot] = true
+		p.decode(row, slot)
+	}
+	return &p.scratch[len(p.keys)+slot]
+}
+
+func (p *Plan) decode(row *table.RowReader, slot int) {
+	f, v := &p.inputs[slot], &p.scratch[len(p.keys)+slot]
+	switch {
+	case p.numeric && f.Integer != nil:
+		v.Int, v.Valid = f.Integer(row)
+	case p.numeric:
+		v.Real, v.Valid = f.Number(row)
+	case len(p.orders) > 0 && f.DirectText():
+		// Ordered groups retain their text until sorting.
+		s, ok := row.BorrowText(f.Name)
+		*v = record.Value{Valid: ok, Text: p.index.save([]byte(s))}
+	default:
+		*v = record.ReadValue(*f, row)
+	}
+	p.loaded[slot] = true
+}
+
+func (p *Plan) addNumeric(row *table.RowReader, s *accumulator, a *aggregate) error {
+	if a.input < 0 { // COUNT(*)
+		s.count++
+		return nil
+	}
+	v := p.value(row, a.input)
+	if !v.Valid {
+		return nil
+	}
+	s.count++
+	switch {
+	case a.step == nil: // COUNT(column)
+		return nil
+	case a.reducer.input == numericInput:
+		return s.sum(a, v)
+	default:
+		return addExtremum(s, a, input{Value: *v})
 	}
 }
 
-func (p *Plan) addNumeric(row *table.RowReader, args []record.Value, base int) error {
-	for i := range p.aggregates {
-		s, a := &p.states[base+i], &p.aggregates[i]
-		switch {
-		case a.filter > 0 && !p.filters[a.filter-1].accepts(row, i):
-			continue
-		case a.input < 0: // COUNT(*)
-			s.count++
-			continue
-		case p.loaded != nil:
-			p.loadNumber(row, a.input)
-		}
-		v := &args[a.input]
-		if !v.Valid {
-			continue
-		}
-		s.count++
-		switch {
-		case a.step == nil: // COUNT(column)
-			continue
-		case a.reducer.input == numericInput: // SUM, TOTAL and AVG
-			if err := s.sum(a, v); err != nil {
-				return err
-			}
-		default: // MIN and MAX
-			if err := addExtremum(s, a, input{Value: *v}); err != nil {
-				return err
-			}
-		}
+func (p *Plan) addValue(row *table.RowReader, state *accumulator, a *aggregate) error {
+	v := input{Value: record.Value{Valid: true}, key: a.separator}
+	if a.input >= 0 {
+		v.Value = *p.value(row, a.input)
 	}
-	return nil
+	if a.op == objectOp {
+		key := p.value(row, a.key)
+		if !key.Valid {
+			return nil
+		}
+		v.key = key.Text
+	}
+
+	switch {
+	case a.reducer.input == pairInput:
+		return state.pair(a, v.Value, *p.value(row, a.key))
+	case a.order > 0:
+		return state.enqueue(row, p.orders[a.order-1].keys, v, p.meter)
+	default:
+		return state.add(a, v, p.meter)
+	}
 }

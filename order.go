@@ -395,6 +395,9 @@ func (r *orderRun[T]) project(q *column.Seek) {
 		q.IntValid = q.IntValid && e.page&missingPage == 0
 		return
 	}
+	if q.Projection == nil && q.ProjectID == nil {
+		return
+	}
 	if q.Limit == 1 {
 		e := r.head(q.Desc)
 		if q.ProjectID != nil {
@@ -471,7 +474,8 @@ type orderCursor[T cmp.Ordered] struct {
 	table       *Table
 	seek        *column.Seek
 	next        func() (Row, bool)
-	key         func() bool
+	direct      func() bool
+	reader      *RowReader
 	release     func()
 }
 
@@ -484,7 +488,7 @@ func orderedRange[T cmp.Ordered](t *Table, idx *orderedIndex, q *column.Seek, ke
 	}
 	if c == nil {
 		c = new(orderCursor[T])
-		c.next, c.key, c.release = c.nextRow, c.nextKey, c.close
+		c.next, c.direct, c.release = c.nextRow, c.nextDirect, c.close
 		if q.Scratch != nil {
 			*q.Scratch = c
 		}
@@ -496,8 +500,12 @@ func orderedRange[T cmp.Ordered](t *Table, idx *orderedIndex, q *column.Seek, ke
 	} else if q.Offset != nil {
 		c.edits.skip(*q.Offset, q.Desc)
 		*q.Offset = 0
-		if q.KeysOnly {
-			q.NextKey = c.key
+		if reader, ok := q.Reader.(*RowReader); ok {
+			c.reader = reader
+			reader.Reset(t.row("", nil))
+		}
+		if q.KeysOnly || c.reader != nil {
+			q.NextDirect = c.direct
 			return nil, c.release, nil
 		}
 	}
@@ -506,12 +514,16 @@ func orderedRange[T cmp.Ordered](t *Table, idx *orderedIndex, q *column.Seek, ke
 
 func (c *orderCursor[T]) close() {
 	c.edits, c.base = orderRun[T]{}, orderRun[T]{}
-	c.table, c.seek = nil, nil
+	c.table, c.seek, c.reader = nil, nil, nil
 }
 
-func (c *orderCursor[T]) nextKey() bool {
+func (c *orderCursor[T]) nextDirect() bool {
 	if len(c.edits.entries) == 0 {
 		return false
+	}
+	if r := c.reader; r != nil {
+		r.row.base, r.row.payload = c.edits.index.at(c.edits.head(c.seek.Desc).location)
+		r.row.data = nil
 	}
 	c.edits.project(c.seek)
 	c.edits.skip(1, c.seek.Desc)
@@ -537,9 +549,7 @@ func (c *orderCursor[T]) nextRow() (Row, bool) {
 	case len(edits.entries) == 0 || (compareEntry(base.head(desc), base.index, edits.head(desc), edits.index) < 0) != desc:
 		r = base
 	}
-	if q.Projection != nil || q.ProjectID != nil {
-		r.project(q)
-	}
+	r.project(q)
 	row := c.table.row("", nil)
 	row.base, row.payload = r.index.at(r.head(desc).location)
 	r.skip(1, desc)
