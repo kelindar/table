@@ -259,7 +259,7 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 	case len(n.OrderingTerms) > 0:
 		err = s.bindOrder(ctx, b, n.OrderingTerms)
 		if err == nil && b.mode == directSelect && b.schema != nil && optimize && ids == nil {
-			s.order = s.ranked.seek(n.WhereExpr, filterArgs, b.schema)
+			s.order = s.ranked.seek(n.WhereExpr, filterArgs, b)
 		}
 	}
 	if err == nil {
@@ -481,7 +481,7 @@ func (r *ranking) keepText(slot int, text string) string {
 	}
 	if r.text == nil {
 		r.text = make([][]byte, (r.Limit+1)*len(r.terms))
-		if r.index >= 0 && r.terms[len(r.terms)-1].DirectText() {
+		if r.index >= 0 && r.terms[len(r.terms)-1].BorrowedKey() {
 			r.index = -1
 		}
 	}
@@ -554,7 +554,7 @@ func (r *ranking) add(b *binder, row *table.Row, reader *table.RowReader) error 
 		return err
 	}
 	for j := range r.terms {
-		if r.terms[j].DirectText() {
+		if r.terms[j].BorrowedKey() {
 			keys[j].Text = r.keepText(i*len(keys)+j, keys[j].Text)
 		}
 	}

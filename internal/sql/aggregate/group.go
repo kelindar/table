@@ -197,7 +197,7 @@ func (p *Plan) lookup(row *table.RowReader, key []record.Value) (int, bool) {
 	index, fresh := p.index.find(key, p.fold)
 	if fresh {
 		for i, f := range p.keys {
-			if f.DirectText() {
+			if f.BorrowedKey() {
 				key[i].Text = p.index.save([]byte(key[i].Text))
 			}
 		}
@@ -357,18 +357,20 @@ func (p *Plan) Init(m *limit.Meter) error {
 // FrameValue reads a single ungrouped reducer without materializing a result row.
 func (p *Plan) FrameValue() any { return p.fields[0].Read() }
 
-// A scalar aggregate over one stored numeric column needs one typed read
-// per row. Keep the existing reducers for overflow and rounding semantics.
+// Decode each referenced numeric column once per row, even when
+// several aggregates share it. Keep the existing reducers for overflow and rounding semantics.
 func (p *Plan) canReduceNumeric() bool {
-	if len(p.keys)+len(p.filters) != 0 || len(p.inputs) != 1 {
+	if len(p.keys)+len(p.filters) != 0 || len(p.inputs) == 0 {
 		return false
 	}
-	f := p.inputs[0]
-	if f.Name == "" || f.Integer == nil && f.Number == nil {
-		return false
+	for i := range p.inputs {
+		f := &p.inputs[i]
+		if f.Name == "" || f.Integer == nil && f.Number == nil {
+			return false
+		}
 	}
 	for _, a := range p.aggregates {
-		if a.distinct || a.order != 0 || a.input != 0 {
+		if a.distinct || a.order != 0 {
 			return false
 		}
 		switch a.op {
@@ -381,18 +383,24 @@ func (p *Plan) canReduceNumeric() bool {
 }
 
 func (p *Plan) addNumeric(row *table.RowReader) error {
-	f := &p.inputs[0]
-	var v input
-	if f.Integer != nil {
-		v.Int, v.Valid = f.Integer(row)
-	} else {
-		v.Real, v.Valid = f.Number(row)
-	}
-	if !v.Valid {
-		return nil
+	for i := range p.inputs {
+		f, v := &p.inputs[i], &p.scratch[i]
+		if f.Integer != nil {
+			v.Int, v.Valid = f.Integer(row)
+		} else {
+			v.Real, v.Valid = f.Number(row)
+		}
 	}
 	for i := range p.aggregates {
 		s, a := &p.states[i], &p.aggregates[i]
+		if a.input < 0 { // COUNT(*)
+			s.count++
+			continue
+		}
+		v := input{Value: p.scratch[a.input]}
+		if !v.Valid {
+			continue
+		}
 		s.count++
 		if a.step != nil {
 			if err := a.step(s, a, v); err != nil {

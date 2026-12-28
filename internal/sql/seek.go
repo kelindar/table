@@ -3,15 +3,20 @@ package sql
 import (
 	"database/sql/driver"
 
-	"github.com/kelindar/table"
 	"github.com/kelindar/table/internal/column"
 	"github.com/kelindar/table/internal/sql/plan"
 	ast "github.com/rqlite/sql"
 )
 
+// The cursor borrows both bounds until the execution is released.
+type seekRequest struct {
+	column.Seek
+	low, high column.Bound
+}
+
 // Seek only through direct, binary-ordered columns. The ordinary binder
 // validates the predicate first. Unsupported shapes keep the heap plan.
-func (r *ranking) seek(where ast.Expr, args []driver.NamedValue, schema table.Schema) *column.Seek {
+func (r *ranking) seek(where ast.Expr, args []driver.NamedValue, b *binder) *column.Seek {
 	f := r.terms[0]
 	switch f.Name {
 	case "", "_id":
@@ -20,7 +25,13 @@ func (r *ranking) seek(where ast.Expr, args []driver.NamedValue, schema table.Sc
 	if f.NoCase || f.Kind != kindInteger && f.Kind != kindText {
 		return nil
 	}
-	q := &column.Seek{Probe: true, Field: f.Name, Text: f.Kind == kindText, Desc: f.Desc, ReverseID: f.Desc, NullsHigh: f.NullsLast != f.Desc}
+	var q *seekRequest
+	if b.execution != nil {
+		q = &b.execution.request
+	} else {
+		q = new(seekRequest)
+	}
+	q.Seek = column.Seek{Probe: true, Field: f.Name, Text: f.Kind == kindText, Desc: f.Desc, ReverseID: f.Desc, NullsHigh: f.NullsLast != f.Desc}
 	switch len(r.terms) {
 	case 1:
 	case 2:
@@ -32,38 +43,44 @@ func (r *ranking) seek(where ast.Expr, args []driver.NamedValue, schema table.Sc
 	default:
 		return nil
 	}
-	input := binder{args: args, schema: schema}
-	if where != nil && !input.bounds(q, where) {
+	input := binder{args: args, schema: b.schema}
+	if !input.bounds(q, where) {
 		return nil
 	}
-	return q
+	return &q.Seek
 }
 
-func (b *binder) bounds(q *column.Seek, x ast.Expr) bool {
+func (b *binder) bounds(q *seekRequest, x ast.Expr) bool {
+	if x == nil {
+		return true
+	}
 	if p, ok := x.(*ast.ParenExpr); ok {
 		return b.bounds(q, p.X)
 	}
 	n, ok := x.(*ast.BinaryExpr)
+	if !ok {
+		return false
+	}
+	var bound *column.Bound
 	var slot **column.Bound
 	switch {
-	case !ok:
-		return false
 	case n.Op == ast.EQ:
-		return b.prefix(q, n)
+		return b.prefix(&q.Seek, n)
 	case n.Op == ast.AND:
 		return b.bounds(q, n.X) && b.bounds(q, n.Y)
-	case n.Op == ast.GT || n.Op == ast.GE:
-		slot = &q.Low
-	case n.Op == ast.LT || n.Op == ast.LE:
-		slot = &q.High
+	case n.Op == ast.GT, n.Op == ast.GE:
+		slot, bound = &q.Low, &q.low
+	case n.Op == ast.LT, n.Op == ast.LE:
+		slot, bound = &q.High, &q.high
 	default:
 		return false
 	}
 	if *slot != nil {
 		return false
 	}
-	*slot = &column.Bound{Inclusive: n.Op == ast.GE || n.Op == ast.LE}
-	return b.boundKey(q, n.X, n.Y, *slot)
+	*slot = bound
+	bound.Inclusive = n.Op == ast.GE || n.Op == ast.LE
+	return b.boundKey(&q.Seek, n.X, n.Y, bound)
 }
 
 func (b *binder) boundKey(q *column.Seek, left, right ast.Expr, out *column.Bound) bool {

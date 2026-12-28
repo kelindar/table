@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/kelindar/table"
+	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/expr"
 	"github.com/kelindar/table/internal/heap"
 	"github.com/kelindar/table/internal/simd"
@@ -28,6 +29,7 @@ const (
 	numberKind  = "number"
 	booleanKind = "boolean"
 	vectorKind  = "vector"
+	blobKind    = "blob"
 )
 
 type Expression struct {
@@ -67,6 +69,8 @@ func (f Expression) Missing(r *table.RowReader) bool {
 		_, ok = f.Integer(r)
 	case f.Kind == textKind && f.Name != "":
 		_, ok = Text(r, f.Name)
+	case f.Kind == blobKind && f.Name != "":
+		_, ok = r.Get[codec.Blob](f.Name)
 	case f.Kind == vectorKind && f.Name != "":
 		_, ok = r.Get[simd.Packed](f.Name)
 	default:
@@ -125,15 +129,24 @@ func (f Expression) DirectText() bool {
 	return f.Kind == textKind && f.Name != "" && f.Name != "_id"
 }
 
+// BorrowedKey reports whether a sort or group key needs saving past Reset.
+func (f Expression) BorrowedKey() bool {
+	return f.DirectText() || f.Kind == blobKind && f.Name != ""
+}
+
 func ReadValue(f Expression, r *table.RowReader) Value {
 	if f.DirectText() {
 		s, ok := r.Get[string](f.Name)
 		return Value{Text: s, Valid: ok}
 	}
-	return f.Borrow(r)
+	v := f.Borrow(r)
+	if f.Kind == blobKind && f.Name != "" {
+		v.Text = strings.Clone(v.Text)
+	}
+	return v
 }
 
-// Borrow keeps direct text valid until the next reader reset. Sorting and
+// Borrow keeps direct text and blobs valid until the next reader reset. Sorting and
 // grouping only need to own strings that survive their cutoff or lookup.
 func (f *Expression) Borrow(r *table.RowReader) Value {
 	switch {
@@ -143,6 +156,11 @@ func (f *Expression) Borrow(r *table.RowReader) Value {
 	case f.Integer != nil:
 		n, ok := f.Integer(r)
 		return Value{Int: n, Valid: ok}
+	case f.Kind == blobKind && f.Name != "":
+		if raw, ok := r.Get[codec.Blob](f.Name); ok {
+			return Value{Text: string(raw), Tag: BlobTag, Valid: true}
+		}
+		return Value{}
 	case f.Kind == textKind && f.Name != "":
 		s, ok := Text(r, f.Name)
 		return Value{Text: s, Valid: ok}
@@ -240,7 +258,7 @@ func (v Value) Result(kind string) any {
 		return nil
 	}
 	if kind == "scalar" {
-		kind = [...]string{"null", integerKind, numberKind, booleanKind, textKind, "date", "blob", vectorKind}[v.Tag]
+		kind = [...]string{"null", integerKind, numberKind, booleanKind, textKind, "date", blobKind, vectorKind}[v.Tag]
 	}
 	switch kind {
 	case integerKind:
@@ -253,7 +271,7 @@ func (v Value) Result(kind string) any {
 		return time.Unix(v.Int, int64(v.Real)).UTC()
 	case textKind:
 		return v.Text
-	case "blob", "json":
+	case blobKind, "json":
 		return []byte(v.Text)
 	case vectorKind:
 		vec := make([]float32, len(v.Text)/4)

@@ -60,11 +60,17 @@ func TestValues(t *testing.T) {
 
 func TestCells(t *testing.T) {
 	var row table.RowReader
-	assert.True(t, Expression{Kind: "text", Name: "tag"}.Missing(&row))
 	assert.True(t, Expression{Kind: "vector", Name: "v"}.Missing(&row))
-	field := Expression{Kind: "text", Name: "tag"}
-	assert.False(t, ReadValue(field, &row).Valid)
-	assert.Equal(t, ReadValue(field, &row), field.Borrow(&row))
+	for _, kind := range []string{textKind, blobKind} {
+		field := Expression{Kind: kind, Name: "tag"}
+		assert.True(t, field.BorrowedKey())
+		assert.True(t, field.Missing(&row))
+		assert.False(t, ReadValue(field, &row).Valid)
+		assert.Equal(t, ReadValue(field, &row), field.Borrow(&row))
+	}
+	computed := Expression{Kind: blobKind, Read: func(*table.RowReader) any { return []byte{1, 2} }}
+	assert.False(t, computed.BorrowedKey())
+	assert.Equal(t, []byte{1, 2}, ReadValue(computed, &row).Result(blobKind))
 
 	for _, ok := range []bool{false, true} {
 		integer := Expression{Integer: func(*table.RowReader) (int64, bool) { return 1, ok }}

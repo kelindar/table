@@ -324,6 +324,20 @@ func (r *orderRun[T]) skip(n int, desc bool) {
 // returned as driver values without a second decode or a box per row.
 // Scan into any may retain a scalar after the cursor advances.
 func (r *orderRun[T]) project(q *column.Seek) {
+	if q.Limit == 1 {
+		e := r.head(q.Desc)
+		if q.ProjectID != nil {
+			*q.ProjectID = r.index.id(e.location)
+		}
+		if q.Projection == nil {
+			return
+		}
+		*q.Projection = nil
+		if e.page&missingPage == 0 {
+			*q.Projection = e.key
+		}
+		return
+	}
 	n := len(r.entries)
 	if r.start == 0 || r.start-n >= r.width {
 		r.box(q)
@@ -380,10 +394,11 @@ func projectionBatch[T any](values *[32]T, n int) reflect.Value {
 }
 
 func orderedRange[T cmp.Ordered](t *Table, idx *orderedIndex, q *column.Seek, keys func(*orderedIndex) []entry[T]) (func() (Row, bool), func(), error) {
-	edits := orderRun[T]{index: idx, entries: restrict(idx, q, keys(idx))}
-	var base orderRun[T]
+	var runs [2]orderRun[T]
+	edits, base := &runs[0], &runs[1]
+	*edits = orderRun[T]{index: idx, entries: restrict(idx, q, keys(idx))}
 	if b := idx.base; b != nil {
-		base = orderRun[T]{index: b, entries: restrict(b, q, keys(b))}
+		*base = orderRun[T]{index: b, entries: restrict(b, q, keys(b))}
 	} else if q.Offset != nil {
 		// The exact range is contiguous. With pending edits the stream
 		// applies OFFSET after merging and discarding superseded rows.
@@ -399,14 +414,14 @@ func orderedRange[T cmp.Ordered](t *Table, idx *orderedIndex, q *column.Seek, ke
 			}
 			base.skip(1, desc)
 		}
-		r := &edits
+		r := edits
 		switch {
 		case len(base.entries) == 0:
 			if len(edits.entries) == 0 {
 				return Row{}, false
 			}
 		case len(edits.entries) == 0 || (compareEntry(base.head(desc), base.index, edits.head(desc), edits.index) < 0) != desc:
-			r = &base
+			r = base
 		}
 		if q.Projection != nil || q.ProjectID != nil {
 			r.project(q)
@@ -416,5 +431,5 @@ func orderedRange[T cmp.Ordered](t *Table, idx *orderedIndex, q *column.Seek, ke
 		r.skip(1, desc)
 		return row, true
 	}
-	return next, func() { base, edits = orderRun[T]{}, orderRun[T]{} }, nil
+	return next, func() { runs = [2]orderRun[T]{} }, nil
 }
