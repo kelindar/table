@@ -51,7 +51,7 @@ func TestMigrationRecovery(t *testing.T) {
 			server.PutObject(items.key("schema.bin"), mustPackSchema(t, testSchema()))
 			failed := mustStore(t, "s3://table-test/sharded", WithBucket(bucket), WithMaxObjectBytes(512))
 			failed.storage = interruptedUpgrade{failed.storage, items.key(tc.key), tc.after}
-			_, err = failed.Open(ctx, "items", nil)
+			_, err := failed.Open(ctx, "items", nil)
 			require.ErrorIs(t, err, errInterruptedUpgrade)
 			t.Cleanup(func() { require.NoError(t, failed.Close(context.Background())) })
 
