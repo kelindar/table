@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"database/sql"
 	"database/sql/driver"
 	"fmt"
 	"io"
@@ -199,4 +200,69 @@ func TestDirectScan(t *testing.T) {
 	}
 	require.ErrorIs(t, blobs.NextRow(), io.EOF)
 	require.Equal(t, []byte("x"), owned)
+}
+
+func TestMixedScan(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE trials(n INTEGER,arm INTEGER,x REAL,data BLOB)")
+	mustRun(t, e, "INSERT INTO trials(n,arm,x,data) VALUES (1,0,1.5,x'61'),(2,1,2.5,x'62')")
+	pageValues(t, mustRun(t, e, "SELECT n FROM trials WHERE n>=1 ORDER BY n"))
+	stmt := mustPrepare(t, "SELECT n,arm,x,data,data,_id FROM trials WHERE n>=? ORDER BY n")
+	for _, start := range []int64{1, 2, 1} {
+		out, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: start}}, true)
+		require.NoError(t, err)
+		require.NotNil(t, out.Scanner)
+		var ctx driver.ScanContext
+		var id string
+		var key, arm int64
+		var x float64
+		var a, b sql.RawBytes
+		for i := start; i <= 2; i++ {
+			require.NoError(t, out.Scanner.NextRow())
+			for j, dest := range []any{&key, &arm, &x, &a, &b, &id} {
+				require.NoError(t, out.Scanner.ScanColumn(ctx, j, dest))
+			}
+			require.Equal(t, i, key)
+			require.Equal(t, i-1, arm)
+			require.Equal(t, float64(i)+0.5, x)
+			require.NotEmpty(t, id)
+			require.Equal(t, sql.RawBytes{byte(96 + i)}, a)
+			a[0] = 0
+			require.Equal(t, sql.RawBytes{byte(96 + i)}, b)
+		}
+		require.ErrorIs(t, out.Scanner.NextRow(), io.EOF)
+		out.Release()
+	}
+}
+
+func TestTrialScan(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE runs(pos INTEGER, data BLOB, arm INTEGER, name TEXT)")
+	mustRun(t, e, "INSERT INTO runs(pos,data,arm,name) VALUES (1,x'61',2,'a'),(2,x'',3,'b')")
+	mustRun(t, e, "INSERT INTO runs(pos,arm,name) VALUES(3,4,'c')")
+	const query = "SELECT pos,data,arm,name FROM runs WHERE pos>=1 ORDER BY pos"
+	pageValues(t, mustRun(t, e, query))
+	for range 2 {
+		out := mustRun(t, e, query)
+		require.NotNil(t, out.Scanner)
+		var ctx driver.ScanContext
+		var raw sql.RawBytes
+		for i, want := range []sql.RawBytes{{'a'}, {}, nil} {
+			require.NoError(t, out.Scanner.NextRow())
+			var pos int64
+			var arm, name string
+			for j, dest := range []any{&pos, &raw, &arm, &name} {
+				require.NoError(t, out.Scanner.ScanColumn(ctx, j, dest))
+			}
+			require.Equal(t, int64(i+1), pos)
+			require.Equal(t, fmt.Sprint(i+2), arm)
+			require.Equal(t, string(rune('a'+i)), name)
+			require.Equal(t, want, raw)
+			if len(raw) > 0 {
+				raw[0] = 'x'
+			}
+		}
+		require.ErrorIs(t, out.Scanner.NextRow(), io.EOF)
+		out.Release()
+	}
 }

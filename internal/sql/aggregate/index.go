@@ -9,9 +9,14 @@ import (
 	"github.com/kelindar/table/internal/sql/record"
 )
 
-// Plain numbers and text are indexed directly. Other keys share the
-// same length-delimited encoding as compound queries.
+// Presence bits keep NULL distinct from zero across the full int64 range.
+type integerPair struct {
+	left, right       int64
+	hasLeft, hasRight bool
+}
+
 type groupIndex struct {
+	pairs   map[integerPair]int
 	numeric map[uint64]int
 	missing int
 	stored  strings.Builder
@@ -21,7 +26,7 @@ type groupIndex struct {
 
 // Only one key type is active for a given grouping. NULL belongs to the
 // same sequence of groups but is stored outside the map.
-func (m *groupIndex) add[K string | uint64](index *map[K]int, key K) (int, bool) {
+func (m *groupIndex) add[K string | uint64 | integerPair](index *map[K]int, key K) (int, bool) {
 	if *index == nil {
 		*index = make(map[K]int)
 	}

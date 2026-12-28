@@ -363,6 +363,12 @@ func (r *orderRun[T]) skip(n int, desc bool) {
 // returned as driver values without a second decode or a box per row.
 // Scan into any may retain a scalar after the cursor advances.
 func (r *orderRun[T]) project(q *column.Seek) {
+	if q.DirectInt {
+		e := r.head(q.Desc)
+		q.IntValue, q.IntValid = any(e.key).(int64)
+		q.IntValid = q.IntValid && e.page&missingPage == 0
+		return
+	}
 	if q.Limit == 1 {
 		e := r.head(q.Desc)
 		if q.ProjectID != nil {
@@ -438,13 +444,7 @@ func (r *orderRun[T]) keyCursor(q *column.Seek) func() bool {
 		if len(r.entries) == 0 {
 			return false
 		}
-		if q.DirectInt {
-			e := r.head(q.Desc)
-			q.IntValue, q.IntValid = any(e.key).(int64)
-			q.IntValid = q.IntValid && e.page&missingPage == 0
-		} else {
-			r.project(q)
-		}
+		r.project(q)
 		r.skip(1, q.Desc)
 		return true
 	}

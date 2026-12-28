@@ -354,3 +354,30 @@ func TestSharedFilter(t *testing.T) {
 		require.Equal(t, int64(5), p.FrameValue(), query)
 	}
 }
+
+func TestIntegerPairs(t *testing.T) {
+	var left, right *int64
+	field := func(ptr **int64) record.Expression {
+		return record.Expression{Kind: "integer", Integer: func(*table.RowReader) (int64, bool) {
+			if *ptr == nil {
+				return 0, false
+			}
+			return **ptr, true
+		}}
+	}
+	p := Plan{keys: []record.Expression{field(&left), field(&right)}, scratch: make([]record.Value, 2)}
+	for range 2 {
+		for i, pair := range [][2]*int64{{nil, nil}, {nil, new(int64(0))}, {new(int64(0)), nil}, {new(int64(0)), new(int64(0))}, {new(int64(1 << 53)), new(int64(-1))}, {new(int64(1<<53 + 1)), new(int64(-1))}} {
+			left, right = pair[0], pair[1]
+			for range 2 {
+				require.NoError(t, p.Add(nil))
+			}
+			require.Equal(t, i+1, p.Rows)
+			assert.Equal(t, left != nil, p.keyData[2*i].Valid)
+			assert.Equal(t, right != nil, p.keyData[2*i+1].Valid)
+		}
+		assert.Len(t, p.index.pairs, 6)
+		assert.Empty(t, p.index.multi)
+		p.Reset()
+	}
+}

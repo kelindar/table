@@ -241,3 +241,67 @@ func BenchmarkBlobDecode(b *testing.B) {
 		})
 	}
 }
+
+// Compare a small result page and a full trial scan on the same pinned data.
+func BenchmarkExperiment(b *testing.B) {
+	ctx := b.Context()
+	events, _ := seedEvents(ctx, storeFor(b, serverFor(b)), 1000)
+	db := tablesql.OpenTable(must(events.Version(ctx, must(events.Pin(ctx)))))
+	defer db.Close()
+	for _, size := range []int{20, 1000} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			query := "SELECT n,payload FROM events WHERE n>=? ORDER BY n LIMIT ?"
+			var n int64
+			var payload sql.RawBytes
+			args := []any{&n, &payload}
+			if size == 20 {
+				query = "SELECT n,payload,_id,active FROM events WHERE n>=? ORDER BY n LIMIT ?"
+				args = append(args, new(string), new(bool))
+			}
+			warm := must(db.Query(query, 0, size))
+			for warm.Next() {
+				check(warm.Scan(args...))
+			}
+			check(warm.Err())
+			for b.Loop() {
+				rows := must(db.Query(query, 0, size))
+				count := 0
+				for rows.Next() {
+					check(rows.Scan(args...))
+					if n != int64(count) || binary.LittleEndian.Uint64(payload) != 0 {
+						b.Fatal(n)
+					}
+					count++
+				}
+				check(rows.Err())
+				if count != size {
+					b.Fatal(count)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkArmBucket(b *testing.B) {
+	db := tablesql.Open(storeFor(b, serverFor(b)))
+	defer db.Close()
+	must(db.Exec("CREATE TABLE trials(arm INTEGER,bucket INTEGER,n INTEGER)"))
+	must(db.Exec("INSERT INTO trials(arm,bucket,n) VALUES " + strings.TrimSuffix(strings.Repeat("(0,0,1),(0,1,2),(1,0,3),(1,1,4),", 250), ",")))
+	var arm, bucket, count, sum int64
+	var avg float64
+	for b.Loop() {
+		rows := must(db.Query("SELECT arm,bucket,count(*),sum(n),avg(n) FILTER(WHERE n>0) FROM trials GROUP BY arm,bucket"))
+		groups := 0
+		for rows.Next() {
+			check(rows.Scan(&arm, &bucket, &count, &sum, &avg))
+			if count != 250 || sum != 250*(2*arm+bucket+1) || avg != float64(sum)/250 {
+				b.Fatal(arm, bucket, count, sum, avg)
+			}
+			groups++
+		}
+		check(rows.Err())
+		if groups != 4 {
+			b.Fatal(groups)
+		}
+	}
+}
