@@ -51,6 +51,7 @@ func clickbench(src io.Reader, dst io.Writer) {
 	defer db.Close()
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	runtime.GC()
+	var before, after runtime.MemStats
 	for {
 		var query string
 		err := in.Decode(&query)
@@ -58,10 +59,12 @@ func clickbench(src io.Reader, dst io.Writer) {
 			return
 		}
 		check(err)
+		runtime.ReadMemStats(&before)
 		start := time.Now()
 		result := clickRows(must(db.Query(query)))
 		elapsed := time.Since(start)
-		check(out.Encode([]any{result, elapsed}))
+		runtime.ReadMemStats(&after)
+		check(out.Encode([]any{result, elapsed, after.TotalAlloc - before.TotalAlloc, after.Mallocs - before.Mallocs}))
 	}
 }
 

@@ -53,7 +53,7 @@ func init() {
 		reducers.Add(name, args, returns, reducer{op: name, returns: returns, input: input, step: step, finish: finish})
 		return reducers.Lookup(name)
 	}
-	add("count", "* or value", kindInteger, anyInput, nil, finishCount).onEmpty = true
+	add(countOp, "* or value", kindInteger, anyInput, nil, finishCount).onEmpty = true
 	add("count_if", "boolean", kindInteger, boolInput, nil, finishCount).onEmpty = true
 	add("bool_and", "boolean", "boolean", boolInput, addBool, nil)
 	add("bool_or", "boolean", "boolean", boolInput, addBool, nil)
@@ -91,6 +91,7 @@ func finishText(s *accumulator, _ aggregate) any    { return string(s.data) }
 func finishAverage(s *accumulator, _ aggregate) any { return s.Real / float64(s.count) }
 
 const (
+	countOp    = "count"
 	objectOp   = "json_group_object"
 	vectorKind = "vector"
 	textKind   = "text"

@@ -1107,6 +1107,8 @@ func TestAgentControls(t *testing.T) {
 		opts tablesql.Options
 	}{
 		{"SELECT word,count(*) FROM facts GROUP BY word", tablesql.Options{MaxGroups: 2}},
+		{"SELECT count(DISTINCT n) FROM facts", tablesql.Options{MaxGroups: 2}},
+		{"SELECT count(DISTINCT n) FROM facts", tablesql.Options{MaxBufferedBytes: 144}},
 		{"SELECT median(n) FROM facts", tablesql.Options{MaxBufferedBytes: 112}},
 		{"SELECT group_concat(word ORDER BY n) FROM facts", tablesql.Options{MaxBufferedBytes: 170}},
 		{"SELECT n FROM facts ORDER BY n", tablesql.Options{MaxBufferedBytes: 100}},
@@ -1140,6 +1142,51 @@ func TestMoreAggregates(t *testing.T) {
 		require.NoError(t, stmt.QueryRow().Scan(&total, &low, &maxWord, &mode, &disc, &median, &high, &corr, &pop, &samp, &avg, &joined))
 		assert.Equal(t, []string{"A", "b", "b", "A,b,c,b"}, []string{low, maxWord, mode, joined})
 		assert.InDeltaSlice(t, []float64{10, 2, 2.5, 4, 1, 1.25, 5.0 / 3, 3}, []float64{total, disc, median, high, corr, pop, samp, avg}, 1e-8)
+	}
+}
+
+func TestGroupedCounts(t *testing.T) {
+	db, _ := database(t)
+	execSQL(t, db, "CREATE TABLE hits(g INTEGER,n INTEGER)")
+	execSQL(t, db, `INSERT INTO hits(g,n) VALUES
+      (1,9007199254740992),(1,9007199254740993),(1,9007199254740992),
+      (2,9007199254740992),(2,-1)`)
+	execSQL(t, db, "INSERT INTO hits(g) VALUES(1),(2),(3)")
+	counts := prepareSQL(t, db, "SELECT g,count(*) AS c FROM hits GROUP BY g HAVING count(*) > 1 ORDER BY c DESC")
+	defer func() { require.NoError(t, counts.Close()) }()
+	ids := prepareSQL(t, db, `SELECT g,count(DISTINCT n) AS c,count(DISTINCT n) FILTER (WHERE n>0) AS pos
+          FROM hits GROUP BY g ORDER BY g`)
+	defer func() { require.NoError(t, ids.Close()) }()
+	for range 2 {
+		rows, err := counts.Query()
+		require.NoError(t, err)
+		assert.Equal(t, []map[string]any{{"g": 1.0, "c": 4.0}, {"g": 2.0, "c": 3.0}}, collectRows(t, rows))
+		rows, err = ids.Query()
+		require.NoError(t, err)
+		assert.Equal(t, []map[string]any{
+			{"g": 1.0, "c": 2.0, "pos": 2.0},
+			{"g": 2.0, "c": 2.0, "pos": 1.0},
+			{"g": 3.0, "c": 0.0, "pos": 0.0},
+		}, collectRows(t, rows))
+	}
+}
+
+func TestDistinctText(t *testing.T) {
+	db, _ := database(t)
+	execSQL(t, db, "CREATE TABLE hits(g INTEGER,word TEXT)")
+	execSQL(t, db, `INSERT INTO hits(g,word) VALUES(1,'A'),(1,'a'),(1,''),(2,'a'),(2,'a')`)
+	execSQL(t, db, "INSERT INTO hits(g) VALUES(3)")
+	stmt := prepareSQL(t, db, `SELECT g,count(DISTINCT word) AS c,count(DISTINCT word COLLATE NOCASE) AS ci
+        FROM hits GROUP BY g ORDER BY g`)
+	defer func() { require.NoError(t, stmt.Close()) }()
+	for range 2 {
+		rows, err := stmt.Query()
+		require.NoError(t, err)
+		assert.Equal(t, []map[string]any{
+			{"g": 1.0, "c": 3.0, "ci": 2.0},
+			{"g": 2.0, "c": 1.0, "ci": 1.0},
+			{"g": 3.0, "c": 0.0, "ci": 0.0},
+		}, collectRows(t, rows))
 	}
 }
 

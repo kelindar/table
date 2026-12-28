@@ -46,7 +46,9 @@ Each engine warms up once per query. Results must agree with DuckDB before
 timing and on every repeat. Only floating-point averages allow rounding error.
 Times are medians of three single-threaded executions including fetching all
 rows through Go's `database/sql` or the Python drivers. Loading, process
-communication, validation and the final checkpoint are excluded. Allow several
+communication, validation and the final checkpoint are excluded. The last two
+columns report median bytes allocated and allocation count per Table query.
+They include any concurrent work in the Go process. Allow several
 GB of RAM for a million rows, especially during shutdown. The default suites need
 neither Python nor the data files.
 

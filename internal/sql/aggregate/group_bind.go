@@ -163,7 +163,7 @@ func (a *aggregate) bindCall(ctx context.Context, b Binder, p *Plan, c *ast.Call
 	case c.Schema != nil || c.Over != nil:
 		return nil, fmt.Errorf("unsupported aggregate clause")
 	case c.Star.IsValid():
-		if a.op != "count" || a.distinct {
+		if a.op != countOp || a.distinct {
 			return nil, fmt.Errorf("only COUNT(*) accepts *")
 		}
 		return nil, nil
@@ -209,7 +209,12 @@ func (p *Plan) aggregate(ctx context.Context, b Binder, c *ast.Call) (groupField
 		a.filter = p.filter(c.Filter.X, match)
 	}
 	i := p.accumulator(a)
-	return groupField{Kind: a.kind, Read: func() any { return p.states[p.current*len(p.aggregates)+i].result(a) }}, nil
+	return groupField{Kind: a.kind, Read: func() any {
+		if p.counts != nil {
+			return p.counts[p.current]
+		}
+		return p.states[p.current*len(p.aggregates)+i].result(a)
+	}}, nil
 }
 
 // Each positional placeholder has its own argument, even if the printed
