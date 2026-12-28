@@ -12,12 +12,13 @@ import (
 	"strings"
 
 	"github.com/kelindar/bench"
+	"go.yaml.in/yaml/v3"
 )
 
 const usage = `Run from table/bench:
   go run .                          compare quick cases with bench.gob
   go run . -bench sql/ -n           filter by prefix without saving
-  go run . list                     list quick cases and Go benchmarks
+  go run . list                     list cases, packages and SQL fixtures
   go run . go [pattern] [flags]     run Go benchmarks across modules
   go run . sqlite [prefix] [flags]  compare SQL fixtures with SQLite
   go run . all                      run all three suites`
@@ -44,7 +45,7 @@ func main() {
 		for _, dir := range []string{".", ".."} {
 			list(dir)
 		}
-		fmt.Println("\nSQLite fixtures (suite/seed/query)\n  go run . sqlite basics/0/001")
+		listSQLite()
 	case "go":
 		native(args[1:])
 	case "sqlite":
@@ -83,6 +84,25 @@ func native(args []string) {
 	}
 }
 
+const referenceDir = "../internal/sql/test"
+
+// Read just the fixture metadata. Listing needs no SQLite build.
+func listSQLite() {
+	var suites []struct {
+		Name    string
+		Seeds   []uint64
+		Queries []struct{}
+	}
+	check(yaml.Unmarshal(must(os.ReadFile(referenceDir+"/testdata/queries.yaml")), &suites))
+	fmt.Println("\nSQLite (suite/seed/query)")
+	for _, s := range suites {
+		if len(s.Seeds) == 0 {
+			s.Seeds = []uint64{0}
+		}
+		fmt.Printf("  %-20s %3d queries  seeds %v\n", s.Name, len(s.Queries), s.Seeds)
+	}
+}
+
 func sqlite(args []string) {
 	// Keep earlier statements in the suite. Writes can depend on their effects.
 	pattern := "^TestSQLite$"
@@ -91,7 +111,7 @@ func sqlite(args []string) {
 		pattern += "/^" + regexp.QuoteMeta(suite)
 		args[0] = "-sqlfilter=" + args[0]
 	}
-	goTest("../internal/sql/test", append([]string{"-run=" + pattern, "-count=1", "-timeout=30m", "-v", "-args", "-sqlbench"}, args...)...)
+	goTest(referenceDir, append([]string{"-run=" + pattern, "-count=1", "-timeout=30m", "-v", "-args", "-sqlbench"}, args...)...)
 }
 
 // Keep Go's native output, including workload-specific metrics for benchstat.

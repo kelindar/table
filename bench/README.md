@@ -6,7 +6,7 @@ Run these commands from `table/bench` on Windows, macOS or Linux.
 | --- | --- |
 | `go run .` | Quick comparison with the previous run in `bench.gob` |
 | `go run . -bench sql/ -n` | Quick SQL cases without updating the baseline |
-| `go run . list` | Quick names and Go benchmarks grouped by package |
+| `go run . list` | Quick names, Go benchmarks by package, and SQLite suites with seeds and query counts |
 | `go run . go` | All Go benchmarks with allocations and workload metrics |
 | `go run . go PinnedPage -count=5` | One Go benchmark repeated five times |
 | `go run . go . -benchtime=1x` | One iteration of each Go benchmark for a smoke test |
