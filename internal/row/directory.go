@@ -3,27 +3,28 @@ package row
 import (
 	"bytes"
 	"encoding/binary"
-	"hash/maphash"
 	"math"
 	"math/bits"
+	"math/rand/v2"
 	"strings"
 
 	"github.com/kelindar/table/internal/column"
 	"github.com/kelindar/table/internal/schema"
+	"github.com/zeebo/xxh3"
 )
 
 // directory indexes the immutable blocks present at open. Each nonzero
 // entry holds a one-based block number and a 16-bit slot. New rows use
 // Packed, so the probe chains never need resizing or deletion.
 type directory struct {
-	seed   maphash.Seed
+	seed   uint64
 	blocks []*column.Block
 	slots  []uint32
 	count  int
 }
 
 func (d *directory) bucket(id string) int {
-	hi, _ := bits.Mul64(maphash.String(d.seed, id), uint64(len(d.slots)))
+	hi, _ := bits.Mul64(xxh3.HashStringSeed(id, d.seed), uint64(len(d.slots)))
 	return int(hi)
 }
 
@@ -75,7 +76,7 @@ func (x *Index) Compact(defs map[string]schema.Definition) {
 
 // build replaces the old index, keeping a small map for ineligible rows.
 func (d *directory) build(packed map[string]*column.Ref) map[string]*column.Ref {
-	d.seed = maphash.MakeSeed()
+	d.seed = rand.Uint64()
 	d.slots = make([]uint32, d.count+d.count/2+1)
 	for n, b := range d.blocks {
 		for slot, ref := range b.Refs {
