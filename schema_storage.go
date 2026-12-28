@@ -64,7 +64,7 @@ func (s *Store) readSchema(ctx context.Context, id string) (Schema, layout, erro
 		return schema, layout{fields: defs, hash: disk.Hash}, err
 	}
 	schema, defs, err := column.Decode(data)
-	return schema, layout{fields: defs, hash: defs.hash(schema), upgrade: etag}, err
+	return schema, layout{fields: defs, hash: column.Hash(schema, defs), upgrade: etag}, err
 }
 
 // If another creator wins, use the persisted schema for validation.
