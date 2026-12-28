@@ -11,9 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kelindar/s3"
-	"github.com/kelindar/s3/aws"
-	"github.com/kelindar/s3/mock"
 	"github.com/kelindar/table"
 	tablesql "github.com/kelindar/table/sql"
 	"github.com/stretchr/testify/require"
@@ -22,14 +19,8 @@ import (
 // BenchmarkSQL uses one warm store for all paths. Each operation consumes
 // the result, including database/sql conversion and cursor cleanup.
 func BenchmarkSQL(b *testing.B) {
-	ctx := context.Background()
-	server := mock.New("table-sql-bench", "us-east-1")
-	defer server.Close()
-	key := aws.DeriveKey(server.URL(), "access", "secret", "us-east-1", "s3")
-	store, err := table.New("s3://table-sql-bench/bench",
-		table.WithBucket(s3.NewBucket(key, "table-sql-bench")), table.WithRefreshInterval(time.Hour))
-	require.NoError(b, err)
-	defer func() { require.NoError(b, store.Close(ctx)) }()
+	ctx := b.Context()
+	store := storeFor(b, serverFor(b))
 	db := tablesql.Open(store)
 	defer func() { require.NoError(b, db.Close()) }()
 
@@ -62,9 +53,9 @@ func BenchmarkSQL(b *testing.B) {
 		{"json-fields", `SELECT sum(CAST(json_extract(json_object('s',score),'$.s') AS REAL)+CAST(json_extract(json_object('s',score),'$.s') AS REAL)) FROM items`, 999000},
 		{"percentiles", "SELECT round(median(score)+percentile(score,90)+percentile(score,99)) FROM items", 2388},
 		{"pattern", "SELECT COUNT(*) FROM items WHERE name REGEXP ?", 100},
-		{"texteq", "SELECT COUNT(*) FROM items WHERE name='row-42'", 1},
-		{"intgroup", "SELECT CAST(score AS INTEGER) FROM items GROUP BY 1 ORDER BY 1 DESC LIMIT 1", 999},
-		{"topname", "SELECT score FROM items ORDER BY name DESC LIMIT 1", 999},
+		{"text-eq", "SELECT COUNT(*) FROM items WHERE name='row-42'", 1},
+		{"int-group", "SELECT CAST(score AS INTEGER) FROM items GROUP BY 1 ORDER BY 1 DESC LIMIT 1", 999},
+		{"top-name", "SELECT score FROM items ORDER BY name DESC LIMIT 1", 999},
 		{"analytics", "SELECT round(weighted_avg(score,score)+corr(score,score)) FROM items", 667},
 		{"in256", "SELECT COUNT(*) FROM items WHERE score IN (" + strings.Join(list, ",") + ")", 256},
 		{"fold", "SELECT SUM(score+(2+3)*(7-4)) FROM items", 514500},
@@ -223,9 +214,9 @@ func BenchmarkSQL(b *testing.B) {
 		name, query      string
 		scale, threshold int
 	}{
-		{"count-1000", "SELECT COUNT(*) FROM items WHERE score >= ?", 1, 900},
-		{"expr-1000", "SELECT COUNT(*) FROM items WHERE score * 2 >= ?", 2, 1800},
-		{"case-1000", "SELECT COUNT(*) FROM items WHERE CASE WHEN score * 2 >= ? THEN TRUE ELSE FALSE END", 2, 1800},
+		{"count", "SELECT COUNT(*) FROM items WHERE score >= ?", 1, 900},
+		{"expr", "SELECT COUNT(*) FROM items WHERE score * 2 >= ?", 2, 1800},
+		{"case", "SELECT COUNT(*) FROM items WHERE CASE WHEN score * 2 >= ? THEN TRUE ELSE FALSE END", 2, 1800},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			// RowReader reuses the decompression buffer just as SQL does.
@@ -280,7 +271,7 @@ func BenchmarkSQL(b *testing.B) {
 		})
 	}
 
-	b.Run("sum-1000", func(b *testing.B) {
+	b.Run("sum", func(b *testing.B) {
 		compareQueries(b, db, "SELECT SUM(score * ?) FROM items", 2, func(b *testing.B) {
 			var reader table.RowReader
 			var sum float64
@@ -308,7 +299,7 @@ func BenchmarkSQL(b *testing.B) {
 			}
 		})
 	})
-	b.Run("aggregate-1000", func(b *testing.B) {
+	b.Run("aggregate", func(b *testing.B) {
 		compareQueries(b, db, "SELECT COUNT(*), SUM(score), AVG(score), MIN(score), MAX(score) FROM items", nil, func(b *testing.B) {
 			var reader table.RowReader
 			var sum, lo, hi float64
@@ -352,8 +343,8 @@ func BenchmarkSQL(b *testing.B) {
 		name, query string
 		grouped     bool
 	}{
-		{"group-1000", "SELECT score >= ? AS high, COUNT(*) AS n FROM items GROUP BY high HAVING n >= 500", true},
-		{"distinct-1000", "SELECT DISTINCT score >= ? FROM items", false},
+		{"group", "SELECT score >= ? AS high, COUNT(*) AS n FROM items GROUP BY high HAVING n >= 500", true},
+		{"distinct", "SELECT DISTINCT score >= ? FROM items", false},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			compareQueries(b, db, tc.query, 500, func(b *testing.B) {
@@ -402,7 +393,7 @@ func BenchmarkSQL(b *testing.B) {
 		})
 	}
 
-	b.Run("filter-1000", func(b *testing.B) {
+	b.Run("filter", func(b *testing.B) {
 		const wantSum = float64((900+999)*100/2 + 100*len("row-900"))
 		compareQueries(b, db, "SELECT name, score FROM items WHERE score >= ?", 900,
 			func(b *testing.B) {
@@ -437,7 +428,7 @@ func BenchmarkSQL(b *testing.B) {
 			})
 	})
 
-	b.Run("order-1000", func(b *testing.B) {
+	b.Run("order", func(b *testing.B) {
 		items, err := store.Open(ctx, "ordering", table.Schema{"bucket": "INTEGER", "score": "REAL"})
 		require.NoError(b, err)
 		for i := range 1000 {
@@ -527,7 +518,7 @@ func BenchmarkSQL(b *testing.B) {
 		}
 	})
 
-	b.Run("metrics", func(b *testing.B) {
+	b.Run("vector-metrics", func(b *testing.B) {
 		_, err := seedVectors(ctx, store)
 		require.NoError(b, err)
 		stmt, err := db.Prepare("SELECT SUM(dot_product(embedding,?)),SUM(vector_norm(embedding)) FROM vectors")
@@ -543,7 +534,7 @@ func BenchmarkSQL(b *testing.B) {
 			}
 		}
 	})
-	b.Run("top10-1000", func(b *testing.B) {
+	b.Run("vector-top10", func(b *testing.B) {
 		vectors, err := seedVectors(ctx, store)
 		require.NoError(b, err)
 		query := make([]float32, 64)
@@ -646,13 +637,7 @@ func BenchmarkSQLScale(b *testing.B) {
 		n = size
 	}
 	ctx := b.Context()
-	server := mock.New("table-scale", "us-east-1")
-	defer server.Close()
-	server.SetRequestLogging(false)
-	key := aws.DeriveKey(server.URL(), "access", "secret", "us-east-1", "s3")
-	store, err := table.New("s3://table-scale/bench", table.WithBucket(s3.NewBucket(key, "table-scale")), table.WithRefreshInterval(time.Hour), table.WithFlushInterval(time.Hour))
-	require.NoError(b, err)
-	defer func() { require.NoError(b, store.Close(ctx)) }()
+	store := storeFor(b, serverFor(b), table.WithFlushInterval(time.Hour))
 	db := tablesql.Open(store)
 	defer db.Close()
 	_, id, err := seedItems(ctx, store, n)

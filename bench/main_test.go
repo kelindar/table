@@ -6,8 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kelindar/s3"
-	"github.com/kelindar/s3/aws"
 	"github.com/kelindar/s3/mock"
 	"github.com/kelindar/table"
 	"github.com/stretchr/testify/assert"
@@ -21,17 +19,28 @@ func TestBenchmarkSchema(t *testing.T) {
 	assert.Equal(t, "REAL", schema["score"])
 }
 
+func serverFor(b *testing.B) *mock.Server {
+	b.Helper()
+	server := mock.New("table-bench", "us-east-1")
+	server.SetRequestLogging(false)
+	b.Cleanup(server.Close)
+	return server
+}
+
+func storeFor(b *testing.B, server *mock.Server, opts ...table.Option) *table.Store {
+	b.Helper()
+	store, err := table.New("s3://table-bench/bench", append(opts, table.WithBucket(bucketFor(server)), table.WithRefreshInterval(time.Hour))...)
+	require.NoError(b, err)
+	b.Cleanup(func() { assert.NoError(b, store.Close(context.Background())) })
+	return store
+}
+
 // BenchmarkDurable isolates one acknowledged update from background maintenance.
 func BenchmarkDurable(b *testing.B) {
 	for _, size := range []int{1, 32} {
 		b.Run(fmt.Sprintf("batch-%d", size), func(b *testing.B) {
-			ctx := context.Background()
-			server := mock.New("table-durable-bench", "us-east-1")
-			defer server.Close()
-			bucket := s3.NewBucket(aws.DeriveKey(server.URL(), "access", "secret", "us-east-1", "s3"), "table-durable-bench")
-			store, err := table.New("s3://table-durable-bench/durable-bench", table.WithBucket(bucket), table.WithRefreshInterval(time.Hour))
-			require.NoError(b, err)
-			defer func() { require.NoError(b, store.Close(ctx)) }()
+			ctx := b.Context()
+			store := storeFor(b, serverFor(b))
 			tbl, err := store.Open(ctx, "items", benchmarkSchema())
 			require.NoError(b, err)
 			row, receipt := tbl.Write(ctx, "", func(row *table.Row) error { return row.Set("score", 0) })
@@ -56,133 +65,54 @@ func BenchmarkDurable(b *testing.B) {
 	}
 }
 
-// BenchmarkRefresh separates no-op refresh from one-segment catch-up; history grows only in the latter.
+// Measure an idle reader before and after pruning, and a single new segment.
 func BenchmarkRefresh(b *testing.B) {
-	ctx := context.Background()
-	server := mock.New("table-refresh-bench", "us-east-1")
-	defer server.Close()
-	bucket := s3.NewBucket(aws.DeriveKey(server.URL(), "access", "secret", "us-east-1", "s3"), "table-refresh-bench")
-	options := []table.Option{table.WithBucket(bucket), table.WithFlushInterval(time.Nanosecond), table.WithRefreshInterval(time.Hour)}
-
-	writerStore, err := table.New("s3://table-refresh-bench/refresh-bench", options...)
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer func() {
-		if err := writerStore.Close(ctx); err != nil {
-			b.Error(err)
-		}
-	}()
+	ctx := b.Context()
+	server := serverFor(b)
+	writerStore := storeFor(b, server, table.WithFlushInterval(time.Nanosecond))
 	writer, err := writerStore.Open(ctx, "items", benchmarkSchema())
-	if err != nil {
-		b.Fatal(err)
-	}
-
+	require.NoError(b, err)
 	const history = 32
-	for i := 0; i < history; i++ {
-		_, receipt := writer.Write(ctx, "", func(row *table.Row) error {
-			return row.Set("score", float64(i))
-		})
-		if err := receipt.Wait(); err != nil {
-			b.Fatal(err)
-		}
+	for i := range history {
+		write(ctx, writer, "", i)
 	}
-
-	readerStore, err := table.New("s3://table-refresh-bench/refresh-bench", options...)
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer func() {
-		if err := readerStore.Close(ctx); err != nil {
-			b.Error(err)
-		}
-	}()
-	reader, err := readerStore.Open(ctx, "items", nil)
-	if err != nil {
-		b.Fatal(err)
-	}
-
-	b.Run("steady-32-segments", func(b *testing.B) {
+	reader, err := storeFor(b, server).Open(ctx, "items", nil)
+	require.NoError(b, err)
+	idle := func(b *testing.B) {
 		b.ReportAllocs()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			if err := reader.Refresh(ctx); err != nil {
-				b.Fatal(err)
-			}
+		for b.Loop() {
+			check(reader.Refresh(ctx))
 		}
-	})
-	b.Run("catchup-one-segment", func(b *testing.B) {
+	}
+	b.Run("idle", idle)
+	b.Run("catch-up", func(b *testing.B) {
 		b.ReportAllocs()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
+		for i := history; b.Loop(); i++ {
 			b.StopTimer()
-			_, receipt := writer.Write(ctx, "", func(row *table.Row) error {
-				return row.Set("score", float64(history+i))
-			})
-			if err := receipt.Wait(); err != nil {
-				b.Fatal(err)
-			}
+			write(ctx, writer, "", i)
 			b.StartTimer()
-			if err := reader.Refresh(ctx); err != nil {
-				b.Fatal(err)
-			}
+			check(reader.Refresh(ctx))
 		}
 	})
-	b.Run("steady-pruned", func(b *testing.B) {
-		b.StopTimer()
-		require.NoError(b, writerStore.Close(ctx))
-		require.Empty(b, server.ListObjects("refresh-bench/tables/items/segments/"))
-		require.NoError(b, reader.Refresh(ctx))
-		b.ReportAllocs()
-		b.ResetTimer()
-		b.StartTimer()
-		for i := 0; i < b.N; i++ {
-			if err := reader.Refresh(ctx); err != nil {
-				b.Fatal(err)
-			}
-		}
-		b.StopTimer()
-	})
+	require.NoError(b, writerStore.Close(ctx))
+	require.Empty(b, server.ListObjects("bench/tables/items/segments/"))
+	require.NoError(b, reader.Refresh(ctx))
+	b.Run("pruned", idle)
 }
 
-// BenchmarkCheckpointRefresh holds the checkpoint and row count fixed across iterations.
+// Hold the checkpoint and row count fixed across iterations.
 func BenchmarkCheckpointRefresh(b *testing.B) {
-	b.StopTimer()
-	ctx := context.Background()
-	server := mock.New("table-checkpoint-bench", "us-east-1")
-	defer server.Close()
-	bucket := s3.NewBucket(aws.DeriveKey(server.URL(), "access", "secret", "us-east-1", "s3"), "table-checkpoint-bench")
-	options := []table.Option{table.WithBucket(bucket), table.WithFlushInterval(time.Hour), table.WithRefreshInterval(time.Hour)}
-	writerStore, err := table.New("s3://table-checkpoint-bench/checkpoint-bench", options...)
+	ctx := b.Context()
+	server := serverFor(b)
+	writer := storeFor(b, server, table.WithFlushInterval(time.Hour))
+	_, _, err := seedItems(ctx, writer, 1000)
 	require.NoError(b, err)
-	defer func() { require.NoError(b, writerStore.Close(ctx)) }()
-	writer, err := writerStore.Open(ctx, "items", benchmarkSchema())
-	require.NoError(b, err)
-	for i := 0; i < 1000; i++ {
-		admitted, receipt := writer.Write(ctx, "", func(row *table.Row) error {
-			if err := row.Set("name", "row"); err != nil {
-				return err
-			}
-			return row.Set("score", float64(i))
-		})
-		if admitted.ID() == "" {
-			b.Fatal(receipt.Wait())
-		}
-	}
-	require.NoError(b, writerStore.Close(ctx))
-	require.Empty(b, server.ListObjects("checkpoint-bench/tables/items/segments/"))
-	readerStore, err := table.New("s3://table-checkpoint-bench/checkpoint-bench", options...)
-	require.NoError(b, err)
-	defer func() { require.NoError(b, readerStore.Close(ctx)) }()
-	reader, err := readerStore.Open(ctx, "items", nil)
+	require.NoError(b, writer.Close(ctx))
+	require.Empty(b, server.ListObjects("bench/tables/items/segments/"))
+	reader, err := storeFor(b, server).Open(ctx, "items", nil)
 	require.NoError(b, err)
 	b.ReportAllocs()
-	b.ResetTimer()
-	b.StartTimer()
-	for i := 0; i < b.N; i++ {
-		if err := reader.Refresh(ctx); err != nil {
-			b.Fatal(err)
-		}
+	for b.Loop() {
+		check(reader.Refresh(ctx))
 	}
-	b.StopTimer()
 }

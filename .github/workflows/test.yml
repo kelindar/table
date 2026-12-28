@@ -26,6 +26,9 @@ jobs:
       - name: Run SQLite differential tests
         working-directory: internal/sql/test
         run: go test -count=1 ./...
+      - name: Smoke test the SQLite benchmark runner
+        working-directory: bench
+        run: go run . sqlite basics/0/001 -sqlsamples 2
 
   test:
     name: Test with Coverage

@@ -490,6 +490,10 @@ destination and drain it before retrying the upgrade.
 From the repository root, run `go test -run '^TestTableCrud$' .` to try the
 [CRUD test](table_test.go) with a local mock S3 server.
 
+Run `go run .` in [bench](bench) for a quick comparison with your previous
+run. Use `go run . list` to find benchmarks or `go run . all` to include
+the Go benchmarks and SQLite comparisons.
+
 [Go reference](https://pkg.go.dev/github.com/kelindar/table) · [Store options](options.go)
 
 ## License
