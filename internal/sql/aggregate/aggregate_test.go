@@ -50,13 +50,13 @@ func TestStatistics(t *testing.T) {
 func TestNumericInput(t *testing.T) {
 	var n, calls, reals int64
 	p := Plan{
-		inputs: []record.Expression{{Name: "n", Integer: func(*table.RowReader) (int64, bool) {
+		inputs: []inputSlot{{Expression: record.Expression{Name: "n", Integer: func(*table.RowReader) (int64, bool) {
 			calls++
 			return n, n != 0
-		}}, {Name: "price", Number: func(*table.RowReader) (float64, bool) {
+		}}}, {Expression: record.Expression{Name: "price", Number: func(*table.RowReader) (float64, bool) {
 			reals++
 			return 1.5, n <= 0
-		}}},
+		}}}},
 		aggregates: []aggregate{
 			{reducer: reducers.Lookup("sum"), kind: kindInteger},
 			{reducer: reducers.Lookup("count"), kind: kindInteger},

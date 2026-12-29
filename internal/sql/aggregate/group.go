@@ -23,13 +23,13 @@ type Plan struct {
 	Columns, Kinds []string
 	Collations     record.Collations
 	meter          *limit.Meter
-	keys, inputs   []record.Expression
+	keys           []record.Expression
+	inputs         []inputSlot
 	keyRefs        []groupRef
-	inputNames     []string
 	aggregates     []aggregate
 	orders         []orderedAggregate
 	filters        []inputFilter
-	loaded         []bool
+	rowNumber      uint64
 	fields         []groupField
 	having         groupField
 	order          []groupOrder
@@ -181,7 +181,7 @@ func (p *Plan) lookup(row *table.RowReader, key []record.Value) (int, bool) {
 		var nums [3]int64
 		if raw, ok := row.Get[codec.IntegerRow](""); ok && raw.Decode(p.integerFields, &nums) {
 			// Decode keys first, then the single shared input.
-			p.scratch[0].Int, p.scratch[0].Valid, p.loaded[0] = nums[len(key)], true, true
+			p.scratch[0].Int, p.scratch[0].Valid, p.inputs[0].rowNumber = nums[len(key)], true, p.rowNumber
 			if len(key) == 2 {
 				return p.pair(key, integerPair{nums[0], nums[1], true, true})
 			}
@@ -193,7 +193,6 @@ func (p *Plan) lookup(row *table.RowReader, key []record.Value) (int, bool) {
 }
 
 func (p *Plan) lookupFields(row *table.RowReader, key []record.Value) (int, bool) {
-	clear(p.loaded)
 	switch {
 	case len(key) == 1:
 		f := &p.keys[0]
@@ -302,9 +301,9 @@ func (p *Plan) Add(row *table.RowReader) error {
 		p.addReal(row)
 		return nil
 	}
+	p.rowNumber++
 	key := p.scratch[len(p.inputs):]
 	if len(key) == 0 {
-		clear(p.loaded)
 		return p.reduce(row, 0)
 	}
 	index, fresh := p.lookup(row, key)
@@ -440,19 +439,25 @@ func (p *Plan) Init(m *limit.Meter) error {
 // FrameValue reads a single ungrouped reducer without materializing a result row.
 func (p *Plan) FrameValue() any { return p.fields[0].Read() }
 
-// Decode on first use so rejected filters skip their inputs and matching
-// reducers share the same value, including NULL.
-func (p *Plan) value(row *table.RowReader, slot int) *record.Value {
-	v := &p.scratch[slot]
-	if p.loaded[slot] {
-		return v
-	}
-	return p.load(row, slot, v)
+// A row number invalidates all cached inputs in one step, even for wide
+// projections where most FILTER predicates reject the row.
+type inputSlot struct {
+	record.Expression
+	sql       string
+	rowNumber uint64
 }
 
-func (p *Plan) load(row *table.RowReader, slot int, v *record.Value) *record.Value {
-	p.loaded[slot] = true
-	f := &p.inputs[slot]
+func (p *Plan) value(row *table.RowReader, slot int) *record.Value {
+	if p.inputs[slot].rowNumber == p.rowNumber {
+		return &p.scratch[slot]
+	}
+	return p.load(row, slot)
+}
+
+func (p *Plan) load(row *table.RowReader, slot int) *record.Value {
+	v := &p.scratch[slot]
+	p.inputs[slot].rowNumber = p.rowNumber
+	f := &p.inputs[slot].Expression
 	switch {
 	case f.Number != nil || f.Integer != nil:
 		*v = f.Borrow(row)

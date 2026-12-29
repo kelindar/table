@@ -80,7 +80,6 @@ func (p *Plan) Bind(ctx context.Context, b Binder, n *ast.SelectStatement) error
 
 func (p *Plan) bindInputs() {
 	p.scratch = make([]record.Value, len(p.keys)+len(p.inputs))
-	p.loaded = make([]bool, len(p.inputs))
 	p.integerFields = p.integerColumns()
 	for i := range p.filters {
 		p.filters[i].bind(p)
@@ -289,7 +288,7 @@ func (f *inputFilter) bind(p *Plan) {
 	if !ok {
 		return
 	}
-	slot := slices.IndexFunc(p.inputs, func(in record.Expression) bool { return in.Name == field.Name })
+	slot := slices.IndexFunc(p.inputs, func(in inputSlot) bool { return in.Name == field.Name })
 	if slot < 0 {
 		return
 	}
@@ -330,7 +329,7 @@ func (p *Plan) accumulator(slot aggregate) int {
 // two-argument reducers always bind independently in SQL argument order.
 func (p *Plan) slot(ctx context.Context, b Binder, x ast.Expr, name string) (int, error) {
 	if name != "" && !strings.Contains(name, "?") {
-		if i := slices.Index(p.inputNames, name); i >= 0 {
+		if i := slices.IndexFunc(p.inputs, func(in inputSlot) bool { return in.sql == name }); i >= 0 {
 			return i, nil
 		}
 	}
@@ -338,8 +337,7 @@ func (p *Plan) slot(ctx context.Context, b Binder, x ast.Expr, name string) (int
 	if err != nil {
 		return -1, err
 	}
-	p.inputNames = append(p.inputNames, name)
-	p.inputs = append(p.inputs, f)
+	p.inputs = append(p.inputs, inputSlot{Expression: f, sql: name})
 	return len(p.inputs) - 1, nil
 }
 
@@ -426,7 +424,7 @@ func (p *Plan) integerColumns() []string {
 	}
 	fields := make([]string, len(p.keys)+1)
 	for i := range fields {
-		f := &p.inputs[0]
+		f := &p.inputs[0].Expression
 		if i < len(p.keys) {
 			f = &p.keys[i]
 		}

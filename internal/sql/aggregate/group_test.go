@@ -22,10 +22,9 @@ func TestGroupAllocations(t *testing.T) {
 	var score float64
 	p := Plan{
 		keys:       []record.Expression{{Kind: "integer", Integer: func(*table.RowReader) (int64, bool) { return int64(score) % 10, true }}},
-		inputs:     []record.Expression{{Kind: "number", Number: func(*table.RowReader) (float64, bool) { return score, true }}},
+		inputs:     []inputSlot{{Expression: record.Expression{Kind: kindNumber, Number: func(*table.RowReader) (float64, bool) { return score, true }}}},
 		aggregates: []aggregate{{reducer: reducers.Lookup("count"), kind: "integer", input: -1}, {reducer: reducers.Lookup("sum"), kind: "number", input: 0}, {reducer: reducers.Lookup("max"), kind: "number", input: 0}},
 		scratch:    make([]record.Value, 2),
-		loaded:     make([]bool, 2),
 	}
 	for i := range 10 {
 		score = float64(i)
@@ -48,7 +47,7 @@ func TestGroupAllocations(t *testing.T) {
 func TestExtrema(t *testing.T) {
 	var score int
 	p := Plan{
-		inputs: []record.Expression{{Name: "score", Kind: "number", Number: func(*table.RowReader) (float64, bool) { return float64(score), score != 0 }}},
+		inputs: []inputSlot{{Expression: record.Expression{Name: "score", Kind: kindNumber, Number: func(*table.RowReader) (float64, bool) { return float64(score), score != 0 }}}},
 		aggregates: []aggregate{
 			{reducer: reducers.Lookup("min"), kind: "number"},
 			{reducer: reducers.Lookup("max"), kind: "number"},
@@ -543,7 +542,7 @@ func TestIntegerColumns(t *testing.T) {
 	field := func(name string) record.Expression {
 		return record.Expression{Name: name, Integer: func(*table.RowReader) (int64, bool) { return 0, true }}
 	}
-	p := Plan{keys: []record.Expression{field("a"), field("b")}, inputs: []record.Expression{field("n")}, aggregates: []aggregate{{input: 0, filter: 1}}}
+	p := Plan{keys: []record.Expression{field("a"), field("b")}, inputs: []inputSlot{{Expression: field("n")}}, aggregates: []aggregate{{input: 0, filter: 1}}}
 	require.Nil(t, p.integerColumns())
 	p.aggregates = append(p.aggregates, aggregate{input: 0})
 	require.Equal(t, []string{`"a":`, `"b":`, `"n":`}, p.integerColumns())
@@ -586,19 +585,18 @@ func TestIntegerProjection(t *testing.T) {
 		}
 		p := Plan{
 			keys:       []record.Expression{field("a"), field("b")}[:tc.keys],
-			inputs:     []record.Expression{field("n")},
+			inputs:     []inputSlot{{Expression: field("n")}},
 			aggregates: []aggregate{{input: 0}},
 			scratch:    make([]record.Value, tc.keys+1),
-			loaded:     make([]bool, 1),
 		}
 		p.integerFields = p.integerColumns()
-		p.loaded[0] = tc.reads != 0 // The fallback must forget the previous input.
+		p.rowNumber++ // The fallback must forget the previous input.
 		_, fresh := p.lookup(&reader, p.scratch[1:])
 		require.True(t, fresh)
 		require.Equal(t, tc.reads, reads)
-		require.Equal(t, tc.reads == 0, p.loaded[0])
+		require.Equal(t, tc.reads == 0, p.inputs[0].rowNumber == p.rowNumber)
 		require.Equal(t, int64(1), p.scratch[1].Int)
-		if p.loaded[0] {
+		if p.inputs[0].rowNumber == p.rowNumber {
 			require.Equal(t, int64(9), p.scratch[0].Int)
 		}
 	}
