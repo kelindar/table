@@ -350,6 +350,19 @@ func TestSharedRank(t *testing.T) {
 	}
 }
 
+func TestFilterPrecision(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE samples(i INTEGER, f REAL)")
+	mustRun(t, e, "INSERT INTO samples(i,f) VALUES(9007199254740993,9007199254740992.0),(7,9223372036854775808.0)")
+	out := mustRun(t, e, `SELECT
+		count(i) FILTER (WHERE i>9007199254740992.0),
+		count(i) FILTER (WHERE i<7.25),
+		count(f) FILTER (WHERE f<9007199254740993),
+		count(f) FILTER (WHERE f>9223372036854775807)
+		FROM samples`)
+	require.Equal(t, []any{int64(1), int64(1), int64(1), int64(1)}, out.Values)
+}
+
 func TestReduceCancel(t *testing.T) {
 	e, _ := testEngine(t)
 	mustRun(t, e, "CREATE TABLE samples (n INTEGER)")

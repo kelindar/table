@@ -48,6 +48,7 @@ func BenchmarkSQL(b *testing.B) {
 		{"json-doc", "SELECT sum(CAST(json_extract(doc,'$.x') AS REAL)+CAST(json_extract(doc,'$.y') AS REAL)) FROM events", 999000},
 		{"json-math", "SELECT sum(CAST(json_extract(doc,'$.x') + json_extract(doc,'$.y') AS REAL)) FROM events", 999000},
 		{"filter-sum", "SELECT SUM(score) FROM items WHERE score >= 100", 494550},
+		{"filtered-real", "SELECT sum(score) FILTER(WHERE score>=100) FROM items", 494550},
 		{"extrema", "SELECT max(score)-min(score) FROM items", 999},
 		{"window", "SELECT row_number() OVER(ORDER BY score) AS rn FROM items ORDER BY score DESC LIMIT 1", 1000},
 		{"cte", "WITH x AS (SELECT score FROM items WHERE score>=500) SELECT SUM(score) FROM x", 374750},

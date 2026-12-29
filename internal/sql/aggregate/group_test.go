@@ -525,15 +525,18 @@ func TestFilterParameters(t *testing.T) {
 }
 
 func TestRealFilter(t *testing.T) {
-	b := &numbers{}
-	p, err := b.plan(t, "count(*) FILTER(WHERE price>1.0),sum(price) FILTER(WHERE price>1.0)")
-	require.NoError(t, err)
-	require.NoError(t, p.Init(nil))
-	for _, b.n = range []int64{2, 3, 4, 5} {
-		require.NoError(t, p.Add(nil))
+	for _, threshold := range []string{"1.0", "1", "1.25"} {
+		b := &numbers{}
+		filter := " FILTER(WHERE price>" + threshold + ")"
+		p, err := b.plan(t, "count(*)"+filter+",sum(price)"+filter)
+		require.NoError(t, err)
+		require.NoError(t, p.Init(nil))
+		for _, b.n = range []int64{2, 3, 4, 5} {
+			require.NoError(t, p.Add(nil))
+		}
+		require.Equal(t, int64(2), p.FrameValue())
+		require.Equal(t, 4.0, p.fields[1].Read())
 	}
-	require.Equal(t, int64(2), p.FrameValue())
-	require.Equal(t, 4.0, p.fields[1].Read())
 }
 
 func TestIntegerColumns(t *testing.T) {

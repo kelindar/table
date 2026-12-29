@@ -270,8 +270,8 @@ func (f *inputFilter) accepts(row *table.RowReader, i int) bool {
 }
 
 // Bind after all aggregate inputs are known. Even COUNT(*) can reuse
-// a column decoded for a later SUM or AVG. Mixed types keep the SQL
-// comparator so large integers are never rounded to float64.
+// a column decoded for a later SUM or AVG. Only convert the literal if the
+// input type can represent it exactly. Otherwise keep the SQL comparator.
 type inputFilter struct {
 	x     ast.Expr
 	name  string
@@ -297,20 +297,20 @@ func (f *inputFilter) bind(p *Plan) {
 	if err != nil {
 		return
 	}
-	switch n := value.(type) {
-	case int64:
-		if p.inputs[slot].Integer != nil {
-			f.match = func(row *table.RowReader) bool {
-				v := p.value(row, slot)
-				return v.Valid && expr.Compare(test.Op, v.Int, n)
-			}
+	literal := record.ScalarValue(value).Key(false)
+	exactReal := literal.Tag == record.RealTag || literal.Tag == record.IntegerTag && expr.CompareReal(literal.Int, float64(literal.Int)) == 0
+	switch {
+	case p.inputs[slot].Integer != nil && literal.Tag == record.IntegerTag:
+		n := literal.Int
+		f.match = func(row *table.RowReader) bool {
+			v := p.value(row, slot)
+			return v.Valid && expr.Compare(test.Op, v.Int, n)
 		}
-	case float64:
-		if p.inputs[slot].Number != nil {
-			f.match = func(row *table.RowReader) bool {
-				v := p.value(row, slot)
-				return v.Valid && expr.Compare(test.Op, v.Real, n)
-			}
+	case p.inputs[slot].Number != nil && exactReal:
+		n := literal.Real + float64(literal.Int)
+		f.match = func(row *table.RowReader) bool {
+			v := p.value(row, slot)
+			return v.Valid && expr.Compare(test.Op, v.Real, n)
 		}
 	}
 }
