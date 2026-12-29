@@ -119,26 +119,26 @@ func (r *ranking) breakTie(order int, id string, other int) int {
 }
 
 // A pool entry owns its bound readers until the stream closes. Cache only
-// the projection and empty result metadata, never row data or page bounds.
+// the projection, empty result metadata and constant page bounds.
 type projection struct {
-	out              Result
-	fields           []record.Expression
-	groups           *aggregate.Plan
-	counting, stream bool
-	wide             *widePlan
-	direct           scanPlan
-	seek             *column.Order
+	out                 Result
+	fields              []record.Expression
+	groups              *aggregate.Plan
+	counting, stream    bool
+	wide                *widePlan
+	direct              scanPlan
+	seek                *column.Order
+	limit, offset, keep int
 }
 
 type selection struct {
 	candidates []string
 	returning  *ast.ReturningClause
 	projection
-	order               *column.Seek
-	ranked              *ranking
-	distinct            bool
-	count               int64
-	limit, offset, keep int
+	order    *column.Seek
+	ranked   *ranking
+	distinct bool
+	count    int64
 }
 
 func (b *binder) selectRows(ctx context.Context, t *table.Table, n *ast.SelectStatement, stmt *Statement) (Result, error) {
@@ -324,7 +324,7 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 	b.filters = nil
 	optimize := b.meter == nil || b.meter.Observe
 	b.push = stmt.Access.IDs == nil && optimize && b.catalog == nil
-	// Only the order shape is retained. Rebind bounds and page arguments
+	// Rebind search bounds and any variable page arguments
 	// for each call, falling back for different types and NULLs.
 	filterArgs := b.args
 	if reuse && s.seek != nil && b.push && !b.validate && b.mode == directSelect {
@@ -348,9 +348,6 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 		}
 		s.out.Columns, s.out.Kinds, s.out.Collations = s.groups.Columns, s.groups.Kinds, s.groups.Collations
 	}
-	if !reuse && cache != nil {
-		cache.projection = s.projection
-	}
 	switch {
 	case s.groups != nil:
 		if b.schema[b.shared] == plainText {
@@ -370,12 +367,19 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 			return f.Name != q.Field && f.Name != "_id"
 		})
 		if cache != nil {
-			cache.projection.direct = s.direct
-			cache.projection.seek = new(q.Order)
+			s.seek = new(q.Order)
 		}
 	}
 	if err == nil {
 		err = s.page(b, n)
+	}
+	if err == nil && cache != nil && (!reuse || s.seek != cache.projection.seek) {
+		cache.projection = s.projection
+		_, limit := n.LimitExpr.(*ast.BindExpr)
+		_, offset := n.OffsetExpr.(*ast.BindExpr)
+		if limit || offset {
+			cache.projection.keep = 0
+		}
 	}
 	return ids, err
 }
@@ -407,6 +411,9 @@ func (s *selection) project(ctx context.Context, b *binder, n *ast.SelectStateme
 }
 
 func (s *selection) page(b *binder, n *ast.SelectStatement) error {
+	if s.keep != 0 {
+		return nil
+	}
 	var err error
 	s.limit, err = b.bound(n.LimitExpr, math.MaxInt)
 	if err != nil {

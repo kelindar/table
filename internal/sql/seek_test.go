@@ -226,3 +226,32 @@ func TestPartitionRebind(t *testing.T) {
 		require.Equal(t, tc.want, pageValues(t, out))
 	}
 }
+
+func TestPageRebind(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE feed(n INTEGER)")
+	mustRun(t, e, "INSERT INTO feed(n) VALUES(1),(2),(3),(4)")
+	for _, tc := range []struct {
+		clause        string
+		first, second []any
+	}{
+		{"LIMIT ? OFFSET 1", []any{int64(2)}, []any{int64(2), int64(3)}},
+		{"LIMIT 1 OFFSET ?", []any{int64(2)}, []any{int64(3)}},
+		{"LIMIT ?,1", []any{int64(2)}, []any{int64(3)}},
+		{"LIMIT 1,?", []any{int64(2)}, []any{int64(2), int64(3)}},
+	} {
+		t.Run(tc.clause, func(t *testing.T) {
+			stmt := mustPrepare(t, "SELECT n FROM feed ORDER BY n "+tc.clause)
+			for i, want := range [][]any{tc.first, tc.second, nil, tc.first} {
+				arg := []int64{1, 2, -1, 1}[i]
+				result, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: arg}}, true)
+				if arg < 0 {
+					require.Error(t, err)
+					continue
+				}
+				require.NoError(t, err)
+				require.Equal(t, want, pageValues(t, result))
+			}
+		})
+	}
+}

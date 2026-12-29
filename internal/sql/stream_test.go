@@ -135,7 +135,7 @@ func TestStreamBlob(t *testing.T) {
 func TestStreamScratch(t *testing.T) {
 	var e execution
 	b := binder{execution: &e}
-	plan := &selection{limit: 1}
+	plan := &selection{projection: projection{limit: 1}}
 	s := b.streamFor(plan)
 	s.values = []any{[]byte("small"), make([]byte, 65537)}
 	s.request.TextValue = "previous"
