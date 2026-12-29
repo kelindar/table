@@ -1712,6 +1712,33 @@ func TestWideBlobs(t *testing.T) {
 	}
 }
 
+func TestFilteredReads(t *testing.T) {
+	db, _ := database(t)
+	execSQL(t, db, "CREATE TABLE samples(i INTEGER,f REAL)")
+	execSQL(t, db, "INSERT INTO samples(i,f) VALUES (9007199254740993,1.5),(42,2.0)")
+	execSQL(t, db, "INSERT INTO samples(i) VALUES(7)")
+	stmt := prepareSQL(t, db, "SELECT count(*),sum(i),min(i) FROM samples WHERE i >= ?")
+	defer func() { assert.NoError(t, stmt.Close()) }()
+	for _, tc := range []struct{ limit, count, sum int64 }{
+		{42, 2, 9007199254741035}, {9007199254740993, 1, 9007199254740993}, {7, 3, 9007199254741042},
+	} {
+		var count, sum, minimum int64
+		require.NoError(t, stmt.QueryRow(tc.limit).Scan(&count, &sum, &minimum))
+		require.Equal(t, []int64{tc.count, tc.sum, tc.limit}, []int64{count, sum, minimum})
+	}
+	rows := querySQL(t, db, "SELECT i,f FROM samples WHERE f >= ?", 1.5)
+	defer func() { assert.NoError(t, rows.Close()) }()
+	got := map[int64]float64{}
+	for rows.Next() {
+		var i int64
+		var f float64
+		require.NoError(t, rows.Scan(&i, &f))
+		got[i] = f
+	}
+	require.NoError(t, rows.Err())
+	require.Equal(t, map[int64]float64{42: 2, 9007199254740993: 1.5}, got)
+}
+
 func TestSharedFilters(t *testing.T) {
 	db, _ := database(t)
 	execSQL(t, db, "CREATE TABLE samples(i INTEGER,f REAL)")

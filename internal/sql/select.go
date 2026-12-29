@@ -266,6 +266,29 @@ func (s *selection) reduce(ctx context.Context, b *binder, t *table.Table) error
 	return ctx.Err()
 }
 
+// Ranking projects rows after sorting, when the predicate's value is stale.
+// Unordered projections and aggregates consume it before moving to the next row.
+func (b *binder) sharedColumn(n *ast.SelectStatement, where ast.Expr) string {
+	test, ok := where.(*ast.BinaryExpr)
+	if !ok {
+		return ""
+	}
+	id, ok := test.X.(*ast.Ident)
+	if !ok || (b.schema[id.Name] != plainInteger && b.schema[id.Name] != plainReal) {
+		return ""
+	}
+	for _, col := range n.Columns {
+		x := col.Expr
+		if call, ok := x.(*ast.Call); ok && len(call.Args) == 1 {
+			x = call.Args[0]
+		}
+		if field, ok := x.(*ast.Ident); ok && field.Name == id.Name {
+			return id.Name
+		}
+	}
+	return ""
+}
+
 // Keep parameter binding in SQL order: projection, filter, grouping and order.
 func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement, stmt *Statement, scratch *[1]string) ([]string, error) {
 	b.shareDistance = b.mode == writeCandidates || n.WhereExpr != nil || len(n.Columns) > 1 || len(n.OrderingTerms) > 1
@@ -279,6 +302,9 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 				b.shared = id.Name
 				break
 			}
+		}
+		if len(n.GroupByExprs) == 0 && len(n.OrderingTerms) == 0 {
+			b.shared = b.sharedColumn(n, stmt.Access.Before)
 		}
 	}
 	reuse := cache != nil && cache.projection.out.Columns != nil

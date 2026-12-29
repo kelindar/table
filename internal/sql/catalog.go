@@ -135,6 +135,7 @@ func (b *binder) useResult(d *record.Result) {
 const (
 	plainText     = "TEXT" // Excludes dictionary columns with a CHECK constraint.
 	plainInteger  = "INTEGER"
+	plainReal     = "REAL"
 	catalogTables = "tables"
 	kindText      = "text"
 	kindVector    = "vector"

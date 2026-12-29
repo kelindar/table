@@ -71,7 +71,7 @@ func (r *driverRows) columnType(i int) (string, reflect.Type) {
 	}
 	switch r.kinds[i] {
 	case kindNumber:
-		return "REAL", reflect.TypeFor[float64]()
+		return plainReal, reflect.TypeFor[float64]()
 	case "date":
 		return "DATETIME", reflect.TypeFor[time.Time]()
 	case kindInteger:

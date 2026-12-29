@@ -102,7 +102,7 @@ func read[T any](name, kind string) record.Expression {
 	}}
 }
 
-// A predicate and its leading order or group key share a typed read.
+// A predicate can share a typed read with a projection, order or group key.
 // matches clears the key on each row, including after a rejected predicate.
 func numericColumn[T codec.BoundInteger | codec.BoundReal, V int64 | float64](b *binder, name string, dst *V) func(*table.RowReader) (V, bool) {
 	if b.shared != name || name == "" {
@@ -138,7 +138,7 @@ func (b *binder) field(name string) (record.Expression, error) {
 		return read[[]byte](name, "blob"), nil
 	case typ == "JSON":
 		return read[[]byte](name, "json"), nil
-	case typ == "REAL":
+	case typ == plainReal:
 		return record.Expression{Name: name, Kind: kindNumber, Number: numericColumn[codec.BoundReal](b, name, &b.key.Value.Real)}, nil
 	case typ == "DATETIME":
 		return read[time.Time](name, "date"), nil
