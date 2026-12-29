@@ -699,7 +699,7 @@ func TestCoveredRange(t *testing.T) {
 
 func TestDenseOrder(t *testing.T) {
 	for _, keys := range [][]int64{
-		nil, {9}, {-10, 0, 30}, {-2, -3, -4}, {3, 1, 3, 4}, {4, 1, 1, 2}, {1<<63 - 1, -1 << 63}, {-1<<63 + 1, -1 << 63}, {1<<63 - 1, 1<<63 - 3, 1<<63 - 2},
+		nil, {9}, {-1, 0, 1}, {-10, 0, 30}, {-2, -3, -4}, {3, 1, 3, 4}, {4, 1, 1, 2}, {1<<63 - 1, -1 << 63}, {-1<<63 + 1, -1 << 63}, {1<<63 - 1, 1<<63 - 3, 1<<63 - 2},
 	} {
 		var idx orderedIndex
 		var entries []entry[int64]
@@ -709,8 +709,42 @@ func TestDenseOrder(t *testing.T) {
 		}
 		want := slices.Clone(entries)
 		slices.SortFunc(want, func(a, b entry[int64]) int { return compareEntry(a, &idx, b, &idx) })
-		sortEntries(&idx, entries, 0)
+		idx.dense = sortEntries(&idx, entries, 0)
 		require.Equal(t, want, entries)
+		dense := len(entries) > 1
+		for i := 1; i < len(entries); i++ {
+			dense = dense && entries[i].key == entries[i-1].key+1
+		}
+		require.Equal(t, dense, idx.dense)
+	}
+}
+
+func TestDenseBounds(t *testing.T) {
+	// Compare both cuts with binary search, including the empty suffix
+	// when a lower bound skips the entire index.
+	for _, start := range []int64{-1 << 63, -2, 1<<63 - 4} {
+		idx := orderedIndex{dense: true}
+		var entries []entry[int64]
+		for i := range 4 {
+			idx.delta = append(idx.delta, viewRow{id: "b"})
+			entries = append(entries, entry[int64]{start + int64(i), location{slot: uint32(i)}})
+		}
+		ordinary := idx
+		ordinary.dense = false
+		check := func(q *column.Seek) {
+			t.Helper()
+			require.Equal(t, restrict(&ordinary, q, entries), restrict(&idx, q, entries))
+		}
+		for _, key := range []int64{-1 << 63, start, start + 2, start + 3, 1<<63 - 1} {
+			for _, id := range []string{"", "a", "b", "c"} {
+				for _, inclusive := range []bool{true, false} {
+					bound := &column.Bound{Value: key, ID: id, Tuple: id != "", Inclusive: inclusive}
+					check(&column.Seek{Low: bound})
+					check(&column.Seek{High: bound})
+					check(&column.Seek{Low: bound, High: &column.Bound{Value: start + 3}})
+				}
+			}
+		}
 	}
 }
 

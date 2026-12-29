@@ -35,6 +35,7 @@ type orderedIndex struct {
 	base      *orderedIndex
 	changed   map[string]struct{}
 	nullsHigh bool
+	dense     bool // Consecutive integer keys without duplicates or NULLs.
 	missing   int
 	field     string
 	prefix    string
@@ -253,7 +254,7 @@ func collectOrder[T cmp.Ordered, K string | int64](ctx context.Context, t *Table
 
 func packOrder[T cmp.Ordered, K comparable](v *orderedIndex, entries []entry[T], groups map[K]partition, next []int) []entry[T] {
 	if groups == nil {
-		sortEntries(v, entries, v.missing)
+		v.dense = sortEntries(v, entries, v.missing)
 		return entries
 	}
 	// Already clustered prefixes, including unique keys, need no scatter.
@@ -282,14 +283,15 @@ func packOrder[T cmp.Ordered, K comparable](v *orderedIndex, entries []entry[T],
 	return out
 }
 
-func sortEntries[T cmp.Ordered](v *orderedIndex, entries []entry[T], missing int) {
+func sortEntries[T cmp.Ordered](v *orderedIndex, entries []entry[T], missing int) bool {
 	if len(entries) < 2 {
-		return
+		return false
 	}
 	if numbers, ok := any(entries).([]entry[int64]); ok && missing == 0 && orderIntegers(numbers) {
-		return
+		return numbers[len(numbers)-1].key-numbers[0].key == int64(len(numbers)-1)
 	}
 	slices.SortFunc(entries, func(a, b entry[T]) int { return compareEntry(a, v, b, v) })
+	return false
 }
 
 // Strictly increasing keys need no tie-breaking. For a dense permutation,
@@ -357,26 +359,43 @@ func restrict[T cmp.Ordered](v *orderedIndex, q *column.Seek, entries []entry[T]
 	} else {
 		entries = entries[missing:]
 	}
-	search := func(bound *column.Bound, upper bool) int {
-		key, ok := bound.Value.(T)
-		if !ok {
-			panic("table: invalid index bound")
-		}
-		return sort.Search(len(entries), func(i int) bool {
-			c := cmp.Compare(entries[i].key, key)
-			if c == 0 && bound.Tuple {
-				c = strings.Compare(v.id(entries[i].location), bound.ID)
-			}
-			return c > 0 || c == 0 && bound.Inclusive != upper
-		})
-	}
 	if q.Low != nil {
-		entries = entries[search(q.Low, false):]
+		entries = entries[searchBound(v, entries, q.Low, false):]
 	}
 	if q.High != nil {
-		entries = entries[:search(q.High, true)]
+		entries = entries[:searchBound(v, entries, q.High, true)]
 	}
 	return entries
+}
+
+func searchBound[T cmp.Ordered](v *orderedIndex, entries []entry[T], bound *column.Bound, upper bool) int {
+	key, ok := bound.Value.(T)
+	if !ok {
+		panic("table: invalid index bound")
+	}
+	// Consecutive integers have one possible match. Clamp before
+	// subtracting so the distance fits even at the signed limits.
+	start := 0
+	if n, integer := bound.Value.(int64); integer && v.dense {
+		if nums, ok := any(entries).([]entry[int64]); ok && len(nums) > 0 {
+			first := nums[0].key
+			start = int(min(max(n, first), nums[len(nums)-1].key) - first)
+			entries = entries[start : start+1]
+		}
+	}
+	return start + sort.Search(len(entries), func(i int) bool {
+		switch k := entries[i].key; {
+		case k < key:
+			return false
+		case k > key:
+			return true
+		case bound.Tuple:
+			if c := strings.Compare(v.id(entries[i].location), bound.ID); c != 0 {
+				return c > 0
+			}
+		}
+		return bound.Inclusive != upper
+	})
 }
 
 type orderRun[T cmp.Ordered] struct {
