@@ -199,7 +199,7 @@ func (s *selection) scan(ctx context.Context, b *binder, t *table.Table, reader 
 		return err
 	// Read aggregate inputs in place. Keep the regular scan for ID
 	// lookups, DISTINCT pagination and instrumentation.
-	case full && s.groups != nil && b.meter == nil && !s.distinct && b.execution != nil:
+	case full && (s.counting || s.groups != nil) && b.meter == nil && !s.distinct && b.execution != nil:
 		return s.reduce(ctx, b, t, reader)
 	case s.ranked != nil:
 		if err := s.ranked.init(ctx, b, t, ids != nil, s.keep); err != nil {
@@ -253,7 +253,9 @@ func (s *selection) reduce(ctx context.Context, b *binder, t *table.Table, reade
 					continue
 				}
 			}
-			if err := s.groups.Add(reader); err != nil || b.evalErr != nil {
+			if s.counting {
+				s.count++
+			} else if err := s.groups.Add(reader); err != nil || b.evalErr != nil {
 				return cmp.Or(b.evalErr, err)
 			}
 		}

@@ -163,6 +163,8 @@ func TestGroupReuse(t *testing.T) {
 		cache   bool
 		results [][]any
 	}{
+		{"SELECT count(*) FROM labels WHERE n <= ? LIMIT 1", true, [][]any{{int64(2)}, {int64(4)}}},
+		{"SELECT count(*) FROM labels WHERE n > ? LIMIT 1 OFFSET 1", true, [][]any{nil, nil}},
 		{"SELECT count(*) FROM labels WHERE n <= ? GROUP BY lower(name)", true, [][]any{{int64(2)}, {int64(2), int64(2)}}},
 		{"SELECT DISTINCT count(*) FROM labels WHERE n <= ? GROUP BY lower(name)", true, [][]any{{int64(2)}, {int64(2)}}},
 		{"SELECT DISTINCT lower(name) AS k FROM labels WHERE n <= ? ORDER BY k", true, [][]any{{"a"}, {"a", "b"}}},
