@@ -130,7 +130,7 @@ func (t *translator) binary(n *sql.BinaryExpr) (term, error) {
 		return t.operation(op, a, b)
 	}
 	if a.kind == kindScalar {
-		return t.invoke(kindScalar, []term{a}, func(v []any) (any, error) { return arithmetic(op, v[0], v[0]) }), nil
+		return boxedOp(op, kindScalar, a, b, true), nil
 	}
 	if eval := fuse(op, a.kind, a, b, true); eval != nil {
 		return term{kind: a.kind, eval: eval}, nil
@@ -235,7 +235,7 @@ func (t *translator) mathOp(op sql.Token, a, b term) (term, error) {
 	}
 	switch {
 	case dynamicPair(a, b):
-		return t.invoke(kindScalar, []term{a, b}, func(args []any) (any, error) { return arithmetic(op, args[0], args[1]) }), nil
+		return boxedOp(op, kindScalar, a, b, false), nil
 	case !a.arithmetic() || !b.arithmetic():
 		return term{}, fmt.Errorf("%s requires numeric values", op)
 	case a.accepts(kindInteger) && b.accepts(kindInteger) && op != sql.SLASH:
@@ -257,7 +257,7 @@ func (t *translator) combine(op sql.Token, kind string, a, b term) term {
 		if kind == kindBoolean {
 			return term{kind: kind, eval: compareStep(op, a, b, false)}
 		}
-		return boxedOp(op, kind, a, b)
+		return boxedOp(op, kind, a, b, false)
 	}
 	if a.eval == nil && b.eval == nil && a.run == nil && b.run == nil {
 		if x, err := v.boxed(nil); err == nil && x != nil {
@@ -267,14 +267,18 @@ func (t *translator) combine(op sql.Token, kind string, a, b term) term {
 	return v
 }
 
-func boxedOp(op sql.Token, kind string, a, b term) term {
+func boxedOp(op sql.Token, kind string, a, b term, reuse bool) term {
 	return term{kind: kind, run: func(f *frame) (any, error) {
 		x, err := a.read(f)
-		if err != nil || x == nil {
+		// Dynamic operations evaluate both operands even after a NULL.
+		if err != nil || x == nil && kind != kindScalar {
 			return nil, err
 		}
-		y, err := b.read(f)
-		if err != nil || y == nil {
+		y := x
+		if !reuse {
+			y, err = b.read(f)
+		}
+		if err != nil || x == nil || y == nil {
 			return nil, err
 		}
 		if kind != kindText {

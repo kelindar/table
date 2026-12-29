@@ -150,20 +150,21 @@ func fuse(op sql.Token, kind string, a, b term, reuse bool) evaluator {
 
 // Boxed operands and typed readers use identical arithmetic.
 func arithmetic(op sql.Token, x, y any) (any, error) {
-	a, b := number(x), number(y)
-	if !a.valid || !b.valid {
-		return nil, fmt.Errorf("%s requires numeric values", op)
-	}
-	_, af := x.(float64)
-	_, bf := y.(float64)
-	if !af && !bf && op != sql.SLASH {
-		v, err := integer(op, a.i, b.i)
+	i, xi := x.(int64)
+	j, yi := y.(int64)
+	if xi && yi && op != sql.SLASH {
+		v, err := integer(op, i, j)
 		if !v.valid {
 			return nil, err
 		}
 		return v.i, nil
 	}
-	v, err := realOp(op, numberArg(x), numberArg(y))
+	a, left := real(x)
+	b, right := real(y)
+	if left != nil || right != nil {
+		return nil, fmt.Errorf("%s requires numeric values", op)
+	}
+	v, err := realOp(op, a, b)
 	if !v.valid {
 		return nil, err
 	}

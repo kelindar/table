@@ -84,17 +84,6 @@ func binaryMath(fn func(float64, float64) float64) scalarDef {
 	return numericCall(2, 2, nil, fn)
 }
 
-func numberArg(v any) float64 {
-	if x, ok := v.(float64); ok {
-		return x
-	}
-	n, ok := v.(int64)
-	if !ok {
-		panic("expected number")
-	}
-	return float64(n)
-}
-
 func logarithm(base, x float64) float64 {
 	if base <= 0 || base == 1 {
 		return math.NaN()
@@ -168,6 +157,8 @@ func signCall(a []any) (any, error) {
 	return int64(0), nil
 }
 
+var errNumber = fmt.Errorf("expected a number")
+
 func real(v any) (float64, error) {
 	switch x := v.(type) {
 	case int64:
@@ -175,7 +166,7 @@ func real(v any) (float64, error) {
 	case float64:
 		return x, nil
 	}
-	return 0, fmt.Errorf("expected a number")
+	return 0, errNumber
 }
 
 func stringCall(name string, a []any) (any, error) {

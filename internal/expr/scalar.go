@@ -218,9 +218,11 @@ func cast(kind string, x any) (any, error) {
 	case kindInteger:
 		return castInteger(x)
 	case kindNumber:
-		switch x.(type) {
-		case int64, float64:
-			return result(numberArg(x), nil)
+		switch n := x.(type) {
+		case int64:
+			return float64(n), nil
+		case float64:
+			return result(x, nil)
 		}
 		return result(strconv.ParseFloat(strings.TrimSpace(castText(x)), 64))
 	case kindBoolean:
