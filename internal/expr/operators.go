@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"time"
 
+	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/search"
 	sql "github.com/rqlite/sql"
 )
@@ -150,7 +151,7 @@ func coerce(kind string, b term) (term, error) {
 		switch {
 		case kind == kindNumber && b.kind == kindInteger:
 			i, ok := c.(int64)
-			if ok && ExactReal(i) {
+			if ok && codec.ExactReal(i) {
 				return term{kind: kind, value: float64(i)}, nil
 			}
 		case kind == kindDate && b.kind == kindText:

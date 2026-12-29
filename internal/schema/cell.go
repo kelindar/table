@@ -165,28 +165,22 @@ func numberAs[T any](value float64) (out T, ok bool) {
 		n := float32(value)
 		out, ok = any(n).(T)
 		return out, ok && float64(n) == value
-	case uint:
-		n, valid := unsignedNumber(value, strconv.IntSize)
-		out, ok = any(uint(n)).(T)
-		return out, ok && valid
-	case uint64:
-		n, valid := unsignedNumber(value, 64)
-		out, ok = any(n).(T)
-		return out, ok && valid
+	case uint, uint64:
+		if value >= 0 && value < 1<<64 && math.Trunc(value) == value {
+			if n, ok := any(uint64(value)).(T); ok {
+				return n, true
+			}
+			if value < 1<<strconv.IntSize {
+				out, ok = any(uint(value)).(T)
+			}
+		}
 	case int, int8, int16, int32, int64, uint8, uint16, uint32:
 		// All smaller integer destinations fit through a signed 64-bit value.
-		if value >= -0x1p63 && value < 0x1p63 && math.Trunc(value) == value {
+		if codec.ExactInteger(value) {
 			return codec.IntegerAs[T](int64(value))
 		}
 	}
 	return out, ok
-}
-
-func unsignedNumber(value float64, bits int) (uint64, bool) {
-	if math.Trunc(value) != value || value < 0 || value >= math.Ldexp(1, bits) {
-		return 0, false
-	}
-	return uint64(value), true
 }
 
 // Value returns a resolved scalar or blob. Vector reads use As with the declared dimensions.

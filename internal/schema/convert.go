@@ -170,13 +170,13 @@ func numberValue(input any) (float64, bool) {
 	case float32:
 		return finite(float64(value))
 	case int:
-		return exactInt(int64(value))
+		return float64(value), codec.ExactReal(int64(value))
 	case int8, int16, int32, uint8, uint16, uint32:
 		// All narrow integers fit in both int64 and the float64 mantissa.
 		n, ok := codec.Integer(value)
 		return float64(n), ok
 	case int64:
-		return exactInt(value)
+		return float64(value), codec.ExactReal(value)
 	case uint:
 		return exactUint(uint64(value))
 	case uint64:
@@ -188,11 +188,6 @@ func numberValue(input any) (float64, bool) {
 
 func finite(value float64) (float64, bool) {
 	return value, !math.IsNaN(value) && !math.IsInf(value, 0)
-}
-
-func exactInt(value int64) (float64, bool) {
-	converted := float64(value)
-	return converted, converted >= -0x1p63 && converted < 0x1p63 && int64(converted) == value
 }
 
 func exactUint(value uint64) (float64, bool) {
