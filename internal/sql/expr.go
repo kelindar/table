@@ -113,8 +113,8 @@ func numericColumn[T codec.BoundInteger | codec.BoundReal, V int64 | float64](b 
 	}
 	return func(r *table.RowReader) (V, bool) {
 		if b.key.Name == "" {
-			n, ok := r.Get[T](name)
-			b.key.Name, *dst, b.key.Value.Valid = name, V(n), ok
+			n, ok := r.Get[T](b.shared)
+			b.key.Name, *dst, b.key.Value.Valid = b.shared, V(n), ok
 		}
 		return *dst, b.key.Value.Valid
 	}

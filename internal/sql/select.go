@@ -314,6 +314,13 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 	} else if err := s.project(ctx, b, n, stmt); err != nil {
 		return nil, err
 	}
+	// Ordered projections are already bound. Only the predicate and ranking
+	// may share this reader, including on a cached seek's heap fallback.
+	if b.mode == directSelect && b.schema != nil && s.groups == nil && n.WhereExpr != nil && len(n.OrderingTerms) > 0 {
+		if id, ok := n.OrderingTerms[0].X.(*ast.Ident); ok {
+			b.shared = id.Name
+		}
+	}
 	b.filters = nil
 	optimize := b.meter == nil || b.meter.Observe
 	b.push = stmt.Access.IDs == nil && optimize && b.catalog == nil
@@ -330,16 +337,8 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 		}
 		b.args = filterArgs
 	}
-	if b.mode == directSelect && b.schema != nil && s.groups == nil && n.WhereExpr != nil && len(n.OrderingTerms) > 0 {
-		if id, ok := n.OrderingTerms[0].X.(*ast.Ident); ok {
-			b.shared = id.Name
-		}
-	}
 	ids, err := b.bindAccess(ctx, stmt.Access, scratch)
 	b.push = false
-	if s.groups == nil {
-		b.shared = ""
-	}
 	if err != nil {
 		return nil, err
 	}

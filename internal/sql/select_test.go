@@ -329,6 +329,27 @@ func TestSharedTextGroups(t *testing.T) {
 	}
 }
 
+// An OR can skip the numeric predicate. The ranker must still load the
+// current row, and the projection must not reuse the last ranked value.
+func TestSharedRank(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE visits (n INTEGER, label TEXT)")
+	mustRun(t, e, "INSERT INTO visits(n,label) VALUES (4,'x'),(1,'skip'),(3,'y'),(2,'skip')")
+	stmt := mustPrepare(t, "SELECT n+10 FROM visits WHERE label='skip' OR n>=? ORDER BY n DESC,label LIMIT 3")
+	for _, tc := range []struct {
+		bound int64
+		want  []any
+	}{
+		{4, []any{int64(14), int64(12), int64(11)}},
+		{5, []any{int64(12), int64(11)}},
+		{3, []any{int64(14), int64(13), int64(12)}},
+	} {
+		out, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: tc.bound}}, true)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, pageValues(t, out))
+	}
+}
+
 func TestReduceCancel(t *testing.T) {
 	e, _ := testEngine(t)
 	mustRun(t, e, "CREATE TABLE samples (n INTEGER)")
