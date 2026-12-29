@@ -24,60 +24,23 @@ const (
 
 func bindAbs(_ *translator, _ string, args []term) (term, error) {
 	kind := args[0].kind
-	if !numeric(kind) && kind != kindNull {
+	if !args[0].arithmetic() {
 		return term{}, fmt.Errorf("abs expects a number")
 	}
-	read, constant := args[0].operand()
 	return term{kind: kind, eval: func(f *frame) (scalar, error) {
-		v := constant
-		var err error
-		if read != nil {
-			v, err = read(f)
-		}
+		v, err := args[0].readScalar(f)
 		switch {
 		case err != nil || !v.valid:
 			return v, err
 		case kind == kindNumber:
 			v.f = math.Abs(v.f)
-		default:
-			v.i, err = absInteger(v.i)
-			v.valid = err == nil
+		case v.i == math.MinInt64:
+			return scalar{}, fmt.Errorf("integer overflow in abs")
+		case v.i < 0:
+			v.i = -v.i
 		}
-		return v, err
+		return v, nil
 	}}, nil
-}
-
-func absInteger(n int64) (int64, error) {
-	switch {
-	case n == math.MinInt64:
-		return 0, fmt.Errorf("integer overflow in abs")
-	case n < 0:
-		return -n, nil
-	default:
-		return n, nil
-	}
-}
-
-func bindRound(t *translator, _ string, args []term) (term, error) {
-	if (!numeric(args[0].kind) && args[0].kind != kindNull) || len(args) == 2 && args[1].kind != kindInteger && args[1].kind != kindNull {
-		return term{}, fmt.Errorf("round expects a number and optional integer precision")
-	}
-	return t.invoke(kindNumber, args, func(a []any) (any, error) {
-		v := numberArg(a[0])
-		digits := 0
-		if len(a) == 2 {
-			n, ok := a[1].(int64)
-			if !ok {
-				return nil, fmt.Errorf("expected integer precision")
-			}
-			digits = int(max(-308, min(308, n)))
-		}
-		scale := math.Pow10(digits)
-		if math.IsInf(v*scale, 0) {
-			return v, nil
-		}
-		return math.Round(v*scale) / scale, nil
-	}), nil
 }
 
 func bindText(t *translator, name string, args []term) (term, error) {
