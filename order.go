@@ -48,16 +48,14 @@ func (v *snapshotRows) at(loc location) (column.Ref, []byte) {
 	if page := loc.page &^ missingPage; page != 0 {
 		return v.pages[page-1].block.RefAt(loc.slot), nil
 	}
-	d := v.delta[loc.slot]
-	if d.base != nil {
-		return *d.base, d.payload
-	}
-	return column.Ref{ID: d.id}, d.payload
+	return v.delta[loc.slot].read()
 }
 
 func (v *snapshotRows) id(loc location) string {
-	ref, _ := v.at(loc)
-	return ref.ID
+	if page := loc.page &^ missingPage; page != 0 {
+		return v.pages[page-1].block.RefAt(loc.slot).ID
+	}
+	return v.delta[loc.slot].id
 }
 
 // Track only distinct IDs since the last full sort. A cursor owns an

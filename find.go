@@ -91,7 +91,7 @@ func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Mat
 				yield(Match{}, err)
 				return
 			}
-			if d.Kind == column.Boolean && len(s.pages) > 0 {
+			if d.Kind == column.Boolean && s.page < len(s.pages) {
 				if !yield(Match{Row: row}, nil) {
 					return
 				}
@@ -113,7 +113,7 @@ func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Mat
 	}
 }
 
-func (s scan) vectorHits(ctx context.Context, field string, d definition, q simd.Cosine) ([]entry[float32], error) {
+func (s *scan) vectorHits(ctx context.Context, field string, d definition, q simd.Cosine) ([]entry[float32], error) {
 	s.vector = field
 	count := len(s.delta)
 	for _, p := range s.pages {
@@ -138,8 +138,6 @@ func (s *scan) scanVectors[V floats.Vector](ctx context.Context, hits []entry[fl
 	var rows [batchSize]V
 	var scores [batchSize]float32
 	var locations [batchSize]location
-	// advance consumes the scan slices. Locations refer to the original snapshot.
-	pages, tail := len(s.pages), len(s.delta)
 	n := 0
 	flush := func() {
 		floats.CosineBatch(scores[:n], rows[:n], query)
@@ -156,10 +154,10 @@ func (s *scan) scanVectors[V floats.Vector](ctx context.Context, hits []entry[fl
 		var packed []byte
 		var loc location
 		if s.packed != nil {
-			loc = location{uint32(pages - len(s.pages) + 1), row.base.Slot}
+			loc = location{uint32(s.page + 1), row.base.Slot}
 			packed, _ = s.packed.At(row.base.Slot)
 		} else {
-			loc.slot = uint32(tail - len(s.delta) - 1)
+			loc.slot = uint32(s.pos - 1)
 			var err error
 			view := row
 			_, packed, err = view.lookup(s.vector, d, &buf)

@@ -212,6 +212,13 @@ type viewRow struct {
 	payload []byte
 }
 
+func (r *viewRow) read() (column.Ref, []byte) {
+	if r.base != nil {
+		return *r.base, r.payload
+	}
+	return column.Ref{ID: r.id}, r.payload
+}
+
 // A short snapshot can stop after the first blocks containing enough
 // visible rows. Only complete views may be shared by later scans.
 func (t *Table) capture(ctx context.Context, limit int) *readView {
@@ -293,12 +300,12 @@ func (t *Table) Cursor(ctx context.Context) (next func() (Row, bool), close func
 
 type scan struct {
 	snapshotRows
-	table           *Table
-	word, remaining int
-	mask            uint64
-	filters         []column.Filter
-	vector          string
-	packed          *column.Values
+	table                *Table
+	page, pos, remaining int // pos indexes visibility words, then delta rows.
+	mask                 uint64
+	filters              []column.Filter
+	vector               string
+	packed               *column.Values
 }
 
 func (t *Table) scan(ctx context.Context, limit int) (scan, error) {
@@ -330,53 +337,48 @@ func (s *scan) next() (Row, bool) {
 }
 
 func (s *scan) candidates(p pageView) uint64 {
-	mask := p.visible[s.word]
+	mask := p.visible[s.pos]
 	if s.vector != "" {
-		if s.word == 0 {
+		if s.pos == 0 {
 			s.packed = p.block.Fields[s.vector]
 		}
-		if s.packed == nil || s.word >= len(s.packed.Valid) {
+		if s.packed == nil || s.pos >= len(s.packed.Valid) {
 			return 0
 		}
-		mask &= s.packed.Valid[s.word]
+		mask &= s.packed.Valid[s.pos]
 	}
 	for _, f := range s.filters {
 		masks := p.block.Bools[f.Name]
-		if masks == nil || s.word >= len(masks[f.Bit]) {
+		if masks == nil || s.pos >= len(masks[f.Bit]) {
 			return 0
 		}
-		mask &= masks[f.Bit][s.word]
+		mask &= masks[f.Bit][s.pos]
 	}
 	return mask
 }
 
 // Only identity and immutable storage change between rows of a scan.
 func (s *scan) advance(row *Row) bool {
-	for len(s.pages) > 0 {
-		p := s.pages[0]
+	for s.page < len(s.pages) {
+		p := s.pages[s.page]
 		if s.mask != 0 {
-			ref := p.block.RefAt(uint32((s.word-1)*64 + bits.TrailingZeros64(s.mask)))
+			ref := p.block.RefAt(uint32((s.pos-1)*64 + bits.TrailingZeros64(s.mask)))
 			s.mask &= s.mask - 1
 			row.payload, row.base = nil, ref
 			return true
 		}
-		if s.word == len(p.visible) {
-			s.pages = s.pages[1:]
-			s.word = 0
+		if s.pos == len(p.visible) {
+			s.page++
+			s.pos, s.packed = 0, nil
 			continue
 		}
 		s.mask = s.candidates(p)
-		s.word++
+		s.pos++
 	}
-	if len(s.delta) == 0 {
+	if s.pos == len(s.delta) {
 		return false
 	}
-	s.packed = nil
-	r := s.delta[0]
-	s.delta = s.delta[1:]
-	row.payload, row.base = r.payload, column.Ref{ID: r.id}
-	if r.base != nil {
-		row.base = *r.base
-	}
+	row.base, row.payload = s.delta[s.pos].read()
+	s.pos++
 	return true
 }

@@ -93,6 +93,16 @@ func TestPackedDirectory(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, id, name)
 	require.Equal(t, blockRows, tbl.columns.Visible)
+
+	// Restoring a packed row changes its index entry without creating a payload.
+	delta := orderDelta{ids: map[string]struct{}{id: {}}}
+	view := delta.capture(tbl)
+	require.Len(t, view.delta, 1)
+	ref, payload := view.at(location{})
+	require.Same(t, r.base.Block, ref.Block)
+	require.Equal(t, r.base.Slot, ref.Slot)
+	require.Equal(t, ref.ID, view.id(location{}))
+	require.Empty(t, payload)
 }
 
 func TestColumnChurn(t *testing.T) {
@@ -475,16 +485,17 @@ func TestVectorBatches(t *testing.T) {
 				require.Empty(t, tbl.columns.Packed)
 				require.Equal(t, 2*blockRows, tbl.columns.PackedLen())
 			}
-			count := 0
+			seen := make(map[string]bool)
 			for hit, err := range tbl.Find(t.Context(), "v", v) {
 				require.NoError(t, err)
 				id, err := strconv.Atoi(hit.ID())
 				require.NoError(t, err)
 				require.NotEqual(t, 1, id%3)
 				require.InDelta(t, 2-id%3, hit.Distance, 1e-6)
-				count++
+				require.False(t, seen[hit.ID()], "duplicate vector match %s", hit.ID())
+				seen[hit.ID()] = true
 			}
-			require.Equal(t, 1368, count)
+			require.Len(t, seen, 1368)
 		}
 	}
 }
