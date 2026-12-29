@@ -158,10 +158,10 @@ func (b *binder) prefix(q *column.Seek, n *ast.BinaryExpr) bool {
 		return false
 	}
 	kind := b.schema[field.Name]
-	text := kind == "TEXT"
+	text := kind == plainText
 	var bound column.Bound
 	value, err := b.Value(n.Y)
-	if err != nil || !text && kind != "INTEGER" || !bound.Set(value, text) {
+	if err != nil || !text && kind != plainInteger || !bound.Set(value, text) {
 		return false
 	}
 	q.Prefix, q.Equal = field.Name, bound.Value

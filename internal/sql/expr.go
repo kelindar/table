@@ -124,9 +124,9 @@ func (b *binder) field(name string) (record.Expression, error) {
 	switch {
 	case name == "_id" && b.schema != nil:
 		return record.Expression{Name: name, Kind: "text", Read: func(r *table.RowReader) any { return r.ID() }}, nil
-	case typ == "TEXT":
+	case typ == plainText:
 		return read[string](name, "text"), nil
-	case typ == "INTEGER":
+	case typ == plainInteger:
 		return record.Expression{Name: name, Kind: kindInteger, Integer: numericColumn[codec.BoundInteger](b, name, &b.key.Value.Int)}, nil
 	case typ == "BOOLEAN":
 		return read[bool](name, "boolean"), nil

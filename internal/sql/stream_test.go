@@ -163,7 +163,7 @@ func TestDirectScan(t *testing.T) {
 	mustRun(t, e, "CREATE TABLE samples(n INTEGER, data BLOB)")
 	mustRun(t, e, "INSERT INTO samples(n,data) VALUES (1,x'61'),(3,x'62')")
 	mustRun(t, e, "INSERT INTO samples(n) VALUES(2)")
-	open := func(field string) record.ColumnScanner {
+	open := func(field string) driver.RowsColumnScanner {
 		t.Helper()
 		q := "SELECT " + field + " FROM samples WHERE n>=1 ORDER BY n"
 		pageValues(t, mustRun(t, e, q))

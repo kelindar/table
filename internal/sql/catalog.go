@@ -58,7 +58,7 @@ func (b *binder) loadCatalog(ctx context.Context, name string) error {
 			continue
 		}
 		schema := schemas[id]
-		out.Values = append(out.Values, "_id", "TEXT", "NO", int64(1), id, "main")
+		out.Values = append(out.Values, "_id", plainText, "NO", int64(1), id, "main")
 		for i, col := range slices.Sorted(maps.Keys(schema)) {
 			typ, _, _ := strings.Cut(schema[col], " CHECK (")
 			out.Values = append(out.Values, col, typ, "YES", int64(i+2), id, "main")
@@ -133,6 +133,8 @@ func (b *binder) useResult(d *record.Result) {
 }
 
 const (
+	plainText     = "TEXT" // Excludes dictionary columns with a CHECK constraint.
+	plainInteger  = "INTEGER"
 	catalogTables = "tables"
 	kindText      = "text"
 	kindVector    = "vector"

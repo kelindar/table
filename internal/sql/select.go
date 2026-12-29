@@ -265,7 +265,6 @@ func (s *selection) reduce(ctx context.Context, b *binder, t *table.Table, reade
 
 // Keep parameter binding in SQL order: projection, filter, grouping and order.
 func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement, stmt *Statement, scratch *[1]string) ([]string, error) {
-	const plainText = "TEXT" // Dictionary groups use their integer IDs.
 	b.shareDistance = b.mode == writeCandidates || n.WhereExpr != nil || len(n.Columns) > 1 || len(n.OrderingTerms) > 1
 	cache := b.execution
 	if !stmt.CacheProjection || b.catalog != nil {

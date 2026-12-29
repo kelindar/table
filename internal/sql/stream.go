@@ -15,6 +15,7 @@ import (
 
 // A stream owns its snapshot and reusable projection buffer.
 type rowStream struct {
+	driverRows
 	*binder
 	ctx           context.Context
 	read          func([]driver.Value) error

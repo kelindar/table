@@ -535,13 +535,6 @@ func ColumnName(col *ast.ResultColumn, name string) string {
 	return col.Expr.String()
 }
 
-// ColumnScanner lets the Go 1.27 driver scan a streaming projection
-// directly. The ordinary Next callback remains available to engine users.
-type ColumnScanner interface {
-	NextRow() error
-	ScanColumn(driver.ScanContext, int, any) error
-}
-
 // Result owns all values and holds no locks.
 type Result struct {
 	Collations Collations
@@ -550,7 +543,7 @@ type Result struct {
 	Values     []any // Row-major, with len(Columns) entries per row.
 	Affected   int64
 	Next       func([]driver.Value) error
-	Scanner    ColumnScanner
+	Scanner    driver.RowsColumnScanner
 	Release    func()
 }
 
