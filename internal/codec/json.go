@@ -205,7 +205,7 @@ func LookupInteger(data []byte, field string) (int64, bool) {
 		}
 		return ParseInteger(v.Raw)
 	}
-	n, size := integerToken(raw[off:])
+	n, size := decimal(raw[off:])
 	return n, size != 0
 }
 
@@ -222,18 +222,18 @@ func (r IntegerRow) Decode(fields []string, out *[3]int64) bool {
 	var seen uint
 	for range fields {
 		i, tail := matchInteger(raw, fields)
-		if i < 0 || seen&(1<<i) != 0 {
+		if i < 0 {
 			return false
 		}
 		seen |= 1 << i
-		n, size := integerToken(tail)
+		n, size := decimal(tail)
 		if size == 0 {
 			return false
 		}
 		out[i] = n
 		raw = tail[size:]
 	}
-	return true
+	return seen == 1<<len(fields)-1
 }
 
 // Reject different initials before comparing entire quoted names.
@@ -248,17 +248,6 @@ func matchInteger(raw string, fields []string) (int, string) {
 	return -1, ""
 }
 
-func integerToken(tail string) (int64, int) {
-	if len(tail) > 1 && tail[0]-'0' <= 9 && (tail[1] == ',' || tail[1] == '}') {
-		return int64(tail[0] - '0'), 1
-	}
-	n, i := decimal(tail)
-	if i < len(tail) && tail[i] != ',' && tail[i] != '}' && tail[i] > ' ' {
-		return 0, 0
-	}
-	return n, i
-}
-
 // ParseInteger requires the entire token to be a signed decimal.
 func ParseInteger(raw string) (int64, bool) {
 	n, i := decimal(raw)
@@ -271,6 +260,9 @@ func ParseInteger(raw string) (int64, bool) {
 // Every 19-digit magnitude fits in uint64, including abs(MinInt64).
 // Check the signed bound just once after accumulating the digits.
 func decimal(s string) (int64, int) {
+	if len(s) > 1 && s[0]-'0' <= 9 && (s[1] == ',' || s[1] == '}') {
+		return int64(s[0] - '0'), 1
+	}
 	negative := strings.HasPrefix(s, "-")
 	start := 0
 	if negative {
@@ -278,7 +270,7 @@ func decimal(s string) (int64, int) {
 	}
 	var n uint64
 	i := start
-	for ; i < len(s) && i-start < 19; i++ {
+	for end := min(len(s), start+19); i < end; i++ {
 		d := s[i] - '0'
 		if d > 9 {
 			break
@@ -286,6 +278,8 @@ func decimal(s string) (int64, int) {
 		n = n*10 + uint64(d)
 	}
 	switch {
+	case i < len(s) && s[i] != ',' && s[i] != '}' && s[i] > ' ':
+		return 0, 0
 	case i == start || i > start+1 && s[start] == '0':
 		return 0, 0
 	case negative && n <= 1<<63:

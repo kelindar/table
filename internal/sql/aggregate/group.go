@@ -310,15 +310,16 @@ func (p *Plan) Add(row *table.RowReader) error {
 		}
 
 		slot := index*len(p.aggregates) + i
-		state := &p.states[slot]
+		if a.input < 0 { // COUNT(*)
+			p.states[slot].count++
+			continue
+		}
+		value := p.value(row, a.input)
 		var err error
-		switch {
-		case !p.numeric:
-			err = p.addValue(row, slot, a)
-		case a.input < 0:
-			state.count++
-		default:
-			err = state.addNumeric(a, p.value(row, a.input))
+		if p.numeric {
+			err = p.states[slot].addNumeric(a, value)
+		} else {
+			err = p.addValue(row, slot, a, value)
 		}
 		if err != nil {
 			return err
@@ -450,12 +451,8 @@ func (s *accumulator) addNumeric(a *aggregate, v *record.Value) error {
 	}
 }
 
-func (p *Plan) addValue(row *table.RowReader, slot int, a *aggregate) error {
+func (p *Plan) addValue(row *table.RowReader, slot int, a *aggregate, value *record.Value) error {
 	state := &p.states[slot]
-	value := &record.Value{Valid: true}
-	if a.input >= 0 {
-		value = p.value(row, a.input)
-	}
 	if a.distinct && a.op == countOp && value.Valid {
 		switch a.source {
 		case kindInteger:

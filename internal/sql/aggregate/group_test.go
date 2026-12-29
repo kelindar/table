@@ -152,10 +152,11 @@ func (b *numbers) plan(t *testing.T, query string) (*Plan, error) {
 func TestReductions(t *testing.T) {
 	for query, want := range map[string][]any{
 		"sum(n),sum(n)," + orderedConcat + ",count(*),group_concat(n,__table_order() OVER (ORDER BY n DESC)) FILTER (WHERE n>1)": {int64(6), int64(6), "1,2,3", int64(3), "3,2"},
-		"n+1 GROUP BY n ORDER BY n":                                          {int64(2), int64(3), int64(4)},
-		"sum(n)+1,abs(min(n)-3)":                                             {int64(7), int64(2)},
-		"percentile_cont(n,1)":                                               {3.0},
-		"n AS k,count(*) GROUP BY 1,1 ORDER BY k":                            {int64(1), int64(1), int64(2), int64(1), int64(3), int64(1)},
+		"n+1 GROUP BY n ORDER BY n":               {int64(2), int64(3), int64(4)},
+		"sum(n)+1,abs(min(n)-3)":                  {int64(7), int64(2)},
+		"percentile_cont(n,1)":                    {3.0},
+		"n AS k,count(*) GROUP BY 1,1 ORDER BY k": {int64(1), int64(1), int64(2), int64(1), int64(3), int64(1)},
+		"count(*) FILTER(WHERE n>1),count(tag) FILTER(WHERE n>1),count(DISTINCT tag)": {int64(2), int64(1), int64(2)},
 		"DISTINCT tag GROUP BY tag":                                          {nil, "3", "1"},
 		"DISTINCT count(*) GROUP BY n":                                       {int64(1)},
 		"count(*) FILTER (WHERE n>1),arg_max(n,n) FILTER (WHERE n>1),sum(n)": {int64(2), int64(3), int64(6)},

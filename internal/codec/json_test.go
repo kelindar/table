@@ -137,6 +137,13 @@ func TestLookupInteger(t *testing.T) {
 	for _, n := range []int64{math.MinInt64, math.MinInt64 + 1, -1700000000000000001, -1, 0, 1, 1<<53 + 1, 1700000000000000001, math.MaxInt64} {
 		raw := strconv.FormatInt(n, 10)
 		t.Run(raw, func(t *testing.T) {
+			value, valid := ParseInteger(raw)
+			require.True(t, valid)
+			require.Equal(t, n, value)
+			for _, suffix := range []string{",", "}", " ", "0e0"} {
+				_, valid = ParseInteger(raw + suffix)
+				require.False(t, valid, suffix)
+			}
 			for _, doc := range []string{`{"x":` + raw + `,"y":1}`, `{"y":"z","x":` + raw + `}`, `{"x": ` + raw + ` }`} {
 				got, ok := LookupInteger([]byte(doc), "x")
 				require.True(t, ok, doc)
