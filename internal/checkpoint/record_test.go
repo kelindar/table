@@ -91,6 +91,30 @@ func TestRowValidation(t *testing.T) {
 	}
 }
 
+func TestBinarySpans(t *testing.T) {
+	stamp := codec.Stamp{Physical: 1, Actor: "writer"}
+	defs := map[string]schema.Definition{}
+	fields := codec.Fields{Existence: stamp}
+	for _, name := range []string{"a", "b", "c", "d", "e"} {
+		defs[name] = schema.Definition{Kind: schema.Blob}
+		fields.Advance(name, stamp)
+	}
+	// The fifth range spills past local scratch. Empty blobs still consume a header.
+	data := []byte{0, 1, 7, 0, 0, 0}
+	for _, tc := range []struct {
+		doc   string
+		valid bool
+	}{
+		{`{"e":5,"c":3,"b":1,"a":0,"d":4}`, true},
+		{`{"a":0,"b":1,"c":3,"d":4,"e":4}`, false},
+		{`{"a":0,"b":1,"c":3,"d":4,"e":6}`, false},
+		{`{"a":0,"b":1,"c":3,"d":4,"e":"5"}`, false},
+	} {
+		raw := row.Payload{JSON: []byte(tc.doc), Data: data}
+		assert.Equal(t, tc.valid, validFields(raw, fields, stamp, defs, 1), tc.doc)
+	}
+}
+
 func TestMergeRecord(t *testing.T) {
 	early := codec.Stamp{Physical: 1, Actor: "a"}
 	late := codec.Stamp{Physical: 2, Actor: "b"}

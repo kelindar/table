@@ -18,6 +18,15 @@ type Blob struct {
 // Span identifies a binary field, including any length prefix.
 type Span struct{ Offset, Size, Header int }
 
+// Bytes borrows a validated field without its length prefix.
+// A zero span denotes a scalar or missing field.
+func (s Span) Bytes(data []byte) []byte {
+	if s.Size == 0 {
+		return nil
+	}
+	return data[s.Offset+s.Header : s.Offset+s.Size]
+}
+
 // Covers sorts spans in place and checks for gaps, overlaps and duplicate offsets.
 func Covers(spans []Span, size int) bool {
 	slices.SortFunc(spans, func(a, b Span) int { return cmp.Compare(a.Offset, b.Offset) })
@@ -61,7 +70,7 @@ func LookupBlob(doc, data []byte, name string) ([]byte, bool) {
 	if !ok {
 		return nil, false
 	}
-	return data[span.Offset+span.Header : span.Offset+span.Size], true
+	return span.Bytes(data), true
 }
 
 func blobSpan(data []byte, off int) (Span, bool) {

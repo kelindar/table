@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/kelindar/table/internal/codec"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -163,7 +164,7 @@ func mutationPath(path string, doc []byte, remove bool) (string, error) {
 	if !strings.HasPrefix(path, "$") {
 		return "", fmt.Errorf("invalid JSON path %q", path)
 	}
-	v := gjson.ParseBytes(doc)
+	v := gjson.Parse(codec.Borrow(doc))
 	var b strings.Builder
 	skip := false
 	for path = path[1:]; len(path) > 0; {
@@ -179,13 +180,9 @@ func mutationPath(path string, doc []byte, remove bool) (string, error) {
 			if strings.ContainsAny(part, ":]{") || part[0] == '-' || part[0] >= '0' && part[0] <= '9' {
 				return "", fmt.Errorf("invalid JSON field")
 			}
-			if v.Exists() && !v.IsObject() {
-				skip = true
-			}
+			skip = skip || v.Exists() && !v.IsObject()
 		case '[':
-			if v.Exists() && !v.IsArray() {
-				skip = true
-			}
+			skip = skip || v.Exists() && !v.IsArray()
 			size := v.Get("#").Int()
 			if part == "#" {
 				part = strconv.FormatInt(size, 10)
@@ -194,13 +191,16 @@ func mutationPath(path string, doc []byte, remove bool) (string, error) {
 			if err != nil {
 				return "", fmt.Errorf("invalid JSON array index")
 			}
-			if index > uint64(size) || remove && index == uint64(size) {
-				skip = true
-			}
+			skip = skip || index > uint64(size) || remove && index == uint64(size)
 		}
-		path = rest
+		if !skip && b.Len() == 0 && rest == "" {
+			return part, nil
+		}
 		b.WriteString(part)
-		v = v.Get(part)
+		path = rest
+		if path != "" {
+			v = v.Get(part)
+		}
 	}
 	if skip {
 		return "", nil
@@ -209,24 +209,24 @@ func mutationPath(path string, doc []byte, remove bool) (string, error) {
 }
 
 func jsonQuery(name string, a []any) (any, error) {
-	data, err := documentBytes(a[0])
-	if err != nil {
-		return nil, err
-	}
-	v := gjson.ParseBytes(data)
-	if name == "json_keys" {
-		if !v.IsObject() {
-			return nil, nil
+	// Neither operation retains the parsed inputs after returning.
+	var docs [2]gjson.Result
+	for i, arg := range a {
+		data, err := documentBytes(arg)
+		if err != nil {
+			return nil, err
 		}
-		keys := []string{}
-		v.ForEach(func(k, _ gjson.Result) bool { keys = append(keys, k.Str); return true })
-		return json.Marshal(keys)
+		docs[i] = gjson.Parse(codec.Borrow(data))
 	}
-	target, err := documentBytes(a[1])
-	if err != nil {
-		return nil, err
+	if name == "json_contains" {
+		return containsJSON(docs[0], docs[1]), nil
 	}
-	return containsJSON(v, gjson.ParseBytes(target)), nil
+	if !docs[0].IsObject() {
+		return nil, nil
+	}
+	keys := []string{}
+	docs[0].ForEach(func(k, _ gjson.Result) bool { keys = append(keys, k.Str); return true })
+	return json.Marshal(keys)
 }
 
 // Object containment is recursive. An array contains a value if one

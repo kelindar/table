@@ -80,26 +80,26 @@ func TestRealInput(t *testing.T) {
 	}
 }
 
-func TestStoredCell(t *testing.T) {
+func TestReadValue(t *testing.T) {
 	_, d := parseColumn("x", "TEXT IN ('a','b')")
-	c, ok := ReadCell(d, gjson.Parse("1"), nil)
+	c, ok := ReadValue(d, gjson.Parse("1"), nil)
 	require.True(t, ok)
-	assert.Equal(t, "b", c.Text)
-	_, ok = ReadCell(d, gjson.Parse("2"), nil)
+	assert.Equal(t, "b", c)
+	_, ok = ReadValue(d, gjson.Parse("2"), nil)
 	assert.False(t, ok)
-	c, ok = ReadCell(Definition{Kind: Text}, gjson.Parse(`"plain"`), nil)
+	c, ok = ReadValue(Definition{Kind: Text}, gjson.Parse(`"plain"`), nil)
 	require.True(t, ok)
-	assert.Equal(t, "plain", c.Text)
-	c, ok = StoredCell(gjson.Parse("[1]"), Definition{Kind: JSON}, nil)
+	assert.Equal(t, "plain", c)
+	c, ok = ReadValue(Definition{Kind: JSON}, gjson.Parse("[1]"), nil)
 	require.True(t, ok)
-	assert.Equal(t, "[1]", c.Text)
+	assert.Equal(t, jsontext.Value("[1]"), c)
 	data := []byte{0, 2, 1, 2}
 	blob := Definition{Kind: Blob}
-	c, ok = StoredCell(gjson.Parse("1"), blob, data)
+	c, ok = ReadValue(blob, gjson.Parse("1"), data)
 	require.True(t, ok)
 	clear(data)
-	assert.Equal(t, []byte{1, 2}, []byte(c.Text))
-	_, ok = BinaryField(gjson.Parse("4"), blob, data)
+	assert.Equal(t, []byte{1, 2}, c)
+	_, _, ok = BorrowCell(gjson.Parse("4"), blob, data)
 	assert.False(t, ok)
 }
 

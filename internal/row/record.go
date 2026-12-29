@@ -36,15 +36,11 @@ func (raw *Payload) lookup(field string, d schema.Definition) (schema.Cell, []by
 	if !input.Exists() {
 		return schema.Cell{}, nil, true
 	}
-	if d.Kind.Binary() {
-		data, ok := schema.BinaryField(input, d, raw.Data)
-		if !ok {
-			return schema.Cell{}, nil, false
-		}
-		return schema.Cell{Type: d.Kind, Text: codec.Borrow(data)}, data, true
+	v, span, ok := schema.BorrowCell(input, d, raw.Data)
+	if !ok {
+		return schema.Cell{}, nil, false
 	}
-	v, ok := schema.StoredCell(input, d, raw.Data)
-	return v, nil, ok
+	return v, span.Bytes(raw.Data), true
 }
 
 // ColumnCell reads a sealed slot. Cells retain the stored dictionary index and original packed vector bytes.
@@ -72,7 +68,7 @@ func ColumnCell(ref *column.Ref, name string, d schema.Definition) (schema.Cell,
 			}
 			return schema.Cell{}, nil
 		}
-		if v, ok := schema.StoredCell(codec.Lookup(doc, name), d, nil); ok {
+		if v, _, ok := schema.BorrowCell(codec.Lookup(doc, name), d, nil); ok {
 			return v, nil
 		}
 		return schema.Cell{}, nil

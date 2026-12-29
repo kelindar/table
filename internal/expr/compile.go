@@ -283,7 +283,7 @@ func (t *translator) translate(x sql.Expr) (term, error) {
 			if !a.accepts(kindInteger) {
 				return term{}, fmt.Errorf("bitwise NOT requires integer")
 			}
-			return t.operation(sql.MINUS, term{kind: "integer", value: int64(-1)}, a)
+			return mathOp(sql.MINUS, term{kind: "integer", value: int64(-1)}, a, false)
 		case n.Op == sql.NOT:
 			if !a.boolean() {
 				return term{}, fmt.Errorf("NOT requires a boolean")
@@ -292,7 +292,7 @@ func (t *translator) translate(x sql.Expr) (term, error) {
 		case n.Op == sql.PLUS && numeric(a.kind):
 			return a, nil
 		case n.Op == sql.MINUS && numeric(a.kind):
-			return t.operation(sql.MINUS, term{kind: "integer", value: int64(0)}, a)
+			return mathOp(sql.MINUS, term{kind: "integer", value: int64(0)}, a, false)
 		default:
 			return term{}, fmt.Errorf("unsupported unary %s on %s", n.Op, a.kind)
 		}
@@ -347,7 +347,7 @@ func (t *translator) when(operand term, condition sql.Expr) (term, error) {
 	case err != nil:
 		return term{}, err
 	case operand.kind != "":
-		return t.comparison(sql.EQ, operand, c)
+		return comparison(sql.EQ, operand, c, false)
 	case !c.boolean():
 		return term{}, fmt.Errorf("CASE WHEN expects a boolean")
 	default:
@@ -459,7 +459,7 @@ func (t *translator) special(n *sql.Call) (term, error) {
 func (t *translator) nullable(name string, values []term) (term, error) {
 	if name == "nullif" {
 		x, binding := t.share(values[0])
-		eq, err := t.comparison(sql.EQ, x, values[1])
+		eq, err := comparison(sql.EQ, x, values[1], false)
 		if err != nil {
 			return term{}, err
 		}

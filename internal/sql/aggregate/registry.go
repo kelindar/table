@@ -14,8 +14,8 @@ const (
 	anyInput inputKind = iota
 	countInput
 	orderedInput
-	numericInput
-	boolInput
+	sumInput
+	countIfInput
 	pairInput
 	quantileInput
 	jsonInput
@@ -23,11 +23,11 @@ const (
 )
 
 type reducer struct {
-	op, returns string
-	onEmpty     bool
-	input       inputKind
-	step        func(*accumulator, *aggregate, input) error
-	finish      func(*accumulator, aggregate) any
+	op, returns, family string
+	onEmpty             bool
+	input               inputKind
+	step                func(*accumulator, *aggregate, input) error
+	finish              func(*accumulator, resultSpec) any
 }
 
 var reducers function.Registry[reducer]
@@ -50,24 +50,25 @@ func Nullable(name string) (bool, bool) {
 }
 
 func init() {
-	add := func(name, args, returns string, input inputKind, step func(*accumulator, *aggregate, input) error, finish func(*accumulator, aggregate) any) *reducer {
-		reducers.Add(name, args, returns, reducer{op: name, returns: returns, input: input, step: step, finish: finish})
+	add := func(name, args, returns string, input inputKind, step func(*accumulator, *aggregate, input) error, finish func(*accumulator, resultSpec) any) *reducer {
+		reducers.Add(name, args, returns, reducer{op: name, family: name, returns: returns, input: input, step: step, finish: finish})
 		return reducers.Lookup(name)
 	}
 	add(countOp, "* or value", kindInteger, countInput, nil, finishCount).onEmpty = true
-	add("count_if", "boolean", kindInteger, boolInput, nil, finishCount).onEmpty = true
-	add("bool_and", "boolean", "boolean", boolInput, addBool, nil)
-	add("bool_or", "boolean", "boolean", boolInput, addBool, nil)
-	add("sum", "number", "number", numericInput, addSum, nil)
-	add("avg", "number", "real", numericInput, addSum, finishAverage)
-	add("total", "number", "real", numericInput, addSum, finishTotal).onEmpty = true
+	add("count_if", "boolean", kindInteger, countIfInput, nil, finishCount).onEmpty = true
+	add("bool_and", "boolean", "boolean", orderedInput, addExtremum, nil)
+	add("bool_or", "boolean", "boolean", orderedInput, addExtremum, nil)
+	sum := add("sum", "number", "number", sumInput, addSum, nil)
+	add("avg", "number", "real", sumInput, addSum, finishAverage).family = sum.op
+	total := add("total", "number", "real", sumInput, addSum, finishTotal)
+	total.family, total.onEmpty = sum.op, true
 	for _, name := range []string{"variance", "var_pop", "var_samp", "stddev", "stddev_pop", "stddev_samp"} {
-		add(name, "number", "real", numericInput, addVariance, finishMoment)
+		add(name, "number", "real", anyInput, addVariance, finishMoment).family = "variance"
 	}
-	add("median", "number", "real", quantileInput, addSample, finishQuantile)
-	add("percentile", "number, percent", "real", quantileInput, addSample, finishQuantile)
-	add("percentile_disc", "number, fraction", "real", quantileInput, addSample, finishQuantile)
-	add("percentile_cont", "number, fraction", "real", quantileInput, addSample, finishQuantile)
+	median := add("median", "number", "real", quantileInput, addSample, finishQuantile)
+	add("percentile", "number, percent", "real", quantileInput, addSample, finishQuantile).family = median.op
+	add("percentile_disc", "number, fraction", "real", quantileInput, addSample, finishQuantile).family = median.op
+	add("percentile_cont", "number, fraction", "real", quantileInput, addSample, finishQuantile).family = median.op
 	add("group_concat", "value [, separator]", "text", concatInput, addText, finishText)
 	reducers.Add("string_agg", "value [, separator]", "text", *reducers.Lookup("group_concat"))
 	add("json_group_array", "value", "json", jsonInput, addJSON, finishJSON).onEmpty = true
@@ -80,13 +81,13 @@ func init() {
 	add("arg_min", "value, key", "value", pairInput, nil, nil)
 	add("weighted_avg", "number, weight", "real", pairInput, nil, finishWeighted)
 	for _, name := range []string{"corr", "covar_pop", "covar_samp"} {
-		add(name, "number, number", "real", pairInput, nil, finishMoment)
+		add(name, "number, number", "real", pairInput, nil, finishMoment).family = "corr"
 	}
 }
-func finishCount(s *accumulator, _ aggregate) any   { return s.count }
-func finishTotal(s *accumulator, _ aggregate) any   { return s.Real }
-func finishText(s *accumulator, _ aggregate) any    { return string(s.data) }
-func finishAverage(s *accumulator, _ aggregate) any { return s.Real / float64(s.count) }
+func finishCount(s *accumulator, _ resultSpec) any   { return s.count }
+func finishTotal(s *accumulator, _ resultSpec) any   { return s.Real }
+func finishText(s *accumulator, _ resultSpec) any    { return string(s.data) }
+func finishAverage(s *accumulator, _ resultSpec) any { return s.Real / float64(s.count) }
 
 const (
 	countOp    = "count"
@@ -145,7 +146,7 @@ func (r *reducer) resultKind(value, key string) (string, error) {
 		}
 		return kindNumber, nil
 	}
-	if r.input == boolInput && value != kindBoolean && value != kindNull {
+	if (r.input == countIfInput || r.returns == kindBoolean) && value != kindBoolean && value != kindNull {
 		return "", fmt.Errorf("%s expects booleans", r.op)
 	}
 	return r.returns, nil

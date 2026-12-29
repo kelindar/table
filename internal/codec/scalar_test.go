@@ -68,3 +68,16 @@ func TestJSONValues(t *testing.T) {
 	_, ok = DecodeJSON[int](raw)
 	assert.False(t, ok)
 }
+
+func TestExactNumbers(t *testing.T) {
+	for _, n := range []int64{math.MinInt64, -1, 0, 1 << 53, 1<<53 + 2, math.MaxInt64 - 1023} {
+		assert.True(t, ExactReal(n))
+		assert.True(t, ExactInteger(float64(n)))
+	}
+	for _, n := range []int64{math.MinInt64 + 1, 1<<53 + 1, math.MaxInt64} {
+		assert.False(t, ExactReal(n))
+	}
+	for _, n := range []float64{0.5, 1 << 63, math.Nextafter(-1<<63, math.Inf(-1)), math.Inf(1), math.NaN()} {
+		assert.False(t, ExactInteger(n))
+	}
+}

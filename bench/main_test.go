@@ -2,15 +2,17 @@ package main
 
 import (
 	"context"
-
 	"fmt"
-
 	"runtime"
 	"testing"
 	"time"
 
 	"github.com/kelindar/s3/mock"
 	"github.com/kelindar/table"
+	"github.com/kelindar/table/internal/checkpoint"
+	"github.com/kelindar/table/internal/codec"
+	"github.com/kelindar/table/internal/row"
+	"github.com/kelindar/table/internal/schema"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -101,6 +103,39 @@ func BenchmarkRefresh(b *testing.B) {
 	require.Empty(b, server.ListObjects("bench/tables/items/segments/"))
 	require.NoError(b, reader.Refresh(ctx))
 	b.Run("pruned", idle)
+}
+
+// Measure decoding and validation without network or checkpoint scheduling.
+func BenchmarkCheckpointRows(b *testing.B) {
+	stamp := codec.Stamp{Physical: 1, Actor: "writer"}
+	fields := codec.Fields{Existence: stamp}
+	fields.Advance("x", stamp)
+	for _, tc := range []struct {
+		name, decl string
+		value      any
+	}{
+		{"scalar", "INTEGER", 42},
+		{"blob", "BLOB", make([]byte, 65536)},
+		{"vector", "VECTOR16(768)", make([]float32, 768)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			_, defs, err := schema.Compile(map[string]string{"x": tc.decl})
+			require.NoError(b, err)
+			value, ok := schema.CellFrom(tc.value, defs["x"])
+			require.True(b, ok)
+			raw := row.Payload{JSON: []byte("{}")}
+			check(raw.Patch("x", value, defs))
+			r := codec.Record{Exists: true, Fields: fields, Payload: raw.Compress()}
+			c := codec.Checkpoint{MaxClock: stamp, Records: make(map[string]codec.Record)}
+			for i := range 128 {
+				c.Records[fmt.Sprint(i)] = r
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				check(checkpoint.ValidateRows(c, defs, 0, 0, row.KeepFrames))
+			}
+		})
+	}
 }
 
 // Hold the checkpoint and row count fixed across iterations.

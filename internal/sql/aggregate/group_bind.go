@@ -84,33 +84,21 @@ func (p *Plan) bindInputs() {
 	for i := range p.filters {
 		p.filters[i].bind(p)
 	}
-	if p.bindReducers() && len(p.keys) == 0 && len(p.filters) == 0 && len(p.inputs) == 1 && p.inputs[0].Number != nil && p.inputs[0].Name != "" {
-		p.block = &extremaBlock{read: p.inputs[0].Number}
-	}
-}
-
-// Direct reducers can coexist with generic ones. Only paired extrema
-// and counts can run in blocks without changing summation order.
-func (p *Plan) bindReducers() bool {
+	// Only paired extrema and counts can run in blocks without changing
+	// summation order. DISTINCT always needs the generic accumulator.
 	var low, high, scalar bool
 	for i := range p.aggregates {
 		a := &p.aggregates[i]
-		switch {
-		case a.distinct:
-			scalar = true
-		case a.op == countOp:
-			a.direct = countInput
-		case a.op == "min":
-			a.direct, low = orderedInput, true
-		case a.op == "max":
-			a.direct, high = orderedInput, true
-		case a.op == "sum", a.op == "avg", a.op == "total":
-			a.direct, scalar = numericInput, true
-		default:
-			scalar = true
+		if !a.distinct && slices.Contains([]inputKind{orderedInput, countInput, sumInput, countIfInput}, a.reducer.input) {
+			a.direct = a.reducer.input
 		}
+		low = low || a.op == "min"
+		high = high || a.op == "max"
+		scalar = scalar || a.direct != orderedInput && a.direct != countInput
 	}
-	return low && high && !scalar
+	if low && high && !scalar && len(p.keys) == 0 && len(p.filters) == 0 && len(p.inputs) == 1 && p.inputs[0].Number != nil && p.inputs[0].Name != "" {
+		p.block = &extremaBlock{read: p.inputs[0].Number}
+	}
 }
 
 // Resolve whole group keys before descending into their expressions.
@@ -213,7 +201,7 @@ type orderedAggregate struct {
 }
 
 func (p *Plan) aggregate(ctx context.Context, b Binder, c *ast.Call) (groupField, error) {
-	a := aggregate{reducer: reducers.Lookup(c.Name.Name), kind: kindInteger, input: -1, key: -1, distinct: c.Distinct.IsValid()}
+	a := aggregate{resultSpec: resultSpec{reducer: reducers.Lookup(c.Name.Name), kind: kindInteger}, input: -1, key: -1, distinct: c.Distinct.IsValid()}
 	order, err := a.bindCall(ctx, b, p, c)
 	if err != nil {
 		return groupField{}, err
@@ -236,11 +224,12 @@ func (p *Plan) aggregate(ctx context.Context, b Binder, c *ast.Call) (groupField
 		}
 	}
 	i := p.accumulator(a)
+	result := a.resultSpec
 	return groupField{Kind: a.kind, Read: func() any {
 		if p.counts != nil {
 			return p.counts[p.current]
 		}
-		return p.states[p.current*len(p.aggregates)+i].result(a)
+		return p.states[p.current*len(p.aggregates)+i].result(result)
 	}}, nil
 }
 
@@ -311,22 +300,22 @@ func (f *inputFilter) bind(p *Plan) {
 	}
 }
 
-// Percentiles over the same input share one sample set and sort.
+// Share the running state, but keep each output's finalizer. The result kind
+// keeps integer SUM (with overflow checks) separate from AVG and TOTAL.
 func (p *Plan) accumulator(slot aggregate) int {
-	if slot.reducer.input == quantileInput {
-		slot.reducer = reducers.Lookup("median")
-		slot.quantile = 0
+	for i, prev := range p.aggregates {
+		if prev.family == slot.family {
+			prev.reducer, prev.quantile = slot.reducer, slot.quantile
+			if prev == slot {
+				return i
+			}
+		}
 	}
-	i := slices.Index(p.aggregates, slot)
-	if i < 0 {
-		i = len(p.aggregates)
-		p.aggregates = append(p.aggregates, slot)
-	}
-	return i
+	p.aggregates = append(p.aggregates, slot)
+	return len(p.aggregates) - 1
 }
 
-// Only named inputs without placeholders can share a reader. Keys of
-// two-argument reducers always bind independently in SQL argument order.
+// Bind placeholders in SQL argument order, even for identical expressions.
 func (p *Plan) slot(ctx context.Context, b Binder, x ast.Expr, name string) (int, error) {
 	if name != "" && !strings.Contains(name, "?") {
 		if i := slices.IndexFunc(p.inputs, func(in inputSlot) bool { return in.sql == name }); i >= 0 {
@@ -358,7 +347,7 @@ func (a *aggregate) bind(ctx context.Context, b Binder, p *Plan, args []ast.Expr
 			return err
 		}
 		var name string
-		if i != key {
+		if _, column := arg.(*ast.Ident); column || i != key {
 			name = arg.String()
 		}
 		slot, err := p.slot(ctx, b, arg, name)

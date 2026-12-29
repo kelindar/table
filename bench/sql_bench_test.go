@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/kelindar/table"
+	engine "github.com/kelindar/table/internal/sql"
 	tablesql "github.com/kelindar/table/sql"
 	"github.com/stretchr/testify/require"
 )
@@ -45,12 +46,19 @@ func BenchmarkSQL(b *testing.B) {
 		want        int
 	}{
 		{"enum-group", "SELECT count(*) AS k FROM events GROUP BY label ORDER BY k DESC LIMIT 1", 334},
+		{"json-edit", "SELECT sum(CAST(json_extract(json_set(doc,'$.x',7),'$.x') AS INTEGER)) FROM events", 7000},
+		{"json-contains", `SELECT count(*) FROM events WHERE json_contains(doc,'{"x":42}')`, 1},
 		{"json-doc", "SELECT sum(CAST(json_extract(doc,'$.x') AS REAL)+CAST(json_extract(doc,'$.y') AS REAL)) FROM events", 999000},
 		{"json-math", "SELECT sum(CAST(json_extract(doc,'$.x') + json_extract(doc,'$.y') AS REAL)) FROM events", 999000},
 		{"filter-sum", "SELECT SUM(score) FROM items WHERE score >= 100", 494550},
 		{"filtered-real", "SELECT sum(score) FILTER(WHERE score>=100) FROM items", 494550},
 		{"extrema", "SELECT max(score)-min(score) FROM items", 999},
+		{"date-diff", "SELECT sum(date_diff('day','1970-01-01',CAST(score AS INTEGER)*86400)) FROM items", 499500},
+		{"strftime", "SELECT count(*) FROM items WHERE strftime('%Y-%m-%d %H:%M:%S', CAST(score AS INTEGER)) < '1970-01-01 00:10:00'", 600},
 		{"window", "SELECT row_number() OVER(ORDER BY score) AS rn FROM items ORDER BY score DESC LIMIT 1", 1000},
+		{"union", "SELECT count(*) FROM (SELECT score FROM items WHERE score<750 UNION SELECT score FROM items WHERE score>=250)", 1000},
+		{"intersect", "SELECT count(*) FROM (SELECT score FROM items WHERE score<750 INTERSECT SELECT score FROM items WHERE score>=250)", 500},
+		{"except", "SELECT count(*) FROM (SELECT score FROM items WHERE score<750 EXCEPT SELECT score FROM items WHERE score>=250)", 250},
 		{"cte", "WITH x AS (SELECT score FROM items WHERE score>=500) SELECT SUM(score) FROM x", 374750},
 		{"group-param", "SELECT score FROM items WHERE score>=? GROUP BY score ORDER BY score DESC LIMIT 1", 999},
 		{"shared", "SELECT sum(abs(score)+abs(score)) FROM items", 999000},
@@ -62,6 +70,7 @@ func BenchmarkSQL(b *testing.B) {
 		{"text-eq", "SELECT COUNT(*) FROM items WHERE name='row-42'", 1},
 		{"int-group", "SELECT CAST(score AS INTEGER) FROM items GROUP BY 1 ORDER BY 1 DESC LIMIT 1", 999},
 		{"top-name", "SELECT score FROM items ORDER BY name DESC LIMIT 1", 999},
+		{"moments", "SELECT round(var_pop(score)+stddev_pop(score)+var_samp(score)+covar_pop(score,score)+covar_samp(score,score)+corr(score,score)) FROM items", 333790},
 		{"analytics", "SELECT round(weighted_avg(score,score)+corr(score,score)) FROM items", 667},
 		{"in256", "SELECT COUNT(*) FROM items WHERE score IN (" + strings.Join(list, ",") + ")", 256},
 		{"id-intersect", "SELECT COUNT(*) FROM items WHERE _id=? AND _id IN ('" + strings.Join(list, "','") + "',?)", 1},
@@ -75,6 +84,7 @@ func BenchmarkSQL(b *testing.B) {
 		{"changing", "SELECT COUNT(*) FROM items WHERE score * 2 >= ?", 100},
 		{"group-top", "SELECT score FROM items GROUP BY score ORDER BY score DESC LIMIT 1", 999},
 		{"repeated", "SELECT SUM(score*score + score*score) FROM items", 665667000},
+		{"self-divide", "SELECT SUM(score/score) FROM items", 999},
 		{"conditional", "SELECT COUNT(*) FILTER (WHERE score >= 900) FROM items", 100},
 		{"json", "SELECT json_extract(json_set('{}', '$.n', 42),'$.n')", 42},
 	} {
@@ -108,6 +118,19 @@ func BenchmarkSQL(b *testing.B) {
 			}
 		})
 	}
+	b.Run("bind-aggregates", func(b *testing.B) {
+		// Parse once, skip Prepare to bind fresh reducers on each point query.
+		e := &engine.Engine{Store: store}
+		stmt, err := engine.Parse("SELECT count(*),sum(score),avg(score) FROM items WHERE _id='" + id + "'")
+		require.NoError(b, err)
+		b.ReportAllocs()
+		for b.Loop() {
+			out, err := stmt.Run(ctx, e, nil, true)
+			if err != nil || len(out.Values) != 3 || out.Values[0] != int64(1) || out.Values[1] != 999.0 || out.Values[2] != 999.0 {
+				b.Fatal(out.Values, err)
+			}
+		}
+	})
 	b.Run("adhoc", func(b *testing.B) {
 		b.ReportAllocs()
 		var count int
@@ -704,4 +727,24 @@ func benchScale(b *testing.B, n int) {
 			scanNames(ctx, stmt, n)
 		}
 	})
+}
+
+// Use two full blocks so reads exercise the boolean masks, including NULLs.
+func BenchmarkSQLBooleans(b *testing.B) {
+	db := tablesql.Open(storeFor(b, serverFor(b)))
+	defer db.Close()
+	must(db.Exec("CREATE TABLE flags(n INTEGER,active BOOLEAN)"))
+	must(db.Exec("INSERT INTO flags(n,active) VALUES " + strings.TrimSuffix(strings.Repeat("(1,true),(2,false),(3,true),", 512), ",")))
+	must(db.Exec("INSERT INTO flags(n) VALUES " + strings.TrimSuffix(strings.Repeat("(4),", 512), ",")))
+	stmt := must(db.Prepare("SELECT count_if(active),bool_and(active),bool_or(active) FROM flags"))
+	defer stmt.Close()
+	var count int
+	var all, anyTrue bool
+	b.ReportAllocs()
+	for b.Loop() {
+		check(stmt.QueryRow().Scan(&count, &all, &anyTrue))
+		if count != 1024 || all || !anyTrue {
+			b.Fatal(count, all, anyTrue)
+		}
+	}
 }

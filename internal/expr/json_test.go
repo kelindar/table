@@ -1,10 +1,11 @@
 package expr
 
 import (
+	"testing"
+
 	sql "github.com/rqlite/sql"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
-	"testing"
 )
 
 func TestDocuments(t *testing.T) {
@@ -15,6 +16,9 @@ func TestDocuments(t *testing.T) {
 		`json_insert('{"x":1}','$',2)`:                   original,
 		`json_insert('{"x":1}','$.x',2)`:                 original,
 		`json_replace('{"x":1}','$.x',2)`:                `{"x":2}`,
+		`json_set('{"x":1}','$.x',3)`:                    `{"x":3}`,
+		`json_set('[1,2]','$[#]',3)`:                     `[1,2,3]`,
+		`json_set('[]','$.x',3)`:                         `[]`,
 		`json_remove('[1,2,3]','$[1]','$[0]')`:           `[3]`,
 		`json_object('a',json_array(1,NULL,'x'))`:        `{"a":[1,null,"x"]}`,
 		`json_set('{"a":[1]}','$.a[#]',2,'$.b',NULL)`:    `{"a":[1,2],"b":null}`,
@@ -36,6 +40,8 @@ func TestStoredJSON(t *testing.T) {
 	doc := gjson.Parse(`{"n":42,"items":[null,true]}`)
 	for q, want := range map[string]any{
 		"json_extract(doc,'$.n')":          int64(42),
+		"doc ->> '$.n'":                    int64(42),
+		"json_extract(doc,'$.items[1]')":   true,
 		"json_type(doc)":                   "object",
 		"json_type(doc,'$.n')":             kindInteger,
 		"json_type(doc,'$.items')":         "array",
@@ -65,4 +71,21 @@ func TestInvalidMutationPaths(t *testing.T) {
 		_, err := mutationPath(path, []byte("{}"), false)
 		require.Error(t, err, path)
 	}
+}
+
+func TestInvalidStoredPath(t *testing.T) {
+	var present bool
+	p, err := Compile(sql.MustParseExprString("json_extract(doc,'$.*')"), func(sql.Expr) (Input, error) {
+		return Input{Kind: "json", Read: func() any { return nil }, Document: func() (gjson.Result, bool) {
+			return gjson.Parse(`{"a":1}`), present
+		}}, nil
+	})
+	require.NoError(t, err)
+	run := p.Runner()
+	v, err := run(nil)
+	require.NoError(t, err)
+	require.Nil(t, v)
+	present = true
+	_, err = run(nil)
+	require.ErrorContains(t, err, "invalid JSON field")
 }

@@ -102,7 +102,10 @@ func fuse(op sql.Token, kind string, a, b term, reuse bool) evaluator {
 		return nil
 	}
 	left, l := a.operand()
-	right, r := b.operand()
+	right, r := left, l
+	if !reuse {
+		right, r = b.operand()
+	}
 	if left == nil && !l.valid || right == nil && !r.valid {
 		return nil
 	}
@@ -187,17 +190,6 @@ func realOp(op sql.Token, x, y float64) (scalar, error) {
 		return scalar{}, fmt.Errorf("remainder requires integers")
 	}
 	return scalar{f: x, valid: true}, nil
-}
-
-// ExactReal guards the round trip because MaxInt64 rounds up to 2^63,
-// which can saturate back to MaxInt64 on some architectures.
-func ExactReal(i int64) bool {
-	return float64(i) < 1<<63 && int64(float64(i)) == i
-}
-
-// ExactInteger reports whether a real has an identical signed integer.
-func ExactInteger(f float64) bool {
-	return f >= -1<<63 && f < 1<<63 && float64(int64(f)) == f
 }
 
 // CompareReal compares an integer with a real without rounding a large integer.

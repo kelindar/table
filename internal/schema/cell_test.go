@@ -26,14 +26,21 @@ func TestRealLimits(t *testing.T) {
 		value            float64
 		signed, unsigned bool
 	}{
+		{math.NaN(), false, false}, {math.Inf(1), false, false},
 		{-0x1p63, true, false}, {-0.5, false, false}, {0, true, true},
-		{0x1p63, false, true}, {0x1p64, false, false},
+		{0.5, false, false}, {1 << 32, true, true},
+		{0x1p63, false, true}, {math.Nextafter(0x1p64, 0), false, true}, {0x1p64, false, false},
 	} {
 		t.Run(strconv.FormatFloat(tc.value, 'g', -1, 64), func(t *testing.T) {
 			n, ok := numberAs[int64](tc.value)
 			assert.Equal(t, tc.signed, ok)
 			if ok {
 				assert.Equal(t, tc.value, float64(n))
+			}
+			native, ok := numberAs[uint](tc.value)
+			assert.Equal(t, tc.unsigned && tc.value < 1<<strconv.IntSize, ok)
+			if ok {
+				assert.Equal(t, tc.value, float64(native))
 			}
 			u, ok := numberAs[uint64](tc.value)
 			assert.Equal(t, tc.unsigned, ok)

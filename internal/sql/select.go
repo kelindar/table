@@ -127,7 +127,7 @@ type projection struct {
 	counting, stream bool
 	wide             *widePlan
 	direct           scanPlan
-	seek             *column.Seek
+	seek             *column.Order
 }
 
 type selection struct {
@@ -329,10 +329,10 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 	filterArgs := b.args
 	if reuse && s.seek != nil && b.push && !b.validate && b.mode == directSelect {
 		q := &cache.stream.request
-		q.Seek = *s.seek
+		q.Order, q.Probe = *s.seek, true
 		if b.bounds(q, n.WhereExpr) {
 			b.push = false
-			s.order = &q.Seek
+			s.order = q
 			return nil, s.page(b, n)
 		}
 		b.args = filterArgs
@@ -371,7 +371,7 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 		})
 		if cache != nil {
 			cache.projection.direct = s.direct
-			cache.projection.seek = &column.Seek{Probe: true, Field: q.Field, Text: q.Text, Desc: q.Desc, ReverseID: q.ReverseID, NullsHigh: q.NullsHigh}
+			cache.projection.seek = new(q.Order)
 		}
 	}
 	if err == nil {

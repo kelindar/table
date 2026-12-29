@@ -20,16 +20,21 @@ const (
 	kindBoolean = "boolean"
 )
 
-type aggregate struct {
+// Output expressions can share a sample set but request different percentiles.
+type resultSpec struct {
 	*reducer
-	kind              string
+	kind     string
+	quantile float64
+}
+
+type aggregate struct {
+	resultSpec
 	filter            int
 	source, separator string
 	input, key        int // -1 for absent inputs
 	distinct, nocase  bool
 	direct            inputKind // Update the accumulator without building a generic input.
 	order             int
-	quantile          float64
 }
 
 type accumulator struct {
@@ -88,7 +93,7 @@ func (s *accumulator) charge(a *aggregate, meter *limit.Meter, v input, size int
 	return nil
 }
 
-func (s *accumulator) result(a aggregate) any {
+func (s *accumulator) result(a resultSpec) any {
 	if s.count == 0 && !a.onEmpty {
 		return nil
 	}
@@ -96,12 +101,6 @@ func (s *accumulator) result(a aggregate) any {
 		return a.finish(s, a)
 	}
 	return s.Value.Result(a.kind)
-}
-func addBool(s *accumulator, a *aggregate, v input) error {
-	if s.count == 1 || a.op == "bool_or" && v.Int != 0 || a.op == "bool_and" && v.Int == 0 {
-		s.Value = v.Value
-	}
-	return nil
 }
 func addVariance(s *accumulator, a *aggregate, v input) error {
 	// Welford's online variance. The mean and squared deviations use
@@ -193,12 +192,12 @@ func addExtremum(s *accumulator, a *aggregate, v input) error {
 }
 
 func (s *accumulator) extremum(a *aggregate, v record.Value) {
-	order := record.Direction{Desc: a.op == "max", NoCase: a.nocase, NullsLast: true}
+	order := record.Direction{Desc: a.op == "max" || a.op == "bool_or", NoCase: a.nocase, NullsLast: true}
 	if order.Compare(&v, &s.Value) < 0 {
 		s.Value = v
 	}
 }
-func finishJSON(s *accumulator, a aggregate) any {
+func finishJSON(s *accumulator, a resultSpec) any {
 	left, right := byte('['), byte(']')
 	if a.op == objectOp {
 		left, right = '{', '}'
@@ -210,7 +209,7 @@ func finishJSON(s *accumulator, a aggregate) any {
 	return result
 }
 
-func finishMoment(s *accumulator, a aggregate) any {
+func finishMoment(s *accumulator, a resultSpec) any {
 	b := s.buffer
 	if a.op == "corr" {
 		if b.xx == 0 || b.yy == 0 {
@@ -232,14 +231,14 @@ func finishMoment(s *accumulator, a aggregate) any {
 	return v
 }
 
-func finishWeighted(s *accumulator, a aggregate) any {
+func finishWeighted(s *accumulator, _ resultSpec) any {
 	if s.buffer.sum == 0 {
 		return nil
 	}
 	return s.Real / s.buffer.sum
 }
 
-func finishQuantile(s *accumulator, a aggregate) any {
+func finishQuantile(s *accumulator, a resultSpec) any {
 	samples := s.buffer.samples
 	if !s.buffer.sorted {
 		slices.Sort(samples)

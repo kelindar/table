@@ -92,17 +92,8 @@ func TestSlotReference(t *testing.T) {
 	}
 }
 
-func TestBoundTypes(t *testing.T) {
-	var b Bound
-	require.True(t, b.Set(int64(1<<53+1), false))
-	require.Equal(t, int64(1<<53+1), b.Value)
-	require.False(t, b.Set(float64(1<<53), false))
-	require.False(t, b.Set(nil, true))
-	require.True(t, b.Set("", true))
-}
-
 func TestIndexName(t *testing.T) {
-	q := Seek{Field: "n"}
+	q := Seek{Order: Order{Field: "n"}}
 	require.Equal(t, "n", q.IndexName())
 	q.Prefix = "team"
 	require.Equal(t, "team, n", q.IndexName())

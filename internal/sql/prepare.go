@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/kelindar/table"
+	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/expr"
 	"github.com/kelindar/table/internal/sql/plan"
 	"github.com/kelindar/table/internal/sql/record"
@@ -186,7 +187,7 @@ func (s *parameter) input() (expr.Input, error) {
 		case bool:
 			return expr.Input{Kind: kindBool, Read: s.read}, nil
 		case int64:
-			if expr.ExactReal(v) {
+			if codec.ExactReal(v) {
 				return expr.Input{Kind: kindInteger, Integer: parameterReader[int64](s)}, nil
 			}
 		}
@@ -258,7 +259,7 @@ func (c cachedExpr) matches(b *binder) bool {
 				return false
 			}
 		case int64:
-			if !expr.ExactReal(value) {
+			if !codec.ExactReal(value) {
 				return false
 			}
 		case string:

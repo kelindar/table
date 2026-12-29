@@ -138,9 +138,13 @@ func (r *Row) stored() bool {
 
 // Decode native scalar types directly. Edits and conversions use the full cell.
 func (r *Row) read[T any](field string, buf *row.Buffer, bound bool) (zero T, ok bool) {
-	switch b := r.base.Block; {
+	b := r.base.Block
+	switch _, boolean := any(zero).(bool); {
 	case r.hasEdits():
 		return r.convert[T](field, buf)
+	case boolean && b != nil && r.schema[field].Kind == column.Boolean:
+		v, _, _ := row.Lookup(&r.base, nil, field, definition{Kind: column.Boolean})
+		return native[T](v.Integer != 0, v.Type != 0)
 	case b != nil && b.Scalars != nil:
 		v, _ := row.ColumnCell(&r.base, field, r.schema[field])
 		return v.As[T](0)
@@ -174,7 +178,7 @@ func (r *Row) readJSON[T any](field string, buf *row.Buffer, doc []byte, bound b
 			return native[T](codec.LookupInteger(doc, field))
 		}
 	case bool:
-		if r.base.Block == nil && r.schema[field].Kind == column.Boolean {
+		if r.schema[field].Kind == column.Boolean {
 			return native[T](column.ReadBool(codec.Lookup(doc, field)))
 		}
 	}

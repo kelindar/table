@@ -351,7 +351,7 @@ func restrict[T cmp.Ordered](v *orderedIndex, q *column.Seek, entries []entry[T]
 		entries = entries[part.start:part.end]
 		missing = part.missing
 	}
-	if q.Low == nil && q.High == nil {
+	if q.Low.Value == nil && q.High.Value == nil {
 		return entries
 	}
 	if v.nullsHigh {
@@ -359,11 +359,11 @@ func restrict[T cmp.Ordered](v *orderedIndex, q *column.Seek, entries []entry[T]
 	} else {
 		entries = entries[missing:]
 	}
-	if q.Low != nil {
-		entries = entries[searchBound(v, entries, q.Low, false):]
+	if q.Low.Value != nil {
+		entries = entries[searchBound(v, entries, &q.Low, false):]
 	}
-	if q.High != nil {
-		entries = entries[:searchBound(v, entries, q.High, true)]
+	if q.High.Value != nil {
+		entries = entries[:searchBound(v, entries, &q.High, true)]
 	}
 	return entries
 }

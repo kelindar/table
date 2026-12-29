@@ -181,3 +181,46 @@ func TestRangeRebind(t *testing.T) {
 		require.Equal(t, tc.want, pageValues(t, r))
 	}
 }
+
+func TestBoundTypes(t *testing.T) {
+	field := &ast.Ident{Name: "n"}
+	arg := &ast.BindExpr{Name: "?"}
+	for _, tc := range []struct {
+		value any
+		text  bool
+		want  any
+	}{
+		{int64(1<<53 + 1), false, int64(1<<53 + 1)},
+		{float64(1 << 53), false, nil},
+		{nil, true, nil},
+		{"", true, ""},
+		{"0", false, nil},
+		{int64(0), true, nil},
+	} {
+		b := binder{args: []driver.NamedValue{{Value: tc.value}}}
+		require.Equal(t, tc.want, b.seekValue(field, arg, "n", tc.text))
+	}
+}
+
+func TestPartitionRebind(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE scores(team TEXT,n INTEGER)")
+	mustRun(t, e, "INSERT INTO scores(team,n) VALUES ('',1),('',3),('b',2),('b',4)")
+	stmt := mustPrepare(t, "SELECT n FROM scores WHERE team=? AND n>=? AND n<? ORDER BY n DESC LIMIT 2")
+	for _, tc := range []struct {
+		team, low, high any
+		want            []any
+	}{
+		{"", int64(0), int64(4), []any{int64(3), int64(1)}},
+		{"b", int64(1), int64(4), []any{int64(2)}},
+		{"", 1.5, int64(5), []any{int64(3)}},
+		{nil, int64(1), int64(4), []any{}},
+		{"b", int64(2), int64(5), []any{int64(4), int64(2)}},
+		{"", int64(0), int64(2), []any{int64(1)}},
+	} {
+		args := []driver.NamedValue{{Value: tc.team}, {Value: tc.low}, {Value: tc.high}}
+		out, err := stmt.Run(t.Context(), e, args, true)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, pageValues(t, out))
+	}
+}

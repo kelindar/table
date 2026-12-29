@@ -20,7 +20,7 @@ type rowStream struct {
 	ctx           context.Context
 	read          func([]driver.Value) error
 	order         *column.Seek
-	request       seekRequest
+	request       column.Seek
 	scratch       any
 	borrowed      any
 	raw           []byte
@@ -84,7 +84,7 @@ func (s *rowStream) cursor(ctx context.Context, t *table.Table, size int) (func(
 			q.Reader = s.reader
 		}
 	} else {
-		q = &s.request.Seek
+		q = &s.request
 		q.Reader = s.reader
 		if s.match == nil && size <= 64 {
 			q.Limit = size
@@ -219,9 +219,9 @@ func planScan(fields []record.Expression, key string) (p scanPlan) {
 
 // Check the sign as well as the round trip. A negative int64 can round
 // trip through uint64. Let database/sql report all conversion errors.
-func storeInteger[T int | int8 | int16 | int32 | int64 | uint | uint8 | uint16 | uint32 | uint64](ptr *T, v int64) bool {
+func storeInteger[T int | int8 | int16 | int32 | uint | uint8 | uint16 | uint32 | uint64](ptr *T, v int64) bool {
 	n := T(v)
-	if ptr == nil || int64(n) != v || (n < 0) != (v < 0) {
+	if ptr == nil || int64(n) != v || v < 0 && n >= 0 {
 		return false
 	}
 	*ptr = n
@@ -229,13 +229,10 @@ func storeInteger[T int | int8 | int16 | int32 | int64 | uint | uint8 | uint16 |
 }
 
 func scanIntegerValue(dest any, v int64) bool {
-	if ptr, ok := dest.(*int64); ok {
-		return storeInteger(ptr, v)
+	if ptr, ok := dest.(*int64); ok && ptr != nil {
+		*ptr = v
+		return true
 	}
-	return scanOtherInteger(dest, v)
-}
-
-func scanOtherInteger(dest any, v int64) bool {
 	switch ptr := dest.(type) {
 	case *int:
 		return storeInteger(ptr, v)

@@ -220,6 +220,12 @@ func TestBoundFields(t *testing.T) {
 		want, ok := r.Get[float64]("x")
 		require.True(t, ok)
 		require.Equal(t, want, float64(x))
+		var dst [1]any
+		reader.Project(map[string]int{"data": 0}, dst[:])
+		require.Equal(t, []byte{0, 255}, dst[0])
+		projected, ok := dst[0].([]byte)
+		require.True(t, ok)
+		clear(projected)
 		data, ok := reader.Get[codec.Blob]("data")
 		require.True(t, ok)
 		require.Equal(t, []byte{0, 255}, data.Bytes)

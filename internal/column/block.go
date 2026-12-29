@@ -20,26 +20,31 @@ type Filter struct {
 // Filters is the private context key for query-local []Filter hints.
 type Filters struct{}
 
+// Order is the immutable part of a seek shared across SQL executions.
+type Order struct {
+	Field                 string
+	Text, Desc, ReverseID bool
+	NullsHigh             bool // Position missing keys above all present keys in ascending order.
+}
+
 // Seek carries an exact SQL range or a full scan (empty Field) to a cursor. Missing values
 // never match a range. A bound may include the row ID for keyset pages.
 type Seek struct {
 	context.Context
+	Order
 	Scratch any // Cursor storage owned by one pooled SQL execution.
 	Projection
-	IntValue              int64
-	TextValue             string
-	KeyValid              bool
-	Limit                 int  // Projection batch hint. Zero leaves the batch unrestricted.
-	Offset                *int // Remaining offset after positioning a single sorted run.
-	Field                 string
-	NextDirect            func() bool // Advances the reader or covered projection.
-	Reader                any         // *table.RowReader, nil for covered projections.
-	Probe                 bool        // Allow a heap scan on first use of a live snapshot.
-	Text, Desc, ReverseID bool
-	NullsHigh             bool // Position missing keys above all present keys in ascending order.
-	Low, High             *Bound
-	Prefix                string
-	Equal                 any
+	IntValue   int64
+	TextValue  string
+	KeyValid   bool
+	Limit      int         // Projection batch hint. Zero leaves the batch unrestricted.
+	Offset     *int        // Remaining offset after positioning a single sorted run.
+	NextDirect func() bool // Advances the reader or covered projection.
+	Reader     any         // *table.RowReader, nil for covered projections.
+	Probe      bool        // Allow a heap scan on first use of a live snapshot.
+	Low, High  Bound
+	Prefix     string
+	Equal      any
 }
 
 // Projection boxes only values requested by a generic SQL destination.
@@ -57,22 +62,11 @@ func (q *Seek) IndexName() string {
 	return q.Field
 }
 
-// Bound is a lower or upper limit in binary order.
+// Bound is a lower or upper limit in binary order. A nil Value means unbounded.
 type Bound struct {
 	Value            any
 	ID               string
 	Tuple, Inclusive bool
-}
-
-// Set accepts only matching types. Mixed numeric comparisons use SQL's normal evaluator.
-func (b *Bound) Set(value any, text bool) bool {
-	b.Value = value
-	if text {
-		_, ok := value.(string)
-		return ok
-	}
-	_, ok := value.(int64)
-	return ok
 }
 
 // Block stores scalars in the built-in _row column and extracts blobs and

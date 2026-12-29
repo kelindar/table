@@ -14,17 +14,21 @@ func dateValue(v any) (time.Time, error) {
 	case int64:
 		return time.Unix(n, 0).UTC(), nil
 	case string:
-		// SQLite anchors a standalone clock time to 2000-01-01.
-		if len(n) >= 5 && n[2] == ':' {
+		layout := time.RFC3339Nano
+		switch {
+		case len(n) >= 5 && n[2] == ':':
+			// SQLite anchors a standalone clock time to 2000-01-01.
 			if len(n) == 5 {
 				n += ":00"
 			}
 			return time.Parse(time.DateTime, "2000-01-01 "+n)
+		case len(n) == len(time.DateOnly):
+			layout = time.DateOnly
+		case len(n) > len(time.DateOnly) && n[len(time.DateOnly)] == ' ':
+			layout = time.DateTime
 		}
-		for _, layout := range []string{time.RFC3339Nano, time.DateTime, time.DateOnly} {
-			if date, err := time.Parse(layout, n); err == nil {
-				return date.UTC(), nil
-			}
+		if date, err := time.Parse(layout, n); err == nil {
+			return date.UTC(), nil
 		}
 	}
 	return time.Time{}, fmt.Errorf("expected a date, RFC3339 timestamp or Unix seconds")
@@ -54,10 +58,8 @@ func dateCall(name string, args []any) (any, error) {
 		case "unixepoch", "utc":
 		case "start of day":
 			date = date.Truncate(24 * time.Hour)
-		case "start of month":
-			date = time.Date(date.Year(), date.Month(), 1, 0, 0, 0, 0, time.UTC)
-		case "start of year":
-			date = time.Date(date.Year(), 1, 1, 0, 0, 0, 0, time.UTC)
+		case "start of month", "start of year":
+			date = monthStart(date, mod == "start of year")
 		default:
 			n, unit, _ := strings.Cut(mod, " ")
 			amount, err := strconv.ParseInt(n, 10, 32)
@@ -92,10 +94,10 @@ func dateCall(name string, args []any) (any, error) {
 	case "julianday":
 		return float64(date.Unix())/86400 + float64(date.Nanosecond())/86400e9 + 2440587.5, nil
 	case "strftime":
-		var out strings.Builder
+		out := make([]byte, 0, 64)
 		for len(format) > 0 {
 			prefix, rest, ok := strings.Cut(format, "%")
-			out.WriteString(prefix)
+			out = append(out, prefix...)
 			if !ok {
 				break
 			}
@@ -105,99 +107,98 @@ func dateCall(name string, args []any) (any, error) {
 			format = rest[1:]
 			switch rest[0] {
 			case '%':
-				out.WriteByte('%')
+				out = append(out, '%')
 			case 's':
-				out.WriteString(strconv.FormatInt(date.Unix(), 10))
+				out = strconv.AppendInt(out, date.Unix(), 10)
 			case 'w':
-				out.WriteByte('0' + byte(date.Weekday()))
+				out = append(out, '0'+byte(date.Weekday()))
 			default:
 				layout := dateLayouts[rest[0]]
 				if layout == "" {
 					return nil, fmt.Errorf("unsupported strftime directive %%%c", rest[0])
 				}
-				out.WriteString(date.Format(layout))
+				out = date.AppendFormat(out, layout)
 			}
 		}
-		return out.String(), nil
+		return string(out), nil
 	default:
 		return date, nil
 	}
 }
 
-var dateLayouts = map[byte]string{'Y': "2006", 'm': "01", 'd': "02", 'H': "15", 'M': "04", 'S': "05", 'f': "05.000", 'j': "002", 'F': time.DateOnly, 'T': time.TimeOnly}
+var dateLayouts = [256]string{'Y': "2006", 'm': "01", 'd': "02", 'H': "15", 'M': "04", 'S': "05", 'f': "05.000", 'j': "002", 'F': time.DateOnly, 'T': time.TimeOnly}
+
+var calendarUnits = map[string]struct {
+	width time.Duration
+	part  func(time.Time) int
+}{
+	"year":   {0, time.Time.Year},
+	"month":  {0, func(t time.Time) int { return int(t.Month()) }},
+	"day":    {24 * time.Hour, time.Time.Day},
+	"hour":   {time.Hour, time.Time.Hour},
+	"minute": {time.Minute, time.Time.Minute},
+	"second": {time.Second, time.Time.Second},
+}
+
+func monthStart(x time.Time, year bool) time.Time {
+	y, m, _ := x.Date()
+	if year {
+		m = time.January
+	}
+	return time.Date(y, m, 1, 0, 0, 0, 0, time.UTC)
+}
+
+func timeDiff(a []any) (any, error) {
+	x, err := dateValue(a[0])
+	if err != nil {
+		return nil, err
+	}
+	y, err := dateValue(a[1])
+	if err != nil {
+		return nil, err
+	}
+	sign := "+"
+	if x.Before(y) {
+		sign = "-"
+	}
+	months := (x.Year()-y.Year())*12 + int(x.Month()-y.Month())
+	anchor := y.AddDate(0, months, 0)
+	switch {
+	case sign == "+" && anchor.After(x):
+		months--
+		anchor = y.AddDate(0, months, 0)
+	case sign == "-" && anchor.Before(x):
+		months++
+		anchor = y.AddDate(0, months, 0)
+	}
+	if months < 0 {
+		months = -months
+	}
+	d := x.Sub(anchor).Abs()
+	return fmt.Sprintf("%s%04d-%02d-%02d %02d:%02d:%02d.%03d", sign, months/12, months%12, d/(24*time.Hour), d/time.Hour%24, d/time.Minute%60, d/time.Second%60, d/time.Millisecond%1000), nil
+}
 
 // Calendar operations are UTC. Differences count crossed unit boundaries.
 func calendar(name string, a []any) (any, error) {
-	if name == "timediff" {
-		x, err := dateValue(a[0])
-		if err != nil {
-			return nil, err
-		}
-		y, err := dateValue(a[1])
-		if err != nil {
-			return nil, err
-		}
-		sign := "+"
-		if x.Before(y) {
-			sign = "-"
-		}
-		months := (x.Year()-y.Year())*12 + int(x.Month()-y.Month())
-		anchor := y.AddDate(0, months, 0)
-		if sign == "+" && anchor.After(x) {
-			months--
-			anchor = y.AddDate(0, months, 0)
-		}
-		if sign == "-" && anchor.Before(x) {
-			months++
-			anchor = y.AddDate(0, months, 0)
-		}
-		if months < 0 {
-			months = -months
-		}
-		d := x.Sub(anchor).Abs()
-		return fmt.Sprintf("%s%04d-%02d-%02d %02d:%02d:%02d.%03d", sign, months/12, months%12, d/(24*time.Hour), d/time.Hour%24, d/time.Minute%60, d/time.Second%60, d/time.Millisecond%1000), nil
-	}
 	unit, _ := a[0].(string)
 	unit = strings.ToLower(unit)
 	x, err := dateValue(a[1])
 	if err != nil {
 		return nil, err
 	}
-	y, m, d := x.Date()
-	h, mi, s := x.Clock()
-	var part int
-	var width time.Duration
-	switch unit {
-	case "year":
-		part = y
-		m = 1
-		d = 1
-	case "month":
-		part = int(m)
-		d = 1
-	case "day":
-		part = d
-		width = 24 * time.Hour
-	case "hour":
-		part = h
-		width = time.Hour
-	case "minute":
-		part = mi
-		width = time.Minute
-	case "second":
-		part = s
-		width = time.Second
-	default:
+	u, ok := calendarUnits[unit]
+	if !ok {
 		return nil, fmt.Errorf("unknown date unit %q", unit)
 	}
+	width := u.width
 	switch name {
 	case "date_part":
-		return int64(part), nil
+		return int64(u.part(x)), nil
 	case "date_trunc":
 		if width > 0 {
 			return x.Truncate(width), nil
 		}
-		return time.Date(y, m, d, 0, 0, 0, 0, time.UTC), nil
+		return monthStart(x, unit == "year"), nil
 	case "date_diff":
 		end, err := dateValue(a[2])
 		if err != nil {

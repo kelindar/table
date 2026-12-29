@@ -43,7 +43,7 @@ func (r *Row) expandJSON(raw, data []byte) ([]byte, error) {
 		if !input.Exists() {
 			continue
 		}
-		v, ok := column.StoredCell(input, d, data)
+		v, _, ok := column.BorrowCell(input, d, data)
 		if !ok {
 			return nil, ErrInvalidValue
 		}

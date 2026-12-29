@@ -3,6 +3,7 @@ package aggregate
 import (
 	"context"
 	"errors"
+	"math"
 	"strconv"
 	"strings"
 	"testing"
@@ -21,10 +22,14 @@ import (
 func TestGroupAllocations(t *testing.T) {
 	var score float64
 	p := Plan{
-		keys:       []record.Expression{{Kind: "integer", Integer: func(*table.RowReader) (int64, bool) { return int64(score) % 10, true }}},
-		inputs:     []inputSlot{{Expression: record.Expression{Kind: kindNumber, Number: func(*table.RowReader) (float64, bool) { return score, true }}}},
-		aggregates: []aggregate{{reducer: reducers.Lookup("count"), kind: "integer", input: -1}, {reducer: reducers.Lookup("sum"), kind: "number", input: 0}, {reducer: reducers.Lookup("max"), kind: "number", input: 0}},
-		scratch:    make([]record.Value, 2),
+		keys:   []record.Expression{{Kind: kindInteger, Integer: func(*table.RowReader) (int64, bool) { return int64(score) % 10, true }}},
+		inputs: []inputSlot{{Expression: record.Expression{Kind: kindNumber, Number: func(*table.RowReader) (float64, bool) { return score, true }}}},
+		aggregates: []aggregate{
+			{resultSpec: resultSpec{reducer: reducers.Lookup("count"), kind: kindInteger}, input: -1},
+			{resultSpec: resultSpec{reducer: reducers.Lookup("sum"), kind: kindNumber}, input: 0},
+			{resultSpec: resultSpec{reducer: reducers.Lookup("max"), kind: kindNumber}, input: 0},
+		},
+		scratch: make([]record.Value, 2),
 	}
 	for i := range 10 {
 		score = float64(i)
@@ -49,10 +54,10 @@ func TestExtrema(t *testing.T) {
 	p := Plan{
 		inputs: []inputSlot{{Expression: record.Expression{Name: "score", Kind: kindNumber, Number: func(*table.RowReader) (float64, bool) { return float64(score), score != 0 }}}},
 		aggregates: []aggregate{
-			{reducer: reducers.Lookup("min"), kind: "number"},
-			{reducer: reducers.Lookup("max"), kind: "number"},
-			{reducer: reducers.Lookup("count")},
-			{reducer: reducers.Lookup("count"), input: -1},
+			{resultSpec: resultSpec{reducer: reducers.Lookup("min"), kind: kindNumber}},
+			{resultSpec: resultSpec{reducer: reducers.Lookup("max"), kind: kindNumber}},
+			{resultSpec: resultSpec{reducer: reducers.Lookup("count")}},
+			{resultSpec: resultSpec{reducer: reducers.Lookup("count")}, input: -1},
 		},
 		states: make([]accumulator, 4),
 	}
@@ -96,6 +101,13 @@ func (b *numbers) Expr(_ context.Context, x ast.Expr) (record.Expression, error)
 		return record.Expression{}, errors.New("expected column")
 	}
 	switch id.Name {
+	case "active":
+		return record.Expression{Kind: kindBoolean, Read: func(*table.RowReader) any {
+			if b.n == 2 {
+				return nil
+			}
+			return b.n == 1
+		}}, nil
 	case "price":
 		return record.Expression{Name: id.Name, Kind: kindNumber, Number: func(*table.RowReader) (float64, bool) {
 			return float64(b.n) / 2, b.n != 4
@@ -153,6 +165,7 @@ func (b *numbers) plan(t *testing.T, query string) (*Plan, error) {
 func TestReductions(t *testing.T) {
 	for query, want := range map[string][]any{
 		"sum(n),sum(n)," + orderedConcat + ",count(*),group_concat(n,__table_order() OVER (ORDER BY n DESC)) FILTER (WHERE n>1)": {int64(6), int64(6), "1,2,3", int64(3), "3,2"},
+		"count_if(active),bool_and(active),bool_or(active) GROUP BY n ORDER BY n":                                                {int64(1), true, true, int64(0), nil, nil, int64(0), false, false},
 		"n+1 GROUP BY n ORDER BY n": {int64(2), int64(3), int64(4)},
 		"count(label)-count(distinct label),abs(count(distinct label))+abs(count(label))": {int64(2), int64(4)},
 		"sum(n)+1,abs(min(n)-3)":                  {int64(7), int64(2)},
@@ -167,6 +180,7 @@ func TestReductions(t *testing.T) {
 		"arg_min(n,tag),arg_max(n,tag)":                                      {int64(1), int64(3)},
 		"min(n),max(n),arg_min(n,n),arg_max(n,n)":                            {int64(1), int64(3), int64(1), int64(3)},
 		"mode(label COLLATE nocase),max(label COLLATE nocase)":               {"x", "x"},
+		"percentile_disc(n,1),percentile(n,75),median(n)":                    {3.0, 2.5, 2.0},
 		"median(n),percentile(n,25),percentile_disc(n,0)":                    {2.0, 1.5, 1.0},
 		"variance(n),var_pop(n),covar_pop(n,price),covar_samp(n,price)":      {2.0 / 3, 2.0 / 3, 1.0 / 3, 0.5},
 		"stddev_samp(n),var_samp(n),covar_samp(n,n),weighted_avg(n,n)":       {1.0, 1.0, 1.0, 14.0 / 6.0},
@@ -203,6 +217,7 @@ func TestReductions(t *testing.T) {
 func TestGroupErrors(t *testing.T) {
 	const badCollation = "unsupported collation"
 	const vectorOrder = "order vectors"
+	const badBoolean = "expects booleans"
 	for query, want := range map[string]string{
 		"sum(*)":              "only COUNT",
 		"count(*) GROUP BY 2": "outside",
@@ -227,6 +242,10 @@ func TestGroupErrors(t *testing.T) {
 		"corr(n)":                             "two arguments",
 		"corr(n,missing)":                     unknownColumn,
 		"corr(n,label)":                       "numbers",
+		"variance(active)":                    "numbers",
+		"count_if(n)":                         badBoolean,
+		"bool_and(n)":                         badBoolean,
+		"bool_or(tag)":                        badBoolean,
 		"arg_min(n,label COLLATE unknown)":    badCollation,
 		"arg_min(n,v)":                        vectorOrder,
 		"max(v)":                              vectorOrder,
@@ -299,10 +318,42 @@ func TestRepeatedKeys(t *testing.T) {
 	}
 }
 
+func TestSharedStates(t *testing.T) {
+	b := new(numbers)
+	for _, tc := range []struct {
+		query string
+		slots int
+		want  []any
+	}{
+		{"avg(price),total(price),sum(price),sum(distinct price)", 2, []any{1.0, 4.0, 4.0, 3.0}},
+		{"sum(n),avg(n),total(n),avg(n) filter(where n>1)", 3, []any{int64(12), 2.4, 12.0, 2.75}},
+		{"var_pop(price),var_samp(price),stddev_pop(price),covar_pop(n,price),covar_samp(n,price)", 2, []any{0.125, 1.0 / 6, math.Sqrt(0.125), 0.25, 1.0 / 3}},
+		{"covar_pop(n,n),covar_pop(n,price),covar_pop(price,price)", 3, []any{1.04, 0.25, 0.125}},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			p, err := b.plan(t, tc.query)
+			require.NoError(t, err)
+			require.Len(t, p.aggregates, tc.slots)
+			for range 2 {
+				require.NoError(t, p.Init(nil))
+				for _, b.n = range []int64{1, 2, 3, 2, 4} {
+					require.NoError(t, p.Add(nil))
+				}
+				out, err := p.Finish(t.Context(), record.Result{}, 0, 1)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, out.Values)
+				p.Reset()
+			}
+		})
+	}
+}
+
 func TestGroupReset(t *testing.T) {
 	b := new(numbers)
 	p, err := b.plan(t, "var_samp(n),covar_samp(n,n),weighted_avg(n,n),corr(n,n)")
 	require.NoError(t, err)
+	require.Len(t, p.inputs, 1)
+	require.Len(t, p.aggregates, 3)
 	require.NoError(t, p.Add(nil))
 	out, err := p.Finish(t.Context(), record.Result{}, 0, 1)
 	require.NoError(t, err)
@@ -627,10 +678,10 @@ func TestMixedReducers(t *testing.T) {
 	p, err := b.plan(t, "sum(n),sum(DISTINCT n),count(DISTINCT n),avg(n) FILTER(WHERE n>1),median(n),count(tag)")
 	require.NoError(t, err)
 	reads := 0
-	require.Equal(t, numericInput, p.aggregates[0].direct)
+	require.Equal(t, sumInput, p.aggregates[0].direct)
 	require.Equal(t, anyInput, p.aggregates[1].direct)
 	require.Equal(t, anyInput, p.aggregates[2].direct)
-	require.Equal(t, numericInput, p.aggregates[3].direct)
+	require.Equal(t, sumInput, p.aggregates[3].direct)
 	require.Equal(t, anyInput, p.aggregates[4].direct)
 	p.inputs[0].Integer = func(*table.RowReader) (int64, bool) {
 		reads++

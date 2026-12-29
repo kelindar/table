@@ -339,12 +339,15 @@ func (p *Plan) reduce(row *table.RowReader, base int) error {
 			continue
 		case !v.Valid:
 			continue
-		case a.direct == numericInput:
+		case a.direct == sumInput:
 			if err := state.sum(a, v); err != nil {
 				return err
 			}
 		case a.direct == orderedInput:
 			state.extremum(a, *v)
+		case a.direct == countIfInput:
+			state.count += v.Int
+			continue
 		}
 		state.count++
 	}

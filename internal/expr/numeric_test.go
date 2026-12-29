@@ -210,16 +210,36 @@ func TestSharedNumber(t *testing.T) {
 	}
 }
 
-func TestExactNumbers(t *testing.T) {
-	for _, n := range []int64{math.MinInt64, -1, 0, 1 << 53, 1<<53 + 2, math.MaxInt64 - 1023} {
-		assert.True(t, ExactReal(n))
-		assert.True(t, ExactInteger(float64(n)))
-	}
-	for _, n := range []int64{math.MinInt64 + 1, 1<<53 + 1, math.MaxInt64} {
-		assert.False(t, ExactReal(n))
-	}
-	for _, n := range []float64{0.5, 1 << 63, math.Nextafter(-1<<63, math.Inf(-1)), math.Inf(1), math.NaN()} {
-		assert.False(t, ExactInteger(n))
+func TestOperandReuse(t *testing.T) {
+	for _, tc := range []struct {
+		query    string
+		bindings int
+		want     any
+	}{
+		{"n*n+n*n", 1, int64(8)},
+		{"abs(n+1)/abs(n+1)", 1, 1.0},
+		{"n%n", 1, int64(0)},
+		{"n << n", 1, int64(8)},
+		{"n = n", 1, true},
+		{"(n-2)/(n-2)", 1, nil},
+		{"? - ?", 2, int64(-1)},
+		{"abs(?) < abs(?)", 2, true},
+		{"vector_dimensions(v) + vector_dimensions(v)", 2, int64(5)},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			binds, reads := 0, 0
+			p, err := Compile(sql.MustParseExprString(tc.query), func(sql.Expr) (Input, error) {
+				binds++
+				value := int64(binds + 1)
+				return Input{Kind: kindInteger, Integer: func() (int64, bool) { reads++; return value, true }}, nil
+			})
+			require.NoError(t, err)
+			got, err := p.Runner()(nil)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+			assert.Equal(t, tc.bindings, binds)
+			assert.Equal(t, tc.bindings, reads)
+		})
 	}
 }
 
