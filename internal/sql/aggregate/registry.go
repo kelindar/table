@@ -12,6 +12,7 @@ type inputKind uint8
 
 const (
 	anyInput inputKind = iota
+	countInput
 	orderedInput
 	numericInput
 	boolInput
@@ -53,7 +54,7 @@ func init() {
 		reducers.Add(name, args, returns, reducer{op: name, returns: returns, input: input, step: step, finish: finish})
 		return reducers.Lookup(name)
 	}
-	add(countOp, "* or value", kindInteger, anyInput, nil, finishCount).onEmpty = true
+	add(countOp, "* or value", kindInteger, countInput, nil, finishCount).onEmpty = true
 	add("count_if", "boolean", kindInteger, boolInput, nil, finishCount).onEmpty = true
 	add("bool_and", "boolean", "boolean", boolInput, addBool, nil)
 	add("bool_or", "boolean", "boolean", boolInput, addBool, nil)

@@ -18,7 +18,6 @@ import (
 // to the current group, never to an arbitrary input row.
 type Plan struct {
 	Shared         *record.ScanKey // Plain text already read by WHERE on this row.
-	numeric        bool
 	integerFields  []string
 	block          *extremaBlock
 	Columns, Kinds []string
@@ -335,23 +334,22 @@ func (p *Plan) reduce(row *table.RowReader, base int) error {
 			continue
 		}
 		v := p.value(row, a.input)
-		var err error
 		switch {
-		case !p.numeric:
-			err = p.addValue(row, base+i, a, v)
-		case v.Valid:
-			state.count++
-			switch {
-			case a.step == nil: // COUNT(column)
-			case a.reducer.input == numericInput:
-				err = state.sum(a, v)
-			default:
-				state.extremum(a, *v)
+		case a.direct == anyInput:
+			if err := p.addValue(row, base+i, a, v); err != nil {
+				return err
 			}
+			continue
+		case !v.Valid:
+			continue
+		case a.direct == numericInput:
+			if err := state.sum(a, v); err != nil {
+				return err
+			}
+		case a.direct == orderedInput:
+			state.extremum(a, *v)
 		}
-		if err != nil {
-			return err
-		}
+		state.count++
 	}
 	return nil
 }
@@ -458,7 +456,7 @@ func (p *Plan) load(row *table.RowReader, slot int, v *record.Value) *record.Val
 	p.loaded[slot] = true
 	f := &p.inputs[slot]
 	switch {
-	case p.numeric:
+	case f.Number != nil || f.Integer != nil:
 		*v = f.Borrow(row)
 	case len(p.orders) > 0 && f.DirectText():
 		// Ordered groups retain their text until sorting.

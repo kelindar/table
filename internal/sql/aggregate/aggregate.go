@@ -27,6 +27,7 @@ type aggregate struct {
 	source, separator string
 	input, key        int // -1 for absent inputs
 	distinct, nocase  bool
+	direct            inputKind // Update the accumulator without building a generic input.
 	order             int
 	quantile          float64
 }

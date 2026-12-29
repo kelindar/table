@@ -74,55 +74,48 @@ func (p *Plan) Bind(ctx context.Context, b Binder, n *ast.SelectStatement) error
 		p.Rows = 1
 		p.states = make([]accumulator, len(p.aggregates))
 	}
-	p.scratch = make([]record.Value, len(p.keys)+len(p.inputs))
-	p.loaded = make([]bool, len(p.inputs))
-	p.bindNumeric()
+	p.bindInputs()
 	return nil
 }
 
-// Only extrema and counts can run together in blocks without changing
-// summation order. Check the entire set before choosing a reduction.
-func (p *Plan) numericReducers() (numeric, extrema bool) {
-	var low, high, sums bool
-	for _, a := range p.aggregates {
-		if a.distinct || a.order != 0 {
-			return false, false
+func (p *Plan) bindInputs() {
+	p.scratch = make([]record.Value, len(p.keys)+len(p.inputs))
+	p.loaded = make([]bool, len(p.inputs))
+	p.integerFields = p.integerColumns()
+	for i := range p.filters {
+		p.filters[i].bind(p)
+	}
+	extrema := p.bindReducers()
+	if extrema && len(p.keys) == 0 && len(p.filters) == 0 && len(p.inputs) == 1 && p.inputs[0].Number != nil && p.inputs[0].Name != "" {
+		p.block = &extremaBlock{read: p.inputs[0].Number}
+	}
+}
+
+// Bind each direct reducer independently. Only paired extrema and counts
+// can run in blocks without changing summation order.
+func (p *Plan) bindReducers() bool {
+	var low, high, scalar bool
+	for i := range p.aggregates {
+		a := &p.aggregates[i]
+		if a.distinct {
+			scalar = true
+			continue
 		}
 		switch a.op {
 		case "min":
 			low = true
 		case "max":
 			high = true
-		case "sum", "avg", "total":
-			sums = true
 		case countOp:
+		case "sum", "avg", "total":
+			scalar = true
 		default:
-			return false, false
+			scalar = true
+			continue
 		}
+		a.direct = a.reducer.input
 	}
-	return len(p.aggregates) > 0, low && high && !sums
-}
-
-func (p *Plan) bindNumeric() {
-	for i := range p.inputs {
-		f := &p.inputs[i]
-		if f.Name == "" || f.Integer == nil && f.Number == nil {
-			return
-		}
-	}
-	var extrema bool
-	p.numeric, extrema = p.numericReducers()
-	if !p.numeric {
-		return
-	}
-	if extrema && len(p.keys) == 0 && len(p.filters) == 0 && len(p.inputs) == 1 && p.inputs[0].Number != nil {
-		p.block = new(extremaBlock)
-		return
-	}
-	p.integerFields = p.integerColumns()
-	for i := range p.filters {
-		p.filters[i].bind(p)
-	}
+	return low && high && !scalar
 }
 
 // Resolve whole group keys before descending into their expressions.

@@ -54,8 +54,6 @@ func TestNumericInput(t *testing.T) {
 			reals++
 			return 1.5, n <= 0
 		}}},
-		scratch: make([]record.Value, 2),
-		loaded:  make([]bool, 2),
 		aggregates: []aggregate{
 			{reducer: reducers.Lookup("sum"), kind: kindInteger},
 			{reducer: reducers.Lookup("count"), kind: kindInteger},
@@ -64,9 +62,8 @@ func TestNumericInput(t *testing.T) {
 		},
 		states: make([]accumulator, 4),
 	}
-	p.bindNumeric()
+	p.bindInputs()
 	require.NoError(t, p.Init(nil))
-	require.True(t, p.numeric)
 	for _, n = range []int64{0, -5, 8} {
 		require.NoError(t, p.Add(nil))
 	}
@@ -78,7 +75,4 @@ func TestNumericInput(t *testing.T) {
 	require.Equal(t, int64(2), p.states[1].count)
 	n = math.MaxInt64
 	require.ErrorContains(t, p.Add(nil), "overflow")
-	p.aggregates[0].distinct = true
-	numeric, _ := p.numericReducers()
-	require.False(t, numeric)
 }

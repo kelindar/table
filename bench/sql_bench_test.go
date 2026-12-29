@@ -54,6 +54,7 @@ func BenchmarkSQL(b *testing.B) {
 		{"math", "SELECT SUM(round(sqrt(pow(score,2)),1)) FROM items", 499500},
 		{"json-fields", `SELECT sum(CAST(json_extract(json_object('s',score),'$.s') AS REAL)+CAST(json_extract(json_object('s',score),'$.s') AS REAL)) FROM items`, 999000},
 		{"percentiles", "SELECT round(median(score)+percentile(score,90)+percentile(score,99)) FROM items", 2388},
+		{"mixed-aggregate", "SELECT count(*)+sum(score)+avg(score)+min(score)+max(score)+median(score) FROM items", 502498},
 		{"pattern", "SELECT COUNT(*) FROM items WHERE name REGEXP ?", 100},
 		{"text-eq", "SELECT COUNT(*) FROM items WHERE name='row-42'", 1},
 		{"int-group", "SELECT CAST(score AS INTEGER) FROM items GROUP BY 1 ORDER BY 1 DESC LIMIT 1", 999},

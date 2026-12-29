@@ -57,7 +57,7 @@ func TestExtrema(t *testing.T) {
 		},
 		states: make([]accumulator, 4),
 	}
-	p.bindNumeric()
+	p.bindInputs()
 	require.NotNil(t, p.block)
 	for range 2 {
 		require.NoError(t, p.Init(&limit.Meter{Verbose: true}))
@@ -481,8 +481,8 @@ func TestIntegerPairs(t *testing.T) {
 }
 
 func TestFilterReuse(t *testing.T) {
-	for _, numeric := range []bool{true, false} {
-		b := &numbers{named: numeric}
+	for _, named := range []bool{true, false} {
+		b := &numbers{named: named}
 		p, err := b.plan(t, "count(*) FILTER(WHERE n+0>1),sum(n) FILTER(WHERE n+0>1),avg(n) FILTER(WHERE n+0>1)")
 		require.NoError(t, err)
 		require.Equal(t, 1, b.filters)
@@ -492,7 +492,6 @@ func TestFilterReuse(t *testing.T) {
 		p.inputs[0].Integer = func(*table.RowReader) (int64, bool) { reads++; return b.n, true }
 		for range 2 {
 			require.NoError(t, p.Init(nil))
-			require.Equal(t, numeric, p.numeric)
 			for _, b.n = range []int64{0, 2, 1, 8} {
 				require.NoError(t, p.Add(nil))
 			}
@@ -609,4 +608,31 @@ func TestSingleDistinct(t *testing.T) {
 			require.Empty(t, p.distinctText.plain)
 		}
 	}
+}
+
+func TestMixedReducers(t *testing.T) {
+	b := &numbers{named: true}
+	p, err := b.plan(t, "sum(n),sum(DISTINCT n),count(DISTINCT n),avg(n) FILTER(WHERE n>1),median(n),count(tag)")
+	require.NoError(t, err)
+	reads := 0
+	require.Equal(t, numericInput, p.aggregates[0].direct)
+	require.Equal(t, anyInput, p.aggregates[1].direct)
+	require.Equal(t, anyInput, p.aggregates[2].direct)
+	require.Equal(t, numericInput, p.aggregates[3].direct)
+	require.Equal(t, anyInput, p.aggregates[4].direct)
+	p.inputs[0].Integer = func(*table.RowReader) (int64, bool) {
+		reads++
+		return b.n, true
+	}
+	for range 2 {
+		require.NoError(t, p.Init(nil))
+		for _, b.n = range []int64{1, 2, 2, 7} {
+			require.NoError(t, p.Add(nil))
+		}
+		out, err := p.Finish(t.Context(), record.Result{}, 0, 1)
+		require.NoError(t, err)
+		assert.Equal(t, []any{int64(12), int64(10), int64(3), 11.0 / 3, 2.0, int64(2)}, out.Values)
+		p.Reset()
+	}
+	require.Equal(t, 8, reads)
 }
