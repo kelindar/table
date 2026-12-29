@@ -196,30 +196,45 @@ func buildOrder[T cmp.Ordered](ctx context.Context, t *Table, v *orderedIndex, q
 func collectOrder[T cmp.Ordered, K string | int64](ctx context.Context, t *Table, v *orderedIndex, q *column.Seek, count int) []entry[T] {
 	entries := make([]entry[T], 0, count)
 	var groups map[K]partition
-	var prefixes []K
+	var next []int
 	if q.Prefix != "" {
 		groups = make(map[K]partition)
-		prefixes = make([]K, 0, count)
 	}
 	var buf row.Buffer
 	r := t.row("", nil)
 	add := func(loc location) {
 		r.base, r.payload = v.at(loc)
 		r.data = nil
-		key, ok := r.read[T](q.Field, &buf, false)
+		// Only decompression fills buf. Other text belongs to the retained snapshot.
+		buf = buf[:0]
+		key, ok := r.read[T](q.Field, &buf, true)
 		if !ok {
 			loc.page |= missingPage
 			v.missing++
 		}
 		if groups != nil {
-			prefix, valid := r.read[K](q.Prefix, &buf, false)
+			prefix, valid := r.read[K](q.Prefix, &buf, true)
 			if !valid {
 				return
 			}
 			part := groups[prefix]
-			part.end++
+			if part.end == 0 {
+				part.start = len(entries)
+			} else if part.end != len(entries) {
+				// Link disjoint runs only when a prefix reappears.
+				if next == nil {
+					next = make([]int, len(entries), cap(entries))
+				}
+				next[part.end-1] = len(entries)
+			}
+			if next != nil {
+				next = append(next, 0)
+			}
+			if !ok {
+				part.missing++
+			}
+			part.end = len(entries) + 1
 			groups[prefix] = part
-			prefixes = append(prefixes, prefix)
 		}
 		entries = append(entries, entry[T]{key, loc})
 	}
@@ -235,32 +250,28 @@ func collectOrder[T cmp.Ordered, K string | int64](ctx context.Context, t *Table
 		}
 		add(location{0, uint32(i)})
 	}
-	return packOrder(v, entries, groups, prefixes)
+	return packOrder(v, entries, groups, next)
 }
 
-func packOrder[T cmp.Ordered, K comparable](v *orderedIndex, entries []entry[T], groups map[K]partition, prefixes []K) []entry[T] {
+func packOrder[T cmp.Ordered, K comparable](v *orderedIndex, entries []entry[T], groups map[K]partition, next []int) []entry[T] {
 	if groups == nil {
 		sortEntries(v, entries, v.missing)
 		return entries
 	}
-	// Reserve contiguous ranges, then scatter once without allocating a
-	// slice per distinct prefix. Each end advances as its range fills.
-	offset := 0
+	// Already clustered prefixes, including unique keys, need no scatter.
+	out := entries
+	if next != nil {
+		out = make([]entry[T], 0, len(entries))
+	}
 	for k, p := range groups {
-		groups[k] = partition{start: offset, end: offset}
-		offset += p.end
-	}
-	out := make([]entry[T], len(entries))
-	for i, k := range prefixes {
-		p := groups[k]
-		if entries[i].page&missingPage != 0 {
-			p.missing++
+		if next != nil {
+			start := len(out)
+			for i := p.start; i < p.end; i = max(i+1, next[i]) {
+				out = append(out, entries[i])
+			}
+			p.start, p.end = start, len(out)
+			groups[k] = p
 		}
-		out[p.end] = entries[i]
-		p.end++
-		groups[k] = p
-	}
-	for _, p := range groups {
 		sortEntries(v, out[p.start:p.end], p.missing)
 	}
 	v.group = func(key any) partition {

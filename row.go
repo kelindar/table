@@ -160,7 +160,11 @@ func (r *Row) readJSON[T any](field string, buf *row.Buffer, doc []byte, bound b
 			break
 		}
 		input := codec.Lookup(doc, field)
-		return native[T](r.ownedText(input.Str), input.Type == gjson.String)
+		// An index owns its snapshot, but never the decompression buffer.
+		if !bound || len(*buf) != 0 {
+			input.Str = r.ownedText(input.Str)
+		}
+		return native[T](input.Str, input.Type == gjson.String)
 	case float64:
 		if bound || r.schema[field].Kind == column.Real {
 			return native[T](column.ReadReal(codec.Lookup(doc, field)))

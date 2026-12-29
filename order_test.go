@@ -9,6 +9,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/column"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -132,6 +133,29 @@ func BenchmarkOrderIndex(b *testing.B) {
 		q := &column.Seek{Field: nameField, Text: true, Prefix: "n", Equal: int64(42)}
 		benchmarkBuild(b, pinned, v, q)
 	})
+	for _, layout := range []string{"clustered", "interleaved"} {
+		b.Run(layout, func(b *testing.B) {
+			view := &orderedIndex{}
+			for i := range 10000 {
+				group := i / 100
+				if layout == "interleaved" {
+					group = i % 100
+				}
+				view.delta = append(view.delta, viewRow{
+					id:      fmt.Sprintf("row-%05d", i),
+					payload: []byte(fmt.Sprintf(`{"name":"team-%d","n":%d}`, group, i*7919%10000)),
+				})
+			}
+			q := &column.Seek{Field: "n", Prefix: nameField, Equal: "team-42"}
+			b.ReportAllocs()
+			for b.Loop() {
+				entries := buildOrder[int64](ctx, pinned, view, q, len(view.delta))
+				if len(restrict(view, q, entries)) != 100 {
+					b.Fatal("wrong partition size")
+				}
+			}
+		})
+	}
 	for _, indexed := range []bool{false, true} {
 		b.Run(fmt.Sprintf("Write/rebuild=%t", indexed), func(b *testing.B) {
 			benchmarkOrderWrite(b, items, id, indexed)
@@ -515,6 +539,53 @@ func TestOrderPartition(t *testing.T) {
 	require.Equal(t, "a", read())
 	q.Low = nil
 	require.Equal(t, "ea", read())
+}
+
+// Control snapshot order so both adjacent and split prefix runs are exercised.
+func TestPartitionRuns(t *testing.T) {
+	items := orderedTable(t)
+	rows := []viewRow{
+		{id: "a", payload: []byte(`{"name":"one","n":3}`)},
+		{id: "b", payload: []byte(`{"name":"one"}`)},
+		{id: "c", payload: []byte(`{"name":"one","n":1}`)},
+		{id: "d", payload: []byte(`{"name":"one","n":1}`)},
+		{id: "e", payload: []byte(`{"name":"two","n":2}`)},
+		{id: "f", payload: []byte(`{"name":"two"}`)},
+		{id: "g", payload: []byte(`{"n":4}`)},
+	}
+	// Both prefixes share a scratch buffer when reading compressed frames.
+	for _, i := range []int{0, 2, 4, 5} {
+		rows[i].payload = codec.Compress(rows[i].payload)
+	}
+	for _, order := range []string{"abcdefg", "abecgfd", "faegdbc"} {
+		for _, high := range []bool{false, true} {
+			v := &orderedIndex{nullsHigh: high}
+			for _, id := range order {
+				v.delta = append(v.delta, rows[id-'a'])
+			}
+			q := &column.Seek{Field: "n", Prefix: nameField, Equal: "one"}
+			entries := buildOrder[int64](t.Context(), items, v, q, len(rows))
+			require.Len(t, entries, 6)
+			ids := func() string {
+				var found string
+				for _, e := range restrict(v, q, entries) {
+					found += v.id(e.location)
+				}
+				return found
+			}
+			if high {
+				require.Equal(t, "cdab", ids())
+			} else {
+				require.Equal(t, "bcda", ids())
+			}
+			q.Low = &column.Bound{Value: int64(0)}
+			require.Equal(t, "cda", ids())
+			q.Equal = "two"
+			require.Equal(t, "e", ids())
+			q.Equal = int64(1) // Wrong prefix type must not select a text partition.
+			require.Empty(t, ids())
+		}
+	}
 }
 
 func TestOrderAfterWrite(t *testing.T) {

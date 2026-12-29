@@ -18,11 +18,10 @@ type seekRequest struct {
 // validates the predicate first. Unsupported shapes keep the heap plan.
 func (r *ranking) seek(where ast.Expr, args []driver.NamedValue, b *binder) *column.Seek {
 	f := r.terms[0]
-	switch f.Name {
-	case "", "_id":
+	switch {
+	case f.Name == "", f.Name == "_id", f.NoCase, len(r.terms) > 2:
 		return nil
-	}
-	if f.NoCase || f.Kind != kindInteger && f.Kind != kindText {
+	case f.Kind != kindInteger && f.Kind != kindText:
 		return nil
 	}
 	var q *seekRequest
@@ -32,16 +31,12 @@ func (r *ranking) seek(where ast.Expr, args []driver.NamedValue, b *binder) *col
 		q = new(seekRequest)
 	}
 	q.Seek = column.Seek{Probe: true, Field: f.Name, Text: f.Kind == kindText, Desc: f.Desc, ReverseID: f.Desc, NullsHigh: f.NullsLast != f.Desc}
-	switch len(r.terms) {
-	case 1:
-	case 2:
+	if len(r.terms) == 2 {
 		id := r.terms[1]
 		if id.Name != "_id" || id.NoCase {
 			return nil
 		}
 		q.ReverseID = f.Desc != id.Desc
-	default:
-		return nil
 	}
 	input := binder{args: args, schema: b.schema}
 	if !input.bounds(q, where) {
@@ -92,7 +87,7 @@ func (b *binder) keyset(q *seekRequest, n *ast.BinaryExpr) bool {
 	if !ok || q.ReverseID || first.Op != ast.GT && first.Op != ast.LT {
 		return false
 	}
-	eq, id := keysetTie(n.Y, first.Op)
+	eq, tie := keysetTie(n.Y, first.Op)
 	if eq == nil || !b.bounds(q, first) {
 		return false
 	}
@@ -104,13 +99,11 @@ func (b *binder) keyset(q *seekRequest, n *ast.BinaryExpr) bool {
 	if bound.Tuple || !b.boundColumn(&q.Seek, eq.X, eq.Y, &same) || same.Value != bound.Value {
 		return false
 	}
-	v, err := b.Value(id)
-	bound.ID, bound.Tuple = v.(string)
-	return err == nil && bound.Tuple
+	return b.boundID(tie.X, tie.Y, bound)
 }
 
 // Recognize the equality branch before consuming positional arguments.
-func keysetTie(rhs ast.Expr, op ast.Token) (*ast.BinaryExpr, ast.Expr) {
+func keysetTie(rhs ast.Expr, op ast.Token) (*ast.BinaryExpr, *ast.BinaryExpr) {
 	if p, ok := rhs.(*ast.ParenExpr); ok {
 		rhs = p.X
 	}
@@ -123,11 +116,7 @@ func keysetTie(rhs ast.Expr, op ast.Token) (*ast.BinaryExpr, ast.Expr) {
 	if !equal || eq.Op != ast.EQ || !ok || tie.Op != op {
 		return nil, nil
 	}
-	id, ok := tie.X.(*ast.Ident)
-	if !ok || id.Name != "_id" || !plan.IsValue(tie.Y) {
-		return nil, nil
-	}
-	return eq, tie.Y
+	return eq, tie
 }
 
 func (b *binder) boundKey(q *column.Seek, left, right ast.Expr, out *column.Bound) bool {
@@ -140,14 +129,15 @@ func (b *binder) boundKey(q *column.Seek, left, right ast.Expr, out *column.Boun
 	if !ok || len(list.Exprs) != 2 || len(values.Exprs) != 2 || q.ReverseID {
 		return false
 	}
-	id, ok := list.Exprs[1].(*ast.Ident)
-	if !ok || id.Name != "_id" {
+	return b.boundColumn(q, list.Exprs[0], values.Exprs[0], out) && b.boundID(list.Exprs[1], values.Exprs[1], out)
+}
+
+func (b *binder) boundID(left, right ast.Expr, out *column.Bound) bool {
+	id, ok := left.(*ast.Ident)
+	if !ok || id.Name != "_id" || !plan.IsValue(right) {
 		return false
 	}
-	if !b.boundColumn(q, list.Exprs[0], values.Exprs[0], out) {
-		return false
-	}
-	v, err := b.Value(values.Exprs[1])
+	v, err := b.Value(right)
 	out.ID, out.Tuple = v.(string)
 	return err == nil && out.Tuple
 }
@@ -167,18 +157,13 @@ func (b *binder) prefix(q *column.Seek, n *ast.BinaryExpr) bool {
 	if !ok || field.Name == q.Field || q.Prefix != "" || !plan.IsValue(n.Y) {
 		return false
 	}
+	kind := b.schema[field.Name]
+	text := kind == "TEXT"
+	var bound column.Bound
 	value, err := b.Value(n.Y)
-	if err != nil {
+	if err != nil || !text && kind != "INTEGER" || !bound.Set(value, text) {
 		return false
 	}
-	switch b.schema[field.Name] {
-	case "INTEGER":
-		_, ok = value.(int64)
-	case "TEXT":
-		_, ok = value.(string)
-	default:
-		return false
-	}
-	q.Prefix, q.Equal = field.Name, value
-	return ok
+	q.Prefix, q.Equal = field.Name, bound.Value
+	return true
 }
