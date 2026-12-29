@@ -305,6 +305,7 @@ func TestTrialScan(t *testing.T) {
 
 func TestIntegerScan(t *testing.T) {
 	for _, dest := range []any{new(int), new(int8), new(int16), new(int32), new(int64), new(uint), new(uint8), new(uint16), new(uint32), new(uint64)} {
+		require.False(t, scanIntegerValue(reflect.Zero(reflect.TypeOf(dest)).Interface(), 0))
 		for _, n := range []int64{math.MinInt64, math.MinInt32, -129, -128, -1, 0, 127, 128, 255, 256, math.MaxUint16, math.MaxInt32, math.MaxUint32, math.MaxUint32 + 1, math.MaxInt64} {
 			want := reflect.New(reflect.TypeOf(dest).Elem()).Interface()
 			err := sql.ConvertAssign(driver.ScanContext{}, want, n)
@@ -314,7 +315,7 @@ func TestIntegerScan(t *testing.T) {
 			}
 		}
 	}
-	require.False(t, scanIntegerValue((*int)(nil), 0))
+
 	require.False(t, scanIntegerValue(new(string), 0))
 }
 
