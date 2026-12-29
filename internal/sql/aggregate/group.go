@@ -303,13 +303,11 @@ func (p *Plan) Add(row *table.RowReader) error {
 		return nil
 	}
 	key := p.scratch[len(p.inputs):]
-	var index int
-	var fresh bool
 	if len(key) == 0 {
 		clear(p.loaded)
-	} else {
-		index, fresh = p.lookup(row, key)
+		return p.reduce(row, 0)
 	}
+	index, fresh := p.lookup(row, key)
 	if fresh {
 		if err := p.newGroup(key); err != nil {
 			return err
@@ -499,8 +497,10 @@ func (p *Plan) addValue(row *table.RowReader, slot int, a *aggregate, value *rec
 }
 
 func (p *Plan) pair(key []record.Value, k integerPair) (int, bool) {
-	// For a handful of groups, compare the retained keys directly.
-	if p.Rows <= 8 {
+	// Search small groups in place, then index the retained keys once
+	// when a ninth distinct pair arrives.
+	const small = 8
+	if p.Rows <= small {
 		for i := 0; i < len(p.keyData); i += 2 {
 			x, y := &p.keyData[i], &p.keyData[i+1]
 			if x.Int == k.left && y.Int == k.right && x.Valid == k.hasLeft && y.Valid == k.hasRight {
@@ -512,5 +512,15 @@ func (p *Plan) pair(key []record.Value, k integerPair) (int, bool) {
 	}
 	key[0] = record.Value{Int: k.left, Valid: k.hasLeft}
 	key[1] = record.Value{Int: k.right, Valid: k.hasRight}
+	switch {
+	case p.Rows < small:
+		return p.Rows, true
+	case p.Rows == small:
+		p.index.hint = max(small+1, p.index.hint)
+		for i := range p.Rows {
+			x, y := &p.keyData[2*i], &p.keyData[2*i+1]
+			p.index.add(&p.index.pairs, integerPair{x.Int, y.Int, x.Valid, y.Valid})
+		}
+	}
 	return p.index.add(&p.index.pairs, k)
 }

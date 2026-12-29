@@ -459,19 +459,29 @@ func TestIntegerPairs(t *testing.T) {
 		{new(int64(1 << 53)), new(int64(-1))}, {new(int64(1<<53 + 1)), new(int64(-1))},
 		{new(int64(2)), nil}, {new(int64(3)), nil}, {new(int64(4)), nil}, {new(int64(5)), nil},
 	}
-	for range 2 {
+	for pass := range 2 {
 		for i, pair := range pairs {
 			left, right = pair[0], pair[1]
 			for range 2 {
 				require.NoError(t, p.Add(nil))
 			}
 			require.Equal(t, i+1, p.Rows)
+			if i < 8 {
+				assert.Empty(t, p.index.pairs)
+				if pass == 0 {
+					assert.Nil(t, p.index.pairs)
+				}
+			} else {
+				assert.Len(t, p.index.pairs, i+1)
+			}
 			assert.Equal(t, left != nil, p.keyData[2*i].Valid)
 			assert.Equal(t, right != nil, p.keyData[2*i+1].Valid)
 		}
-		for _, pair := range pairs {
+		for i, pair := range pairs {
 			left, right = pair[0], pair[1]
-			require.NoError(t, p.Add(nil))
+			index, fresh := p.lookup(nil, p.scratch)
+			require.False(t, fresh)
+			require.Equal(t, i, index)
 		}
 		require.Equal(t, len(pairs), p.Rows)
 		assert.Len(t, p.index.pairs, len(pairs))
