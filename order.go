@@ -401,6 +401,7 @@ func searchBound[T cmp.Ordered](v *orderedIndex, entries []entry[T], bound *colu
 type orderRun[T cmp.Ordered] struct {
 	index     *orderedIndex
 	entries   []entry[T]
+	pos       int // Rows consumed in scan order.
 	keys, ids projection
 }
 
@@ -409,29 +410,20 @@ type projection struct {
 	start, width int
 }
 
-func (r *orderRun[T]) head(desc bool) entry[T] {
+func (r *orderRun[T]) at(offset int, desc bool) entry[T] {
+	i := r.pos + offset
 	if desc {
-		return r.entries[len(r.entries)-1]
+		i = len(r.entries) - 1 - i
 	}
-	return r.entries[0]
-}
-
-func (r *orderRun[T]) skip(n int, desc bool) {
-	n = min(n, len(r.entries))
-	if desc {
-		r.entries = r.entries[:len(r.entries)-n]
-	} else {
-		r.entries = r.entries[n:]
-	}
+	return r.entries[i]
 }
 
 // Non-addressable array elements can escape as driver values without
 // allocating a box per row. A typed destination never needs this batch.
 func (c *orderCursor[T]) boxed[V any](p *projection, read func(entry[T]) V) any {
-	entries := c.current.entries
-	n := len(entries)
+	n := len(c.current.entries) - c.current.pos
 	if c.seek.Limit == 1 {
-		return read(c.current.head(c.seek.Desc))
+		return read(c.current.at(0, c.seek.Desc))
 	}
 	if p.start == 0 || p.start-n >= p.width {
 		var values [32]V
@@ -440,11 +432,7 @@ func (c *orderCursor[T]) boxed[V any](p *projection, read func(entry[T]) V) any 
 			p.width = min(p.width, c.seek.Limit)
 		}
 		for i := range p.width {
-			j := i
-			if c.seek.Desc {
-				j = n - 1 - i
-			}
-			values[i] = read(entries[j])
+			values[i] = read(c.current.at(i, c.seek.Desc))
 		}
 		p.values = projectionBatch(&values, p.width)
 	}
@@ -455,7 +443,7 @@ func (c *orderCursor[T]) ID() string {
 	if c.dst != nil {
 		return c.dst.ID()
 	}
-	return c.current.index.id(c.current.head(c.seek.Desc).location)
+	return c.current.index.id(c.current.at(0, c.seek.Desc).location)
 }
 
 func (c *orderCursor[T]) BoxedID() any {
@@ -504,7 +492,7 @@ func orderedRange[T cmp.Ordered](t *Table, idx *orderedIndex, q *column.Seek, ke
 	if b := idx.base; b != nil {
 		c.base = orderRun[T]{index: b, entries: restrict(b, q, keys(b))}
 	} else if q.Offset != nil {
-		c.edits.skip(*q.Offset, q.Desc)
+		c.edits.pos = min(*q.Offset, len(c.edits.entries))
 		*q.Offset = 0
 	}
 	if reader, ok := q.Reader.(*RowReader); ok {
@@ -526,24 +514,24 @@ func (c *orderCursor[T]) advance() bool {
 	desc := q.Desc
 	// Keep the current entry available for repeated Scan calls until Next.
 	if c.current != nil {
-		c.current.skip(1, desc)
+		c.current.pos++
 	}
-	for len(base.entries) > 0 {
-		old := base.head(desc)
+	for base.pos < len(base.entries) {
+		old := base.at(0, desc)
 		if _, changed := r.index.changed[base.index.id(old.location)]; changed {
-			base.skip(1, desc)
+			base.pos++
 			continue
 		}
-		if len(r.entries) == 0 || (compareEntry(old, base.index, r.head(desc), r.index) < 0) != desc {
+		if r.pos == len(r.entries) || (compareEntry(old, base.index, r.at(0, desc), r.index) < 0) != desc {
 			r = base
 		}
 		break
 	}
-	if len(r.entries) == 0 {
+	if r.pos == len(r.entries) {
 		c.current = nil
 		return false
 	}
-	e := r.head(desc)
+	e := r.at(0, desc)
 	if row := c.dst.nextRow(); row != nil {
 		row.base, row.payload = r.index.at(e.location)
 	}

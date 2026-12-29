@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/kelindar/table/internal/expr"
 	"github.com/kelindar/table/internal/sql/aggregate"
 	ast "github.com/rqlite/sql"
 )
@@ -19,9 +20,7 @@ type Access struct {
 // AccessFor extracts the first contiguous run of ID constraints. Keep
 // untouched subtrees intact, including the common case of a plain filter.
 func AccessFor(x ast.Expr) Access {
-	if n, ok := x.(*ast.ParenExpr); ok {
-		return AccessFor(n.X)
-	}
+	x = expr.Unparen(x)
 	n, ok := x.(*ast.BinaryExpr)
 	if !ok || n.Op != ast.AND {
 		if ids := collectIDs(nil, x); ids != nil {
@@ -58,10 +57,7 @@ func AccessFor(x ast.Expr) Access {
 // A union can use point lookups only if every arm is an ID constraint.
 // Append in source order, including nested ORs, without copying each prefix.
 func collectIDs(ids []ast.Expr, x ast.Expr) []ast.Expr {
-	if p, ok := x.(*ast.ParenExpr); ok {
-		return collectIDs(ids, p.X)
-	}
-	n, ok := x.(*ast.BinaryExpr)
+	n, ok := expr.Unparen(x).(*ast.BinaryExpr)
 	if !ok {
 		return nil
 	}

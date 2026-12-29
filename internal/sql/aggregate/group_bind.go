@@ -67,19 +67,32 @@ func (p *Plan) Bind(ctx context.Context, b Binder, n *ast.SelectStatement) error
 		}
 		p.order[i] = o
 	}
-	if len(p.keys) == 0 {
-		if len(p.aggregates) == 0 {
-			return fmt.Errorf("HAVING requires grouping or an aggregate")
-		}
-		p.Rows = 1
-		p.states = make([]accumulator, len(p.aggregates))
+	if len(p.keys) == 0 && len(p.aggregates) == 0 {
+		return fmt.Errorf("HAVING requires grouping or an aggregate")
 	}
 	p.bindInputs()
 	return nil
 }
 
+// NewFrame binds a single window aggregate without constructing a SELECT.
+func NewFrame(ctx context.Context, b Binder, c ast.Call) (*Plan, string, error) {
+	p := new(Plan)
+	c.Over = nil
+	f, err := p.aggregate(ctx, b, &c)
+	if err != nil {
+		return nil, "", err
+	}
+	p.fields = []groupField{f}
+	p.bindInputs()
+	return p, f.Kind, nil
+}
+
 func (p *Plan) bindInputs() {
-	p.scratch = make([]record.Value, len(p.keys)+len(p.inputs))
+	if len(p.keys) == 0 {
+		p.Rows = 1
+		p.states = make([]accumulator, len(p.aggregates))
+	}
+	p.scratch = make([]record.Value, len(p.keys))
 	p.integerFields = p.integerColumns()
 	for i := range p.filters {
 		p.filters[i].bind(p)

@@ -29,7 +29,7 @@ func TestGroupAllocations(t *testing.T) {
 			{resultSpec: resultSpec{reducer: reducers.Lookup("sum"), kind: kindNumber}, input: 0},
 			{resultSpec: resultSpec{reducer: reducers.Lookup("max"), kind: kindNumber}, input: 0},
 		},
-		scratch: make([]record.Value, 2),
+		scratch: make([]record.Value, 1),
 	}
 	for i := range 10 {
 		score = float64(i)
@@ -49,6 +49,23 @@ func TestGroupAllocations(t *testing.T) {
 	assert.Zero(t, allocs)
 }
 
+func TestFrame(t *testing.T) {
+	call, ok := ast.MustParseExprString("count(*) OVER ()").(*ast.Call)
+	require.True(t, ok)
+	p, kind, err := NewFrame(t.Context(), nil, *call)
+	require.NoError(t, err)
+	require.NotNil(t, call.Over)
+	require.Equal(t, kindInteger, kind)
+	require.NoError(t, p.Add(nil))
+	require.Equal(t, int64(1), p.FrameValue())
+	p.Reset()
+	require.Equal(t, int64(0), p.FrameValue())
+
+	call.Name.Name = "sum"
+	_, _, err = NewFrame(t.Context(), nil, *call)
+	require.ErrorContains(t, err, "only COUNT(*)")
+}
+
 func TestExtrema(t *testing.T) {
 	var score int
 	p := Plan{
@@ -59,7 +76,6 @@ func TestExtrema(t *testing.T) {
 			{resultSpec: resultSpec{reducer: reducers.Lookup("count")}},
 			{resultSpec: resultSpec{reducer: reducers.Lookup("count")}, input: -1},
 		},
-		states: make([]accumulator, 4),
 	}
 	p.bindInputs()
 	require.NotNil(t, p.block)
@@ -601,17 +617,46 @@ func TestIntegerColumns(t *testing.T) {
 	require.Nil(t, p.integerColumns())
 }
 
-func TestIntegerProjection(t *testing.T) {
+func projectionTable(t *testing.T, schema table.Schema) *table.Table {
+	t.Helper()
 	server := mock.New("example", "us-east-1")
-	defer server.Close()
+	t.Cleanup(server.Close)
 	key := aws.DeriveKey(server.URL(), "access", "secret", "us-east-1", "s3")
 	store, err := table.New("s3://example/projection", table.WithBucket(s3.NewBucket(key, "example")))
 	require.NoError(t, err)
-	defer func() { assert.NoError(t, store.Close(context.Background())) }()
+	t.Cleanup(func() { assert.NoError(t, store.Close(context.Background())) })
+	items, err := store.Open(t.Context(), "readings", schema)
+	require.NoError(t, err)
+	return items
+}
+
+func TestOrderedText(t *testing.T) {
+	items := projectionTable(t, table.Schema{"tag": "TEXT"})
+	b := new(numbers)
+	p, err := b.plan(t, "group_concat(tag,__table_order() OVER (ORDER BY n))")
+	require.NoError(t, err)
+	p.inputs[0].Name = "tag"
+	var reader table.RowReader
+	for i, tag := range []string{"last", "first"} {
+		r, receipt := items.Insert(t.Context(), func(r *table.Row) error { return r.Set("tag", tag) })
+		require.NoError(t, receipt.Wait())
+		stored, err := items.Read(t.Context(), r.ID())
+		require.NoError(t, err)
+		reader.Reset(stored)
+		b.n = int64(2 - i)
+		require.NoError(t, p.Add(&reader))
+	}
+	out, err := p.Finish(t.Context(), record.Result{}, 0, 1)
+	require.NoError(t, err)
+	require.Equal(t, []any{"first,last"}, out.Values)
+	p.Reset()
+	require.Zero(t, p.inputs[0].cached)
+}
+
+func TestIntegerProjection(t *testing.T) {
 	ctx := t.Context()
 	const integer = "INTEGER"
-	items, err := store.Open(ctx, "readings", table.Schema{"a": integer, "b": integer, "n": integer})
-	require.NoError(t, err)
+	items := projectionTable(t, table.Schema{"a": integer, "b": integer, "n": integer})
 	for _, tc := range []struct {
 		doc   string
 		keys  int
@@ -638,17 +683,17 @@ func TestIntegerProjection(t *testing.T) {
 			keys:       []record.Expression{field("a"), field("b")}[:tc.keys],
 			inputs:     []inputSlot{{Expression: field("n")}},
 			aggregates: []aggregate{{input: 0}},
-			scratch:    make([]record.Value, tc.keys+1),
+			scratch:    make([]record.Value, tc.keys),
 		}
 		p.integerFields = p.integerColumns()
 		p.rowNumber++ // The fallback must forget the previous input.
-		_, fresh := p.lookup(&reader, p.scratch[1:])
+		_, fresh := p.lookup(&reader, p.scratch)
 		require.True(t, fresh)
 		require.Equal(t, tc.reads, reads)
 		require.Equal(t, tc.reads == 0, p.inputs[0].rowNumber == p.rowNumber)
-		require.Equal(t, int64(1), p.scratch[1].Int)
+		require.Equal(t, int64(1), p.scratch[0].Int)
 		if p.inputs[0].rowNumber == p.rowNumber {
-			require.Equal(t, int64(9), p.scratch[0].Int)
+			require.Equal(t, int64(9), p.inputs[0].cached.Int)
 		}
 	}
 }
@@ -695,7 +740,11 @@ func TestMixedReducers(t *testing.T) {
 		out, err := p.Finish(t.Context(), record.Result{}, 0, 1)
 		require.NoError(t, err)
 		assert.Equal(t, []any{int64(12), int64(10), int64(3), 11.0 / 3, 2.0, int64(2)}, out.Values)
+		require.Equal(t, "7", p.inputs[1].cached.Text)
 		p.Reset()
+		for i := range p.inputs {
+			require.Zero(t, p.inputs[i].cached)
+		}
 	}
 	require.Equal(t, 8, reads)
 }

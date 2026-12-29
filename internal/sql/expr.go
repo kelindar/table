@@ -184,13 +184,12 @@ func (b *binder) booleanFilter(name string, value bool) record.Predicate {
 }
 
 func (b *binder) Where(ctx context.Context, x ast.Expr) (record.Predicate, error) {
+	x = expr.Unparen(x)
 	switch n := x.(type) {
 	case *ast.Ident:
 		if b.catalog == nil && strings.HasPrefix(b.schema[n.Name], "BOOLEAN") {
 			return b.booleanFilter(n.Name, true), nil
 		}
-	case *ast.ParenExpr:
-		return b.Where(ctx, n.X)
 	case *ast.Null:
 		b.push = false
 		col, err := b.Expr(ctx, n.X)

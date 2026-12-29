@@ -25,6 +25,7 @@ func TestSeek(t *testing.T) {
 		{"n>=10 AND n<0 ORDER BY n", []any{}},
 		{"n>1700000000000000001 OR (n=1700000000000000001 AND _id>'') ORDER BY n,_id LIMIT 1", []any{int64(1700000000000000001)}},
 		{"n<0 OR (n=0 AND _id<'z') ORDER BY n DESC,_id DESC LIMIT 1", []any{int64(-1)}},
+		{"((n<0)) OR (((n=0) AND ((_id<'z')))) ORDER BY n DESC,_id DESC LIMIT 1", []any{int64(-1)}},
 		{"label>='a' AND label<'c' ORDER BY label DESC LIMIT 1 OFFSET 2", []any{int64(math.MinInt64)}},
 		{"(n,_id)>=(1700000000000000001,'') ORDER BY n,_id", []any{int64(1700000000000000001), int64(math.MaxInt64)}},
 		{"(n,_id)<=(1700000000000000000,'') ORDER BY n DESC,_id DESC", []any{int64(-1), int64(math.MinInt64)}},
@@ -45,6 +46,7 @@ func TestSeekFallback(t *testing.T) {
 	mustRun(t, e, "CREATE TABLE positions(n INTEGER,label TEXT)")
 	mustRun(t, e, "INSERT INTO positions(n,label) VALUES (1,'a')")
 	for _, q := range []string{
+		"((n>0)) OR ((n=1) AND (_id>'')) ORDER BY n",
 		"n>0 OR n<0 ORDER BY n", "n>0 OR (n=0 AND _id<'a') ORDER BY n", "n>0 OR (n=0 AND label>'a') ORDER BY n", "n>0.5 ORDER BY n", "n>0 AND n>0 ORDER BY n", "n>0 ORDER BY n,label", "n>0 ORDER BY n,label,_id DESC", "n>0 ORDER BY n,_id COLLATE NOCASE",
 		"label>='a' ORDER BY label COLLATE NOCASE", "n>0 ORDER BY n+1", "(n,label)>(0,'a') ORDER BY n", "(n,_id)>(0,'') ORDER BY n DESC", "n=1 ORDER BY n", "n>0 ORDER BY _id",
 	} {
@@ -222,5 +224,34 @@ func TestPartitionRebind(t *testing.T) {
 		out, err := stmt.Run(t.Context(), e, args, true)
 		require.NoError(t, err)
 		require.Equal(t, tc.want, pageValues(t, out))
+	}
+}
+
+func TestPageRebind(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE feed(n INTEGER)")
+	mustRun(t, e, "INSERT INTO feed(n) VALUES(1),(2),(3),(4)")
+	for _, tc := range []struct {
+		clause        string
+		first, second []any
+	}{
+		{"LIMIT ? OFFSET 1", []any{int64(2)}, []any{int64(2), int64(3)}},
+		{"LIMIT 1 OFFSET ?", []any{int64(2)}, []any{int64(3)}},
+		{"LIMIT ?,1", []any{int64(2)}, []any{int64(3)}},
+		{"LIMIT 1,?", []any{int64(2)}, []any{int64(2), int64(3)}},
+	} {
+		t.Run(tc.clause, func(t *testing.T) {
+			stmt := mustPrepare(t, "SELECT n FROM feed ORDER BY n "+tc.clause)
+			for i, want := range [][]any{tc.first, tc.second, nil, tc.first} {
+				arg := []int64{1, 2, -1, 1}[i]
+				result, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: arg}}, true)
+				if arg < 0 {
+					require.Error(t, err)
+					continue
+				}
+				require.NoError(t, err)
+				require.Equal(t, want, pageValues(t, result))
+			}
+		})
 	}
 }

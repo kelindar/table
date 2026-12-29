@@ -52,6 +52,18 @@ func Constant(v any) (Input, error) {
 	return Input{Kind: k, Value: v}, nil
 }
 
+// Unparen returns the operand inside any surrounding parentheses.
+// Keep the original expression for output names and parameter positions.
+func Unparen(x sql.Expr) sql.Expr {
+	for {
+		p, ok := x.(*sql.ParenExpr)
+		if !ok {
+			return x
+		}
+		x = p.X
+	}
+}
+
 // Literal converts a scalar SQL literal without narrowing integer values.
 func Literal(x sql.Expr) (any, error) {
 	var lit string

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -426,6 +427,49 @@ func TestOrderProjection(t *testing.T) {
 				require.Equal(t, fmt.Sprintf("row-%04d", tc.first+tc.step*(37+i)), v)
 			}
 		})
+	}
+}
+
+// Forty replacements skip more than one batch of the original index.
+// Reuse the same cursor in both directions and read columns out of order.
+func TestProjectionEdits(t *testing.T) {
+	items := benchmarkReadTable()
+	items.initColumns()
+	q := &column.Seek{Context: t.Context(), Order: column.Order{Field: nameField, Text: true}, High: column.Bound{Value: "row-0100"}}
+	_, release, err := items.Cursor(q)
+	require.NoError(t, err)
+	release()
+	keys := make([]string, 100)
+	for i := range keys {
+		id := fmt.Sprintf("row-%04d", i)
+		keys[i] = id
+		if i >= 30 && i < 70 {
+			keys[i] += "!"
+			require.NoError(t, items.apply(mutation{
+				ID: id, Field: nameField, Value: cell{Type: items.fields[nameField].Kind, Text: keys[i]},
+				Stamp: stamp{Physical: 2, Actor: "edit"},
+			}))
+		}
+	}
+	for _, desc := range []bool{false, true} {
+		q.Desc = desc
+		if desc {
+			slices.Reverse(keys)
+		}
+		_, release, err = items.Cursor(q)
+		require.NoError(t, err)
+		require.NotNil(t, items.ordered)
+		require.NotNil(t, items.ordered.view.Load().order.base)
+		for _, key := range keys {
+			id := strings.TrimSuffix(key, "!")
+			require.True(t, q.NextDirect())
+			require.Equal(t, id, q.BoxedID())
+			require.Equal(t, key, q.BoxedKey())
+			require.Equal(t, id, q.BoxedID())
+		}
+		require.False(t, q.NextDirect())
+		require.False(t, q.NextDirect())
+		release()
 	}
 }
 

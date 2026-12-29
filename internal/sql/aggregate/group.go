@@ -40,7 +40,7 @@ type Plan struct {
 
 	fold    record.Collations
 	index   groupIndex
-	scratch []record.Value // Input slots followed by group keys.
+	scratch []record.Value // Current group key.
 	// Store keys and accumulators in flat slices indexed by group number.
 	Rows         int
 	keyData      []record.Value
@@ -181,7 +181,8 @@ func (p *Plan) lookup(row *table.RowReader, key []record.Value) (int, bool) {
 		var nums [3]int64
 		if raw, ok := row.Get[codec.IntegerRow](""); ok && raw.Decode(p.integerFields, &nums) {
 			// Decode keys first, then the single shared input.
-			p.scratch[0].Int, p.scratch[0].Valid, p.inputs[0].rowNumber = nums[len(key)], true, p.rowNumber
+			in := &p.inputs[0]
+			in.cached.Int, in.cached.Valid, in.rowNumber = nums[len(key)], true, p.rowNumber
 			if len(key) == 2 {
 				return p.pair(key, integerPair{nums[0], nums[1], true, true})
 			}
@@ -302,13 +303,12 @@ func (p *Plan) Add(row *table.RowReader) error {
 		return nil
 	}
 	p.rowNumber++
-	key := p.scratch[len(p.inputs):]
-	if len(key) == 0 {
+	if len(p.scratch) == 0 {
 		return p.reduce(row, 0)
 	}
-	index, fresh := p.lookup(row, key)
+	index, fresh := p.lookup(row, p.scratch)
 	if fresh {
-		if err := p.newGroup(key); err != nil {
+		if err := p.newGroup(p.scratch); err != nil {
 			return err
 		}
 	}
@@ -368,6 +368,9 @@ func (p *Plan) Reset() {
 	p.index.stored.Reset()
 	clear(p.sortKeys)
 	clear(p.scratch)
+	for i := range p.inputs {
+		p.inputs[i].cached = record.Value{}
+	}
 	if len(p.keys) == 0 {
 		for i := range p.states {
 			s := &p.states[i]
@@ -448,30 +451,31 @@ type inputSlot struct {
 	record.Expression
 	sql       string
 	rowNumber uint64
+	cached    record.Value
 }
 
 func (p *Plan) value(row *table.RowReader, slot int) *record.Value {
-	if p.inputs[slot].rowNumber == p.rowNumber {
-		return &p.scratch[slot]
+	in := &p.inputs[slot]
+	if in.rowNumber != p.rowNumber {
+		p.load(row, in)
 	}
-	return p.load(row, slot)
+	return &in.cached
 }
 
-func (p *Plan) load(row *table.RowReader, slot int) *record.Value {
-	v := &p.scratch[slot]
-	p.inputs[slot].rowNumber = p.rowNumber
-	f := &p.inputs[slot].Expression
+func (p *Plan) load(row *table.RowReader, in *inputSlot) {
+	in.rowNumber = p.rowNumber
 	switch {
-	case f.Number != nil || f.Integer != nil:
-		*v = f.Borrow(row)
-	case len(p.orders) > 0 && f.DirectText():
+	case in.Number != nil:
+		in.cached.Real, in.cached.Valid = in.Number(row)
+	case in.Integer != nil:
+		in.cached.Int, in.cached.Valid = in.Integer(row)
+	case len(p.orders) > 0 && in.DirectText():
 		// Ordered groups retain their text until sorting.
-		s, ok := row.BorrowText(f.Name)
-		*v = record.Value{Valid: ok, Text: p.index.save([]byte(s))}
+		s, ok := row.BorrowText(in.Name)
+		in.cached = record.Value{Valid: ok, Text: p.index.save([]byte(s))}
 	default:
-		*v = record.ReadValue(*f, row)
+		in.cached = record.ReadValue(in.Expression, row)
 	}
-	return v
 }
 
 func (p *Plan) addValue(row *table.RowReader, slot int, a *aggregate, value *record.Value) error {

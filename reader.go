@@ -106,17 +106,21 @@ func (r *RowReader) readVector[T any](field string, d definition) (zero T, ok bo
 // destination. Blocks and uncompressed delta rows belong to the snapshot.
 func (r *RowReader) blob(field string) (codec.Blob, bool) {
 	row := &r.row
-	d := row.schema[field]
-	if d.Kind != column.Blob {
+	if block := row.base.Block; block != nil && !row.hasEdits() {
+		// Only BLOB columns have variable-width offsets in a sealed block.
+		c := block.Fields[field]
+		if c == nil || len(c.Ends) == 0 {
+			return codec.Blob{}, false
+		}
+		data, ok := c.At(row.base.Slot)
+		return codec.Blob{Bytes: data}, ok
+	}
+	if row.schema[field].Kind != column.Blob {
 		return codec.Blob{}, false
 	}
 	if row.hasEdits() {
 		v, ok := row.field(field, &r.buf)
 		return codec.Blob{Bytes: []byte(v.Text)}, ok
-	}
-	if block := row.base.Block; block != nil {
-		data, ok := block.Fields[field].At(row.base.Slot)
-		return codec.Blob{Bytes: data}, ok
 	}
 	compressed := len(row.payload) > 0 && row.payload[0] != '{' && row.payload[0] != codec.BinaryRowTag
 	doc, err := row.unpack(&r.buf)

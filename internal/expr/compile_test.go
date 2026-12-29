@@ -12,6 +12,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestUnparen(t *testing.T) {
+	x := sql.MustParseExprString("(((a + (b * c))))")
+	original := x.String()
+	require.Equal(t, sql.MustParseExprString("a + (b * c)").String(), Unparen(x).String())
+	require.Equal(t, original, x.String())
+	require.Nil(t, Unparen(nil))
+}
+
 func TestGroupCollation(t *testing.T) {
 	resolve := func(x sql.Expr) (Input, error) {
 		if _, ok := x.(*sql.Ident); ok {
