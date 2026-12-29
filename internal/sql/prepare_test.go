@@ -96,6 +96,7 @@ func TestRebind(t *testing.T) {
 		query      string
 		args, want []any
 	}{
+		{"SELECT ? = 9223372036854775808.0", []any{int64(1), int64(math.MaxInt64), float64(1 << 63), int64(math.MaxInt64)}, []any{false, false, true, false}},
 		{"SELECT ? + 1", []any{1.5, 2.5, int64(2), int64(9007199254740993)}, []any{2.5, 3.5, int64(3), int64(9007199254740994)}},
 		{"SELECT 'abc' LIKE ?", []any{"a%", "%z", "a%"}, []any{true, false, true}},
 		{"SELECT NOT ?", []any{true, false, nil}, []any{false, true, nil}},

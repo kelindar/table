@@ -312,26 +312,22 @@ func (b *binder) textFilter(name string, op ast.Token, text string) record.Predi
 }
 
 func columnFilter(col record.Expression, op ast.Token, value any) record.Predicate {
-	switch x := value.(type) {
-	case int64:
-		switch {
-		case col.Integer != nil:
-			return func(r *table.RowReader) bool { v, ok := col.Integer(r); return ok && expr.Compare(op, v, x) }
-		case col.Number != nil:
-			return func(r *table.RowReader) bool {
-				v, ok := col.Number(r)
-				return ok && expr.Compare(op, -expr.CompareReal(x, v), 0)
-			}
+	i, threshold, exact := col.NumericTarget(value)
+	integer, number := col.Integer, col.Number
+	switch {
+	case integer != nil && exact:
+		return func(r *table.RowReader) bool { v, ok := integer(r); return ok && expr.Compare(op, v, i) }
+	case number != nil && exact:
+		return func(r *table.RowReader) bool { v, ok := number(r); return ok && expr.Compare(op, v, threshold) }
+	case integer != nil:
+		return func(r *table.RowReader) bool {
+			v, ok := integer(r)
+			return ok && expr.Compare(op, expr.CompareReal(v, threshold), 0)
 		}
-	case float64:
-		switch {
-		case col.Number != nil:
-			return func(r *table.RowReader) bool { v, ok := col.Number(r); return ok && expr.Compare(op, v, x) }
-		case col.Integer != nil:
-			return func(r *table.RowReader) bool {
-				v, ok := col.Integer(r)
-				return ok && expr.Compare(op, expr.CompareReal(v, x), 0)
-			}
+	case number != nil:
+		return func(r *table.RowReader) bool {
+			v, ok := number(r)
+			return ok && expr.Compare(op, -expr.CompareReal(i, v), 0)
 		}
 	}
 	return func(r *table.RowReader) bool { return expr.Match(op, col.Value(r), value) }

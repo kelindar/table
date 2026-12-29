@@ -186,7 +186,7 @@ func (s *parameter) input() (expr.Input, error) {
 		case bool:
 			return expr.Input{Kind: kindBool, Read: s.read}, nil
 		case int64:
-			if int64(float64(v)) == v {
+			if expr.ExactReal(v) {
 				return expr.Input{Kind: kindInteger, Integer: parameterReader[int64](s)}, nil
 			}
 		}
@@ -258,7 +258,7 @@ func (c cachedExpr) matches(b *binder) bool {
 				return false
 			}
 		case int64:
-			if int64(float64(value)) != value {
+			if !expr.ExactReal(value) {
 				return false
 			}
 		case string:

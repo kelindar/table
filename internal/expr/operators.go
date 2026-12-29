@@ -154,7 +154,7 @@ func coerce(kind string, b term) (term, error) {
 		switch {
 		case kind == kindNumber && b.kind == kindInteger:
 			i, ok := c.(int64)
-			if ok && int64(float64(i)) == i {
+			if ok && ExactReal(i) {
 				return term{kind: kind, value: float64(i)}, nil
 			}
 		case kind == kindDate && b.kind == kindText:

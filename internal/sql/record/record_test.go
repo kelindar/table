@@ -37,6 +37,34 @@ func TestJSONOrdering(t *testing.T) {
 	}
 }
 
+func TestNumericTarget(t *testing.T) {
+	integer := Expression{Integer: func(*table.RowReader) (int64, bool) { panic("unexpected read") }}
+	number := Expression{Number: func(*table.RowReader) (float64, bool) { panic("unexpected read") }}
+	for _, tc := range []struct {
+		value         any
+		asInt, asReal bool
+	}{
+		{nil, false, false},
+		{int64(math.MaxInt64), true, false},
+		{int64(math.MinInt64), true, true},
+		{float64(1 << 63), false, true},
+		{-0.5, false, true},
+		{42.0, true, true},
+	} {
+		i, f, ok := integer.NumericTarget(tc.value)
+		assert.Equal(t, tc.asInt, ok)
+		if original, isReal := tc.value.(float64); isReal {
+			assert.Equal(t, original, f)
+		}
+		other, _, ok := number.NumericTarget(tc.value)
+		assert.Equal(t, tc.asReal, ok)
+		if original, isInt := tc.value.(int64); isInt {
+			assert.Equal(t, original, other)
+			assert.Equal(t, original, i)
+		}
+	}
+}
+
 func TestValues(t *testing.T) {
 	for kind, x := range map[string]any{
 		"null": nil, "integer": int64(-5), "number": 3.5, "boolean": true, "date": time.Unix(123, 456).UTC(),

@@ -59,6 +59,18 @@ func (f Expression) Value(row *table.RowReader) any {
 	}
 }
 
+// NumericTarget keeps the original operand for mixed comparisons when
+// converting it to the column type would lose precision.
+func (f Expression) NumericTarget(value any) (i int64, r float64, exact bool) {
+	switch n := value.(type) {
+	case int64:
+		return n, float64(n), f.Integer != nil || expr.ExactReal(n)
+	case float64:
+		return int64(n), n, f.Number != nil || expr.ExactInteger(n)
+	}
+	return 0, 0, false
+}
+
 // Missing tests SQL NULL without materializing text, vectors or numbers.
 func (f Expression) Missing(r *table.RowReader) bool {
 	switch {
@@ -244,7 +256,7 @@ func (v *Value) foldText(nocase bool) bool {
 // Key compares integral reals with integers without rounding large integers.
 // Keep the original value for projection, including its type and spelling.
 func (v Value) Key(fold bool) Value {
-	if v.Tag == RealTag && v.Real >= -1<<63 && v.Real < 1<<63 && float64(int64(v.Real)) == v.Real {
+	if v.Tag == RealTag && expr.ExactInteger(v.Real) {
 		return Value{Valid: true, Int: int64(v.Real), Tag: IntegerTag}
 	}
 	if v.foldText(fold) {

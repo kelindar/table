@@ -297,20 +297,17 @@ func (f *inputFilter) bind(p *Plan) {
 	if err != nil {
 		return
 	}
-	literal := record.ScalarValue(value).Key(false)
-	exactReal := literal.Tag == record.RealTag || literal.Tag == record.IntegerTag && expr.CompareReal(literal.Int, float64(literal.Int)) == 0
+	i, threshold, exact := p.inputs[slot].NumericTarget(value)
 	switch {
-	case p.inputs[slot].Integer != nil && literal.Tag == record.IntegerTag:
-		n := literal.Int
+	case p.inputs[slot].Integer != nil && exact:
 		f.match = func(row *table.RowReader) bool {
 			v := p.value(row, slot)
-			return v.Valid && expr.Compare(test.Op, v.Int, n)
+			return v.Valid && expr.Compare(test.Op, v.Int, i)
 		}
-	case p.inputs[slot].Number != nil && exactReal:
-		n := literal.Real + float64(literal.Int)
+	case p.inputs[slot].Number != nil && exact:
 		f.match = func(row *table.RowReader) bool {
 			v := p.value(row, slot)
-			return v.Valid && expr.Compare(test.Op, v.Real, n)
+			return v.Valid && expr.Compare(test.Op, v.Real, threshold)
 		}
 	}
 }
