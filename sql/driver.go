@@ -111,8 +111,12 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 }
 
 func (c *conn) CheckNamedValue(v *driver.NamedValue) error {
-	if _, ok := v.Value.([]float32); ok {
-		return nil
+	switch n := v.Value.(type) {
+	case int:
+		v.Value = int64(n)
+	case []float32, int64, float64, string, []byte, bool, nil:
+	default:
+		return driver.ErrSkip
 	}
-	return driver.ErrSkip
+	return nil
 }

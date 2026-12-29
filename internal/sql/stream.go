@@ -143,7 +143,7 @@ func (s *rowStream) rows(ctx context.Context) func([]driver.Value) error {
 	s.ctx = ctx
 	if s.read == nil {
 		s.read = func(dest []driver.Value) error {
-			if err := s.advance(s.ctx); err != nil {
+			if err := s.NextRow(); err != nil {
 				return err
 			}
 			return s.project(dest)
@@ -156,10 +156,29 @@ func (s *rowStream) rows(ctx context.Context) func([]driver.Value) error {
 // Next remains available for ordinary driver and engine consumers.
 func (s *rowStream) NextRow() error {
 	s.raw = s.raw[:0]
-	if err := s.advance(s.ctx); err != nil {
-		return Failure("execution", err)
+	for s.limit > 0 {
+		switch err := s.ctx.Err(); {
+		case err != nil:
+			return Failure("execution", err)
+		case !s.next():
+			return io.EOF
+		case s.match != nil || s.meter != nil:
+			matched, err := s.accept(nil)
+			if err != nil {
+				return Failure("execution", err)
+			}
+			if !matched {
+				continue
+			}
+		}
+		if s.offset > 0 {
+			s.offset--
+			continue
+		}
+		s.limit--
+		return nil
 	}
-	return nil
+	return io.EOF
 }
 
 // Only simple columns can defer decoding to Scan. Expressions must still
@@ -393,32 +412,6 @@ func (s *rowStream) copyBlob(i int, raw []byte) any {
 	}
 	pair[1], pair[0] = pair[0], append(buf[:0], raw...)
 	return pair[0]
-}
-
-func (s *rowStream) advance(ctx context.Context) error {
-	for s.limit > 0 {
-		switch err := ctx.Err(); {
-		case err != nil:
-			return err
-		case !s.next():
-			return io.EOF
-		case s.match != nil || s.meter != nil:
-			matched, err := s.accept(nil)
-			if err != nil {
-				return err
-			}
-			if !matched {
-				continue
-			}
-		}
-		if s.offset > 0 {
-			s.offset--
-			continue
-		}
-		s.limit--
-		return nil
-	}
-	return io.EOF
 }
 
 // Short projections use the individual SIMD field readers. Wide projections

@@ -307,7 +307,7 @@ func TestOrderEdits(t *testing.T) {
 	open := func() func() (Row, bool) {
 		var reader RowReader
 		seek := q
-		seek.Reader = &reader
+		seek.Reader, seek.Limit = &reader, 2
 		_, release, err := items.Cursor(&seek)
 		require.NoError(t, err)
 		require.NotNil(t, seek.NextDirect)
@@ -316,6 +316,7 @@ func TestOrderEdits(t *testing.T) {
 			if !seek.NextDirect() {
 				return Row{}, false
 			}
+			require.Equal(t, reader.ID(), seek.BoxedID())
 			n, valid := reader.Get[int64]("n")
 			if valid {
 				require.Equal(t, n, seek.BoxedKey())
@@ -406,17 +407,23 @@ func TestOrderProjection(t *testing.T) {
 		{"descending", true, blockRows - 1, -1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			q := &column.Seek{Field: nameField, Text: true, Desc: tc.desc, Context: t.Context()}
+			offset := 37
+			q := &column.Seek{Offset: &offset, Field: nameField, Text: true, Desc: tc.desc, Context: t.Context()}
 			_, release, err := items.Cursor(q)
 			require.NoError(t, err)
 			defer release()
 			var kept []any
-			for range 70 {
+			require.Zero(t, offset)
+			for i := range 70 {
 				require.True(t, q.NextDirect())
 				kept = append(kept, q.BoxedKey())
+				if i%3 == 1 {
+					require.Equal(t, q.BoxedKey(), q.BoxedID())
+					require.Equal(t, q.ID(), q.BoxedID())
+				}
 			}
 			for i, v := range kept {
-				require.Equal(t, fmt.Sprintf("row-%04d", tc.first+tc.step*i), v)
+				require.Equal(t, fmt.Sprintf("row-%04d", tc.first+tc.step*(37+i)), v)
 			}
 		})
 	}

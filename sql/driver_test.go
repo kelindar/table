@@ -1755,7 +1755,10 @@ func TestBlobScratch(t *testing.T) {
 
 func TestDriverArguments(t *testing.T) {
 	db, _ := database(t)
-	for _, value := range []any{int(-1), int64(math.MinInt64), "hello", int32(7), sql.NullInt64{Int64: 55, Valid: true}, sql.NullInt64{}} {
+	for _, value := range []any{
+		nil, true, int(-1), int(math.MaxInt), int64(math.MinInt64), 1.25, "hello", []byte{0, 255},
+		int32(7), sql.NullInt64{Int64: 55, Valid: true}, sql.NullInt64{},
+	} {
 		want, err := driver.DefaultParameterConverter.ConvertValue(value)
 		require.NoError(t, err)
 		var got any
