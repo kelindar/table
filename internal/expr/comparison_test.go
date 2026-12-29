@@ -89,6 +89,39 @@ func TestTextInputs(t *testing.T) {
 	}
 }
 
+func TestBorrowedComparisons(t *testing.T) {
+	var a, b bool
+	boxed := func() any { t.Fatal("boxed text read"); return nil }
+	bind := func(x sql.Expr) (Input, error) {
+		if id, ok := x.(*sql.Ident); ok && id.Name == "a" {
+			return Input{Kind: kindText, Read: boxed, Text: func() (string, bool) { return "Ada", a }}, nil
+		}
+		return Input{Kind: kindText, Read: boxed, Text: func() (string, bool) { return "ada", b }}, nil
+	}
+	for query, want := range map[string][4]any{
+		"a = b":                          {nil, nil, nil, false},
+		"a COLLATE NOCASE = b":           {nil, nil, nil, true},
+		"'Ada' = a":                      {nil, true, nil, true},
+		"a IS b":                         {true, false, false, false},
+		"a IS NOT b COLLATE NOCASE":      {false, true, true, false},
+		"(a COLLATE NOCASE, 2) > (b, 1)": {nil, nil, nil, true},
+	} {
+		t.Run(query, func(t *testing.T) {
+			p, err := Compile(sql.MustParseExprString(query), bind)
+			require.NoError(t, err)
+			run := p.Runner()
+			for i, expected := range want {
+				a, b = i&1 != 0, i&2 != 0
+				got, err := run(nil)
+				require.NoError(t, err)
+				require.Equal(t, expected, got)
+			}
+			require.Zero(t, testing.AllocsPerRun(100, func() { _, err = run(nil) }))
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestOrder(t *testing.T) {
 	for _, tc := range []struct {
 		a, b       any

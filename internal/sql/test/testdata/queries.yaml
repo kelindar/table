@@ -38,6 +38,10 @@
     - sql: >-
         SELECT n AS a FROM samples WHERE word LIKE 'a!%' ESCAPE '!' ORDER BY n
     - sql: >-
+        SELECT n, 'b'=word COLLATE NOCASE AS eq, word IS word AS same,
+        word IS DISTINCT FROM 'a' AS diff, (word COLLATE NOCASE,n) < ('b',3) AS lt
+        FROM samples ORDER BY n
+    - sql: >-
         SELECT n AS a FROM samples WHERE word COLLATE NOCASE = 'b' ORDER BY n
     - sql: >-
         SELECT n AS a FROM samples ORDER BY word COLLATE NOCASE,n

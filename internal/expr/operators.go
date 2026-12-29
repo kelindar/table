@@ -254,7 +254,10 @@ func (v term) arithmetic() bool         { return numeric(v.kind) || v.kind == ki
 func (t *translator) combine(op sql.Token, kind string, a, b term) term {
 	v := term{kind: kind, eval: fuse(op, kind, a, b, false)}
 	if v.eval == nil {
-		return t.boxedOp(op, kind, a, b)
+		if kind == kindBoolean {
+			return term{kind: kind, eval: compareStep(op, a, b, false)}
+		}
+		return boxedOp(op, kind, a, b)
 	}
 	if a.eval == nil && b.eval == nil && a.run == nil && b.run == nil {
 		if x, err := v.boxed(nil); err == nil && x != nil {
@@ -264,8 +267,7 @@ func (t *translator) combine(op sql.Token, kind string, a, b term) term {
 	return v
 }
 
-func (t *translator) boxedOp(op sql.Token, kind string, a, b term) term {
-	nocase := a.fold(&b)
+func boxedOp(op sql.Token, kind string, a, b term) term {
 	return term{kind: kind, run: func(f *frame) (any, error) {
 		x, err := a.read(f)
 		if err != nil || x == nil {
@@ -275,19 +277,15 @@ func (t *translator) boxedOp(op sql.Token, kind string, a, b term) term {
 		if err != nil || y == nil {
 			return nil, err
 		}
-		switch kind {
-		case kindInteger, kindNumber:
+		if kind != kindText {
 			return arithmetic(op, x, y)
-		case kindText:
-			a, ok := x.(string)
-			b, valid := y.(string)
-			if !ok || !valid {
-				return nil, fmt.Errorf("concatenation requires text")
-			}
-			return a + b, nil
-		default:
-			return compareValues(op, x, y, nocase)
 		}
+		left, ok := x.(string)
+		right, valid := y.(string)
+		if !ok || !valid {
+			return nil, fmt.Errorf("concatenation requires text")
+		}
+		return left + right, nil
 	}}
 }
 

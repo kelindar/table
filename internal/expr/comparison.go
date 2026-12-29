@@ -119,8 +119,8 @@ func dynamicList(a term, items []term, negate bool) term {
 				known = false
 				continue
 			}
-			eq, err := compareValues(sql.EQ, x, y, a.fold(b))
-			if err != nil || eq == true {
+			c, err := ordered(x, y, a.fold(b), true)
+			if err != nil || c == 0 {
 				return scalar{truth: !negate, valid: true}, err
 			}
 		}
@@ -190,14 +190,9 @@ func membership[T comparable](a term, items []term, negate bool, read func(*fram
 }
 
 func (t *translator) identity(op sql.Token, a, b term) (term, error) {
-	if b.kind == kindBoolean && numeric(a.kind) {
-		if _, ok := b.literal(); ok {
-			truth, err := t.operation(sql.NE, a, term{kind: kindInteger, value: int64(0)})
-			if err != nil {
-				return term{}, err
-			}
-			a = truth
-		}
+	// IS TRUE and IS FALSE test numeric truth rather than equality to 1 or 0.
+	if _, literal := b.literal(); literal && b.kind == kindBoolean && numeric(a.kind) {
+		a = t.combine(sql.NE, kindBoolean, a, term{kind: kindInteger, value: int64(0)})
 	}
 	if a.kind != kindNull && b.kind != kindNull {
 		var err error
@@ -211,21 +206,7 @@ func (t *translator) identity(op sql.Token, a, b term) (term, error) {
 	} else {
 		op = sql.EQ
 	}
-	nocase := a.fold(&b)
-	return term{kind: kindBoolean, run: func(f *frame) (any, error) {
-		x, err := a.read(f)
-		if err != nil {
-			return nil, err
-		}
-		y, err := b.read(f)
-		if err != nil {
-			return nil, err
-		}
-		if x == nil || y == nil {
-			return (x == nil && y == nil) == (op == sql.EQ), nil
-		}
-		return compareValues(op, x, y, nocase)
-	}}, nil
+	return term{kind: kindBoolean, eval: compareStep(op, a, b, true)}, nil
 }
 
 // Resolve mixed numeric types without rounding the integer. A false
@@ -294,14 +275,6 @@ func CompareNoCase(a, b string) int {
 		}
 	}
 	return cmp.Compare(0, len(b))
-}
-
-func compareValues(op sql.Token, x, y any, nocase bool) (any, error) {
-	c, err := ordered(x, y, nocase, op == sql.EQ || op == sql.NE)
-	if err != nil {
-		return nil, err
-	}
-	return Compare(op, c, 0), nil
 }
 
 // Different storage classes compare unequal. For ordering only text has a
@@ -392,14 +365,22 @@ func (t *translator) rowComparison(op sql.Token, parts []term, n int) (term, err
 	if op != sql.LT && op != sql.GT && op != sql.LE && op != sql.GE {
 		return term{}, fmt.Errorf("invalid row comparison")
 	}
-	steps := make([]evaluator, n)
+	// Equal prefixes leave a scalar comparison, including constant folding.
+	steps := make([]evaluator, n-1)
 	for i := range steps {
 		a, b := parts[i], parts[i+n]
 		right, err := comparisonOperand(a, b)
 		if err != nil {
 			return term{}, err
 		}
-		steps[i] = orderStep(a, right, i == n-1)
+		steps[i] = fuse(0, "ordering", a, right, false)
+		if steps[i] == nil {
+			steps[i] = compareStep(0, a, right, false)
+		}
+	}
+	last, err := t.comparison(op, parts[n-1], parts[2*n-1])
+	if err != nil {
+		return term{}, err
 	}
 	return term{kind: kindBoolean, eval: func(f *frame) (scalar, error) {
 		for _, step := range steps {
@@ -411,38 +392,54 @@ func (t *translator) rowComparison(op sql.Token, parts []term, n int) (term, err
 				return scalar{truth: Compare(op, v.i, 0), valid: true}, nil
 			}
 		}
-		return scalar{truth: op == sql.LE || op == sql.GE, valid: true}, nil
+		return last.readScalar(f)
 	}}, nil
 }
 
-// Decide each pair independently so a mixed key can still use unboxed
-// numbers and borrowed text. Later columns run only after an equal pair.
-func orderStep(a, b term, last bool) evaluator {
-	if eval := fuse(0, "ordering", a, b, false); eval != nil {
-		return eval
-	}
+// Row ordering needs a three-way result. Scalar comparisons use the same
+// readers but apply an operator, with IS treating NULL as a comparable value.
+func compareStep(op sql.Token, a, b term, identity bool) evaluator {
 	fold := a.fold(&b)
-	if a.text != nil && !fold {
-		if read := b.textReader(); read != nil {
-			return func(*frame) (scalar, error) {
-				x, ok := a.text()
-				y, valid := read()
-				return scalar{i: int64(strings.Compare(x, y)), valid: ok && valid}, nil
-			}
-		}
+	if left, right := a.textReader(), b.textReader(); left != nil && right != nil {
+		return textStep(op, left, right, fold, identity)
 	}
 	return func(f *frame) (scalar, error) {
 		x, err := a.read(f)
-		if err != nil || last && x == nil {
+		if err != nil || op != 0 && !identity && x == nil {
 			return scalar{}, err
 		}
 		y, err := b.read(f)
 		if err != nil || x == nil || y == nil {
-			return scalar{}, err
+			return scalar{truth: (x == nil && y == nil) == (op == sql.EQ), valid: identity}, err
 		}
-		c, err := ordered(x, y, fold, false)
-		return scalar{i: int64(c), valid: err == nil}, err
+		c, err := ordered(x, y, fold, op == sql.EQ || op == sql.NE)
+		return comparisonResult(op, c), err
 	}
+}
+
+func textStep(op sql.Token, left, right func() (string, bool), fold, identity bool) evaluator {
+	compare := strings.Compare
+	if fold {
+		compare = CompareNoCase
+	}
+	return func(*frame) (scalar, error) {
+		x, ok := left()
+		if !ok && !identity {
+			return scalar{}, nil
+		}
+		y, valid := right()
+		if !ok || !valid {
+			return scalar{truth: (ok == valid) == (op == sql.EQ), valid: identity}, nil
+		}
+		return comparisonResult(op, compare(x, y)), nil
+	}
+}
+
+func comparisonResult(op sql.Token, c int) scalar {
+	if op == 0 {
+		return scalar{i: int64(c), valid: true}
+	}
+	return scalar{truth: Compare(op, c, 0), valid: true}
 }
 
 func (a *term) textReader() func() (string, bool) {
