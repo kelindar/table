@@ -320,23 +320,34 @@ func (p *Plan) Add(row *table.RowReader) error {
 		p.counts[index]++
 		return nil
 	}
+	return p.reduce(row, index*len(p.aggregates))
+}
+
+func (p *Plan) reduce(row *table.RowReader, base int) error {
 	for i := range p.aggregates {
 		a := &p.aggregates[i]
 		if a.filter > 0 && !p.filters[a.filter-1].accepts(row, i) {
 			continue
 		}
-
-		slot := index*len(p.aggregates) + i
+		state := &p.states[base+i]
 		if a.input < 0 { // COUNT(*)
-			p.states[slot].count++
+			state.count++
 			continue
 		}
-		value := p.value(row, a.input)
+		v := p.value(row, a.input)
 		var err error
-		if p.numeric {
-			err = p.states[slot].addNumeric(a, value)
-		} else {
-			err = p.addValue(row, slot, a, value)
+		switch {
+		case !p.numeric:
+			err = p.addValue(row, base+i, a, v)
+		case v.Valid:
+			state.count++
+			switch {
+			case a.step == nil: // COUNT(column)
+			case a.reducer.input == numericInput:
+				err = state.sum(a, v)
+			default:
+				state.extremum(a, *v)
+			}
 		}
 		if err != nil {
 			return err
@@ -457,22 +468,6 @@ func (p *Plan) load(row *table.RowReader, slot int, v *record.Value) *record.Val
 		*v = record.ReadValue(*f, row)
 	}
 	return v
-}
-
-func (s *accumulator) addNumeric(a *aggregate, v *record.Value) error {
-	if !v.Valid {
-		return nil
-	}
-	s.count++
-	switch {
-	case a.step == nil: // COUNT(column)
-		return nil
-	case a.reducer.input == numericInput:
-		return s.sum(a, v)
-	default:
-		s.extremum(a, *v)
-		return nil
-	}
 }
 
 func (p *Plan) addValue(row *table.RowReader, slot int, a *aggregate, value *record.Value) error {
