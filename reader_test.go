@@ -240,6 +240,11 @@ func TestBoundCheckpoint(t *testing.T) {
 	defs := mustFields(Schema{"n": integerType, "x": realType})
 	var reader RowReader
 	reader.Reset(Row{schema: defs, base: blocks.Ref{Block: &block}})
+	raw, ok := reader.Get[codec.IntegerRow]("")
+	require.True(t, ok)
+	var nums [3]int64
+	require.True(t, raw.Decode([]string{`"n":`}, &nums))
+	assert.Equal(t, int64(math.MinInt64), nums[0])
 	n, ok := reader.Get[codec.BoundInteger]("n")
 	require.True(t, ok)
 	assert.Equal(t, codec.BoundInteger(math.MinInt64), n)

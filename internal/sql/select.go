@@ -266,7 +266,7 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 	}
 	if b.mode == directSelect && stmt.Access.Before != nil && len(n.GroupByExprs) == 1 {
 		if id, ok := n.GroupByExprs[0].(*ast.Ident); ok {
-			b.group = id.Name
+			b.shared = id.Name
 		}
 	}
 	reuse := cache != nil && cache.projection.out.Columns != nil
@@ -278,7 +278,7 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 	b.filters = nil
 	if b.mode == directSelect && b.schema != nil && s.groups == nil && n.WhereExpr != nil && len(n.OrderingTerms) > 0 {
 		if id, ok := n.OrderingTerms[0].X.(*ast.Ident); ok {
-			b.seek = id.Name
+			b.shared = id.Name
 		}
 	}
 	optimize := b.meter == nil || b.meter.Observe
@@ -290,7 +290,7 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 		q.Seek = *s.seek
 		input := binder{schema: b.schema, args: b.args}
 		if input.bounds(q, n.WhereExpr) {
-			b.push, b.seek = false, ""
+			b.push, b.shared = false, ""
 			s.order, b.args = &q.Seek, input.args
 			return nil, s.page(b, n)
 		}
@@ -298,7 +298,9 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 	filterArgs := b.args
 	ids, err := b.bindAccess(ctx, stmt.Access, scratch)
 	b.push = false
-	b.seek = ""
+	if s.groups == nil {
+		b.shared = ""
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -350,10 +352,10 @@ func (s *selection) project(ctx context.Context, b *binder, n *ast.SelectStateme
 		s.fields, err = b.Project(ctx, n.Columns, &s.out)
 		if b.schema != nil && b.mode == directSelect {
 			s.direct = planScan(s.fields)
-		}
-		if b.schema != nil && b.mode == directSelect && len(n.OrderingTerms) == 0 && stmt.Access.IDs == nil {
-			s.stream = true
-			s.wide = planWide(s.fields)
+			s.stream = len(n.OrderingTerms) == 0 && stmt.Access.IDs == nil
+			if s.stream {
+				s.wide = planWide(s.fields)
+			}
 		}
 	}
 	return err
@@ -559,15 +561,8 @@ func (r *ranking) keepText(slot int, text string) string {
 // slot. In particular, vector distances need only one numeric read.
 func (r *ranking) candidate(b *binder, id string, reader *table.RowReader) []record.Value {
 	f := &r.terms[0]
-	var key record.Value
-	switch {
-	case b.key.name != "" && b.key.name == f.Name:
-		key = b.key.value
-	case f.Number != nil:
-		key.Real, key.Valid = f.Number(reader)
-	case f.Integer != nil:
-		key.Int, key.Valid = f.Integer(reader)
-	default:
+	key := b.key.value
+	if b.key.name == "" || b.key.name != f.Name {
 		key = f.Borrow(reader)
 	}
 	if len(r.terms) > 1 {

@@ -48,9 +48,14 @@ func TestGroupAllocations(t *testing.T) {
 func TestExtrema(t *testing.T) {
 	var score int
 	p := Plan{
-		inputs:     []record.Expression{{Name: "score", Kind: "number", Number: func(*table.RowReader) (float64, bool) { return float64(score), score != 0 }}},
-		aggregates: []aggregate{{reducer: reducers.Lookup("min"), kind: "number"}, {reducer: reducers.Lookup("max"), kind: "number"}},
-		states:     make([]accumulator, 2),
+		inputs: []record.Expression{{Name: "score", Kind: "number", Number: func(*table.RowReader) (float64, bool) { return float64(score), score != 0 }}},
+		aggregates: []aggregate{
+			{reducer: reducers.Lookup("min"), kind: "number"},
+			{reducer: reducers.Lookup("max"), kind: "number"},
+			{reducer: reducers.Lookup("count")},
+			{reducer: reducers.Lookup("count"), input: -1},
+		},
+		states: make([]accumulator, 4),
 	}
 	for range 2 {
 		require.NoError(t, p.Init(&limit.Meter{Verbose: true}))
@@ -62,6 +67,8 @@ func TestExtrema(t *testing.T) {
 		assert.Equal(t, 1.0, p.states[0].Real)
 		assert.Equal(t, 257.0, p.states[1].Real)
 		assert.Equal(t, int64(257), p.states[0].count)
+		assert.Equal(t, int64(257), p.states[2].count)
+		assert.Equal(t, int64(258), p.states[3].count)
 		p.Reset()
 	}
 }

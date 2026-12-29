@@ -61,22 +61,15 @@ func (f Expression) Value(row *table.RowReader) any {
 
 // Missing tests SQL NULL without materializing text, vectors or numbers.
 func (f Expression) Missing(r *table.RowReader) bool {
-	var ok bool
 	switch {
-	case f.Number != nil:
-		_, ok = f.Number(r)
-	case f.Integer != nil:
-		_, ok = f.Integer(r)
-	case f.Kind == textKind && f.Name != "":
-		_, ok = Text(r, f.Name)
-	case f.DirectBlob():
-		_, ok = r.Get[codec.Blob](f.Name)
 	case f.Kind == vectorKind && f.Name != "":
-		_, ok = r.Get[simd.Packed](f.Name)
+		_, ok := r.Get[simd.Packed](f.Name)
+		return !ok
+	case f.Number != nil || f.Integer != nil || f.BorrowedKey() || f.Name == "_id":
+		return !f.Borrow(r).Valid
 	default:
 		return f.Read(r) == nil
 	}
-	return !ok
 }
 
 // Each slot has a fixed SQL type. Keep numbers unboxed and use comparable

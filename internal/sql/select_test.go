@@ -166,6 +166,8 @@ func TestRankCutoff(t *testing.T) {
 	mustRun(t, e, "CREATE TABLE scores (score REAL, tag TEXT)")
 	mustRun(t, e, "INSERT INTO scores(score) VALUES (3),(-2),(3),(3),(1)")
 	mustRun(t, e, "INSERT INTO scores(tag) VALUES ('a'),('b'),('c')")
+	query := "SELECT score,count(*) FROM scores WHERE tag='b' OR score+1>2 GROUP BY score ORDER BY score"
+	require.Equal(t, []any{nil, int64(1), 3.0, int64(3)}, mustRun(t, e, query).Values)
 	for _, order := range []string{"ASC NULLS LAST", "ASC NULLS FIRST", "DESC NULLS FIRST", "DESC NULLS LAST"} {
 		t.Run(order, func(t *testing.T) {
 			query := "SELECT _id, score FROM scores ORDER BY score " + order
@@ -187,6 +189,7 @@ func TestOrderedPages(t *testing.T) {
 		query string
 		want  []any
 	}{
+		{"SELECT n,tag FROM page WHERE tag IS NULL OR tag>'b' ORDER BY tag", []any{int64(2), nil, int64(1), "c", int64(2), "d"}},
 		{"SELECT tag AS label,n FROM page ORDER BY 2,label COLLATE NOCASE NULLS LAST", []any{"A", int64(1), "b", int64(1), "c", int64(1), "d", int64(2), nil, int64(2)}},
 		{"SELECT n,tag FROM page ORDER BY tag COLLATE NOCASE NULLS LAST,-n", []any{int64(1), "A", int64(1), "b", int64(1), "c", int64(2), "d", int64(2), nil}},
 		{"SELECT n,count(*) AS size FROM page GROUP BY n ORDER BY size DESC,1", []any{int64(1), int64(3), int64(2), int64(2)}},

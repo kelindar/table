@@ -276,11 +276,16 @@ func (s *Store) maintain() {
 		if err != nil {
 			return
 		}
+		now := int64(time.Since(s.started))
 		for i := range tables {
+			t := tables[(start+i)%len(tables)]
+			if t.sleepUntil.Load() > now {
+				continue
+			}
 			select {
 			case <-ctx.Done():
 				return
-			case pool.Jobs <- tables[(start+i)%len(tables)]:
+			case pool.Jobs <- t:
 			}
 		}
 	}

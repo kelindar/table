@@ -22,21 +22,36 @@ type maintenance struct {
 	refreshBudget, compactBudget time.Duration
 }
 
-func (m *maintenance) observeHistory(versioned bool, released Version) {
-	if released != 0 && released != m.released {
-		m.sweepAt = time.Time{}
+func (t *Table) observeHistory(versioned bool, released Version) {
+	if released != 0 && released != t.released {
+		t.requestSweep()
 	}
-	m.versioned, m.released = versioned, released
+	t.versioned, t.released = versioned, released
+}
+
+func (t *Table) requestSweep() {
+	t.sweepAt = time.Time{}
+	t.sleepUntil.Store(0)
+}
+
+// The dispatcher only needs a hint. The worker checks the deadline again
+// under storageGate, which also serializes waking and releasing a pin.
+func (t *Table) deferSleepingPoll() {
+	t.sleepUntil.Store(int64(t.sweepDeadline(true).Sub(t.store.started)))
 }
 
 // Keep the hourly deadline across sleep/wake cycles. Sleeping tables sweep
 // daily, but a zero deadline always requests immediate cleanup.
-func (m *maintenance) sweepDue(sleeping bool) bool {
+func (m *maintenance) sweepDeadline(sleeping bool) time.Time {
 	deadline := m.sweepAt
 	if sleeping && !deadline.IsZero() {
 		deadline = deadline.Add(23 * time.Hour)
 	}
-	return !time.Now().Before(deadline)
+	return deadline
+}
+
+func (m *maintenance) sweepDue(sleeping bool) bool {
+	return !time.Now().Before(m.sweepDeadline(sleeping))
 }
 
 func (m *maintenance) due(segments int) bool {
@@ -78,7 +93,9 @@ func (t *Table) maintain(ctx context.Context) {
 	}()
 	// A hibernated handle can release a version without loading its rows.
 	if !t.isActive() {
-		t.backgroundCompact(ctx, t.compact)
+		if t.backgroundCompact(ctx, t.compact) {
+			t.deferSleepingPoll()
+		}
 		return
 	}
 	// Local access keeps rows resident but says nothing about remote changes.
@@ -155,6 +172,7 @@ func (t *Table) hibernate(ctx context.Context) {
 	}
 	t.wal = nil
 	t.replaceRows(nil, row.Index{})
+	t.deferSleepingPoll()
 	t.known = nil
 	t.checkpoint, t.clock, t.shards = "", stamp{}, nil
 	t.held = 0
@@ -212,7 +230,7 @@ func (t *Table) backgroundCompact(ctx context.Context, run func(context.Context)
 			err = fmt.Errorf("table: compaction panic: %v", v)
 		}
 		if err != nil {
-			t.sweepAt = time.Time{}
+			t.requestSweep()
 			t.recordCompaction(err)
 		}
 	}()
@@ -254,7 +272,7 @@ func (t *Table) compact(ctx context.Context) error {
 	t.sweepAt = time.Now().Add(time.Hour)
 	t.held = len(plan.Names) - len(names)
 	if t.versioned && len(names) >= checkpointSegmentLimit && t.held == 0 {
-		t.sweepAt = time.Time{} // Retire the now-empty coverage list on the next poll.
+		t.requestSweep() // Retire the now-empty coverage list on the next poll.
 	}
 	return nil
 }

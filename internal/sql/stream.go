@@ -312,24 +312,19 @@ func (s *rowStream) ScanColumn(ctx driver.ScanContext, i int, dest any) error {
 
 func (s *rowStream) scanBlob(ctx driver.ScanContext, i int, dest any) error {
 	name := s.fields[i].Name
+	data, valid := s.reader.Get[codec.Blob](name)
+	if !valid {
+		return sql.ConvertAssign(ctx, dest, nil)
+	}
 	if ptr, ok := dest.(*[]byte); ok && ptr != nil {
-		data, valid := s.reader.Get[codec.Blob](name)
-		if !valid {
-			*ptr = nil
-			return nil
-		}
 		*ptr = append([]byte{}, data.Bytes...)
 		return nil
 	}
 	if ptr, ok := dest.(*sql.RawBytes); ok && ptr != nil {
-		data, valid := s.reader.Get[codec.Blob](name)
-		switch {
-		case !valid:
-			*ptr = nil
-		case data.Private && s.scan.blobs == 1:
+		if data.Private && s.scan.blobs == 1 {
 			raw := data.Bytes
 			*ptr = raw[:len(raw):len(raw)]
-		default:
+		} else {
 			// Keep shared storage immutable, even if the caller edits RawBytes.
 			if s.raw == nil {
 				s.raw = []byte{}
@@ -340,7 +335,7 @@ func (s *rowStream) scanBlob(ctx driver.ScanContext, i int, dest any) error {
 		}
 		return nil
 	}
-	return sql.ConvertAssign(ctx, dest, s.blob(i, name))
+	return sql.ConvertAssign(ctx, dest, s.boxBlob(i, data))
 }
 
 func (s *rowStream) project(dest []driver.Value) error {
@@ -385,6 +380,10 @@ func (s *rowStream) blob(i int, name string) any {
 	if !ok {
 		return nil
 	}
+	return s.boxBlob(i, data)
+}
+
+func (s *rowStream) boxBlob(i int, data codec.Blob) any {
 	raw := data.Bytes
 	// A single BLOB cannot alias a sibling BLOB. Limit the
 	// borrowed slice to this value, including its capacity.
@@ -394,33 +393,31 @@ func (s *rowStream) blob(i int, name string) any {
 		}
 		return s.borrowed
 	}
+	return s.copyBlob(i, raw)
+}
+
+// Keep two lengths per column. Next ends the previous borrow, so both
+// boxed headers can reuse the same backing array.
+func (s *rowStream) copyBlob(i int, raw []byte) any {
 	if len(s.values) != 2*len(s.fields) {
 		s.values = make([]any, 2*len(s.fields))
 	}
-	// Keep two boxed lengths for alternating payload sizes. Both
-	// headers can share storage because Next ends the previous borrow.
-	i *= 2
-	buf, ok := s.values[i].([]byte)
-	if ok && len(buf) == len(raw) {
-		copy(buf, raw)
-		return s.values[i]
+	pair := s.values[2*i : 2*i+2]
+	buf := []byte{}
+	for j, value := range pair {
+		if prev, ok := value.([]byte); ok {
+			if len(prev) == len(raw) {
+				copy(prev, raw)
+				pair[0], pair[j] = value, pair[0]
+				return value
+			}
+			if cap(prev) > cap(buf) {
+				buf = prev
+			}
+		}
 	}
-	prev, valid := s.values[i+1].([]byte)
-	if valid && len(prev) == len(raw) {
-		copy(prev, raw)
-		s.values[i], s.values[i+1] = s.values[i+1], s.values[i]
-		return s.values[i]
-	}
-	if cap(prev) > cap(buf) {
-		buf = prev
-	}
-	if buf == nil || cap(buf) < len(raw) {
-		buf = make([]byte, len(raw))
-	}
-	buf = buf[:len(raw)]
-	copy(buf, raw)
-	s.values[i+1], s.values[i] = s.values[i], buf
-	return s.values[i]
+	pair[1], pair[0] = pair[0], append(buf[:0], raw...)
+	return pair[0]
 }
 
 func (s *rowStream) advance(ctx context.Context) error {

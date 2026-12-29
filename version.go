@@ -3,7 +3,6 @@ package table
 import (
 	"context"
 	"slices"
-	"time"
 	"weak"
 
 	"github.com/kelindar/table/internal/checkpoint"
@@ -88,7 +87,7 @@ func (t *Table) changeVersion(ctx context.Context, remove Version) (Version, err
 		ok, err := t.publishRoot(ctx, etag, root)
 		switch {
 		case err != nil:
-			t.sweepAt = time.Time{} // Publication may have left an unreachable proposal.
+			t.requestSweep() // Publication may have left an unreachable proposal.
 			return 0, err
 		case ok:
 			if remove != 0 {

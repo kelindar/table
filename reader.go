@@ -122,10 +122,11 @@ func (r *RowReader) Get[T any](field string) (T, bool) {
 	row := &r.row
 	switch any(zero).(type) {
 	case codec.IntegerRow:
-		if row.base.Block == nil && row.stored() && row.payload[0] == '{' {
-			return native[T](codec.IntegerRow(codec.Borrow(row.payload)), true)
+		if row.hasEdits() {
+			return zero, false
 		}
-		return zero, false
+		doc, err := row.unpack(&r.buf)
+		return native[T](codec.IntegerRow(codec.Borrow(doc)), err == nil && len(doc) > 0)
 	case codec.BoundInteger:
 		n, ok := row.read[int64](field, &r.buf, true)
 		return native[T](codec.BoundInteger(n), ok)

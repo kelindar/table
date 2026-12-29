@@ -307,6 +307,20 @@ func TestOrderEdits(t *testing.T) {
 	require.Equal(t, "cdbae", read(open()))
 }
 
+func TestOrderScale(t *testing.T) {
+	for rows, limit := range map[int]int{1024: 128, 65536: 256, 1000000: 2048} {
+		items := &Table{ordered: &orderDelta{ids: make(map[string]struct{})}}
+		items.columns.Visible = rows
+		for i := range limit {
+			items.changeOrder(fmt.Sprint(i))
+		}
+		items.changeOrder("0")
+		require.NotNil(t, items.ordered)
+		items.changeOrder("extra")
+		require.Nil(t, items.ordered)
+	}
+}
+
 func TestOrderEditLimit(t *testing.T) {
 	items := benchmarkReadTable()
 	items.initColumns()
@@ -315,7 +329,7 @@ func TestOrderEditLimit(t *testing.T) {
 	_, release, err := items.orderedCursor(ctx, q)
 	require.NoError(t, err)
 	release()
-	for i := range maxOrderEdits + 1 {
+	for i := range minOrderEdits + 1 {
 		id := fmt.Sprintf("row-%04d", i)
 		require.NoError(t, items.apply(mutation{ID: id, Field: nameField, Value: cell{Type: items.fields[nameField].Kind, Text: "edited name"}, Stamp: stamp{Physical: 2, Actor: "edit"}}))
 	}
@@ -432,7 +446,19 @@ func TestOrderEviction(t *testing.T) {
 	require.Same(t, first, open(a))
 	open(c)
 	require.Same(t, first, open(a))
-	require.NotSame(t, second, open(b))
+	replacement := open(b)
+	require.NotSame(t, second, replacement)
+	require.NoError(t, items.apply(mutation{ID: "row-0001", Field: nameField, Value: cell{Type: items.fields[nameField].Kind, Text: "aaa"}, Stamp: stamp{Physical: 2, Actor: "edit"}}))
+	for _, idx := range []*orderedIndex{first, replacement, first} {
+		next, release, err := items.orderedCursor(t.Context(), &column.Seek{Field: nameField, Text: true, ReverseID: idx.reverseID})
+		require.NoError(t, err)
+		r, ok := next()
+		release()
+		require.True(t, ok)
+		require.Equal(t, "row-0001", r.ID())
+		require.Nil(t, items.view.Load())
+		require.Same(t, idx, items.ordered.view.Load().order.base)
+	}
 }
 
 func TestOrderPartition(t *testing.T) {
@@ -474,7 +500,7 @@ func TestOrderAfterWrite(t *testing.T) {
 	items := orderedTable(t)
 	ctx := t.Context()
 	q := &column.Seek{Field: "n", Probe: true, Desc: true}
-	for i := range maxOrderEdits + 5 {
+	for i := range minOrderEdits + 5 {
 		id := fmt.Sprintf("item%03d", i)
 		writeValues(t, items, ctx, id, map[string]any{"n": i})
 		next, release, err := items.orderedCursor(ctx, q)
@@ -488,6 +514,36 @@ func TestOrderAfterWrite(t *testing.T) {
 		release()
 		require.True(t, ok)
 		require.Equal(t, id, row.ID())
+	}
+}
+
+func BenchmarkOrderPair(b *testing.B) {
+	items, id := seedOrder(b)
+	ctx := b.Context()
+	q := &column.Seek{Field: "n", Desc: true}
+	read := func() string {
+		next, release, err := items.orderedCursor(ctx, q)
+		if err != nil {
+			b.Fatal(err)
+		}
+		first, _ := next()
+		release()
+		q.ReverseID = !q.ReverseID
+		return first.ID()
+	}
+	read()
+	read()
+	i := 10000
+	b.ReportAllocs()
+	for b.Loop() {
+		i++
+		row, r := items.Write(ctx, id, func(row *Row) error { return row.Set("n", i) })
+		if row.ID() == "" {
+			b.Fatal(r.Wait())
+		}
+		if first, second := read(), read(); first != id || second != id {
+			b.Fatal("stale ordering")
+		}
 	}
 }
 

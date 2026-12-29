@@ -71,7 +71,7 @@ func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Mat
 					return
 				}
 				ref, payload := s.at(hit.location)
-				if !yield(Match{Row: t.recordRow(ref.ID, payload, &ref), Distance: hit.key}, nil) {
+				if !yield(Match{Row: t.recordRow(ref.ID, payload, &ref), Distance: 1 - float64(hit.key)}, nil) {
 					return
 				}
 			}
@@ -113,7 +113,7 @@ func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Mat
 	}
 }
 
-func (s scan) vectorHits(ctx context.Context, field string, d definition, q simd.Cosine) ([]entry[float64], error) {
+func (s scan) vectorHits(ctx context.Context, field string, d definition, q simd.Cosine) ([]entry[float32], error) {
 	s.vector = field
 	count := len(s.delta)
 	for _, p := range s.pages {
@@ -121,7 +121,7 @@ func (s scan) vectorHits(ctx context.Context, field string, d definition, q simd
 			count += min(p.visible.Count(), values.Valid.Count())
 		}
 	}
-	hits := make([]entry[float64], 0, count)
+	hits := make([]entry[float32], 0, count)
 	switch d.Kind.VectorWidth() {
 	case 4:
 		return s.scanVectors(ctx, hits, d, q, floats.NewQ4)
@@ -132,7 +132,7 @@ func (s scan) vectorHits(ctx context.Context, field string, d definition, q simd
 	}
 }
 
-func (s *scan) scanVectors[V floats.Vector](ctx context.Context, hits []entry[float64], d definition, q simd.Cosine, newRow func(int, ...[]byte) V) ([]entry[float64], error) {
+func (s *scan) scanVectors[V floats.Vector](ctx context.Context, hits []entry[float32], d definition, q simd.Cosine, newRow func(int, ...[]byte) V) ([]entry[float32], error) {
 	const batchSize = 256
 	query := q.Query(int(d.Kind.VectorWidth()))
 	var rows [batchSize]V
@@ -184,23 +184,26 @@ func (s *scan) scanVectors[V floats.Vector](ctx context.Context, hits []entry[fl
 	return hits, ctx.Err()
 }
 
-func appendScores(hits []entry[float64], locations []location, scores []float32) []entry[float64] {
+func appendScores(hits []entry[float32], locations []location, scores []float32) []entry[float32] {
 	for i, score := range scores {
 		if !math.IsNaN(float64(score)) {
-			hits = append(hits, entry[float64]{1 - float64(score), locations[i]})
+			hits = append(hits, entry[float32]{score, locations[i]})
 		}
 	}
 	return hits
 }
 
 // Heapify in place. Only ties and yielded rows need to resolve their IDs.
-func (v *snapshotRows) nearest(hits []entry[float64]) iter.Seq[entry[float64]] {
+func (v *snapshotRows) nearest(hits []entry[float32]) iter.Seq[entry[float32]] {
 	return heap.Ordered(hits, func(i, j int) bool {
 		a, b := hits[i], hits[j]
-		if a.key == b.key {
+		// Keep batch scores at their original width. Compare the exact
+		// distances exposed to callers, including ties near zero cosine.
+		left, right := 1-float64(a.key), 1-float64(b.key)
+		if left == right {
 			return v.id(a.location) < v.id(b.location)
 		}
-		return a.key < b.key
+		return left < right
 	})
 }
 
