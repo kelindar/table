@@ -610,34 +610,21 @@ func (out *Result) ColumnCollation(x ast.Expr) expr.Collation {
 	if out == nil || out.Collations == nil {
 		return 0
 	}
-	for {
-		switch n := x.(type) {
-		case *ast.ParenExpr:
-			x = n.X
-		case *ast.Ident:
-			if i := slices.Index(out.Columns, n.Name); i >= 0 {
-				return out.Collations.At(i)
-			}
-			return 0
-		default:
-			return 0
+	if id, ok := expr.Unparen(x).(*ast.Ident); ok {
+		if i := slices.Index(out.Columns, id.Name); i >= 0 {
+			return out.Collations[i]
 		}
 	}
+	return 0
 }
 
 // SortExpr separates an explicit collation from its operand. Parentheses
 // around a COLLATE clause do not change which comparison it applies to.
 func SortExpr(x ast.Expr, r *Result) (ast.Expr, expr.Collation, error) {
-	inner := x
-	for {
-		switch n := inner.(type) {
-		case *ast.ParenExpr:
-			inner = n.X
-		case *ast.CollateExpr:
-			c, err := expr.ParseCollation(n.Collation.Name.Name)
-			return n.X, c, err
-		default:
-			return x, r.ColumnCollation(inner), nil
-		}
+	inner := expr.Unparen(x)
+	if n, ok := inner.(*ast.CollateExpr); ok {
+		c, err := expr.ParseCollation(n.Collation.Name.Name)
+		return n.X, c, err
 	}
+	return x, r.ColumnCollation(inner), nil
 }

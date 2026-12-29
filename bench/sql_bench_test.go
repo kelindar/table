@@ -77,6 +77,7 @@ func BenchmarkSQL(b *testing.B) {
 		{"id-intersect", "SELECT COUNT(*) FROM items WHERE _id=? AND _id IN ('" + strings.Join(list, "','") + "',?)", 1},
 		{"fold", "SELECT SUM(score+(2+3)*(7-4)) FROM items", 514500},
 		{"strings", "SELECT length(lower(?))", 5},
+		{"keyset-or", "SELECT score FROM items WHERE (name>'row-899') OR ((name='row-899') AND (_id>'')) ORDER BY name,_id LIMIT 1", 899},
 		{"keyset", "SELECT COUNT(*) FROM items WHERE (score,_id) > (899,'')", 101},
 		{"glob", "SELECT COUNT(*) FROM items WHERE name GLOB 'row-9[0-9][0-9]'", 100},
 		{"stats", "SELECT variance(score)+median(score)-499.75 FROM items", 83333},

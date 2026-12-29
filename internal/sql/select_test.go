@@ -229,6 +229,7 @@ func TestKeysetPages(t *testing.T) {
 			all := mustRun(t, e, prefix+field+" IS NOT NULL"+order).Values
 			tuple := mustPrepare(t, prefix+"("+field+",_id) "+tc.op+" (?,?)"+order+" LIMIT 2")
 			expanded := mustPrepare(t, prefix+field+tc.op+"? OR ("+field+"=? AND _id"+tc.op+"?)"+order+" LIMIT 2")
+			nested := mustPrepare(t, prefix+"("+field+tc.op+"?) OR (("+field+"=?) AND (_id"+tc.op+"?))"+order+" LIMIT 2")
 			for i := 0; i < len(all); i += 2 {
 				key, id := driver.NamedValue{Value: all[i]}, driver.NamedValue{Value: all[i+1]}
 				want := all[i+2 : min(i+6, len(all))]
@@ -236,7 +237,9 @@ func TestKeysetPages(t *testing.T) {
 					s    Statement
 					args []driver.NamedValue
 				}{
-					{tuple, []driver.NamedValue{key, id}}, {expanded, []driver.NamedValue{key, key, id}},
+					{tuple, []driver.NamedValue{key, id}},
+					{expanded, []driver.NamedValue{key, key, id}},
+					{nested, []driver.NamedValue{key, key, id}},
 				} {
 					result, err := q.s.Run(t.Context(), e, q.args, true)
 					require.NoError(t, err)

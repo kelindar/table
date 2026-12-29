@@ -4,6 +4,7 @@ import (
 	"database/sql/driver"
 
 	"github.com/kelindar/table/internal/column"
+	"github.com/kelindar/table/internal/expr"
 	"github.com/kelindar/table/internal/sql/plan"
 	ast "github.com/rqlite/sql"
 )
@@ -43,10 +44,7 @@ func (b *binder) bounds(q *column.Seek, x ast.Expr) bool {
 	if x == nil {
 		return true
 	}
-	if p, ok := x.(*ast.ParenExpr); ok {
-		return b.bounds(q, p.X)
-	}
-	n, ok := x.(*ast.BinaryExpr)
+	n, ok := expr.Unparen(x).(*ast.BinaryExpr)
 	if !ok {
 		return false
 	}
@@ -69,39 +67,24 @@ func (b *binder) bounds(q *column.Seek, x ast.Expr) bool {
 // A > ? OR (A = ? AND _id > ?) is a tuple bound only when
 // both parameters denote the same key and both comparisons agree.
 func (b *binder) keyset(q *column.Seek, n *ast.BinaryExpr) bool {
-	first, ok := n.X.(*ast.BinaryExpr)
-	if !ok || q.ReverseID || first.Op != ast.GT && first.Op != ast.LT {
+	first, ok := expr.Unparen(n.X).(*ast.BinaryExpr)
+	pair, and := expr.Unparen(n.Y).(*ast.BinaryExpr)
+	if q.ReverseID || !ok || first.Op != ast.GT && first.Op != ast.LT || !and || pair.Op != ast.AND {
 		return false
 	}
-	eq, tie := keysetTie(n.Y, first.Op)
-	if eq == nil || !b.bounds(q, first) {
+	eq, equal := expr.Unparen(pair.X).(*ast.BinaryExpr)
+	tie, ok := expr.Unparen(pair.Y).(*ast.BinaryExpr)
+	if !equal || eq.Op != ast.EQ || !ok || tie.Op != first.Op {
 		return false
 	}
 	bound := &q.Low
 	if first.Op == ast.LT {
 		bound = &q.High
 	}
-	if bound.Tuple || b.seekValue(eq.X, eq.Y, q.Field, q.Text) != bound.Value {
+	if !b.boundKey(q, first, bound) || bound.Tuple || b.seekValue(eq.X, eq.Y, q.Field, q.Text) != bound.Value {
 		return false
 	}
 	return b.boundID(tie.X, tie.Y, bound)
-}
-
-// Recognize the equality branch before consuming positional arguments.
-func keysetTie(rhs ast.Expr, op ast.Token) (*ast.BinaryExpr, *ast.BinaryExpr) {
-	if p, ok := rhs.(*ast.ParenExpr); ok {
-		rhs = p.X
-	}
-	pair, ok := rhs.(*ast.BinaryExpr)
-	if !ok || pair.Op != ast.AND {
-		return nil, nil
-	}
-	eq, equal := pair.X.(*ast.BinaryExpr)
-	tie, ok := pair.Y.(*ast.BinaryExpr)
-	if !equal || eq.Op != ast.EQ || !ok || tie.Op != op {
-		return nil, nil
-	}
-	return eq, tie
 }
 
 func (b *binder) boundKey(q *column.Seek, n *ast.BinaryExpr, out *column.Bound) bool {
@@ -124,13 +107,8 @@ func (b *binder) boundKey(q *column.Seek, n *ast.BinaryExpr, out *column.Bound) 
 }
 
 func (b *binder) boundID(left, right ast.Expr, out *column.Bound) bool {
-	id, ok := left.(*ast.Ident)
-	if !ok || id.Name != "_id" || !plan.IsValue(right) {
-		return false
-	}
-	v, err := b.Value(right)
-	out.ID, out.Tuple = v.(string)
-	return err == nil && out.Tuple
+	out.ID, out.Tuple = b.seekValue(left, right, "_id", true).(string)
+	return out.Tuple
 }
 
 // Only exact, non-NULL values use the index. Mixed numeric comparisons
