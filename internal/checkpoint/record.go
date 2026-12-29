@@ -83,22 +83,18 @@ func validFields(raw row.Payload, fields codec.Fields, clock codec.Stamp, defs m
 		return false
 	}
 	valid, count := true, 0
-	var spans []codec.Span
+	var local [4]codec.Span
+	spans := local[:0]
 	gjson.Parse(codec.Borrow(raw.JSON)).ForEach(func(key, input gjson.Result) bool {
 		field := key.String()
 		marker, _ := fields.Get(field)
 		d := defs[field]
-		value, ok := schema.StoredCell(input, d, raw.Data)
+		value, span, ok := schema.BorrowCell(input, d, raw.Data)
 		if !ok || !marker.Valid() || marker.Newer(clock) || !schema.ValidValue(d, value, maxBytes) {
 			valid = false
 			return false
 		}
-		if d.Kind.Binary() && input.Type == gjson.Number {
-			span, ok := codec.BinaryRange(input, d.Size, raw.Data)
-			if !ok {
-				valid = false
-				return false
-			}
+		if span.Size != 0 {
 			spans = append(spans, span)
 		}
 		count++

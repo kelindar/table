@@ -195,8 +195,8 @@ func (r *RowReader) Project(columns map[string]int, dst []any) {
 		if !ok || i < 0 || i >= len(dst) {
 			return true
 		}
-		if v, valid := column.ReadCell(row.schema[key.Str], val, row.data); valid {
-			dst[i], _ = v.As[any](row.schema[key.Str].Dims)
+		if v, valid := column.ReadValue(row.schema[key.Str], val, row.data); valid {
+			dst[i] = v
 		}
 		return true
 	})

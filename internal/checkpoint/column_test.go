@@ -30,9 +30,9 @@ func TestColumnCorruption(t *testing.T) {
 	// A binary-only slot has no _row document. Reconstruct it for editing.
 	var raw row.Payload
 	require.NoError(t, raw.LoadRecord(p.Meta.Records["id"], defs))
-	blob, ok := schema.BinaryField(codec.Lookup(raw.JSON, "b"), defs["b"], raw.Data)
+	_, span, ok := schema.BorrowCell(codec.Lookup(raw.JSON, "b"), defs["b"], raw.Data)
 	require.True(t, ok)
-	require.Equal(t, make([]byte, 8), blob)
+	require.Equal(t, make([]byte, 8), span.Bytes(raw.Data))
 	for name, damage := range map[string]func(*columnCheckpoint){
 		"hash":      func(p *columnCheckpoint) { p.Meta.SchemaHash++ },
 		"unknown":   func(p *columnCheckpoint) { p.Block.Fields["x"] = new(column.Values) },

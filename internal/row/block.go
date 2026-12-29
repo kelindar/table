@@ -30,19 +30,14 @@ func (raw Payload) appendColumns(b *column.Block, defs map[string]schema.Definit
 		remaining--
 		name := k.String()
 		d := defs[name]
-		if d.Kind.Binary() {
-			data, ok := schema.BinaryField(v, d, raw.Data)
-			if !ok {
-				err = ErrInvalidSegment
-				return false
-			}
-			b.AppendBinary(name, slot, d.Size, data)
-			return true
-		}
-		value, ok := schema.StoredCell(v, d, nil)
+		value, span, ok := schema.BorrowCell(v, d, raw.Data)
 		if !ok {
 			err = ErrInvalidSegment
 			return false
+		}
+		if span.Size != 0 {
+			b.AppendBinary(name, slot, d.Size, span.Bytes(raw.Data))
+			return true
 		}
 		if d.Kind == schema.Boolean {
 			b.IndexBool(name, slot, value.Integer)

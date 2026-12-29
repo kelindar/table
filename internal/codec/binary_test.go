@@ -28,6 +28,7 @@ func TestBinaryRange(t *testing.T) {
 		got, ok := BinaryRange(gjson.Parse(tc.ref), tc.width, data)
 		assert.Equal(t, tc.want.Size > 0, ok, "%+v", tc)
 		assert.Equal(t, tc.want, got)
+		assert.Equal(t, ok, got.Bytes(data) != nil, "%+v", tc)
 	}
 }
 

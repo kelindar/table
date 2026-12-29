@@ -13,41 +13,38 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// BinaryField returns borrowed packed bytes.
-func BinaryField(value gjson.Result, d Definition, data []byte) ([]byte, bool) {
-	span, ok := codec.BinaryRange(value, d.Size, data)
+// ReadValue returns an owned projection. As copies binary and JSON values,
+// but plain text may still point into the reader's scratch buffer.
+func ReadValue(d Definition, input gjson.Result, data []byte) (any, bool) {
+	c, _, ok := BorrowCell(input, d, data)
 	if !ok {
 		return nil, false
 	}
-	return data[span.Offset+span.Header : span.Offset+span.Size], true
-}
-
-// ReadCell resolves dictionary indices and copies text before its row buffer is reused.
-func ReadCell(d Definition, input gjson.Result, data []byte) (Cell, bool) {
-	c, ok := StoredCell(input, d, data)
 	if c.Type == Text {
 		c.Text = strings.Clone(c.Text)
 	}
-	return d.Resolve(c), ok
+	return d.Resolve(c).As[any](d.Dims)
 }
 
-// StoredCell reads stored data, retaining dictionary codes and borrowing text and JSON.
-func StoredCell(value gjson.Result, d Definition, data []byte) (Cell, bool) {
+// BorrowCell keeps dictionary codes and borrows strings and binary fields
+// from the row. The span covers the complete encoded field, including its header.
+func BorrowCell(value gjson.Result, d Definition, data []byte) (Cell, codec.Span, bool) {
 	if d.Kind.Binary() {
-		raw, ok := BinaryField(value, d, data)
-		return Cell{Type: d.Kind, Text: string(raw)}, ok
+		span, ok := codec.BinaryRange(value, d.Size, data)
+		return Cell{Type: d.Kind, Text: codec.Borrow(span.Bytes(data))}, span, ok
 	}
 	if d.Kind == JSON {
-		return Cell{Type: JSON, Text: value.Raw}, value.Exists()
+		return Cell{Type: JSON, Text: value.Raw}, codec.Span{}, value.Exists()
 	}
 	if d.Kind == Dictionary {
 		n := value.Float()
 		if value.Type != gjson.Number || !d.ValidIndex(n) {
-			return Cell{}, false
+			return Cell{}, codec.Span{}, false
 		}
-		return Cell{Type: Dictionary, Number: n}, true
+		return Cell{Type: Dictionary, Number: n}, codec.Span{}, true
 	}
-	return CellFromGJSON(value, d)
+	c, ok := CellFromGJSON(value, d)
+	return c, codec.Span{}, ok
 }
 
 // ReadReal reads a finite JSON number.
