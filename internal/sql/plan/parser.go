@@ -3,9 +3,11 @@ package plan
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/kelindar/table"
+	"github.com/kelindar/table/internal/expr"
 	ast "github.com/rqlite/sql"
 )
 
@@ -84,27 +86,31 @@ func Parse(text string) (Statement, error) {
 		}
 		s.Name = p.ident()
 		var err error
-		s.Schema, err = p.columns([]rune(text))
+		s.Schema, err = p.columns(text)
 		if err != nil {
 			return s, err
 		}
 	default:
-		explain := p.take("EXPLAIN")
-		if explain && p.take("FORMAT") {
-			if !p.take("JSON") {
-				return s, fmt.Errorf("expected FORMAT JSON")
+		if p.take("EXPLAIN") {
+			s.JSON = p.take("FORMAT")
+			s.Validate = !s.JSON && p.take("VALIDATE")
+			s.Analyze = !s.JSON && !s.Validate && p.take("ANALYZE")
+			switch {
+			case s.JSON:
+				if !p.take("JSON") {
+					return s, fmt.Errorf("expected FORMAT JSON")
+				}
+				s.Explain = true
+			case s.Validate || s.Analyze:
+				s.Verbose = s.Analyze && p.take("VERBOSE")
+				write := p.kind == ast.UPDATE || p.kind == ast.INSERT || p.kind == ast.DELETE
+				if p.kind != ast.SELECT && p.kind != ast.WITH && p.kind != ast.VALUES && (!s.Validate || !write) {
+					return s, fmt.Errorf("EXPLAIN ANALYZE requires SELECT")
+				}
 			}
-			s.JSON, s.Explain = true, true
-			text = string([]rune(text)[p.pos.Offset:])
-		}
-		s.Validate = explain && !s.JSON && p.take("VALIDATE")
-		if s.Validate || explain && !s.JSON && p.take("ANALYZE") {
-			s.Verbose = !s.Validate && p.take("VERBOSE")
-			if p.kind != ast.SELECT && p.kind != ast.WITH && p.kind != ast.VALUES && (!s.Validate || p.kind != ast.UPDATE && p.kind != ast.INSERT && p.kind != ast.DELETE) {
-				return s, fmt.Errorf("EXPLAIN ANALYZE requires SELECT")
+			if s.JSON || s.Validate || s.Analyze {
+				text = text[expr.PrefixBytes(text, int64(p.pos.Offset)):]
 			}
-			s.Analyze = !s.Validate
-			text = string([]rune(text)[p.pos.Offset:])
 		}
 		text, err := s.extensions(text)
 		if err != nil {
@@ -150,9 +156,7 @@ func Parse(text string) (Statement, error) {
 	if p.invalid {
 		return s, fmt.Errorf("expected identifier")
 	}
-	if p.kind == ast.SEMI {
-		p.next()
-	}
+	p.take(";")
 	if p.kind != ast.EOF {
 		return s, fmt.Errorf("unexpected token %q", p.lit)
 	}
@@ -185,11 +189,6 @@ func (s *Statement) plan(qualified bool) error {
 	if err != nil {
 		return err
 	}
-	if _, read := s.Node.(*ast.SelectStatement); !read && where != nil {
-		if err := s.planPredicate(where); err != nil {
-			return err
-		}
-	}
 	s.Access = AccessFor(where)
 	if single {
 		return s.planTable(source)
@@ -197,7 +196,8 @@ func (s *Statement) plan(qualified bool) error {
 	return nil
 }
 
-func (s *Statement) planPredicate(where ast.Expr) error {
+func (s *Statement) planPredicate(where ast.Expr, returning *ast.ReturningClause) error {
+	s.Query = returning != nil
 	if staged, _, _ := inspect(&ast.SelectStatement{WhereExpr: where}); !staged {
 		return nil
 	}
@@ -207,8 +207,8 @@ func (s *Statement) planPredicate(where ast.Expr) error {
 		// UPDATE's ordering and limit are parsed separately, before RETURNING.
 		head := *update
 		head.ReturningClause = nil
-		if update.ReturningClause != nil {
-			return indexParams(inputs, &head, s.Window, update.ReturningClause)
+		if returning != nil {
+			return indexParams(inputs, &head, s.Window, returning)
 		}
 		return indexParams(inputs, &head, s.Window)
 	}
@@ -266,8 +266,7 @@ func (s *Statement) planUpdate(n *ast.UpdateStatement) error {
 		s.Edits.Cols[i], s.Edits.Values[i] = a.Columns[0], a.Expr
 	}
 
-	s.Query = n.ReturningClause != nil
-	return nil
+	return s.planPredicate(n.WhereExpr, n.ReturningClause)
 }
 
 func (s *Statement) planDelete(n *ast.DeleteStatement) error {
@@ -281,8 +280,7 @@ func (s *Statement) planDelete(n *ast.DeleteStatement) error {
 		return fmt.Errorf("DELETE requires WHERE (use WHERE TRUE for all rows)")
 	}
 
-	s.Query = n.ReturningClause != nil
-	return nil
+	return s.planPredicate(n.WhereExpr, n.ReturningClause)
 }
 
 func (s *Statement) planTable(source *ast.QualifiedTableName) error {
@@ -350,47 +348,20 @@ func (p *tokens) ident() string {
 	return name
 }
 
-func (p *tokens) columns(source []rune) (table.Schema, error) {
+func (p *tokens) columns(text string) (table.Schema, error) {
 	if !p.take("(") {
 		return nil, fmt.Errorf("expected column list")
 	}
+	source := rewrite{text: text}
 	schema := table.Schema{}
 	for {
 		name := p.ident()
 		if p.invalid || name == "_id" || schema[name] != "" {
 			return nil, fmt.Errorf("invalid or duplicate column %q", name)
 		}
-		typ := p.ident()
-		if p.take("(") {
-			if p.kind != ast.INTEGER {
-				return nil, fmt.Errorf("expected dimension for %q", name)
-			}
-			typ += "(" + p.lit + ")"
-			p.next()
-			if !p.take(")") {
-				return nil, fmt.Errorf("expected ) after dimension")
-			}
-		}
-		// Preserve literals and quoted names. The native schema compiler binds
-		// the expression. Scanner offsets count runes, including inside strings.
-		if p.take("CHECK") {
-			start := p.pos.Offset
-			if !p.take("(") {
-				return nil, fmt.Errorf("expected ( after CHECK")
-			}
-			for depth := 1; depth > 0; p.next() {
-				switch p.kind {
-				case ast.LP:
-					depth++
-				case ast.RP:
-					depth--
-					if depth == 0 {
-						typ += " CHECK " + string(source[start:p.pos.Offset+1])
-					}
-				case ast.EOF, ast.ILLEGAL, ast.SEMI:
-					return nil, fmt.Errorf("invalid CHECK for %q", name)
-				}
-			}
+		typ, err := p.columnType(name, &source)
+		if err != nil {
+			return nil, err
 		}
 		schema[name] = typ
 		if !p.take(",") {
@@ -401,4 +372,41 @@ func (p *tokens) columns(source []rune) (table.Schema, error) {
 		return nil, fmt.Errorf("expected ) after columns")
 	}
 	return schema, nil
+}
+
+func (p *tokens) columnType(name string, source *rewrite) (string, error) {
+	typ := p.ident()
+	if p.take("(") {
+		if p.kind != ast.INTEGER {
+			return "", fmt.Errorf("expected dimension for %q", name)
+		}
+		typ += "(" + p.lit + ")"
+		p.next()
+		if !p.take(")") {
+			return "", fmt.Errorf("expected ) after dimension")
+		}
+	}
+	// Preserve literals and quoted names. The native schema compiler binds
+	// the expression. Scanner offsets count runes, including inside strings.
+	if !p.take("CHECK") {
+		return typ, nil
+	}
+	source.take(p.pos.Offset)
+	if !p.take("(") {
+		return "", fmt.Errorf("expected ( after CHECK")
+	}
+	for depth := 1; depth > 0; p.next() {
+		switch {
+		case p.kind == ast.LP:
+			depth++
+		case p.kind == ast.RP:
+			depth--
+			if depth == 0 {
+				typ += " CHECK " + source.take(p.pos.Offset+1)
+			}
+		case slices.Contains([]ast.Token{ast.EOF, ast.ILLEGAL, ast.SEMI}, p.kind):
+			return "", fmt.Errorf("invalid CHECK for %q", name)
+		}
+	}
+	return typ, nil
 }

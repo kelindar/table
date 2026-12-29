@@ -29,12 +29,16 @@ func (r *rewrite) replace(from, to int, with string) {
 		}
 		r.buf.Grow(size)
 	}
-	n := expr.PrefixBytes(r.text, int64(from-r.start))
-	r.buf.WriteString(r.text[:n])
+	r.buf.WriteString(r.take(from))
 	r.buf.WriteString(with)
-	r.text = r.text[n:]
-	r.text = r.text[expr.PrefixBytes(r.text, int64(to-from)):]
-	r.start = to
+	r.take(to)
+}
+
+func (r *rewrite) take(pos int) string {
+	n := expr.PrefixBytes(r.text, int64(pos-r.start))
+	prefix := r.text[:n]
+	r.text, r.start = r.text[n:], pos
+	return prefix
 }
 
 // cut finishes a clause and starts the next at the same token.
@@ -139,21 +143,27 @@ func (s *Statement) extensions(text string) (string, error) {
 // Arguments validates bindings before opening a table or evaluating any
 // expressions. Named arguments can supply several placeholders.
 func (s *Statement) Arguments(args []driver.NamedValue) ([]driver.NamedValue, error) {
-	if len(s.names) == 0 {
-		for _, a := range args {
-			if a.Name != "" {
-				return nil, fmt.Errorf("unexpected named argument %q", a.Name)
-			}
+	if s.names != nil {
+		// Unique placeholders already in SQL order can borrow the input slice.
+		if len(args) == s.inputs && slices.EqualFunc(args, s.names, func(a driver.NamedValue, name string) bool {
+			return a.Name == name
+		}) {
+			return args, nil
 		}
-		switch {
-		case len(args) > s.inputs:
-			return nil, fmt.Errorf("too many SQL arguments")
-		case len(args) < s.inputs:
-			return nil, fmt.Errorf("expected %d parameters", s.inputs)
-		}
-		return args, nil
+		return s.bindNamed(args)
 	}
-	return s.bindNamed(args)
+	for _, a := range args {
+		if a.Name != "" {
+			return nil, fmt.Errorf("unexpected named argument %q", a.Name)
+		}
+	}
+	switch {
+	case len(args) > s.inputs:
+		return nil, fmt.Errorf("too many SQL arguments")
+	case len(args) < s.inputs:
+		return nil, fmt.Errorf("expected %d parameters", s.inputs)
+	}
+	return args, nil
 }
 
 func (s *Statement) bindNamed(args []driver.NamedValue) ([]driver.NamedValue, error) {
@@ -182,7 +192,7 @@ func (s *Statement) bindNamed(args []driver.NamedValue) ([]driver.NamedValue, er
 		switch {
 		case name == "" && i >= next:
 			return nil, fmt.Errorf("missing positional argument")
-		case name != "":
+		case name != "" && ordered[i].Name == "":
 			ordered[i] = ordered[s.first[name]]
 			if ordered[i].Name == "" {
 				return nil, fmt.Errorf("missing argument %q", name)
