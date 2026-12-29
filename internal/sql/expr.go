@@ -54,23 +54,20 @@ type binder struct {
 	now           *time.Time
 }
 
+// A direct cursor has already advanced the reader to the current row.
 func (b *binder) accept(reader *table.RowReader, row *table.Row) (bool, error) {
-	reader.Reset(*row)
-	b.key.name = ""
-	if b.meter == nil && b.match == nil {
-		return true, b.evalErr
+	if row != nil {
+		reader.Reset(*row)
 	}
+	b.key.name = ""
 	if err := b.meter.Scan(); err != nil {
 		return false, err
 	}
-	keep := b.match == nil || b.match(reader)
-	if err := b.evalErr; err != nil {
-		return false, err
-	}
+	keep := (b.match == nil || b.match(reader)) && b.evalErr == nil
 	if keep && b.meter != nil {
 		b.meter.Matched++
 	}
-	return keep, nil
+	return keep, b.evalErr
 }
 
 func (b *binder) Value(x ast.Expr) (any, error) {

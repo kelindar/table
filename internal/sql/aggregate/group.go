@@ -254,15 +254,28 @@ type distinctKey[T comparable] struct {
 	value T
 }
 
-type distinctSet[T comparable] map[distinctKey[T]]struct{}
+type distinctSet[T comparable] struct {
+	keys map[distinctKey[T]]struct{}
+	hint int
+}
+
+// Retain only a bounded size estimate for large sets. Clear small maps
+// before reuse so no text or counts survive a change of arguments.
+func (s *distinctSet[T]) reset() {
+	if len(s.keys) > 4096 || s.hint > 4096 {
+		*s = distinctSet[T]{hint: min(len(s.keys), 1<<17)}
+		return
+	}
+	clear(s.keys)
+}
 
 func (p *Plan) countDistinct[T comparable](set *distinctSet[T], slot int, value T, size int) error {
-	if *set == nil {
-		*set = make(distinctSet[T])
+	if set.keys == nil {
+		set.keys = make(map[distinctKey[T]]struct{}, set.hint)
 	}
-	n := len(*set)
-	(*set)[distinctKey[T]{slot, value}] = struct{}{}
-	if len(*set) == n {
+	n := len(set.keys)
+	set.keys[distinctKey[T]{slot, value}] = struct{}{}
+	if len(set.keys) == n {
 		return nil
 	}
 	p.states[slot].count++
@@ -321,8 +334,8 @@ func (p *Plan) Reset() {
 		p.block.n, p.block.rows = 0, 0
 	}
 	p.err = nil
-	p.distinctInts = nil
-	p.distinctText = nil
+	p.distinctInts.reset()
+	p.distinctText.reset()
 	p.meter = nil
 	p.current = 0
 	p.index.stored.Reset()
@@ -349,7 +362,7 @@ func (p *Plan) Reset() {
 	if p.Rows > 4096 || cap(p.states) > 8192 || cap(p.keyData) > 8192 || cap(p.index.buf) > 65536 || cap(p.sortKeys) > 4096 {
 		p.ranks = record.Top[groupRank]{}
 		p.sortKeys = nil
-		p.index = groupIndex{}
+		p.index = groupIndex{hint: min(p.Rows, (1<<16)/len(p.keys))}
 		p.states = nil
 		p.counts = nil
 		p.keyData = nil
@@ -357,7 +370,7 @@ func (p *Plan) Reset() {
 		clear(p.index.pairs)
 		clear(p.index.numeric)
 		clear(p.index.multi)
-		p.index.missing = 0
+		p.index.missing, p.index.hint = 0, 0
 		clear(p.keyData)
 		clear(p.states)
 		p.keyData = p.keyData[:0]
@@ -380,12 +393,15 @@ type Binder interface {
 
 func (p *Plan) Init(m *limit.Meter) error {
 	p.meter = m
-	if len(p.keys) > 0 && len(p.aggregates) == 1 && p.aggregates[0].input < 0 && p.aggregates[0].filter == 0 && p.counts == nil {
-		p.counts = make([]int64, 0)
+	// A limited execution must grow under the current budget.
+	if m != nil {
+		p.index.hint, p.distinctInts.hint, p.distinctText.hint = 0, 0, 0
 	}
-	p.numeric = p.canReduceNumeric()
-	if p.numeric && p.block == nil && p.canBatch() {
-		p.block = new(extremaBlock)
+	if n := p.index.hint; n > 0 {
+		p.keyData = make([]record.Value, 0, n*len(p.keys))
+	}
+	if len(p.keys) > 0 && len(p.aggregates) == 1 && p.aggregates[0].input < 0 && p.aggregates[0].filter == 0 && p.counts == nil {
+		p.counts = make([]int64, 0, p.index.hint)
 	}
 	if p.Rows > 0 {
 		return m.Group(p.Rows, int64(96*len(p.aggregates)))
@@ -395,31 +411,6 @@ func (p *Plan) Init(m *limit.Meter) error {
 
 // FrameValue reads a single ungrouped reducer without materializing a result row.
 func (p *Plan) FrameValue() any { return p.fields[0].Read() }
-
-// Decode each referenced numeric column once per row, even when
-// several aggregates share it. Keep the existing reducers for overflow and rounding semantics.
-func (p *Plan) canReduceNumeric() bool {
-	if len(p.aggregates) == 0 {
-		return false
-	}
-	for i := range p.inputs {
-		f := &p.inputs[i]
-		if f.Name == "" || f.Integer == nil && f.Number == nil {
-			return false
-		}
-	}
-	for _, a := range p.aggregates {
-		if a.distinct || a.order != 0 {
-			return false
-		}
-		switch a.op {
-		case "sum", "avg", "total", countOp, "min", "max":
-		default:
-			return false
-		}
-	}
-	return true
-}
 
 // Decode on first use so rejected filters skip their inputs and matching
 // reducers share the same value, including NULL.

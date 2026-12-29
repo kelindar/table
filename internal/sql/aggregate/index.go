@@ -16,19 +16,19 @@ type integerPair struct {
 }
 
 type groupIndex struct {
-	pairs   map[integerPair]int
-	numeric map[uint64]int
-	missing int
-	stored  strings.Builder
-	multi   map[string]int
-	buf     []byte
+	pairs         map[integerPair]int
+	numeric       map[uint64]int
+	missing, hint int
+	stored        strings.Builder
+	multi         map[string]int
+	buf           []byte
 }
 
 // Only one key type is active for a given grouping. NULL belongs to the
 // same sequence of groups but is stored outside the map.
 func (m *groupIndex) add[K string | uint64 | integerPair](index *map[K]int, key K) (int, bool) {
 	if *index == nil {
-		*index = make(map[K]int)
+		*index = make(map[K]int, m.hint)
 	}
 	i := len(*index)
 	if m.missing != 0 {
@@ -117,7 +117,7 @@ func (m *groupIndex) save(data []byte) string {
 	}
 	if m.stored.Cap()-m.stored.Len() < len(data) {
 		m.stored.Reset()
-		m.stored.Grow(max(1024, len(data)))
+		m.stored.Grow(max(1024, min(m.hint, 32<<10), len(data)))
 	}
 	start := m.stored.Len()
 	m.stored.Write(data)

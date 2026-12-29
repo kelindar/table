@@ -13,25 +13,6 @@ type extremaBlock struct {
 	n, rows int
 }
 
-func (p *Plan) canBatch() bool {
-	if len(p.keys) != 0 || len(p.inputs) != 1 || len(p.filters) != 0 || p.inputs[0].Number == nil {
-		return false
-	}
-	var low, high bool
-	for _, a := range p.aggregates {
-		switch a.op {
-		case "min":
-			low = true
-		case "max":
-			high = true
-		case countOp:
-		default:
-			return false
-		}
-	}
-	return low && high
-}
-
 func (p *Plan) addReal(r *table.RowReader) {
 	b := p.block
 	b.rows++

@@ -57,6 +57,8 @@ func TestExtrema(t *testing.T) {
 		},
 		states: make([]accumulator, 4),
 	}
+	p.bindNumeric()
+	require.NotNil(t, p.block)
 	for range 2 {
 		require.NoError(t, p.Init(&limit.Meter{Verbose: true}))
 		for score = 0; score <= 257; score++ {
@@ -315,6 +317,37 @@ func TestGroupReset(t *testing.T) {
 	assert.Empty(t, p.index.numeric)
 	assert.Nil(t, p.ranks.Ranks)
 	assert.Nil(t, p.sortKeys)
+	require.NoError(t, p.Init(nil))
+	require.GreaterOrEqual(t, cap(p.keyData), 4097)
+	b.n = 9
+	require.NoError(t, p.Add(nil))
+	out, err = p.Finish(t.Context(), record.Result{}, 0, 1)
+	require.NoError(t, err)
+	require.Equal(t, []any{int64(9)}, out.Values)
+}
+
+func TestDistinctReuse(t *testing.T) {
+	b := new(numbers)
+	p, err := b.plan(t, "count(distinct n),count(distinct tag)")
+	require.NoError(t, err)
+	for _, n := range []int64{5000, 3, 3, 5000} {
+		require.NoError(t, p.Init(nil))
+		for b.n = 1; b.n <= n; b.n++ {
+			require.NoError(t, p.Add(nil))
+			require.NoError(t, p.Add(nil))
+		}
+		result, err := p.Finish(t.Context(), record.Result{}, 0, 1)
+		require.NoError(t, err)
+		require.Equal(t, []any{n, n - 1}, result.Values)
+		p.Reset()
+		require.Empty(t, p.distinctInts.keys)
+		require.Empty(t, p.distinctText.keys)
+	}
+	require.NoError(t, p.Init(&limit.Meter{Options: limit.Options{MaxGroups: 1}}))
+	b.n = 1
+	require.NoError(t, p.Add(nil))
+	b.n = 3
+	require.ErrorContains(t, p.Add(nil), "exceeds 1 groups")
 }
 
 // Later groups displace early winners. Ties without a secondary term

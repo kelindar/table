@@ -64,6 +64,7 @@ func TestNumericInput(t *testing.T) {
 		},
 		states: make([]accumulator, 4),
 	}
+	p.bindNumeric()
 	require.NoError(t, p.Init(nil))
 	require.True(t, p.numeric)
 	for _, n = range []int64{0, -5, 8} {
@@ -78,5 +79,6 @@ func TestNumericInput(t *testing.T) {
 	n = math.MaxInt64
 	require.ErrorContains(t, p.Add(nil), "overflow")
 	p.aggregates[0].distinct = true
-	require.False(t, p.canReduceNumeric())
+	numeric, _ := p.numericReducers()
+	require.False(t, numeric)
 }
