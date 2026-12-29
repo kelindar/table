@@ -20,7 +20,7 @@ type rowStream struct {
 	ctx           context.Context
 	read          func([]driver.Value) error
 	order         *column.Seek
-	request       seekRequest
+	request       column.Seek
 	scratch       any
 	borrowed      any
 	raw           []byte
@@ -84,7 +84,7 @@ func (s *rowStream) cursor(ctx context.Context, t *table.Table, size int) (func(
 			q.Reader = s.reader
 		}
 	} else {
-		q = &s.request.Seek
+		q = &s.request
 		q.Reader = s.reader
 		if s.match == nil && size <= 64 {
 			q.Limit = size
