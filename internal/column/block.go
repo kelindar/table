@@ -3,6 +3,7 @@
 package column
 
 import (
+	"context"
 	"math/bits"
 	"strings"
 
@@ -22,24 +23,30 @@ type Filters struct{}
 // Seek carries an exact SQL range or a full scan (empty Field) to a cursor. Missing values
 // never match a range. A bound may include the row ID for keyset pages.
 type Seek struct {
-	Scratch               *any // Cursor storage owned by one pooled SQL execution.
-	DirectInt             bool // Ordered integer projected through the SQL driver.
-	IDValue               string
+	context.Context
+	Scratch any // Cursor storage owned by one pooled SQL execution.
+	Projection
 	IntValue              int64
-	IntValid              bool
+	TextValue             string
+	KeyValid              bool
 	Limit                 int  // Projection batch hint. Zero leaves the batch unrestricted.
 	Offset                *int // Remaining offset after positioning a single sorted run.
-	Projection, ProjectID *any // Optional destination for the current key, owned by one cursor.
 	Field                 string
-	NextDirect            func() bool // Advances a contiguous range without returning a Row.
-	Reader                any         // Optional *table.RowReader for direct projections.
-	KeysOnly              bool        // Projection is covered by the ordering key and ID.
+	NextDirect            func() bool // Advances the reader or covered projection.
+	Reader                any         // *table.RowReader, nil for covered projections.
 	Probe                 bool        // Allow a heap scan on first use of a live snapshot.
 	Text, Desc, ReverseID bool
 	NullsHigh             bool // Position missing keys above all present keys in ascending order.
 	Low, High             *Bound
 	Prefix                string
 	Equal                 any
+}
+
+// Projection boxes only values requested by a generic SQL destination.
+type Projection interface {
+	ID() string
+	BoxedKey() any
+	BoxedID() any
 }
 
 // IndexName describes the columns used by an opened ordered cursor.
@@ -67,9 +74,6 @@ func (b *Bound) Set(value any, text bool) bool {
 	_, ok := value.(int64)
 	return ok
 }
-
-// SeekKey identifies the internal SQL cursor request.
-type SeekKey struct{}
 
 // Block stores scalars in the built-in _row column and extracts blobs and
 // vectors into Fields. A user field called _row remains unambiguous.

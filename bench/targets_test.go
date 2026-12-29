@@ -13,6 +13,7 @@ import (
 func TestReadBudgets(t *testing.T) {
 	limits := map[string]float64{
 		"read/directory":   0,
+		"sql/text-sort":    16,
 		"sql/pinned":       16,
 		"sql/results":      12,
 		"sql/native":       12,

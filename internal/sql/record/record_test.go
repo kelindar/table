@@ -37,6 +37,34 @@ func TestJSONOrdering(t *testing.T) {
 	}
 }
 
+func TestNumericTarget(t *testing.T) {
+	integer := Expression{Integer: func(*table.RowReader) (int64, bool) { panic("unexpected read") }}
+	number := Expression{Number: func(*table.RowReader) (float64, bool) { panic("unexpected read") }}
+	for _, tc := range []struct {
+		value         any
+		asInt, asReal bool
+	}{
+		{nil, false, false},
+		{int64(math.MaxInt64), true, false},
+		{int64(math.MinInt64), true, true},
+		{float64(1 << 63), false, true},
+		{-0.5, false, true},
+		{42.0, true, true},
+	} {
+		i, f, ok := integer.NumericTarget(tc.value)
+		assert.Equal(t, tc.asInt, ok)
+		if original, isReal := tc.value.(float64); isReal {
+			assert.Equal(t, original, f)
+		}
+		other, _, ok := number.NumericTarget(tc.value)
+		assert.Equal(t, tc.asReal, ok)
+		if original, isInt := tc.value.(int64); isInt {
+			assert.Equal(t, original, other)
+			assert.Equal(t, original, i)
+		}
+	}
+}
+
 func TestValues(t *testing.T) {
 	for kind, x := range map[string]any{
 		"null": nil, "integer": int64(-5), "number": 3.5, "boolean": true, "date": time.Unix(123, 456).UTC(),
@@ -297,4 +325,23 @@ func TestTopPages(t *testing.T) {
 		require.Equal(t, want[:min(k, len(want))], got)
 		require.Equal(t, len(got), m.Sorted)
 	}
+}
+
+func TestScanKey(t *testing.T) {
+	var key ScanKey
+	var row table.RowReader
+	f := Expression{Name: "phrase", Kind: textKind}
+	_, ok := key.Text(&row, f.Name)
+	require.False(t, ok)
+	// Cached NULL is a hit. Neither lookup needs a reader.
+	_, ok = key.Text(nil, f.Name)
+	require.False(t, ok)
+	require.False(t, key.Borrow(&f, nil).Valid)
+
+	key.Value = Value{Text: "cached", Valid: true}
+	require.Equal(t, "cached", key.Borrow(&f, nil).Text)
+	other := Expression{Name: "_id", Kind: textKind}
+	require.Equal(t, Value{Valid: true}, key.Borrow(&other, &row))
+	key.Name = ""
+	require.False(t, key.Borrow(&f, &row).Valid)
 }

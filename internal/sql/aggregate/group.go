@@ -17,19 +17,19 @@ import (
 // A plan belongs to one execution. Reads in the result expressions refer
 // to the current group, never to an arbitrary input row.
 type Plan struct {
-	numeric        bool
+	Shared         *record.ScanKey // Plain text already read by WHERE on this row.
 	integerFields  []string
 	block          *extremaBlock
 	Columns, Kinds []string
 	Collations     record.Collations
 	meter          *limit.Meter
-	keys, inputs   []record.Expression
+	keys           []record.Expression
+	inputs         []inputSlot
 	keyRefs        []groupRef
-	inputNames     []string
 	aggregates     []aggregate
 	orders         []orderedAggregate
 	filters        []inputFilter
-	loaded         []bool
+	rowNumber      uint64
 	fields         []groupField
 	having         groupField
 	order          []groupOrder
@@ -40,7 +40,7 @@ type Plan struct {
 
 	fold    record.Collations
 	index   groupIndex
-	scratch []record.Value
+	scratch []record.Value // Input slots followed by group keys.
 	// Store keys and accumulators in flat slices indexed by group number.
 	Rows         int
 	keyData      []record.Value
@@ -177,22 +177,19 @@ type groupOrder struct {
 }
 
 func (p *Plan) lookup(row *table.RowReader, key []record.Value) (int, bool) {
-	if p.integerFields == nil || row == nil {
-		return p.lookupFields(row, key)
+	if p.integerFields != nil && row != nil {
+		var nums [3]int64
+		if raw, ok := row.Get[codec.IntegerRow](""); ok && raw.Decode(p.integerFields, &nums) {
+			// Decode keys first, then the single shared input.
+			p.scratch[0].Int, p.scratch[0].Valid, p.inputs[0].rowNumber = nums[len(key)], true, p.rowNumber
+			if len(key) == 2 {
+				return p.pair(key, integerPair{nums[0], nums[1], true, true})
+			}
+			key[0].Int, key[0].Valid = nums[0], true
+			return p.index.number(key[0])
+		}
 	}
-	raw, ok := row.Get[codec.IntegerRow]("")
-	var nums [3]int64
-	if !ok || !raw.Decode(p.integerFields, &nums) {
-		return p.lookupFields(row, key)
-	}
-	// The final slot is the shared aggregate input, after the group keys.
-	in := &p.scratch[len(key)]
-	in.Int, in.Valid, p.loaded[0] = nums[len(key)], true, true
-	if len(key) == 2 {
-		return p.pair(key, integerPair{nums[0], nums[1], true, true})
-	}
-	key[0].Int, key[0].Valid = nums[0], true
-	return p.index.number(key[0])
+	return p.lookupFields(row, key)
 }
 
 func (p *Plan) lookupFields(row *table.RowReader, key []record.Value) (int, bool) {
@@ -201,7 +198,7 @@ func (p *Plan) lookupFields(row *table.RowReader, key []record.Value) (int, bool
 		f := &p.keys[0]
 		switch f.Kind {
 		case textKind:
-			return p.index.text(row, *f, &key[0], p.fold.At(0) == expr.NoCase)
+			return p.index.text(row, p.Shared, *f, &key[0], p.fold.At(0) == expr.NoCase)
 		case kindInteger, kindNumber, kindNull, kindBoolean:
 			key[0] = f.Borrow(row)
 			return p.index.number(key[0])
@@ -213,7 +210,7 @@ func (p *Plan) lookupFields(row *table.RowReader, key []record.Value) (int, bool
 		return p.pair(key, k)
 	}
 	for i := range p.keys {
-		key[i] = p.keys[i].Borrow(row)
+		key[i] = p.Shared.Borrow(&p.keys[i], row)
 	}
 	index, fresh := p.index.find(key, p.fold)
 	if fresh {
@@ -254,15 +251,45 @@ type distinctKey[T comparable] struct {
 	value T
 }
 
-type distinctSet[T comparable] map[distinctKey[T]]struct{}
+// Limit initial capacity estimates, never the number of groups.
+const maxHint = 1 << 17
+const maxStates = 8192
 
-func (p *Plan) countDistinct[T comparable](set *distinctSet[T], slot int, value T, size int) error {
+type distinctSet[T comparable] struct {
+	plain map[T]struct{}
+	keys  map[distinctKey[T]]struct{}
+	hint  int
+}
+
+// Retain only a bounded size estimate for large sets. Clear small maps
+// before reuse so no text or counts survive a change of arguments.
+func (s *distinctSet[T]) reset() {
+	if n := len(s.plain) + len(s.keys); n > 4096 || s.hint > 4096 {
+		*s = distinctSet[T]{hint: min(n, maxHint)}
+		return
+	}
+	clear(s.plain)
+	clear(s.keys)
+}
+
+func mark[K comparable](set *map[K]struct{}, hint int, key K) bool {
 	if *set == nil {
-		*set = make(distinctSet[T])
+		*set = make(map[K]struct{}, hint)
 	}
 	n := len(*set)
-	(*set)[distinctKey[T]{slot, value}] = struct{}{}
-	if len(*set) == n {
+	(*set)[key] = struct{}{}
+	return len(*set) != n
+}
+
+func (p *Plan) countDistinct[T comparable](set *distinctSet[T], slot int, value T, size int) error {
+	// A single ungrouped COUNT needs no slot in each hash key.
+	var fresh bool
+	if len(p.keys) == 0 && len(p.aggregates) == 1 {
+		fresh = mark(&set.plain, set.hint, value)
+	} else {
+		fresh = mark(&set.keys, set.hint, distinctKey[T]{slot, value})
+	}
+	if !fresh {
 		return nil
 	}
 	p.states[slot].count++
@@ -274,42 +301,52 @@ func (p *Plan) Add(row *table.RowReader) error {
 		p.addReal(row)
 		return nil
 	}
-	clear(p.loaded)
-	key := p.scratch[:len(p.keys)]
-	index := 0
-	if len(key) > 0 {
-		var fresh bool
-		index, fresh = p.lookup(row, key)
-		if fresh {
-			if err := p.newGroup(key); err != nil {
-				return err
-			}
-		}
-		if p.counts != nil {
-			p.counts[index]++
-			return nil
+	p.rowNumber++
+	key := p.scratch[len(p.inputs):]
+	if len(key) == 0 {
+		return p.reduce(row, 0)
+	}
+	index, fresh := p.lookup(row, key)
+	if fresh {
+		if err := p.newGroup(key); err != nil {
+			return err
 		}
 	}
+	if p.counts != nil {
+		p.counts[index]++
+		return nil
+	}
+	return p.reduce(row, index*len(p.aggregates))
+}
+
+func (p *Plan) reduce(row *table.RowReader, base int) error {
 	for i := range p.aggregates {
 		a := &p.aggregates[i]
 		if a.filter > 0 && !p.filters[a.filter-1].accepts(row, i) {
 			continue
 		}
-
-		slot := index*len(p.aggregates) + i
-		state := &p.states[slot]
-		var err error
-		switch {
-		case !p.numeric:
-			err = p.addValue(row, slot, a)
-		case a.input < 0:
+		state := &p.states[base+i]
+		if a.input < 0 { // COUNT(*)
 			state.count++
-		default:
-			err = state.addNumeric(a, p.value(row, a.input))
+			continue
 		}
-		if err != nil {
-			return err
+		v := p.value(row, a.input)
+		switch {
+		case a.direct == anyInput:
+			if err := p.addValue(row, base+i, a, v); err != nil {
+				return err
+			}
+			continue
+		case !v.Valid:
+			continue
+		case a.direct == numericInput:
+			if err := state.sum(a, v); err != nil {
+				return err
+			}
+		case a.direct == orderedInput:
+			state.extremum(a, *v)
 		}
+		state.count++
 	}
 	return nil
 }
@@ -321,8 +358,8 @@ func (p *Plan) Reset() {
 		p.block.n, p.block.rows = 0, 0
 	}
 	p.err = nil
-	p.distinctInts = nil
-	p.distinctText = nil
+	p.distinctInts.reset()
+	p.distinctText.reset()
 	p.meter = nil
 	p.current = 0
 	p.index.stored.Reset()
@@ -346,10 +383,10 @@ func (p *Plan) Reset() {
 		}
 		return
 	}
-	if p.Rows > 4096 || cap(p.states) > 8192 || cap(p.keyData) > 8192 || cap(p.index.buf) > 65536 || cap(p.sortKeys) > 4096 {
+	if p.Rows > 4096 || cap(p.states) > maxStates || cap(p.keyData) > 8192 || cap(p.index.buf) > 65536 || cap(p.sortKeys) > 4096 {
 		p.ranks = record.Top[groupRank]{}
 		p.sortKeys = nil
-		p.index = groupIndex{}
+		p.index = groupIndex{hint: min(p.Rows, maxHint/len(p.keys))}
 		p.states = nil
 		p.counts = nil
 		p.keyData = nil
@@ -357,7 +394,7 @@ func (p *Plan) Reset() {
 		clear(p.index.pairs)
 		clear(p.index.numeric)
 		clear(p.index.multi)
-		p.index.missing = 0
+		p.index.missing, p.index.hint = 0, 0
 		clear(p.keyData)
 		clear(p.states)
 		p.keyData = p.keyData[:0]
@@ -380,12 +417,18 @@ type Binder interface {
 
 func (p *Plan) Init(m *limit.Meter) error {
 	p.meter = m
-	if len(p.keys) > 0 && len(p.aggregates) == 1 && p.aggregates[0].input < 0 && p.aggregates[0].filter == 0 && p.counts == nil {
-		p.counts = make([]int64, 0)
+	// A limited execution must grow under the current budget.
+	if m != nil {
+		p.index.hint, p.distinctInts.hint, p.distinctText.hint = 0, 0, 0
 	}
-	p.numeric = p.canReduceNumeric()
-	if p.numeric && p.block == nil && p.canBatch() {
-		p.block = new(extremaBlock)
+	if len(p.keys) > 0 && len(p.aggregates) == 1 && p.aggregates[0].input < 0 && p.aggregates[0].filter == 0 && p.counts == nil {
+		p.counts = make([]int64, 0, p.index.hint)
+	}
+	if n := p.index.hint; n > 0 {
+		p.keyData = make([]record.Value, 0, n*len(p.keys))
+		if p.counts == nil {
+			p.states = make([]accumulator, 0, min(n*len(p.aggregates), maxStates))
+		}
 	}
 	if p.Rows > 0 {
 		return m.Group(p.Rows, int64(96*len(p.aggregates)))
@@ -396,42 +439,27 @@ func (p *Plan) Init(m *limit.Meter) error {
 // FrameValue reads a single ungrouped reducer without materializing a result row.
 func (p *Plan) FrameValue() any { return p.fields[0].Read() }
 
-// Decode each referenced numeric column once per row, even when
-// several aggregates share it. Keep the existing reducers for overflow and rounding semantics.
-func (p *Plan) canReduceNumeric() bool {
-	if len(p.aggregates) == 0 {
-		return false
-	}
-	for i := range p.inputs {
-		f := &p.inputs[i]
-		if f.Name == "" || f.Integer == nil && f.Number == nil {
-			return false
-		}
-	}
-	for _, a := range p.aggregates {
-		if a.distinct || a.order != 0 {
-			return false
-		}
-		switch a.op {
-		case "sum", "avg", "total", countOp, "min", "max":
-		default:
-			return false
-		}
-	}
-	return true
+// A row number invalidates all cached inputs in one step, even for wide
+// projections where most FILTER predicates reject the row.
+type inputSlot struct {
+	record.Expression
+	sql       string
+	rowNumber uint64
 }
 
-// Decode on first use so rejected filters skip their inputs and matching
-// reducers share the same value, including NULL.
 func (p *Plan) value(row *table.RowReader, slot int) *record.Value {
-	v := &p.scratch[len(p.keys)+slot]
-	if p.loaded[slot] {
-		return v
+	if p.inputs[slot].rowNumber == p.rowNumber {
+		return &p.scratch[slot]
 	}
-	p.loaded[slot] = true
-	f := &p.inputs[slot]
+	return p.load(row, slot)
+}
+
+func (p *Plan) load(row *table.RowReader, slot int) *record.Value {
+	v := &p.scratch[slot]
+	p.inputs[slot].rowNumber = p.rowNumber
+	f := &p.inputs[slot].Expression
 	switch {
-	case p.numeric:
+	case f.Number != nil || f.Integer != nil:
 		*v = f.Borrow(row)
 	case len(p.orders) > 0 && f.DirectText():
 		// Ordered groups retain their text until sorting.
@@ -443,28 +471,8 @@ func (p *Plan) value(row *table.RowReader, slot int) *record.Value {
 	return v
 }
 
-func (s *accumulator) addNumeric(a *aggregate, v *record.Value) error {
-	if !v.Valid {
-		return nil
-	}
-	s.count++
-	switch {
-	case a.step == nil: // COUNT(column)
-		return nil
-	case a.reducer.input == numericInput:
-		return s.sum(a, v)
-	default:
-		s.extremum(a, *v)
-		return nil
-	}
-}
-
-func (p *Plan) addValue(row *table.RowReader, slot int, a *aggregate) error {
+func (p *Plan) addValue(row *table.RowReader, slot int, a *aggregate, value *record.Value) error {
 	state := &p.states[slot]
-	value := &record.Value{Valid: true}
-	if a.input >= 0 {
-		value = p.value(row, a.input)
-	}
 	if a.distinct && a.op == countOp && value.Valid {
 		switch a.source {
 		case kindInteger:
@@ -494,8 +502,10 @@ func (p *Plan) addValue(row *table.RowReader, slot int, a *aggregate) error {
 }
 
 func (p *Plan) pair(key []record.Value, k integerPair) (int, bool) {
-	// For a handful of groups, compare the retained keys directly.
-	if p.Rows <= 8 {
+	// Search small groups in place, then index the retained keys once
+	// when a ninth distinct pair arrives.
+	const small = 8
+	if p.Rows <= small {
 		for i := 0; i < len(p.keyData); i += 2 {
 			x, y := &p.keyData[i], &p.keyData[i+1]
 			if x.Int == k.left && y.Int == k.right && x.Valid == k.hasLeft && y.Valid == k.hasRight {
@@ -507,5 +517,15 @@ func (p *Plan) pair(key []record.Value, k integerPair) (int, bool) {
 	}
 	key[0] = record.Value{Int: k.left, Valid: k.hasLeft}
 	key[1] = record.Value{Int: k.right, Valid: k.hasRight}
+	switch {
+	case p.Rows < small:
+		return p.Rows, true
+	case p.Rows == small:
+		p.index.hint = max(small+1, p.index.hint)
+		for i := range p.Rows {
+			x, y := &p.keyData[2*i], &p.keyData[2*i+1]
+			p.index.add(&p.index.pairs, integerPair{x.Int, y.Int, x.Valid, y.Valid})
+		}
+	}
 	return p.index.add(&p.index.pairs, k)
 }

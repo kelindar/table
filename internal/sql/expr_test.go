@@ -43,6 +43,7 @@ func TestColumnFilters(t *testing.T) {
 		{"flag", 1}, {"flag AND TRUE", 1}, {"FALSE OR flag", 1}, {"TRUE OR flag", 3},
 		{"tag IS NULL", 1}, {"tag IS NOT NULL", 2}, {"_id IS NULL", 0}, {"_id IS NOT NULL", 3},
 		{"_id > ''", 3}, {"_id != ''", 3}, {"tag='a'", 1}, {"tag!='a'", 1}, {"x>=1.5", 2}, {"n>9007199254740992.0", 1},
+		{"n<2.5", 1}, {"n<9223372036854775808.0", 3}, {"x<9007199254740993", 2},
 		{"n!=4 AND (x<3 OR flag)", 1}, {"flag ISNULL", 1}, {"flag NOTNULL", 2},
 		{`doc='{"b":2,"a":1}'`, 1}, {"doc=X'7B7D'", 1},
 	} {
@@ -54,6 +55,20 @@ func TestColumnFilters(t *testing.T) {
 	for _, predicate := range []string{"missing AND TRUE", "TRUE OR missing", "missing ISNULL", "doc=1", "doc='{'"} {
 		_, err := runSQL(t, e, "SELECT count(*) FROM filters WHERE "+predicate)
 		assert.Error(t, err, predicate)
+	}
+}
+
+func TestMixedBounds(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE samples(n REAL)")
+	mustRun(t, e, "INSERT INTO samples(n) VALUES(9007199254740992.0),(9223372036854775808.0)")
+	stmt := mustPrepare(t, "SELECT count(*) FROM samples WHERE n<?")
+	for _, tc := range []struct{ bound, count int64 }{
+		{1 << 53, 0}, {1<<53 + 1, 1}, {1<<63 - 1, 1}, {1<<53 + 2, 1}, {0, 0},
+	} {
+		out, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: tc.bound}}, true)
+		require.NoError(t, err)
+		require.Equal(t, []any{tc.count}, out.Values)
 	}
 }
 

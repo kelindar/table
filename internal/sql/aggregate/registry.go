@@ -12,6 +12,7 @@ type inputKind uint8
 
 const (
 	anyInput inputKind = iota
+	countInput
 	orderedInput
 	numericInput
 	boolInput
@@ -53,19 +54,16 @@ func init() {
 		reducers.Add(name, args, returns, reducer{op: name, returns: returns, input: input, step: step, finish: finish})
 		return reducers.Lookup(name)
 	}
-	add(countOp, "* or value", kindInteger, anyInput, nil, finishCount).onEmpty = true
+	add(countOp, "* or value", kindInteger, countInput, nil, finishCount).onEmpty = true
 	add("count_if", "boolean", kindInteger, boolInput, nil, finishCount).onEmpty = true
 	add("bool_and", "boolean", "boolean", boolInput, addBool, nil)
 	add("bool_or", "boolean", "boolean", boolInput, addBool, nil)
 	add("sum", "number", "number", numericInput, addSum, nil)
 	add("avg", "number", "real", numericInput, addSum, finishAverage)
 	add("total", "number", "real", numericInput, addSum, finishTotal).onEmpty = true
-	add("variance", "number", "real", numericInput, addVariance, finishVariance)
-	add("var_pop", "number", "real", numericInput, addVariance, finishVariance)
-	add("var_samp", "number", "real", numericInput, addVariance, finishVariance)
-	add("stddev", "number", "real", numericInput, addVariance, finishVariance)
-	add("stddev_pop", "number", "real", numericInput, addVariance, finishVariance)
-	add("stddev_samp", "number", "real", numericInput, addVariance, finishVariance)
+	for _, name := range []string{"variance", "var_pop", "var_samp", "stddev", "stddev_pop", "stddev_samp"} {
+		add(name, "number", "real", numericInput, addVariance, finishMoment)
+	}
 	add("median", "number", "real", quantileInput, addSample, finishQuantile)
 	add("percentile", "number, percent", "real", quantileInput, addSample, finishQuantile)
 	add("percentile_disc", "number, fraction", "real", quantileInput, addSample, finishQuantile)
@@ -81,9 +79,9 @@ func init() {
 	add("arg_max", "value, key", "value", pairInput, nil, nil)
 	add("arg_min", "value, key", "value", pairInput, nil, nil)
 	add("weighted_avg", "number, weight", "real", pairInput, nil, finishWeighted)
-	add("corr", "number, number", "real", pairInput, nil, finishPair)
-	add("covar_pop", "number, number", "real", pairInput, nil, finishPair)
-	add("covar_samp", "number, number", "real", pairInput, nil, finishPair)
+	for _, name := range []string{"corr", "covar_pop", "covar_samp"} {
+		add(name, "number, number", "real", pairInput, nil, finishMoment)
+	}
 }
 func finishCount(s *accumulator, _ aggregate) any   { return s.count }
 func finishTotal(s *accumulator, _ aggregate) any   { return s.Real }

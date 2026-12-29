@@ -37,33 +37,39 @@ func (b *binder) bindIDs(p plan.Access, ids []string) ([]string, error) {
 		}
 		return append(ids, id), nil
 	}
-	seen := make(map[string]bool, len(p.IDs))
-	seen[""] = true // NULL and empty IDs never match.
-	for _, x := range p.IDs {
-		id, err := b.bindID(x)
-		if err != nil {
-			return nil, err
-		}
-		if !seen[id] {
-			ids = append(ids, id)
-			seen[id] = true
-		}
-	}
-	for _, set := range p.Intersect {
-		clear(seen)
+	// Count consecutive sets matched, once per ID per set. Only the first
+	// set can add candidates, even when later IN lists are much larger.
+	seen := make(map[string]int, len(p.IDs))
+	ids = slices.Grow(ids, len(p.IDs))
+	for i, set := 0, p.IDs; ; i++ {
 		for _, x := range set {
 			id, err := b.bindID(x)
 			if err != nil {
 				return nil, err
 			}
-			seen[id] = true
+			if id == "" || seen[id] != i {
+				continue
+			}
+			if i == 0 {
+				ids = append(ids, id)
+			}
+			seen[id] = i + 1
 		}
-		ids = slices.DeleteFunc(ids, func(id string) bool { return !seen[id] })
+		if i == len(p.Intersect) {
+			break
+		}
+		set = p.Intersect[i]
+	}
+	if len(p.Intersect) > 0 {
+		ids = slices.DeleteFunc(ids, func(id string) bool { return seen[id] <= len(p.Intersect) })
 	}
 	return ids, nil
 }
 
 func (b *binder) bindID(x ast.Expr) (string, error) {
+	if lit, ok := x.(*ast.StringLit); ok {
+		return lit.Value, nil
+	}
 	v, err := b.Value(x)
 	if err != nil || v == nil {
 		return "", err
@@ -128,8 +134,6 @@ func rows(ctx context.Context, t *table.Table, c *catalog, ids []string) iter.Se
 type execution struct {
 	schema     table.Schema
 	stream     rowStream
-	request    seekRequest
-	cursor     any
 	release    func()
 	recycle    func()
 	binding    binder
@@ -140,16 +144,18 @@ type execution struct {
 }
 
 // Reuse one reader across buffered stages. Streams retain it until Close.
-func (b *binder) rowReader() *table.RowReader {
+func (b *binder) initReader() {
 	if b.reader == nil {
 		b.reader = new(table.RowReader)
 	}
-	return b.reader
 }
 
 func (e *execution) reset() {
+	if e.release != nil {
+		e.release()
+		e.release = nil
+	}
 	e.stream.reset()
-	e.request = seekRequest{}
 	e.binding = binder{}
 	e.reader.Reset(table.Row{})
 	if e.projection.groups != nil {
@@ -180,7 +186,7 @@ func (s *parameter) input() (expr.Input, error) {
 		case bool:
 			return expr.Input{Kind: kindBool, Read: s.read}, nil
 		case int64:
-			if int64(float64(v)) == v {
+			if expr.ExactReal(v) {
 				return expr.Input{Kind: kindInteger, Integer: parameterReader[int64](s)}, nil
 			}
 		}
@@ -252,7 +258,7 @@ func (c cachedExpr) matches(b *binder) bool {
 				return false
 			}
 		case int64:
-			if int64(float64(value)) != value {
+			if !expr.ExactReal(value) {
 				return false
 			}
 		case string:
@@ -284,22 +290,29 @@ func (s *Statement) execute(ctx context.Context, b binder, t *table.Table) (Resu
 	state.binding = b
 	out, err := s.dispatch(ctx, &state.binding, t)
 	if out.Next == nil || err != nil {
+		// Drop group state immediately, even for a small LIMIT over many
+		// groups. Only the output slots stay live through Rows.Close.
 		state.reset()
-		s.pool.Put(state)
-	} else {
-		state.release = out.Release
-		if state.recycle == nil {
-			pool := s.pool
-			state.recycle = func() {
-				if state.release != nil {
-					state.release()
-					state.release = nil
-				}
-				state.reset()
-				pool.Put(state)
-			}
+		if err != nil || state.projection.groups == nil || b.meter != nil || len(out.Values) == 0 || cap(out.Values) > 4096 {
+			s.pool.Put(state)
+			return out, err
 		}
-		out.Release = state.recycle
+		state.projection.out.Values = out.Values
+		out.Cursor = &state.stream.driverRows
 	}
+	state.release = out.Release
+	if state.recycle == nil {
+		pool := s.pool
+		state.recycle = func() {
+			if values := state.projection.out.Values; values != nil {
+				clear(values)
+				state.projection.out.Values = values[:0]
+			} else {
+				state.reset()
+			}
+			pool.Put(state)
+		}
+	}
+	out.Release = state.recycle
 	return out, err
 }

@@ -55,7 +55,7 @@ func (d transport) Open(dsn string) (driver.Conn, error) {
 }
 
 type connector struct {
-	cache  statementCache
+	cache  statementCache[string, stmt]
 	engine *engine.Engine
 	owned  bool
 }
@@ -111,50 +111,12 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 }
 
 func (c *conn) CheckNamedValue(v *driver.NamedValue) error {
-	if _, ok := v.Value.([]float32); ok {
-		return nil
+	switch n := v.Value.(type) {
+	case int:
+		v.Value = int64(n)
+	case []float32, int64, float64, string, []byte, bool, nil:
+	default:
+		return driver.ErrSkip
 	}
-	return driver.ErrSkip
-}
-
-type stmt struct {
-	engine *engine.Engine
-	sql    engine.Statement
-}
-
-func (s *stmt) Close() error  { return nil }
-func (s *stmt) NumInput() int { return s.sql.NumInput() }
-func (s *stmt) Exec(args []driver.Value) (driver.Result, error) {
-	return s.ExecContext(context.Background(), values(args))
-}
-func (s *stmt) Query(args []driver.Value) (driver.Rows, error) {
-	return s.QueryContext(context.Background(), values(args))
-}
-func values(args []driver.Value) []driver.NamedValue {
-	v := make([]driver.NamedValue, len(args))
-	for i, a := range args {
-		v[i] = driver.NamedValue{Ordinal: i + 1, Value: a}
-	}
-	return v
-}
-func (s *stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
-	r, err := s.sql.Run(ctx, s.engine, args, false)
-	if err != nil {
-		return nil, engine.Failure("execution", err)
-	}
-	return driver.RowsAffected(r.Affected), nil
-}
-func (s *stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
-	r, err := s.sql.Run(ctx, s.engine, args, true)
-	if err != nil {
-		return nil, engine.Failure("execution", err)
-	}
-	rset := rows{
-		columns: r.Columns, kinds: r.Kinds, values: r.Values,
-		next: r.Next, release: r.Release, statement: &s.sql,
-	}
-	if r.Scanner != nil {
-		return &directRows{rset, r.Scanner}, nil
-	}
-	return new(rset), nil
+	return nil
 }

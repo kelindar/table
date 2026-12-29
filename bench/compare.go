@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-const readPattern = "CachedPage|GroupedFilter|BlobDecode|Experiment|ArmBucket|Directory|Direct"
+const readPattern = "CachedPage|GroupedFilter|BlobDecode|Experiment|ArmBucket|ArmBucketWide|Directory|Direct"
 const pairs = 12
 
 // Alternate the first executable so a steady change in host load doesn't

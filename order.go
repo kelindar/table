@@ -35,6 +35,7 @@ type orderedIndex struct {
 	base      *orderedIndex
 	changed   map[string]struct{}
 	nullsHigh bool
+	dense     bool // Consecutive integer keys without duplicates or NULLs.
 	missing   int
 	field     string
 	prefix    string
@@ -48,16 +49,14 @@ func (v *snapshotRows) at(loc location) (column.Ref, []byte) {
 	if page := loc.page &^ missingPage; page != 0 {
 		return v.pages[page-1].block.RefAt(loc.slot), nil
 	}
-	d := v.delta[loc.slot]
-	if d.base != nil {
-		return *d.base, d.payload
-	}
-	return column.Ref{ID: d.id}, d.payload
+	return v.delta[loc.slot].read()
 }
 
 func (v *snapshotRows) id(loc location) string {
-	ref, _ := v.at(loc)
-	return ref.ID
+	if page := loc.page &^ missingPage; page != 0 {
+		return v.pages[page-1].block.RefAt(loc.slot).ID
+	}
+	return v.delta[loc.slot].id
 }
 
 // Track only distinct IDs since the last full sort. A cursor owns an
@@ -130,9 +129,10 @@ func (d *orderDelta) capture(t *Table) *readView {
 
 // Keep two orderings per snapshot. A cursor retains its own slice
 // across eviction. No table lock is held during decoding or sorting.
-func (t *Table) orderedCursor(ctx context.Context, q *column.Seek) (func() (Row, bool), func(), error) {
+func (t *Table) orderedCursor(q *column.Seek) (func(), error) {
+	ctx := q.Context
 	if err := t.lockRows(ctx, t.mu.RLocker()); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	var v *readView
 	count := t.columns.Visible
@@ -145,12 +145,12 @@ func (t *Table) orderedCursor(ctx context.Context, q *column.Seek) (func() (Row,
 	t.mu.RUnlock()
 	idx, err := v.indexFor(ctx, t, q, count)
 	if err != nil || idx == nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if q.Text {
-		return orderedRange(t, idx, q, func(i *orderedIndex) []entry[string] { return i.labels })
+		return orderedRange(t, idx, q, func(i *orderedIndex) []entry[string] { return i.labels }), nil
 	}
-	return orderedRange(t, idx, q, func(i *orderedIndex) []entry[int64] { return i.numbers })
+	return orderedRange(t, idx, q, func(i *orderedIndex) []entry[int64] { return i.numbers }), nil
 }
 
 func (v *readView) indexFor(ctx context.Context, t *Table, q *column.Seek, count int) (*orderedIndex, error) {
@@ -195,30 +195,45 @@ func buildOrder[T cmp.Ordered](ctx context.Context, t *Table, v *orderedIndex, q
 func collectOrder[T cmp.Ordered, K string | int64](ctx context.Context, t *Table, v *orderedIndex, q *column.Seek, count int) []entry[T] {
 	entries := make([]entry[T], 0, count)
 	var groups map[K]partition
-	var prefixes []K
+	var next []int
 	if q.Prefix != "" {
 		groups = make(map[K]partition)
-		prefixes = make([]K, 0, count)
 	}
 	var buf row.Buffer
 	r := t.row("", nil)
 	add := func(loc location) {
 		r.base, r.payload = v.at(loc)
 		r.data = nil
-		key, ok := r.read[T](q.Field, &buf, false)
+		// Only decompression fills buf. Other text belongs to the retained snapshot.
+		buf = buf[:0]
+		key, ok := r.read[T](q.Field, &buf, true)
 		if !ok {
 			loc.page |= missingPage
 			v.missing++
 		}
 		if groups != nil {
-			prefix, valid := r.read[K](q.Prefix, &buf, false)
+			prefix, valid := r.read[K](q.Prefix, &buf, true)
 			if !valid {
 				return
 			}
 			part := groups[prefix]
-			part.end++
+			if part.end == 0 {
+				part.start = len(entries)
+			} else if part.end != len(entries) {
+				// Link disjoint runs only when a prefix reappears.
+				if next == nil {
+					next = make([]int, len(entries), cap(entries))
+				}
+				next[part.end-1] = len(entries)
+			}
+			if next != nil {
+				next = append(next, 0)
+			}
+			if !ok {
+				part.missing++
+			}
+			part.end = len(entries) + 1
 			groups[prefix] = part
-			prefixes = append(prefixes, prefix)
 		}
 		entries = append(entries, entry[T]{key, loc})
 	}
@@ -234,32 +249,28 @@ func collectOrder[T cmp.Ordered, K string | int64](ctx context.Context, t *Table
 		}
 		add(location{0, uint32(i)})
 	}
-	return packOrder(v, entries, groups, prefixes)
+	return packOrder(v, entries, groups, next)
 }
 
-func packOrder[T cmp.Ordered, K comparable](v *orderedIndex, entries []entry[T], groups map[K]partition, prefixes []K) []entry[T] {
+func packOrder[T cmp.Ordered, K comparable](v *orderedIndex, entries []entry[T], groups map[K]partition, next []int) []entry[T] {
 	if groups == nil {
-		sortEntries(v, entries, v.missing)
+		v.dense = sortEntries(v, entries, v.missing)
 		return entries
 	}
-	// Reserve contiguous ranges, then scatter once without allocating a
-	// slice per distinct prefix. Each end advances as its range fills.
-	offset := 0
+	// Already clustered prefixes, including unique keys, need no scatter.
+	out := entries
+	if next != nil {
+		out = make([]entry[T], 0, len(entries))
+	}
 	for k, p := range groups {
-		groups[k] = partition{start: offset, end: offset}
-		offset += p.end
-	}
-	out := make([]entry[T], len(entries))
-	for i, k := range prefixes {
-		p := groups[k]
-		if entries[i].page&missingPage != 0 {
-			p.missing++
+		if next != nil {
+			start := len(out)
+			for i := p.start; i < p.end; i = max(i+1, next[i]) {
+				out = append(out, entries[i])
+			}
+			p.start, p.end = start, len(out)
+			groups[k] = p
 		}
-		out[p.end] = entries[i]
-		p.end++
-		groups[k] = p
-	}
-	for _, p := range groups {
 		sortEntries(v, out[p.start:p.end], p.missing)
 	}
 	v.group = func(key any) partition {
@@ -272,14 +283,15 @@ func packOrder[T cmp.Ordered, K comparable](v *orderedIndex, entries []entry[T],
 	return out
 }
 
-func sortEntries[T cmp.Ordered](v *orderedIndex, entries []entry[T], missing int) {
+func sortEntries[T cmp.Ordered](v *orderedIndex, entries []entry[T], missing int) bool {
 	if len(entries) < 2 {
-		return
+		return false
 	}
 	if numbers, ok := any(entries).([]entry[int64]); ok && missing == 0 && orderIntegers(numbers) {
-		return
+		return numbers[len(numbers)-1].key-numbers[0].key == int64(len(numbers)-1)
 	}
 	slices.SortFunc(entries, func(a, b entry[T]) int { return compareEntry(a, v, b, v) })
+	return false
 }
 
 // Strictly increasing keys need no tie-breaking. For a dense permutation,
@@ -347,35 +359,54 @@ func restrict[T cmp.Ordered](v *orderedIndex, q *column.Seek, entries []entry[T]
 	} else {
 		entries = entries[missing:]
 	}
-	search := func(bound *column.Bound, upper bool) int {
-		key, ok := bound.Value.(T)
-		if !ok {
-			panic("table: invalid index bound")
-		}
-		return sort.Search(len(entries), func(i int) bool {
-			c := cmp.Compare(entries[i].key, key)
-			if c == 0 && bound.Tuple {
-				c = strings.Compare(v.id(entries[i].location), bound.ID)
-			}
-			return c > 0 || c == 0 && bound.Inclusive != upper
-		})
-	}
 	if q.Low != nil {
-		entries = entries[search(q.Low, false):]
+		entries = entries[searchBound(v, entries, q.Low, false):]
 	}
 	if q.High != nil {
-		entries = entries[:search(q.High, true)]
+		entries = entries[:searchBound(v, entries, q.High, true)]
 	}
 	return entries
 }
 
+func searchBound[T cmp.Ordered](v *orderedIndex, entries []entry[T], bound *column.Bound, upper bool) int {
+	key, ok := bound.Value.(T)
+	if !ok {
+		panic("table: invalid index bound")
+	}
+	// Consecutive integers have one possible match. Clamp before
+	// subtracting so the distance fits even at the signed limits.
+	start := 0
+	if n, integer := bound.Value.(int64); integer && v.dense {
+		if nums, ok := any(entries).([]entry[int64]); ok && len(nums) > 0 {
+			first := nums[0].key
+			start = int(min(max(n, first), nums[len(nums)-1].key) - first)
+			entries = entries[start : start+1]
+		}
+	}
+	return start + sort.Search(len(entries), func(i int) bool {
+		switch k := entries[i].key; {
+		case k < key:
+			return false
+		case k > key:
+			return true
+		case bound.Tuple:
+			if c := strings.Compare(v.id(entries[i].location), bound.ID); c != 0 {
+				return c > 0
+			}
+		}
+		return bound.Inclusive != upper
+	})
+}
+
 type orderRun[T cmp.Ordered] struct {
-	index   *orderedIndex
-	entries []entry[T]
-	boxed   reflect.Value
-	ids     reflect.Value
-	start   int
-	width   int
+	index     *orderedIndex
+	entries   []entry[T]
+	keys, ids projection
+}
+
+type projection struct {
+	values       reflect.Value
+	start, width int
 }
 
 func (r *orderRun[T]) head(desc bool) entry[T] {
@@ -394,77 +425,48 @@ func (r *orderRun[T]) skip(n int, desc bool) {
 	}
 }
 
-// Box a small immutable array once. Its non-addressable elements can be
-// returned as driver values without a second decode or a box per row.
-// Scan into any may retain a scalar after the cursor advances.
-func (r *orderRun[T]) project(q *column.Seek) {
-	if q.DirectInt {
-		e := r.head(q.Desc)
-		if q.ProjectID != nil {
-			q.IDValue = r.index.id(e.location)
+// Non-addressable array elements can escape as driver values without
+// allocating a box per row. A typed destination never needs this batch.
+func (c *orderCursor[T]) boxed[V any](p *projection, read func(entry[T]) V) any {
+	entries := c.current.entries
+	n := len(entries)
+	if c.seek.Limit == 1 {
+		return read(c.current.head(c.seek.Desc))
+	}
+	if p.start == 0 || p.start-n >= p.width {
+		var values [32]V
+		p.start, p.width = n, min(n, len(values))
+		if c.seek.Limit > 0 {
+			p.width = min(p.width, c.seek.Limit)
 		}
-		q.IntValue, q.IntValid = any(e.key).(int64)
-		q.IntValid = q.IntValid && e.page&missingPage == 0
-		return
-	}
-	if q.Projection == nil && q.ProjectID == nil {
-		return
-	}
-	if q.Limit == 1 {
-		e := r.head(q.Desc)
-		if q.ProjectID != nil {
-			*q.ProjectID = r.index.id(e.location)
+		for i := range p.width {
+			j := i
+			if c.seek.Desc {
+				j = n - 1 - i
+			}
+			values[i] = read(entries[j])
 		}
-		if q.Projection == nil {
-			return
-		}
-		*q.Projection = nil
-		if e.page&missingPage == 0 {
-			*q.Projection = e.key
-		}
-		return
+		p.values = projectionBatch(&values, p.width)
 	}
-	n := len(r.entries)
-	if r.start == 0 || r.start-n >= r.width {
-		r.box(q)
-	}
-	i := r.start - n
-	if q.ProjectID != nil {
-		*q.ProjectID = r.ids.Index(i).Interface()
-	}
-	if q.Projection != nil {
-		*q.Projection = nil
-		if r.head(q.Desc).page&missingPage == 0 {
-			*q.Projection = r.boxed.Index(i).Interface()
-		}
-	}
+	return p.values.Index(p.start - n).Interface()
 }
 
-func (r *orderRun[T]) box(q *column.Seek) {
-	var keys [32]T
-	var ids [32]string
-	r.start = len(r.entries)
-	r.width = min(r.start, len(keys))
-	if q.Limit > 0 {
-		r.width = min(r.width, q.Limit)
+func (c *orderCursor[T]) ID() string {
+	if c.dst != nil {
+		return c.dst.ID()
 	}
-	for i := range r.width {
-		j := i
-		if q.Desc {
-			j = r.start - 1 - i
-		}
-		e := r.entries[j]
-		keys[i] = e.key
-		if q.ProjectID != nil {
-			ids[i] = r.index.id(e.location)
-		}
+	return c.current.index.id(c.current.head(c.seek.Desc).location)
+}
+
+func (c *orderCursor[T]) BoxedID() any {
+	return c.boxed(&c.current.ids, func(e entry[T]) string { return c.current.index.id(e.location) })
+}
+
+func (c *orderCursor[T]) BoxedKey() any {
+	if !c.seek.KeyValid {
+		return nil
 	}
-	if q.Projection != nil {
-		r.boxed = projectionBatch(&keys, r.width)
-	}
-	if q.ProjectID != nil {
-		r.ids = projectionBatch(&ids, r.width)
-	}
+	return c.boxed(&c.current.keys, func(e entry[T]) T { return e.key })
 }
 
 // Avoid retaining a full 32-element array for a short page.
@@ -483,87 +485,75 @@ func projectionBatch[T any](values *[32]T, n int) reflect.Value {
 // executions, and drop both snapshots and the bound arguments on release.
 type orderCursor[T cmp.Ordered] struct {
 	edits, base orderRun[T]
-	table       *Table
+	current     *orderRun[T]
 	seek        *column.Seek
-	next        func() (Row, bool)
-	direct      func() bool
-	reader      *RowReader
+	next        func() bool
+	dst         *RowReader
 	release     func()
 }
 
-func orderedRange[T cmp.Ordered](t *Table, idx *orderedIndex, q *column.Seek, keys func(*orderedIndex) []entry[T]) (func() (Row, bool), func(), error) {
-	var c *orderCursor[T]
-	if q.Scratch != nil {
-		if cached, ok := (*q.Scratch).(*orderCursor[T]); ok {
-			c = cached
-		}
-	}
-	if c == nil {
+func orderedRange[T cmp.Ordered](t *Table, idx *orderedIndex, q *column.Seek, keys func(*orderedIndex) []entry[T]) func() {
+	c, ok := q.Scratch.(*orderCursor[T])
+	if !ok {
 		c = new(orderCursor[T])
-		c.next, c.direct, c.release = c.nextRow, c.nextDirect, c.close
-		if q.Scratch != nil {
-			*q.Scratch = c
-		}
+		c.next, c.release = c.advance, c.close
+		q.Scratch = c
 	}
-	c.table, c.seek = t, q
+	c.seek = q
 	c.edits = orderRun[T]{index: idx, entries: restrict(idx, q, keys(idx))}
 	if b := idx.base; b != nil {
 		c.base = orderRun[T]{index: b, entries: restrict(b, q, keys(b))}
 	} else if q.Offset != nil {
 		c.edits.skip(*q.Offset, q.Desc)
 		*q.Offset = 0
-		if reader, ok := q.Reader.(*RowReader); ok {
-			c.reader = reader
-			reader.Reset(t.row("", nil))
-		}
-		if q.KeysOnly || c.reader != nil {
-			q.NextDirect = c.direct
-			return nil, c.release, nil
-		}
 	}
-	return c.next, c.release, nil
+	if reader, ok := q.Reader.(*RowReader); ok {
+		reader.Reset(t.row("", nil))
+		c.dst = reader
+	}
+	q.NextDirect, q.Projection = c.next, c
+	return c.release
 }
 
 func (c *orderCursor[T]) close() {
 	c.edits, c.base = orderRun[T]{}, orderRun[T]{}
-	c.table, c.seek, c.reader = nil, nil, nil
+	c.seek, c.dst, c.current = nil, nil, nil
 }
 
-func (c *orderCursor[T]) nextDirect() bool {
-	if len(c.edits.entries) == 0 {
-		return false
-	}
-	if r := c.reader; r != nil {
-		r.row.base, r.row.payload = c.edits.index.at(c.edits.head(c.seek.Desc).location)
-		r.row.data = nil
-	}
-	c.edits.project(c.seek)
-	c.edits.skip(1, c.seek.Desc)
-	return true
-}
-
-func (c *orderCursor[T]) nextRow() (Row, bool) {
-	edits, base, q := &c.edits, &c.base, c.seek
+// Merge the edits and the immutable base before projecting.
+func (c *orderCursor[T]) advance() bool {
+	r, base, q := &c.edits, &c.base, c.seek
 	desc := q.Desc
+	// Keep the current entry available for repeated Scan calls until Next.
+	if c.current != nil {
+		c.current.skip(1, desc)
+	}
 	for len(base.entries) > 0 {
 		old := base.head(desc)
-		if _, changed := edits.index.changed[base.index.id(old.location)]; !changed {
-			break
+		if _, changed := r.index.changed[base.index.id(old.location)]; changed {
+			base.skip(1, desc)
+			continue
 		}
-		base.skip(1, desc)
-	}
-	r := edits
-	switch {
-	case len(base.entries) == 0:
-		if len(edits.entries) == 0 {
-			return Row{}, false
+		if len(r.entries) == 0 || (compareEntry(old, base.index, r.head(desc), r.index) < 0) != desc {
+			r = base
 		}
-	case len(edits.entries) == 0 || (compareEntry(base.head(desc), base.index, edits.head(desc), edits.index) < 0) != desc:
-		r = base
+		break
 	}
-	r.project(q)
-	row := c.table.row("", nil)
-	row.base, row.payload = r.index.at(r.head(desc).location)
-	r.skip(1, desc)
-	return row, true
+	if len(r.entries) == 0 {
+		c.current = nil
+		return false
+	}
+	e := r.head(desc)
+	if row := c.dst.nextRow(); row != nil {
+		row.base, row.payload = r.index.at(e.location)
+	}
+	c.current = r
+	q.KeyValid = e.page&missingPage == 0
+	switch key := any(e.key).(type) {
+	case int64:
+		q.IntValue = key
+	case string:
+		q.TextValue = key
+	}
+	return true
 }

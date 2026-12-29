@@ -24,12 +24,14 @@ func (s *Statement) Run(ctx context.Context, e *Engine, args []driver.NamedValue
 		}
 		return Result{}, Failure("read_only", errors.New("read-only SQL connection"))
 	}
-	limits := e.Options
-	limits.ReadOnly = false
-	if !s.Analyze && ((!selecting && s.Show != "stats") || s.Explain || limits == (Options{})) {
+	// Parsing and write limits do not require per-row accounting on reads.
+	o := &e.Options
+	metered := max(o.MaxScannedRows, o.MaxBufferedRows, o.MaxGroups, o.MaxResultRows) > 0 ||
+		max(o.MaxBufferedBytes, o.MaxResultBytes) > 0
+	if !s.Analyze && ((!selecting && s.Show != "stats") || s.Explain || !metered) {
 		return s.run(ctx, e, args, query, nil)
 	}
-	m := &limit.Meter{Options: e.Options, Verbose: s.Verbose, Observe: s.Analyze && limits == (Options{})}
+	m := &limit.Meter{Options: e.Options, Verbose: s.Verbose, Observe: s.Analyze && !metered}
 	var start time.Time
 	if s.Analyze {
 		start = time.Now()

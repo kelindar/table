@@ -30,7 +30,17 @@
         SELECT COUNT(DISTINCT word) FILTER (WHERE n<5) AS a,group_concat(word,':') FILTER (WHERE n=1) AS b
         FROM samples
     - sql: >-
+        SELECT COUNT(word)-COUNT(DISTINCT word) AS duplicates,
+        ABS(COUNT(DISTINCT word))+ABS(COUNT(word)) AS combined FROM samples
+    - sql: >-
+        SELECT n, iif(word LIKE 'a!%' ESCAPE '!',1,2)-iif(word LIKE 'a!%' ESCAPE '#',1,2) AS diff
+        FROM samples ORDER BY n
+    - sql: >-
         SELECT n AS a FROM samples WHERE word LIKE 'a!%' ESCAPE '!' ORDER BY n
+    - sql: >-
+        SELECT n, 'b'=word COLLATE NOCASE AS eq, word IS word AS same,
+        word IS DISTINCT FROM 'a' AS diff, (word COLLATE NOCASE,n) < ('b',3) AS lt
+        FROM samples ORDER BY n
     - sql: >-
         SELECT n AS a FROM samples WHERE word COLLATE NOCASE = 'b' ORDER BY n
     - sql: >-

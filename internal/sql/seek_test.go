@@ -110,7 +110,7 @@ func TestSeekReuse(t *testing.T) {
 		}
 		e.reset()
 	}))
-	require.Zero(t, e.request)
+	require.Zero(t, e.stream.request)
 }
 
 func TestKeysetRebind(t *testing.T) {
@@ -147,5 +147,37 @@ func TestColdRange(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, []any{n}, pageValues(t, result))
 		}
+	}
+}
+
+// A failed second bound must rewind both parameters before the regular
+// predicate and LIMIT consume them again.
+func TestRangeRebind(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE feed(n INTEGER)")
+	mustRun(t, e, "INSERT INTO feed(n) VALUES(1),(2),(3),(4)")
+	pageValues(t, mustRun(t, e, "SELECT n FROM feed ORDER BY n"))
+	stmt := mustPrepare(t, "SELECT n FROM feed WHERE n>=? AND n<? ORDER BY n LIMIT ?")
+	for _, tc := range []struct {
+		high any
+		want []any
+	}{
+		{int64(4), []any{int64(2), int64(3)}},
+		{int64(5), []any{int64(2), int64(3)}},
+		{2.5, []any{int64(2)}},
+		{nil, []any{}},
+		{int64(3), []any{int64(2)}},
+	} {
+		r, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: int64(2)}, {Value: tc.high}, {Value: int64(2)}}, true)
+		require.NoError(t, err)
+		if _, indexed := tc.high.(int64); indexed {
+			stream, ok := r.Cursor.(*rowStream)
+			require.True(t, ok)
+			require.Nil(t, stream.order.Reader)
+			require.Equal(t, scanKeyValue, stream.scan.columns[0])
+		} else {
+			require.Nil(t, r.Cursor)
+		}
+		require.Equal(t, tc.want, pageValues(t, r))
 	}
 }

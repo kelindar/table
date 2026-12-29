@@ -12,6 +12,19 @@ import (
 
 func TestScalarCalls(t *testing.T) {
 	for source, want := range map[string]any{
+		`json_extract('{"0":7}','$.0')`: int64(7),
+		`json_type('1.1')`:              "real",
+		`json_type('true')`:             "true",
+		`json_type('"hi"')`:             kindText,
+		`cast(json_extract('9007199254740993','$') as integer)`:    int64(9007199254740993),
+		`cast(json_extract('9223372036854775807','$') as integer)`: int64(math.MaxInt64),
+		`cast(json_extract('-9223372036854775808','$') as real)`:   float64(math.MinInt64),
+		`cast(json_extract('1.25','$') as real)`:                   1.25,
+		`cast(json_extract('-1.25','$') as integer)`:               int64(-1),
+		`cast(true as integer)`:                                    int64(1),
+		`cast(false as integer)`:                                   int64(0),
+		`cast(NULL as text)`:                                       nil,
+
 		"round(12.345,2)": 12.35, "abs(-4)": int64(4), "abs(-1.25)": 1.25, "abs(NULL)": nil,
 		"trim(' a ')": "a", "ltrim('xxxabc','x')": "abc", "substr('éabc',2,2)": "ab", "substr('abc',-1)": "c",
 		"replace('abc','b','!')": "a!c", "cast('9223372036854775807' as integer)": int64(9223372036854775807),

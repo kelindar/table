@@ -1,9 +1,11 @@
 package sql
 
 import (
+	"context"
 	"database/sql/driver"
 	"errors"
 	"io"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -70,13 +72,13 @@ func TestOrderAllocations(t *testing.T) {
 	m.Limit = 1
 	var b binder
 	var row table.Row
-	require.NoError(t, m.add(&b, &row, nil))
+	require.NoError(t, m.add(&b, &row))
 	allocs := testing.AllocsPerRun(100, func() {
 		for i := range 1000 {
 			if i%2 == 0 {
 				m.keys[2*m.Ranks[0]].Real++
 			}
-			if err := m.add(&b, &row, nil); err != nil {
+			if err := m.add(&b, &row); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -151,11 +153,11 @@ func TestRankBudget(t *testing.T) {
 		{"dddd", 244}, {"zzz-ignored", 244}, {"c", 241}, {"bbb", 243},
 	} {
 		key = tc.text
-		require.NoError(t, r.add(&b, &row, nil))
+		require.NoError(t, r.add(&b, &row))
 		require.Equal(t, tc.retained, b.meter.Memory)
 	}
 	key = "aaaaa"
-	require.ErrorContains(t, r.add(&b, &row, nil), "buffer exceeds")
+	require.ErrorContains(t, r.add(&b, &row), "buffer exceeds")
 	require.Equal(t, "bbb", r.keys[2*r.Ranks[0]+1].Text)
 }
 
@@ -299,6 +301,99 @@ func pageValues(t *testing.T, r Result) []any {
 		}
 		for _, v := range dst {
 			values = append(values, v)
+		}
+	}
+}
+
+// The left side of OR can accept a row without loading its text key.
+// A subsequent group lookup must then read that row, including a NULL.
+func TestSharedTextGroups(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE visits (n INTEGER, phrase TEXT)")
+	mustRun(t, e, "INSERT INTO visits(n,phrase) VALUES (0,'a'),(1,'b'),(0,'a'),(0,'')")
+	mustRun(t, e, "INSERT INTO visits(n) VALUES (1),(0)")
+	for query, want := range map[string][]any{
+		"phrase,count(*) FROM visits WHERE n=? OR phrase<>'' GROUP BY phrase ORDER BY phrase":       {nil, int64(1), "a", int64(2), "b", int64(1)},
+		"n,phrase,count(*) FROM visits WHERE n=? OR phrase<>'' GROUP BY n,phrase ORDER BY n,phrase": {int64(0), "a", int64(2), int64(1), nil, int64(1), int64(1), "b", int64(1)},
+	} {
+		stmt := mustPrepare(t, "SELECT "+query)
+		for _, n := range []int64{1, 2, 1} {
+			out, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: n}}, true)
+			require.NoError(t, err)
+			if n == 1 {
+				require.Equal(t, want, out.Values)
+			} else {
+				require.NotContains(t, out.Values, nil)
+			}
+		}
+	}
+}
+
+// An OR can skip the numeric predicate. The ranker must still load the
+// current row, and the projection must not reuse the last ranked value.
+func TestSharedRank(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE visits (n INTEGER, label TEXT)")
+	mustRun(t, e, "INSERT INTO visits(n,label) VALUES (4,'x'),(1,'skip'),(3,'y'),(2,'skip')")
+	stmt := mustPrepare(t, "SELECT n+10 FROM visits WHERE label='skip' OR n>=? ORDER BY n DESC,label LIMIT 3")
+	for _, tc := range []struct {
+		bound int64
+		want  []any
+	}{
+		{4, []any{int64(14), int64(12), int64(11)}},
+		{5, []any{int64(12), int64(11)}},
+		{3, []any{int64(14), int64(13), int64(12)}},
+	} {
+		out, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: tc.bound}}, true)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, pageValues(t, out))
+	}
+}
+
+func TestFilterPrecision(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE samples(i INTEGER, f REAL)")
+	mustRun(t, e, "INSERT INTO samples(i,f) VALUES(9007199254740993,9007199254740992.0),(7,9223372036854775808.0)")
+	out := mustRun(t, e, `SELECT
+		count(i) FILTER (WHERE i>9007199254740992.0),
+		count(i) FILTER (WHERE i<7.25),
+		count(f) FILTER (WHERE f<9007199254740993),
+		count(f) FILTER (WHERE f>9223372036854775807)
+		FROM samples`)
+	require.Equal(t, []any{int64(1), int64(1), int64(1), int64(1)}, out.Values)
+}
+
+func TestReduceCancel(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE samples (n INTEGER)")
+	mustRun(t, e, "INSERT INTO samples(n) VALUES "+strings.Repeat("(1),", 128)+"(1)")
+	items, err := e.Store.Open(t.Context(), "samples", nil)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	b := binder{reader: new(table.RowReader), match: func(*table.RowReader) bool {
+		cancel()
+		return true
+	}}
+	s := selection{projection: projection{counting: true}}
+	require.ErrorIs(t, s.reduce(ctx, &b, items), context.Canceled)
+	require.Positive(t, s.count)
+	require.Less(t, s.count, int64(129))
+}
+
+func TestReduceOverflow(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE samples (n INTEGER)")
+	mustRun(t, e, "INSERT INTO samples(n) VALUES(1),(9223372036854775807)")
+	stmt := mustPrepare(t, "SELECT sum(n) FROM samples WHERE n<=?")
+	for range 2 {
+		_, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: int64(math.MaxInt64)}}, true)
+		require.ErrorContains(t, err, "overflow")
+		r, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: int64(1)}}, true)
+		require.NoError(t, err)
+		require.Equal(t, []any{int64(1)}, r.Values)
+		if r.Release != nil {
+			r.Release()
 		}
 	}
 }

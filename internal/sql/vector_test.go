@@ -188,6 +188,9 @@ func TestBitmapBinding(t *testing.T) {
 	}
 	// Only row zero overflows. Its missing hidden field must not suppress an earlier error.
 	const overflow = "abs(-9223372036854775808+n)>0"
+	filtered := mustPrepare(t, "SELECT n,count(*) FROM docs WHERE "+overflow+" AND hidden GROUP BY n")
+	_, err = filtered.Run(t.Context(), e, nil, true)
+	require.ErrorContains(t, err, "overflow")
 	_, err = runSQL(t, e, "SELECT count(*) FROM docs WHERE "+overflow+" AND hidden")
 	require.ErrorContains(t, err, "overflow")
 	_, err = runSQL(t, e, "SELECT count(*) FROM docs WHERE hidden AND "+overflow)

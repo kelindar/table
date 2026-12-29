@@ -33,7 +33,7 @@ const (
 // Bind arguments in SQL text order, before entering any scan or write callback.
 type binder struct {
 	shared  string
-	key     scanKey
+	key     record.ScanKey
 	meter   *limit.Meter
 	match   record.Predicate
 	filters []column.Filter
@@ -54,23 +54,24 @@ type binder struct {
 	now           *time.Time
 }
 
-func (b *binder) accept(reader *table.RowReader, row *table.Row) (bool, error) {
-	reader.Reset(*row)
-	b.key.name = ""
-	if b.meter == nil && b.match == nil {
-		return true, b.evalErr
+// A direct cursor has already advanced the reader to the current row.
+func (b *binder) accept(row *table.Row) (bool, error) {
+	if row != nil {
+		b.reader.Reset(*row)
 	}
 	if err := b.meter.Scan(); err != nil {
 		return false, err
 	}
-	keep := b.match == nil || b.match(reader)
-	if err := b.evalErr; err != nil {
-		return false, err
-	}
+	keep := b.matches()
 	if keep && b.meter != nil {
 		b.meter.Matched++
 	}
-	return keep, nil
+	return keep, b.evalErr
+}
+
+func (b *binder) matches() bool {
+	b.key.Name = ""
+	return (b.match == nil || b.match(b.reader)) && b.evalErr == nil
 }
 
 func (b *binder) Value(x ast.Expr) (any, error) {
@@ -101,8 +102,8 @@ func read[T any](name, kind string) record.Expression {
 	}}
 }
 
-// A predicate and its leading order or group key share a typed read.
-// accept clears the key on each row, including after a rejected predicate.
+// A predicate can share a typed read with a projection, order or group key.
+// matches clears the key on each row, including after a rejected predicate.
 func numericColumn[T codec.BoundInteger | codec.BoundReal, V int64 | float64](b *binder, name string, dst *V) func(*table.RowReader) (V, bool) {
 	if b.shared != name || name == "" {
 		return func(r *table.RowReader) (V, bool) {
@@ -111,11 +112,11 @@ func numericColumn[T codec.BoundInteger | codec.BoundReal, V int64 | float64](b 
 		}
 	}
 	return func(r *table.RowReader) (V, bool) {
-		if b.key.name == "" {
-			n, ok := r.Get[T](name)
-			b.key.name, *dst, b.key.value.Valid = name, V(n), ok
+		if b.key.Name == "" {
+			n, ok := r.Get[T](b.shared)
+			b.key.Name, *dst, b.key.Value.Valid = b.shared, V(n), ok
 		}
-		return *dst, b.key.value.Valid
+		return *dst, b.key.Value.Valid
 	}
 }
 
@@ -127,18 +128,18 @@ func (b *binder) field(name string) (record.Expression, error) {
 	switch {
 	case name == "_id" && b.schema != nil:
 		return record.Expression{Name: name, Kind: "text", Read: func(r *table.RowReader) any { return r.ID() }}, nil
-	case typ == "TEXT":
+	case typ == plainText:
 		return read[string](name, "text"), nil
-	case typ == "INTEGER":
-		return record.Expression{Name: name, Kind: kindInteger, Integer: numericColumn[codec.BoundInteger](b, name, &b.key.value.Int)}, nil
+	case typ == plainInteger:
+		return record.Expression{Name: name, Kind: kindInteger, Integer: numericColumn[codec.BoundInteger](b, name, &b.key.Value.Int)}, nil
 	case typ == "BOOLEAN":
 		return read[bool](name, "boolean"), nil
 	case typ == "BLOB":
 		return read[[]byte](name, "blob"), nil
 	case typ == "JSON":
 		return read[[]byte](name, "json"), nil
-	case typ == "REAL":
-		return record.Expression{Name: name, Kind: kindNumber, Number: numericColumn[codec.BoundReal](b, name, &b.key.value.Real)}, nil
+	case typ == plainReal:
+		return record.Expression{Name: name, Kind: kindNumber, Number: numericColumn[codec.BoundReal](b, name, &b.key.Value.Real)}, nil
 	case typ == "DATETIME":
 		return read[time.Time](name, "date"), nil
 	case strings.HasPrefix(typ, "VECTOR"):
@@ -273,21 +274,6 @@ func (b *binder) compareColumn(ctx context.Context, n *ast.BinaryExpr) (record.P
 	return columnFilter(col, n.Op, value), nil
 }
 
-// A cursor such as score > ? OR (score = ? AND _id > ?) can use the
-// leading order key three times. Borrow it once, until the next row.
-type scanKey struct {
-	name  string
-	value record.Value
-}
-
-func (k *scanKey) text(r *table.RowReader, name string) (string, bool) {
-	if k.name == "" {
-		k.name = name
-		k.value.Text, k.value.Valid = record.Text(r, name)
-	}
-	return k.value.Text, k.value.Valid
-}
-
 // Compare documents in the same key order used by stored JSON cells.
 func jsonTarget(name string, value any) ([]byte, error) {
 	var raw []byte
@@ -309,7 +295,7 @@ func jsonTarget(name string, value any) ([]byte, error) {
 func (b *binder) textFilter(name string, op ast.Token, text string) record.Predicate {
 	if b.shared == name && name != "" {
 		return func(r *table.RowReader) bool {
-			v, ok := b.key.text(r, name)
+			v, ok := b.key.Text(r, name)
 			return ok && expr.Compare(op, v, text)
 		}
 	}
@@ -326,26 +312,22 @@ func (b *binder) textFilter(name string, op ast.Token, text string) record.Predi
 }
 
 func columnFilter(col record.Expression, op ast.Token, value any) record.Predicate {
-	switch x := value.(type) {
-	case int64:
-		switch {
-		case col.Integer != nil:
-			return func(r *table.RowReader) bool { v, ok := col.Integer(r); return ok && expr.Compare(op, v, x) }
-		case col.Number != nil:
-			return func(r *table.RowReader) bool {
-				v, ok := col.Number(r)
-				return ok && expr.Compare(op, -expr.CompareReal(x, v), 0)
-			}
+	i, threshold, exact := col.NumericTarget(value)
+	integer, number := col.Integer, col.Number
+	switch {
+	case integer != nil && exact:
+		return func(r *table.RowReader) bool { v, ok := integer(r); return ok && expr.Compare(op, v, i) }
+	case number != nil && exact:
+		return func(r *table.RowReader) bool { v, ok := number(r); return ok && expr.Compare(op, v, threshold) }
+	case integer != nil:
+		return func(r *table.RowReader) bool {
+			v, ok := integer(r)
+			return ok && expr.Compare(op, expr.CompareReal(v, threshold), 0)
 		}
-	case float64:
-		switch {
-		case col.Number != nil:
-			return func(r *table.RowReader) bool { v, ok := col.Number(r); return ok && expr.Compare(op, v, x) }
-		case col.Integer != nil:
-			return func(r *table.RowReader) bool {
-				v, ok := col.Integer(r)
-				return ok && expr.Compare(op, expr.CompareReal(v, x), 0)
-			}
+	case number != nil:
+		return func(r *table.RowReader) bool {
+			v, ok := number(r)
+			return ok && expr.Compare(op, -expr.CompareReal(i, v), 0)
 		}
 	}
 	return func(r *table.RowReader) bool { return expr.Match(op, col.Value(r), value) }
@@ -491,7 +473,7 @@ func (b *binder) input(ctx context.Context, leaf ast.Expr) (expr.Input, error) {
 	switch {
 	case b.shared == name && f.DirectText():
 		in.Text = func() (string, bool) {
-			return b.key.text(b.current, name)
+			return b.key.Text(b.current, name)
 		}
 	case b.catalog == nil && f.Kind == "json" && name != "":
 		in.Document = func() (gjson.Result, bool) { return b.current.Get[gjson.Result](name) }

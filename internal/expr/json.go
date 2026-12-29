@@ -11,6 +11,8 @@ import (
 	"github.com/tidwall/sjson"
 )
 
+const jsonRemove = "json_remove"
+
 func (t *translator) document(name string, args []term) (term, error) {
 	n := len(args)
 	switch name {
@@ -82,42 +84,41 @@ func (t *translator) document(name string, args []term) (term, error) {
 			if !ok {
 				return nil, fmt.Errorf("JSON paths must be text")
 			}
-			if path == "$" {
-				if name == "json_remove" {
-					return nil, nil
-				}
+			remove := name == jsonRemove
+			if !remove {
 				i++
-				if name != "json_insert" {
-					doc, err = json.Marshal(a[i])
-				}
-			} else {
-				key, errPath := mutationPath(path, doc, name == "json_remove")
-				if errPath != nil {
-					return nil, errPath
-				}
-				if name == "json_remove" {
-					if key != "" {
-						doc, err = sjson.DeleteBytes(doc, key)
-					}
-				} else {
-					i++
-					if name == "json_insert" || name == "json_replace" {
-						exists := gjson.GetBytes(doc, key).Exists()
-						if exists == (name == "json_insert") {
-							continue
-						}
-					}
-					if key != "" {
-						doc, err = sjson.SetBytes(doc, key, a[i])
-					}
-				}
 			}
+			if path == "$" && remove {
+				return nil, nil
+			}
+			doc, err = editJSON(doc, name, path, a[i])
 			if err != nil {
 				return nil, err
 			}
 		}
 		return doc, nil
 	}), nil
+}
+
+func editJSON(doc []byte, name, path string, value any) ([]byte, error) {
+	if path == "$" {
+		if name == "json_insert" {
+			return doc, nil
+		}
+		return json.Marshal(value)
+	}
+	key, err := mutationPath(path, doc, name == jsonRemove)
+	switch {
+	case err != nil || key == "":
+		return doc, err
+	case name == jsonRemove:
+		return sjson.DeleteBytes(doc, key)
+	case name == "json_insert" || name == "json_replace":
+		if gjson.GetBytes(doc, key).Exists() == (name == "json_insert") {
+			return doc, nil
+		}
+	}
+	return sjson.SetBytes(doc, key, value)
 }
 
 func documentBytes(v any) ([]byte, error) {
@@ -169,27 +170,19 @@ func mutationPath(path string, doc []byte, remove bool) (string, error) {
 		if b.Len() != 0 {
 			b.WriteByte('.')
 		}
-		var part string
+		part, rest, err := pathStep(path, true)
+		if err != nil {
+			return "", err
+		}
 		switch path[0] {
 		case '.':
-			path = path[1:]
-			end := strings.IndexAny(path, ".[")
-			if end < 0 {
-				end = len(path)
-			}
-			part, path = path[:end], path[end:]
-			if part == "" || strings.ContainsAny(part, "*?#@|!\\:]{") || part[0] == '-' || part[0] >= '0' && part[0] <= '9' {
+			if strings.ContainsAny(part, ":]{") || part[0] == '-' || part[0] >= '0' && part[0] <= '9' {
 				return "", fmt.Errorf("invalid JSON field")
 			}
 			if v.Exists() && !v.IsObject() {
 				skip = true
 			}
 		case '[':
-			var ok bool
-			part, path, ok = strings.Cut(path[1:], "]")
-			if !ok {
-				return "", fmt.Errorf("invalid JSON path")
-			}
 			if v.Exists() && !v.IsArray() {
 				skip = true
 			}
@@ -204,9 +197,8 @@ func mutationPath(path string, doc []byte, remove bool) (string, error) {
 			if index > uint64(size) || remove && index == uint64(size) {
 				skip = true
 			}
-		default:
-			return "", fmt.Errorf("invalid JSON path")
 		}
+		path = rest
 		b.WriteString(part)
 		v = v.Get(part)
 	}

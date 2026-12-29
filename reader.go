@@ -34,6 +34,19 @@ func (r *RowReader) Reset(row Row) {
 	}
 }
 
+// Invalidate decoded data before moving a cursor. A covered index
+// scan has no destination reader.
+func (r *RowReader) nextRow() *Row {
+	if r == nil {
+		return nil
+	}
+	r.row.data = nil
+	if r.doc != nil {
+		*r.doc = jsonField{}
+	}
+	return &r.row
+}
+
 // ID returns the current row ID.
 func (r *RowReader) ID() string { return r.row.ID() }
 

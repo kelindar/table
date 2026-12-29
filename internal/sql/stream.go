@@ -15,32 +15,32 @@ import (
 
 // A stream owns its snapshot and reusable projection buffer.
 type rowStream struct {
+	driverRows
 	*binder
 	ctx           context.Context
 	read          func([]driver.Value) error
 	order         *column.Seek
-	key, id       any
-	seek          seekContext
+	request       seekRequest
+	scratch       any
 	borrowed      any
 	raw           []byte
 	fields        []record.Expression
 	limit, offset int
-	next          func() (table.Row, bool)
-	reader        *table.RowReader
+	next          func() bool
 	wide          *widePlan
 	scan          scanPlan
 	values        []any
 	projected     []any
 }
 
-func (b *binder) streamFor(plan *selection, reader *table.RowReader) *rowStream {
+func (b *binder) streamFor(plan *selection) *rowStream {
 	var s *rowStream
 	if b.execution == nil {
 		s = new(rowStream)
 	} else {
 		s = &b.execution.stream
 	}
-	s.binder, s.reader = b, reader
+	s.binder = b
 	s.scan = plan.direct
 	s.fields, s.order, s.wide = plan.fields, plan.order, plan.wide
 	s.limit, s.offset = plan.limit, plan.offset
@@ -71,73 +71,37 @@ func (s *rowStream) reset() {
 	if cap(s.raw) > 64<<10 {
 		s.raw = nil
 	}
-	*s = rowStream{values: values, read: s.read, projected: projected, raw: s.raw}
+	*s = rowStream{scratch: s.scratch, values: values, read: s.read, projected: projected, raw: s.raw}
 }
 
-// Cursor reads the seek only while opening. Keep the context wrapper
-// in the pooled stream and clear it with the rest of the cursor.
-type seekContext struct {
-	context.Context
-	order *column.Seek
-}
-
-func (c *seekContext) Value(key any) any {
-	if _, ok := key.(column.SeekKey); ok {
-		return c.order
-	}
-	return c.Context.Value(key)
-}
-
-func (s *rowStream) bindOrder() {
-	if s.execution != nil {
-		s.order.Scratch = &s.execution.cursor
-	}
-	s.order.Offset = &s.offset
-	s.order.Limit = s.limit
-	s.order.KeysOnly = s.meter == nil
-	for i, f := range s.fields {
-		switch f.Name {
-		case s.order.Field:
-			s.order.Projection = &s.key
-			if s.scan.enabled {
-				s.scan.columns[i] = scanKeyValue
-			}
-		case "_id":
-			s.order.ProjectID = &s.id
-			if s.scan.enabled {
-				s.scan.columns[i] = scanID
-			}
-		default:
-			s.order.KeysOnly = false
+// Ordered and sequential scans advance the same reader in place. A short
+// snapshot is sufficient only when no predicate can reject its rows.
+func (s *rowStream) cursor(ctx context.Context, t *table.Table, size int) (func(), error) {
+	q := s.order
+	if q != nil {
+		q.Offset, q.Limit = &s.offset, s.limit
+		if !s.scan.covered || s.meter != nil {
+			q.Reader = s.reader
+		}
+	} else {
+		q = &s.request.Seek
+		q.Reader = s.reader
+		if s.match == nil && size <= 64 {
+			q.Limit = size
 		}
 	}
-
-	q := s.order
-	if !q.KeysOnly && s.scan.enabled && s.meter == nil {
-		q.Reader = s.reader
-	}
-	q.DirectInt = s.scan.enabled && s.meter == nil && !q.Text && q.Projection != nil
-}
-
-func (s *rowStream) cursor(ctx context.Context, t *table.Table, out *Result, size int) error {
-	var err error
-	switch {
-	case s.order != nil:
-		s.bindOrder()
-		s.seek = seekContext{ctx, s.order}
-		s.next, out.Release, err = t.Cursor(&s.seek)
-	case s.match == nil && size > 0 && size <= 64:
-		s.next, err = t.Snapshot(ctx, size)
-	default:
-		s.next, out.Release, err = t.Cursor(ctx)
-	}
-	return err
+	q.Context, q.Scratch = ctx, s.scratch
+	_, release, err := t.Cursor(q)
+	s.next, s.scratch = q.NextDirect, q.Scratch
+	return release, err
 }
 
 func (s *rowStream) open(ctx context.Context, t *table.Table, out Result, size int) (Result, error) {
-	if err := s.cursor(ctx, t, &out, size); err != nil || s.next == nil && (s.order == nil || s.order.NextDirect == nil) {
+	release, err := s.cursor(ctx, t, size)
+	if err != nil || s.next == nil {
 		return Result{}, err
 	}
+	out.Release = release
 	if s.order != nil {
 		// A successful seek covers the entire predicate. The heap fallback
 		// above still needs the ordinary filter.
@@ -148,7 +112,9 @@ func (s *rowStream) open(ctx context.Context, t *table.Table, out Result, size i
 	}
 	out.Next = s.rows(ctx)
 	if s.meter == nil && s.scan.enabled {
-		out.Scanner = s
+		out.Cursor = s
+	} else {
+		out.Cursor = &s.driverRows
 	}
 	return out, nil
 }
@@ -160,7 +126,7 @@ func (s *rowStream) rows(ctx context.Context) func([]driver.Value) error {
 	s.ctx = ctx
 	if s.read == nil {
 		s.read = func(dest []driver.Value) error {
-			if err := s.advance(s.ctx); err != nil {
+			if err := s.NextRow(); err != nil {
 				return err
 			}
 			return s.project(dest)
@@ -173,23 +139,29 @@ func (s *rowStream) rows(ctx context.Context) func([]driver.Value) error {
 // Next remains available for ordinary driver and engine consumers.
 func (s *rowStream) NextRow() error {
 	s.raw = s.raw[:0]
-	if err := s.advance(s.ctx); err != nil {
-		return Failure("execution", err)
-	}
-	return nil
-}
-
-func (s *rowStream) directValue(value *any) any {
-	if s.order.DirectInt {
-		// A destination such as *any may retain the key. Resume the
-		// ordinary batched boxing path for the rest of this cursor.
-		s.key = record.Box(s.order.IntValue, s.order.IntValid)
-		if s.order.ProjectID != nil {
-			s.id = s.order.IDValue
+	for s.limit > 0 {
+		switch err := s.ctx.Err(); {
+		case err != nil:
+			return Failure("execution", err)
+		case !s.next():
+			return io.EOF
+		case s.match != nil || s.meter != nil:
+			matched, err := s.accept(nil)
+			if err != nil {
+				return Failure("execution", err)
+			}
+			if !matched {
+				continue
+			}
 		}
-		s.order.DirectInt = false
+		if s.offset > 0 {
+			s.offset--
+			continue
+		}
+		s.limit--
+		return nil
 	}
-	return *value
+	return io.EOF
 }
 
 // Only simple columns can defer decoding to Scan. Expressions must still
@@ -211,16 +183,27 @@ type scanPlan struct {
 	columns [7]scanKind
 	blobs   int8
 	enabled bool
+	covered bool // All projected values come from the index.
 }
 
-func planScan(fields []record.Expression) (p scanPlan) {
+// Both scan paths need stored columns. Computed distances and JSON
+// require their bound expression readers.
+func directField(f record.Expression) bool {
+	return f.Name != "" && f.Name != cosineDistance && f.Kind != kindJSON
+}
+
+func planScan(fields []record.Expression, key string) (p scanPlan) {
 	if len(fields) == 0 || len(fields) > len(p.columns) {
 		return p
 	}
 	for i, f := range fields {
 		switch {
-		case f.Name == "" || f.Kind == kindVector || f.Kind == kindJSON || f.Name == cosineDistance:
+		case !directField(f) || f.Kind == kindVector:
 			return scanPlan{}
+		case f.Name == key:
+			p.columns[i] = scanKeyValue
+		case key != "" && f.Name == "_id":
+			p.columns[i] = scanID
 		case f.DirectBlob():
 			p.columns[i] = scanBlob
 			p.blobs++
@@ -280,16 +263,21 @@ func (s *rowStream) ScanColumn(ctx driver.ScanContext, i int, dest any) error {
 	f := &s.fields[i]
 	switch s.scan.columns[i] {
 	case scanKeyValue:
-		if s.order.DirectInt && s.order.IntValid && scanIntegerValue(dest, s.order.IntValue) {
+		q := s.order
+		if q.KeyValid && !q.Text && scanIntegerValue(dest, q.IntValue) {
 			return nil
 		}
-		return sql.ConvertAssign(ctx, dest, s.directValue(&s.key))
+		if ptr, ok := dest.(*string); ok && ptr != nil && q.Text && q.KeyValid {
+			*ptr = q.TextValue
+			return nil
+		}
+		return sql.ConvertAssign(ctx, dest, s.order.BoxedKey())
 	case scanID:
-		if id, ok := dest.(*string); ok && id != nil && s.order.DirectInt {
-			*id = s.order.IDValue
+		if id, ok := dest.(*string); ok && id != nil {
+			*id = s.order.ID()
 			return nil
 		}
-		return sql.ConvertAssign(ctx, dest, s.directValue(&s.id))
+		return sql.ConvertAssign(ctx, dest, s.order.BoxedID())
 	case scanInteger:
 		v, ok := f.Integer(s.reader)
 		if ok && scanIntegerValue(dest, v) {
@@ -354,9 +342,9 @@ func (s *rowStream) project(dest []driver.Value) error {
 		for i, f := range s.fields {
 			switch {
 			case s.order != nil && f.Name == s.order.Field:
-				dest[i] = s.directValue(&s.key)
+				dest[i] = s.order.BoxedKey()
 			case s.order != nil && f.Name == "_id":
-				dest[i] = s.directValue(&s.id)
+				dest[i] = s.order.BoxedID()
 			case f.DirectBlob():
 				dest[i] = s.blob(i, f.Name)
 			default:
@@ -420,38 +408,6 @@ func (s *rowStream) copyBlob(i int, raw []byte) any {
 	return pair[0]
 }
 
-func (s *rowStream) advance(ctx context.Context) error {
-	for s.limit > 0 {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if s.order != nil && s.order.NextDirect != nil {
-			if !s.order.NextDirect() {
-				break
-			}
-			s.limit--
-			return nil
-		}
-		row, ok := s.next()
-		if !ok {
-			break
-		}
-		matched, err := s.accept(s.reader, &row)
-		switch {
-		case err != nil:
-			return err
-		case !matched:
-			continue
-		case s.offset > 0:
-			s.offset--
-		default:
-			s.limit--
-			return nil
-		}
-	}
-	return io.EOF
-}
-
 // Short projections use the individual SIMD field readers. Wide projections
 // with distinct column names can dispatch all cells in one pass.
 type widePlan struct {
@@ -473,7 +429,7 @@ func planWide(fields []record.Expression) *widePlan {
 			p.id = i
 			continue
 		}
-		if _, dup := p.columns[f.Name]; dup || f.Name == "" || f.Name == cosineDistance || f.Kind == kindJSON {
+		if _, dup := p.columns[f.Name]; dup || !directField(f) {
 			return nil
 		}
 		if f.Kind == "blob" {

@@ -20,6 +20,8 @@ func TestExtraFunctions(t *testing.T) {
 		{"concat('a',NULL,'b',3)", "ab3"}, {"concat_ws(',',NULL,'a','b')", "a,b"}, {"repeat('hi',2)", "hihi"},
 		{"split_part('a:b:c',':',-1)", "c"}, {"lpad('x',4,'界a')", "界a界x"}, {"rpad('x',3,'界')", "x界界"},
 		{"sign(-2)", int64(-1)}, {"trunc(1.8)", 1.0}, {"mod(5,2)", 1.0}, {"greatest(2,3.5,1)", 3.5}, {"least('a','b')", "a"},
+		{"log(100)", 2.0}, {"log(2,8)", 3.0}, {"log(1,3)", nil}, {"mod(5,0)", nil}, {"sqrt(-1)", nil},
+		{"round(123,-1)", 120.0}, {"round(10,9223372036854775807)", 10.0}, {"round(1,NULL)", nil},
 		{"cos(0)", 1.0}, {"sin(0)", 0.0}, {"degrees(pi())", 180.0}, {"iif(true,42,9223372036854775807+1)", int64(42)}, {"if(false,2,3)", int64(3)},
 		{"hex(unhex('ff00'))", "FF00"}, {"base64(unbase64('aGk='))", "aGk="}, {"octet_length('界')", int64(3)},
 		{"date_part('month','2024-02-29')", int64(2)}, {"date_diff('day','2024-02-28','2024-03-01')", int64(2)},
@@ -38,4 +40,31 @@ func TestExtraFunctions(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 		})
 	}
+}
+
+func TestNumericCall(t *testing.T) {
+	x, ok := -3.25, true
+	p, err := Compile(sql.MustParseExprString("round(sqrt(pow(x, 2)), 1)"), func(sql.Expr) (Input, error) {
+		return Input{Kind: kindNumber, Real: func() (float64, bool) { return x, ok }}, nil
+	})
+	require.NoError(t, err)
+	eval := p.Numeric()
+	require.NotNil(t, eval)
+	_, got, valid, err := eval()
+	require.NoError(t, err)
+	assert.True(t, valid)
+	assert.Equal(t, 3.3, got)
+	assert.Zero(t, testing.AllocsPerRun(100, func() { _, _, _, err = eval() }))
+	require.NoError(t, err)
+	ok = false
+	_, _, valid, err = eval()
+	require.NoError(t, err)
+	assert.False(t, valid)
+}
+
+func TestNullArgumentError(t *testing.T) {
+	p, err := Compile(sql.MustParseExprString("pow(NULL, abs(-9223372036854775808))"), nil)
+	require.NoError(t, err)
+	_, err = p.Runner()(nil)
+	require.ErrorContains(t, err, "integer overflow in abs")
 }

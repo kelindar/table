@@ -54,6 +54,11 @@ func init() {
 		f := strict(min, max, named(name, fn))
 		add(name, args, returns, f)
 	}
+	path := func(name, args, kind string, arity int) {
+		add(name, args, kind, bound(arity, 2, func(t *translator, name string, values []term) (term, error) {
+			return t.extract(name, kind, values), nil
+		}))
+	}
 	clock := func(name, args, returns string, min int) {
 		add(name, args, returns, scalarDef{min: min, max: -1, clock: true, eval: named(name, dateCall)})
 	}
@@ -88,20 +93,18 @@ func init() {
 	add("iif", "boolean, value, fallback", "value", scalarDef{min: 3, max: 3, special: (*translator).special})
 	family("instr", "text, substring", "integer", 2, 2, stringCall)
 	add("json_array", "values...", "json", bound(0, -1, (*translator).document))
-	family("json_array_length", "document [, path]", "integer", 1, 2, jsonCall)
+	path("json_array_length", "document [, path]", "integer", 1)
 	family("json_contains", "document, candidate", "boolean", 2, 2, jsonQuery)
-	family("json_exists", "document, path", "boolean", 2, 2, jsonCall)
-	add("json_extract", "document, path", kindScalar, bound(2, 2, func(t *translator, name string, args []term) (term, error) {
-		return t.extract(name, kindScalar, args), nil
-	}))
+	path("json_exists", "document, path", "boolean", 2)
+	path("json_extract", "document, path", kindScalar, 2)
 	add("json_insert", "document, path, value, ...", "json", bound(3, -1, (*translator).document))
 	family("json_keys", "document", "json", 1, 1, jsonQuery)
 	add("json_object", "key, value, ...", "json", bound(0, -1, (*translator).document))
 	add("json_patch", "document, patch", "json", bound(2, 2, (*translator).document))
-	add("json_remove", "document, path, ...", "json", bound(2, -1, (*translator).document))
+	add(jsonRemove, "document, path, ...", "json", bound(2, -1, (*translator).document))
 	add("json_replace", "document, path, value, ...", "json", bound(3, -1, (*translator).document))
 	add("json_set", "document, path, value, ...", "json", bound(3, -1, (*translator).document))
-	family("json_type", "document [, path]", "text", 1, 2, jsonCall)
+	path("json_type", "document [, path]", "text", 1)
 	family("json_valid", "document", "boolean", 1, 1, jsonCall)
 	clock("julianday", "date, modifiers...", "real", 1)
 	add("l2_distance", "vector, query", "real", scalarDef{vector: true})
@@ -109,7 +112,7 @@ func init() {
 	family("left", "text, count", "text", 2, 2, stringCall)
 	add("length", "text or blob", "integer", bound(1, 1, (*translator).length))
 	add("ln", "number", "real", unaryMath(math.Log))
-	add("log", "[base, ]number", "real", numericCall(1, 2, logarithm))
+	add("log", "[base, ]number", "real", numericCall(1, 2, math.Log10, logarithm))
 	add("log10", "number", "real", unaryMath(math.Log10))
 	add("lower", "text", "text", bound(1, 1, (*translator).changeCase))
 	family("lpad", "text, length [, padding]", "text", 2, 3, stringCall)
@@ -125,7 +128,7 @@ func init() {
 	add("replace", "text, old, new", "text", bound(3, 3, bindText))
 	family("reverse", "text", "text", 1, 1, stringCall)
 	family("right", "text, count", "text", 2, 2, stringCall)
-	add("round", "number [, digits]", "real", bound(1, 2, bindRound))
+	add("round", "number [, digits]", "real", numericCall(1, 2, math.Round, round))
 	family("rpad", "text, length [, padding]", "text", 2, 3, stringCall)
 	add("rtrim", "text [, characters]", "text", bound(1, 2, bindText))
 	add("sign", "number", "integer", strict(1, 1, signCall))

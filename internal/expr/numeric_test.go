@@ -187,6 +187,42 @@ func TestNumericCasts(t *testing.T) {
 	}
 }
 
+func TestSharedNumber(t *testing.T) {
+	for _, kind := range []string{kindInteger, kindScalar} {
+		var reads int
+		var value any
+		p, err := Compile(sql.MustParseExprString("n*n"), func(sql.Expr) (Input, error) {
+			return Input{Kind: kind, Read: func() any { reads++; return value }}, nil
+		})
+		require.NoError(t, err)
+		run := p.Runner()
+		got, err := run(nil)
+		require.NoError(t, err)
+		require.Nil(t, got)
+		value = int64(9)
+		got, err = run(nil)
+		require.NoError(t, err)
+		require.Equal(t, int64(81), got)
+		value = int64(math.MaxInt64)
+		_, err = run(nil)
+		require.ErrorContains(t, err, "overflow")
+		require.Equal(t, 3, reads)
+	}
+}
+
+func TestExactNumbers(t *testing.T) {
+	for _, n := range []int64{math.MinInt64, -1, 0, 1 << 53, 1<<53 + 2, math.MaxInt64 - 1023} {
+		assert.True(t, ExactReal(n))
+		assert.True(t, ExactInteger(float64(n)))
+	}
+	for _, n := range []int64{math.MinInt64 + 1, 1<<53 + 1, math.MaxInt64} {
+		assert.False(t, ExactReal(n))
+	}
+	for _, n := range []float64{0.5, 1 << 63, math.Nextafter(-1<<63, math.Inf(-1)), math.Inf(1), math.NaN()} {
+		assert.False(t, ExactInteger(n))
+	}
+}
+
 func TestNumericLimits(t *testing.T) {
 	bind := func(x sql.Expr) (Input, error) {
 		if id, ok := x.(*sql.Ident); ok && id.Name == "n" {

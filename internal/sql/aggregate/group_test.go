@@ -22,10 +22,9 @@ func TestGroupAllocations(t *testing.T) {
 	var score float64
 	p := Plan{
 		keys:       []record.Expression{{Kind: "integer", Integer: func(*table.RowReader) (int64, bool) { return int64(score) % 10, true }}},
-		inputs:     []record.Expression{{Kind: "number", Number: func(*table.RowReader) (float64, bool) { return score, true }}},
+		inputs:     []inputSlot{{Expression: record.Expression{Kind: kindNumber, Number: func(*table.RowReader) (float64, bool) { return score, true }}}},
 		aggregates: []aggregate{{reducer: reducers.Lookup("count"), kind: "integer", input: -1}, {reducer: reducers.Lookup("sum"), kind: "number", input: 0}, {reducer: reducers.Lookup("max"), kind: "number", input: 0}},
 		scratch:    make([]record.Value, 2),
-		loaded:     make([]bool, 2),
 	}
 	for i := range 10 {
 		score = float64(i)
@@ -48,7 +47,7 @@ func TestGroupAllocations(t *testing.T) {
 func TestExtrema(t *testing.T) {
 	var score int
 	p := Plan{
-		inputs: []record.Expression{{Name: "score", Kind: "number", Number: func(*table.RowReader) (float64, bool) { return float64(score), score != 0 }}},
+		inputs: []inputSlot{{Expression: record.Expression{Name: "score", Kind: kindNumber, Number: func(*table.RowReader) (float64, bool) { return float64(score), score != 0 }}}},
 		aggregates: []aggregate{
 			{reducer: reducers.Lookup("min"), kind: "number"},
 			{reducer: reducers.Lookup("max"), kind: "number"},
@@ -57,6 +56,8 @@ func TestExtrema(t *testing.T) {
 		},
 		states: make([]accumulator, 4),
 	}
+	p.bindInputs()
+	require.NotNil(t, p.block)
 	for range 2 {
 		require.NoError(t, p.Init(&limit.Meter{Verbose: true}))
 		for score = 0; score <= 257; score++ {
@@ -78,7 +79,8 @@ const orderedConcat = "group_concat(n,__table_order() OVER (ORDER BY n))"
 
 // Bind a single integer column to exercise the plan independently of storage.
 type numbers struct {
-	named bool
+	filters int
+	named   bool
 	Binder
 	n int64
 }
@@ -127,6 +129,7 @@ func (*numbers) Value(x ast.Expr) (any, error) {
 }
 
 func (b *numbers) Where(_ context.Context, x ast.Expr) (record.Predicate, error) {
+	b.filters++
 	if id, ok := x.(*ast.Ident); ok && id.Name == "missing" {
 		return nil, errors.New("unknown filter")
 	}
@@ -150,10 +153,12 @@ func (b *numbers) plan(t *testing.T, query string) (*Plan, error) {
 func TestReductions(t *testing.T) {
 	for query, want := range map[string][]any{
 		"sum(n),sum(n)," + orderedConcat + ",count(*),group_concat(n,__table_order() OVER (ORDER BY n DESC)) FILTER (WHERE n>1)": {int64(6), int64(6), "1,2,3", int64(3), "3,2"},
-		"n+1 GROUP BY n ORDER BY n":                                          {int64(2), int64(3), int64(4)},
-		"sum(n)+1,abs(min(n)-3)":                                             {int64(7), int64(2)},
-		"percentile_cont(n,1)":                                               {3.0},
-		"n AS k,count(*) GROUP BY 1,1 ORDER BY k":                            {int64(1), int64(1), int64(2), int64(1), int64(3), int64(1)},
+		"n+1 GROUP BY n ORDER BY n": {int64(2), int64(3), int64(4)},
+		"count(label)-count(distinct label),abs(count(distinct label))+abs(count(label))": {int64(2), int64(4)},
+		"sum(n)+1,abs(min(n)-3)":                  {int64(7), int64(2)},
+		"percentile_cont(n,1)":                    {3.0},
+		"n AS k,count(*) GROUP BY 1,1 ORDER BY k": {int64(1), int64(1), int64(2), int64(1), int64(3), int64(1)},
+		"count(*) FILTER(WHERE n>1),count(tag) FILTER(WHERE n>1),count(DISTINCT tag)": {int64(2), int64(1), int64(2)},
 		"DISTINCT tag GROUP BY tag":                                          {nil, "3", "1"},
 		"DISTINCT count(*) GROUP BY n":                                       {int64(1)},
 		"count(*) FILTER (WHERE n>1),arg_max(n,n) FILTER (WHERE n>1),sum(n)": {int64(2), int64(3), int64(6)},
@@ -163,6 +168,7 @@ func TestReductions(t *testing.T) {
 		"min(n),max(n),arg_min(n,n),arg_max(n,n)":                            {int64(1), int64(3), int64(1), int64(3)},
 		"mode(label COLLATE nocase),max(label COLLATE nocase)":               {"x", "x"},
 		"median(n),percentile(n,25),percentile_disc(n,0)":                    {2.0, 1.5, 1.0},
+		"variance(n),var_pop(n),covar_pop(n,price),covar_samp(n,price)":      {2.0 / 3, 2.0 / 3, 1.0 / 3, 0.5},
 		"stddev_samp(n),var_samp(n),covar_samp(n,n),weighted_avg(n,n)":       {1.0, 1.0, 1.0, 14.0 / 6.0},
 		"json_group_object(label,n) FILTER (WHERE n>1)":                      {[]byte(`{"x":2,"x":3}`)},
 		"count(*) GROUP BY label COLLATE nocase":                             {int64(3)},
@@ -301,6 +307,15 @@ func TestGroupReset(t *testing.T) {
 	out, err := p.Finish(t.Context(), record.Result{}, 0, 1)
 	require.NoError(t, err)
 	assert.Equal(t, []any{nil, nil, nil, nil}, out.Values)
+	p.Reset()
+	require.NoError(t, p.Init(nil))
+	for _, b.n = range []int64{-1, 1} {
+		require.NoError(t, p.Add(nil))
+	}
+	out, err = p.Finish(t.Context(), record.Result{}, 0, 1)
+	require.NoError(t, err)
+	assert.Equal(t, []any{2.0, 2.0, nil}, out.Values[:3])
+	assert.InDelta(t, 1.0, out.Values[3], 1e-14)
 
 	p, err = b.plan(t, "n GROUP BY n ORDER BY count(*)")
 	require.NoError(t, err)
@@ -315,6 +330,63 @@ func TestGroupReset(t *testing.T) {
 	assert.Empty(t, p.index.numeric)
 	assert.Nil(t, p.ranks.Ranks)
 	assert.Nil(t, p.sortKeys)
+	require.NoError(t, p.Init(nil))
+	require.GreaterOrEqual(t, cap(p.keyData), 4097)
+	require.Nil(t, p.states)
+	require.GreaterOrEqual(t, cap(p.counts), 4097)
+	b.n = 9
+	require.NoError(t, p.Add(nil))
+	out, err = p.Finish(t.Context(), record.Result{}, 0, 1)
+	require.NoError(t, err)
+	require.Equal(t, []any{int64(9)}, out.Values)
+}
+
+func TestGroupCapacity(t *testing.T) {
+	b := new(numbers)
+	p, err := b.plan(t, "n,sum(n),count(*),avg(price),count(distinct n) GROUP BY n ORDER BY n")
+	require.NoError(t, err)
+	for i := range 2 {
+		require.NoError(t, p.Init(nil))
+		if i > 0 {
+			require.Equal(t, maxStates, cap(p.states))
+		}
+		for b.n = 0; b.n <= 4096; b.n++ {
+			require.NoError(t, p.Add(nil))
+		}
+		b.n = 4
+		require.NoError(t, p.Add(nil))
+		out, err := p.Finish(t.Context(), record.Result{}, 4, 1)
+		require.NoError(t, err)
+		require.Equal(t, []any{int64(4), int64(8), int64(2), nil, int64(1)}, out.Values)
+		p.Reset()
+		require.Nil(t, p.states)
+	}
+	require.NoError(t, p.Init(&limit.Meter{}))
+	require.Nil(t, p.states)
+}
+
+func TestDistinctReuse(t *testing.T) {
+	b := new(numbers)
+	p, err := b.plan(t, "count(distinct n),count(distinct tag)")
+	require.NoError(t, err)
+	for _, n := range []int64{5000, 3, 3, 5000} {
+		require.NoError(t, p.Init(nil))
+		for b.n = 1; b.n <= n; b.n++ {
+			require.NoError(t, p.Add(nil))
+			require.NoError(t, p.Add(nil))
+		}
+		result, err := p.Finish(t.Context(), record.Result{}, 0, 1)
+		require.NoError(t, err)
+		require.Equal(t, []any{n, n - 1}, result.Values)
+		p.Reset()
+		require.Empty(t, p.distinctInts.keys)
+		require.Empty(t, p.distinctText.keys)
+	}
+	require.NoError(t, p.Init(&limit.Meter{Options: limit.Options{MaxGroups: 1}}))
+	b.n = 1
+	require.NoError(t, p.Add(nil))
+	b.n = 3
+	require.ErrorContains(t, p.Add(nil), "exceeds 1 groups")
 }
 
 // Later groups displace early winners. Ties without a secondary term
@@ -387,19 +459,29 @@ func TestIntegerPairs(t *testing.T) {
 		{new(int64(1 << 53)), new(int64(-1))}, {new(int64(1<<53 + 1)), new(int64(-1))},
 		{new(int64(2)), nil}, {new(int64(3)), nil}, {new(int64(4)), nil}, {new(int64(5)), nil},
 	}
-	for range 2 {
+	for pass := range 2 {
 		for i, pair := range pairs {
 			left, right = pair[0], pair[1]
 			for range 2 {
 				require.NoError(t, p.Add(nil))
 			}
 			require.Equal(t, i+1, p.Rows)
+			if i < 8 {
+				assert.Empty(t, p.index.pairs)
+				if pass == 0 {
+					assert.Nil(t, p.index.pairs)
+				}
+			} else {
+				assert.Len(t, p.index.pairs, i+1)
+			}
 			assert.Equal(t, left != nil, p.keyData[2*i].Valid)
 			assert.Equal(t, right != nil, p.keyData[2*i+1].Valid)
 		}
-		for _, pair := range pairs {
+		for i, pair := range pairs {
 			left, right = pair[0], pair[1]
-			require.NoError(t, p.Add(nil))
+			index, fresh := p.lookup(nil, p.scratch)
+			require.False(t, fresh)
+			require.Equal(t, i, index)
 		}
 		require.Equal(t, len(pairs), p.Rows)
 		assert.Len(t, p.index.pairs, len(pairs))
@@ -409,17 +491,17 @@ func TestIntegerPairs(t *testing.T) {
 }
 
 func TestFilterReuse(t *testing.T) {
-	for _, numeric := range []bool{true, false} {
-		b := &numbers{named: numeric}
+	for _, named := range []bool{true, false} {
+		b := &numbers{named: named}
 		p, err := b.plan(t, "count(*) FILTER(WHERE n+0>1),sum(n) FILTER(WHERE n+0>1),avg(n) FILTER(WHERE n+0>1)")
 		require.NoError(t, err)
+		require.Equal(t, 1, b.filters)
 		require.Len(t, p.filters, 1)
 		calls, reads := 0, 0
 		p.filters[0].match = func(*table.RowReader) bool { calls++; return b.n > 1 }
 		p.inputs[0].Integer = func(*table.RowReader) (int64, bool) { reads++; return b.n, true }
 		for range 2 {
 			require.NoError(t, p.Init(nil))
-			require.Equal(t, numeric, p.numeric)
 			for _, b.n = range []int64{0, 2, 1, 8} {
 				require.NoError(t, p.Add(nil))
 			}
@@ -437,26 +519,30 @@ func TestFilterParameters(t *testing.T) {
 	b := &numbers{named: true}
 	p, err := b.plan(t, "sum(n) FILTER(WHERE n>?),sum(n) FILTER(WHERE n>?)")
 	require.NoError(t, err)
+	require.Equal(t, 2, b.filters)
 	require.Len(t, p.filters, 2)
 }
 
 func TestRealFilter(t *testing.T) {
-	b := &numbers{}
-	p, err := b.plan(t, "count(*) FILTER(WHERE price>1.0),sum(price) FILTER(WHERE price>1.0)")
-	require.NoError(t, err)
-	require.NoError(t, p.Init(nil))
-	for _, b.n = range []int64{2, 3, 4, 5} {
-		require.NoError(t, p.Add(nil))
+	for _, threshold := range []string{"1.0", "1", "1.25"} {
+		b := &numbers{}
+		filter := " FILTER(WHERE price>" + threshold + ")"
+		p, err := b.plan(t, "count(*)"+filter+",sum(price)"+filter)
+		require.NoError(t, err)
+		require.NoError(t, p.Init(nil))
+		for _, b.n = range []int64{2, 3, 4, 5} {
+			require.NoError(t, p.Add(nil))
+		}
+		require.Equal(t, int64(2), p.FrameValue())
+		require.Equal(t, 4.0, p.fields[1].Read())
 	}
-	require.Equal(t, int64(2), p.FrameValue())
-	require.Equal(t, 4.0, p.fields[1].Read())
 }
 
 func TestIntegerColumns(t *testing.T) {
 	field := func(name string) record.Expression {
 		return record.Expression{Name: name, Integer: func(*table.RowReader) (int64, bool) { return 0, true }}
 	}
-	p := Plan{keys: []record.Expression{field("a"), field("b")}, inputs: []record.Expression{field("n")}, aggregates: []aggregate{{input: 0, filter: 1}}}
+	p := Plan{keys: []record.Expression{field("a"), field("b")}, inputs: []inputSlot{{Expression: field("n")}}, aggregates: []aggregate{{input: 0, filter: 1}}}
 	require.Nil(t, p.integerColumns())
 	p.aggregates = append(p.aggregates, aggregate{input: 0})
 	require.Equal(t, []string{`"a":`, `"b":`, `"n":`}, p.integerColumns())
@@ -499,19 +585,66 @@ func TestIntegerProjection(t *testing.T) {
 		}
 		p := Plan{
 			keys:       []record.Expression{field("a"), field("b")}[:tc.keys],
-			inputs:     []record.Expression{field("n")},
+			inputs:     []inputSlot{{Expression: field("n")}},
 			aggregates: []aggregate{{input: 0}},
 			scratch:    make([]record.Value, tc.keys+1),
-			loaded:     make([]bool, 1),
 		}
 		p.integerFields = p.integerColumns()
-		_, fresh := p.lookup(&reader, p.scratch[:tc.keys])
+		p.rowNumber++ // The fallback must forget the previous input.
+		_, fresh := p.lookup(&reader, p.scratch[1:])
 		require.True(t, fresh)
 		require.Equal(t, tc.reads, reads)
-		require.Equal(t, tc.reads == 0, p.loaded[0])
-		require.Equal(t, int64(1), p.scratch[0].Int)
-		if p.loaded[0] {
-			require.Equal(t, int64(9), p.scratch[tc.keys].Int)
+		require.Equal(t, tc.reads == 0, p.inputs[0].rowNumber == p.rowNumber)
+		require.Equal(t, int64(1), p.scratch[1].Int)
+		if p.inputs[0].rowNumber == p.rowNumber {
+			require.Equal(t, int64(9), p.scratch[0].Int)
 		}
 	}
+}
+
+func TestSingleDistinct(t *testing.T) {
+	b := new(numbers)
+	for query, want := range map[string]int64{"count(distinct n)": 3, "count(distinct tag)": 2} {
+		p, err := b.plan(t, query)
+		require.NoError(t, err)
+		for range 2 {
+			require.NoError(t, p.Init(&limit.Meter{Options: limit.Options{MaxGroups: int(want)}}))
+			for _, b.n = range []int64{1, 2, 3, 3} {
+				require.NoError(t, p.Add(nil))
+			}
+			require.Equal(t, want, p.FrameValue())
+			b.n = 4
+			require.ErrorContains(t, p.Add(nil), "groups")
+			p.Reset()
+			require.Empty(t, p.distinctInts.plain)
+			require.Empty(t, p.distinctText.plain)
+		}
+	}
+}
+
+func TestMixedReducers(t *testing.T) {
+	b := &numbers{named: true}
+	p, err := b.plan(t, "sum(n),sum(DISTINCT n),count(DISTINCT n),avg(n) FILTER(WHERE n>1),median(n),count(tag)")
+	require.NoError(t, err)
+	reads := 0
+	require.Equal(t, numericInput, p.aggregates[0].direct)
+	require.Equal(t, anyInput, p.aggregates[1].direct)
+	require.Equal(t, anyInput, p.aggregates[2].direct)
+	require.Equal(t, numericInput, p.aggregates[3].direct)
+	require.Equal(t, anyInput, p.aggregates[4].direct)
+	p.inputs[0].Integer = func(*table.RowReader) (int64, bool) {
+		reads++
+		return b.n, true
+	}
+	for range 2 {
+		require.NoError(t, p.Init(nil))
+		for _, b.n = range []int64{1, 2, 2, 7} {
+			require.NoError(t, p.Add(nil))
+		}
+		out, err := p.Finish(t.Context(), record.Result{}, 0, 1)
+		require.NoError(t, err)
+		assert.Equal(t, []any{int64(12), int64(10), int64(3), 11.0 / 3, 2.0, int64(2)}, out.Values)
+		p.Reset()
+	}
+	require.Equal(t, 8, reads)
 }

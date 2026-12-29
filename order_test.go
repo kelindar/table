@@ -9,6 +9,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/column"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -22,19 +23,34 @@ func orderedTable(t testing.TB) *Table {
 	return mustOpen(t.Context(), t, s, "items", Schema{"n": integerType, nameField: textType})
 }
 
+// Give each concurrent scan its own reader and copy of the seek parameters.
+func (t *Table) orderedRows(ctx context.Context, params *column.Seek) (func() (Row, bool), func(), error) {
+	var reader RowReader
+	q := *params
+	q.Context, q.Reader = ctx, &reader
+	_, release, err := t.Cursor(&q)
+	if err != nil || release == nil {
+		return nil, nil, err
+	}
+	return func() (Row, bool) {
+		ok := q.NextDirect()
+		return reader.row, ok
+	}, release, nil
+}
+
 func TestOrderIDs(t *testing.T) {
 	items := benchmarkReadTable()
 	items.initColumns()
-	var id any
-	q := &column.Seek{Field: nameField, Text: true, Desc: true, ProjectID: &id}
-	next, release, err := items.orderedCursor(t.Context(), q)
+	var reader RowReader
+	q := &column.Seek{Field: nameField, Text: true, Desc: true, Context: t.Context(), Reader: &reader}
+	_, release, err := items.Cursor(q)
 	require.NoError(t, err)
 	defer release()
 	var saved []any
 	for range 65 {
-		r, ok := next()
-		require.True(t, ok)
-		require.Equal(t, r.ID(), id)
+		require.True(t, q.NextDirect())
+		id := q.BoxedID()
+		require.Equal(t, reader.ID(), id)
 		saved = append(saved, id)
 	}
 	require.Equal(t, "row-1023", saved[0])
@@ -49,8 +65,8 @@ func TestOrderSnapshot(t *testing.T) {
 	}
 	v := pin(t, items)
 	old := historical(t, items, v)
-	seek := context.WithValue(ctx, column.SeekKey{}, &column.Seek{Field: "n", Low: &column.Bound{Value: int64(0), Inclusive: true}})
-	next, closeScan, err := items.Cursor(seek)
+	seek := &column.Seek{Field: "n", Low: &column.Bound{Value: int64(0), Inclusive: true}}
+	next, closeScan, err := items.orderedRows(ctx, seek)
 	require.NoError(t, err)
 	defer closeScan()
 	writeValues(t, items, ctx, "b", map[string]any{"n": 9})
@@ -63,7 +79,7 @@ func TestOrderSnapshot(t *testing.T) {
 	_, ok := next()
 	assert.False(t, ok)
 	read := func(source *Table) []string {
-		next, release, err := source.Cursor(seek)
+		next, release, err := source.orderedRows(ctx, seek)
 		require.NoError(t, err)
 		defer release()
 		var ids []string
@@ -117,6 +133,29 @@ func BenchmarkOrderIndex(b *testing.B) {
 		q := &column.Seek{Field: nameField, Text: true, Prefix: "n", Equal: int64(42)}
 		benchmarkBuild(b, pinned, v, q)
 	})
+	for _, layout := range []string{"clustered", "interleaved"} {
+		b.Run(layout, func(b *testing.B) {
+			view := &orderedIndex{}
+			for i := range 10000 {
+				group := i / 100
+				if layout == "interleaved" {
+					group = i % 100
+				}
+				view.delta = append(view.delta, viewRow{
+					id:      fmt.Sprintf("row-%05d", i),
+					payload: []byte(fmt.Sprintf(`{"name":"team-%d","n":%d}`, group, i*7919%10000)),
+				})
+			}
+			q := &column.Seek{Field: "n", Prefix: nameField, Equal: "team-42"}
+			b.ReportAllocs()
+			for b.Loop() {
+				entries := buildOrder[int64](ctx, pinned, view, q, len(view.delta))
+				if len(restrict(view, q, entries)) != 100 {
+					b.Fatal("wrong partition size")
+				}
+			}
+		})
+	}
 	for _, indexed := range []bool{false, true} {
 		b.Run(fmt.Sprintf("Write/rebuild=%t", indexed), func(b *testing.B) {
 			benchmarkOrderWrite(b, items, id, indexed)
@@ -133,16 +172,16 @@ func capturedView(b *testing.B, items *Table) *readView {
 }
 
 func benchmarkBuild(b *testing.B, pinned *Table, v *readView, q *column.Seek) {
-	ctx := b.Context()
+	q.Context, q.Reader = b.Context(), new(RowReader)
 	b.ReportAllocs()
 	var bytes int
 	for b.Loop() {
 		v.order, v.previous = nil, nil
-		next, release, err := pinned.orderedCursor(ctx, q)
+		_, release, err := pinned.Cursor(q)
 		if err != nil {
 			b.Fatal(err)
 		}
-		if _, ok := next(); !ok {
+		if !q.NextDirect() {
 			b.Fatal("empty index")
 		}
 		release()
@@ -153,10 +192,11 @@ func benchmarkBuild(b *testing.B, pinned *Table, v *readView, q *column.Seek) {
 
 func benchmarkOrderWrite(b *testing.B, items *Table, id string, indexed bool) {
 	ctx := b.Context()
+	q := &column.Seek{Context: ctx, Field: "n", Reader: new(RowReader)}
 	i := 0
 	for b.Loop() {
 		if indexed {
-			_, release, err := items.orderedCursor(ctx, &column.Seek{Field: "n"})
+			_, release, err := items.Cursor(q)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -190,7 +230,7 @@ func TestOrderConcurrent(t *testing.T) {
 				return
 			}
 			views[i] = view
-			next, release, err := view.orderedCursor(ctx, &orders[i%len(orders)])
+			next, release, err := view.orderedRows(ctx, &orders[i%len(orders)])
 			if !assert.NoError(t, err) {
 				return
 			}
@@ -216,10 +256,10 @@ func TestOrderBounds(t *testing.T) {
 	q := &column.Seek{Field: "n", Probe: true, Desc: true,
 		Low:  &column.Bound{Value: int64(5), Tuple: true, ID: "a"},
 		High: &column.Bound{Value: int64(5), Tuple: true, ID: "c", Inclusive: true}}
-	next, _, err := items.orderedCursor(ctx, q)
+	next, _, err := items.orderedRows(ctx, q)
 	require.NoError(t, err)
 	require.Nil(t, next)
-	next, release, err := items.orderedCursor(ctx, q)
+	next, release, err := items.orderedRows(ctx, q)
 	require.NoError(t, err)
 	defer release()
 	for _, id := range []string{"c", "b"} {
@@ -241,7 +281,7 @@ func TestOrderMixedRows(t *testing.T) {
 		Stamp: stamp{Physical: 2, Actor: "edit"},
 	}))
 	q := &column.Seek{Field: nameField, Text: true, Low: &column.Bound{Value: "row-0500", Inclusive: true}, High: &column.Bound{Value: "row-0502"}}
-	next, release, err := items.orderedCursor(t.Context(), q)
+	next, release, err := items.orderedRows(t.Context(), q)
 	require.NoError(t, err)
 	defer release()
 	for _, want := range []string{"row-0500", "row-0001", "row-0501"} {
@@ -253,7 +293,7 @@ func TestOrderMixedRows(t *testing.T) {
 	require.False(t, ok)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, _, err = items.orderedCursor(ctx, q)
+	_, _, err = items.orderedRows(ctx, q)
 	require.ErrorIs(t, err, context.Canceled)
 }
 
@@ -263,24 +303,33 @@ func TestOrderEdits(t *testing.T) {
 	for i, id := range []string{"a", "b", "c", "d"} {
 		writeValues(t, items, ctx, id, map[string]any{"n": i})
 	}
-	q := &column.Seek{Field: "n", Projection: new(any)}
+	q := column.Seek{Field: "n", Context: ctx}
 	open := func() func() (Row, bool) {
-		next, release, err := items.orderedCursor(ctx, q)
+		var reader RowReader
+		seek := q
+		seek.Reader, seek.Limit = &reader, 2
+		_, release, err := items.Cursor(&seek)
 		require.NoError(t, err)
-		require.NotNil(t, next)
+		require.NotNil(t, seek.NextDirect)
 		t.Cleanup(release)
-		return next
+		return func() (Row, bool) {
+			if !seek.NextDirect() {
+				return Row{}, false
+			}
+			require.Equal(t, reader.ID(), seek.BoxedID())
+			n, valid := reader.Get[int64]("n")
+			if valid {
+				require.Equal(t, n, seek.BoxedKey())
+			} else {
+				require.Nil(t, seek.BoxedKey())
+			}
+			return reader.row, true
+		}
 	}
 	read := func(next func() (Row, bool)) string {
 		var ids string
 		for r, ok := next(); ok; r, ok = next() {
 			ids += r.ID()
-			n, valid := r.Get[int64]("n")
-			if valid {
-				require.Equal(t, n, *q.Projection)
-			} else {
-				require.Nil(t, *q.Projection)
-			}
 		}
 		return ids
 	}
@@ -324,9 +373,9 @@ func TestOrderScale(t *testing.T) {
 func TestOrderEditLimit(t *testing.T) {
 	items := benchmarkReadTable()
 	items.initColumns()
-	ctx := t.Context()
-	q := &column.Seek{Field: nameField, Text: true}
-	_, release, err := items.orderedCursor(ctx, q)
+	var reader RowReader
+	q := &column.Seek{Context: t.Context(), Reader: &reader, Field: nameField, Text: true}
+	_, release, err := items.Cursor(q)
 	require.NoError(t, err)
 	release()
 	for i := range minOrderEdits + 1 {
@@ -335,15 +384,15 @@ func TestOrderEditLimit(t *testing.T) {
 	}
 	require.Nil(t, items.ordered)
 	q.Probe = true
-	next, _, err := items.orderedCursor(ctx, q)
+	_, release, err = items.Cursor(q)
 	require.NoError(t, err)
-	require.Nil(t, next)
-	next, release, err = items.orderedCursor(ctx, q)
+	require.Nil(t, release)
+	require.Nil(t, q.NextDirect)
+	_, release, err = items.Cursor(q)
 	require.NoError(t, err)
 	defer release()
-	row, ok := next()
-	require.True(t, ok)
-	require.Equal(t, "row-0000", row.ID())
+	require.True(t, q.NextDirect())
+	require.Equal(t, "row-0000", reader.ID())
 }
 
 func TestOrderProjection(t *testing.T) {
@@ -358,19 +407,23 @@ func TestOrderProjection(t *testing.T) {
 		{"descending", true, blockRows - 1, -1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var value any
-			q := &column.Seek{Field: nameField, Text: true, Desc: tc.desc, Projection: &value}
-			next, release, err := items.orderedCursor(t.Context(), q)
+			offset := 37
+			q := &column.Seek{Offset: &offset, Field: nameField, Text: true, Desc: tc.desc, Context: t.Context()}
+			_, release, err := items.Cursor(q)
 			require.NoError(t, err)
 			defer release()
 			var kept []any
-			for range 70 {
-				_, ok := next()
-				require.True(t, ok)
-				kept = append(kept, value)
+			require.Zero(t, offset)
+			for i := range 70 {
+				require.True(t, q.NextDirect())
+				kept = append(kept, q.BoxedKey())
+				if i%3 == 1 {
+					require.Equal(t, q.BoxedKey(), q.BoxedID())
+					require.Equal(t, q.ID(), q.BoxedID())
+				}
 			}
 			for i, v := range kept {
-				require.Equal(t, fmt.Sprintf("row-%04d", tc.first+tc.step*i), v)
+				require.Equal(t, fmt.Sprintf("row-%04d", tc.first+tc.step*(37+i)), v)
 			}
 		})
 	}
@@ -379,28 +432,27 @@ func TestOrderProjection(t *testing.T) {
 func TestProjectID(t *testing.T) {
 	items := benchmarkReadTable()
 	items.initColumns()
-	var id any
-	next, release, err := items.orderedCursor(t.Context(), &column.Seek{Field: nameField, Text: true, Limit: 1, ProjectID: &id})
+	var reader RowReader
+	q := &column.Seek{Field: nameField, Text: true, Limit: 1, Reader: &reader, Context: t.Context()}
+	_, release, err := items.Cursor(q)
 	require.NoError(t, err)
 	defer release()
-	row, ok := next()
-	require.True(t, ok)
-	require.Equal(t, row.ID(), id)
+	require.True(t, q.NextDirect())
+	require.Equal(t, reader.ID(), q.BoxedID())
 }
 
 func TestProjectionBatch(t *testing.T) {
 	items := benchmarkReadTable()
 	items.initColumns()
 	for _, tc := range []struct{ limit, width int }{{1, 1}, {5, 8}, {9, 32}} {
-		var key, id any
-		q := &column.Seek{Field: nameField, Text: true, Limit: tc.limit, Projection: &key, ProjectID: &id}
-		next, release, err := items.orderedCursor(t.Context(), q)
+		var reader RowReader
+		q := &column.Seek{Field: nameField, Text: true, Limit: tc.limit, Context: t.Context(), Reader: &reader}
+		_, release, err := items.Cursor(q)
 		require.NoError(t, err)
 		for i := range 35 {
-			row, ok := next()
-			require.True(t, ok)
-			require.Equal(t, row.ID(), id)
-			require.Equal(t, fmt.Sprintf("row-%04d", i), key)
+			require.True(t, q.NextDirect())
+			require.Equal(t, reader.ID(), q.BoxedID())
+			require.Equal(t, fmt.Sprintf("row-%04d", i), q.BoxedKey())
 		}
 		release()
 		require.Equal(t, tc.width, projectionBatch(new([32]string), tc.limit).Len())
@@ -420,7 +472,7 @@ func TestOrderOffset(t *testing.T) {
 		{true, 2000, ""},
 	} {
 		q := &column.Seek{Field: nameField, Text: true, Desc: tc.desc, Offset: &tc.offset, Low: &column.Bound{Value: "row-0010"}}
-		next, release, err := items.orderedCursor(t.Context(), q)
+		next, release, err := items.orderedRows(t.Context(), q)
 		require.NoError(t, err)
 		require.Zero(t, tc.offset)
 		row, ok := next()
@@ -434,7 +486,7 @@ func TestOrderEviction(t *testing.T) {
 	items := benchmarkReadTable()
 	items.initColumns()
 	open := func(q column.Seek) *orderedIndex {
-		_, release, err := items.orderedCursor(t.Context(), &q)
+		_, release, err := items.orderedRows(t.Context(), &q)
 		require.NoError(t, err)
 		release()
 		return items.view.Load().order
@@ -450,7 +502,7 @@ func TestOrderEviction(t *testing.T) {
 	require.NotSame(t, second, replacement)
 	require.NoError(t, items.apply(mutation{ID: "row-0001", Field: nameField, Value: cell{Type: items.fields[nameField].Kind, Text: "aaa"}, Stamp: stamp{Physical: 2, Actor: "edit"}}))
 	for _, idx := range []*orderedIndex{first, replacement, first} {
-		next, release, err := items.orderedCursor(t.Context(), &column.Seek{Field: nameField, Text: true, ReverseID: idx.reverseID})
+		next, release, err := items.orderedRows(t.Context(), &column.Seek{Field: nameField, Text: true, ReverseID: idx.reverseID})
 		require.NoError(t, err)
 		r, ok := next()
 		release()
@@ -469,7 +521,7 @@ func TestOrderPartition(t *testing.T) {
 	}
 	q := &column.Seek{Field: nameField, Text: true, Prefix: "n", Equal: int64(0)}
 	read := func() string {
-		next, release, err := items.orderedCursor(ctx, q)
+		next, release, err := items.orderedRows(ctx, q)
 		require.NoError(t, err)
 		defer release()
 		var ids string
@@ -496,6 +548,53 @@ func TestOrderPartition(t *testing.T) {
 	require.Equal(t, "ea", read())
 }
 
+// Control snapshot order so both adjacent and split prefix runs are exercised.
+func TestPartitionRuns(t *testing.T) {
+	items := orderedTable(t)
+	rows := []viewRow{
+		{id: "a", payload: []byte(`{"name":"one","n":3}`)},
+		{id: "b", payload: []byte(`{"name":"one"}`)},
+		{id: "c", payload: []byte(`{"name":"one","n":1}`)},
+		{id: "d", payload: []byte(`{"name":"one","n":1}`)},
+		{id: "e", payload: []byte(`{"name":"two","n":2}`)},
+		{id: "f", payload: []byte(`{"name":"two"}`)},
+		{id: "g", payload: []byte(`{"n":4}`)},
+	}
+	// Both prefixes share a scratch buffer when reading compressed frames.
+	for _, i := range []int{0, 2, 4, 5} {
+		rows[i].payload = codec.Compress(rows[i].payload)
+	}
+	for _, order := range []string{"abcdefg", "abecgfd", "faegdbc"} {
+		for _, high := range []bool{false, true} {
+			v := &orderedIndex{nullsHigh: high}
+			for _, id := range order {
+				v.delta = append(v.delta, rows[id-'a'])
+			}
+			q := &column.Seek{Field: "n", Prefix: nameField, Equal: "one"}
+			entries := buildOrder[int64](t.Context(), items, v, q, len(rows))
+			require.Len(t, entries, 6)
+			ids := func() string {
+				var found string
+				for _, e := range restrict(v, q, entries) {
+					found += v.id(e.location)
+				}
+				return found
+			}
+			if high {
+				require.Equal(t, "cdab", ids())
+			} else {
+				require.Equal(t, "bcda", ids())
+			}
+			q.Low = &column.Bound{Value: int64(0)}
+			require.Equal(t, "cda", ids())
+			q.Equal = "two"
+			require.Equal(t, "e", ids())
+			q.Equal = int64(1) // Wrong prefix type must not select a text partition.
+			require.Empty(t, ids())
+		}
+	}
+}
+
 func TestOrderAfterWrite(t *testing.T) {
 	items := orderedTable(t)
 	ctx := t.Context()
@@ -503,7 +602,7 @@ func TestOrderAfterWrite(t *testing.T) {
 	for i := range minOrderEdits + 5 {
 		id := fmt.Sprintf("item%03d", i)
 		writeValues(t, items, ctx, id, map[string]any{"n": i})
-		next, release, err := items.orderedCursor(ctx, q)
+		next, release, err := items.orderedRows(ctx, q)
 		require.NoError(t, err)
 		if i == 0 {
 			require.Nil(t, next)
@@ -520,16 +619,17 @@ func TestOrderAfterWrite(t *testing.T) {
 func BenchmarkOrderPair(b *testing.B) {
 	items, id := seedOrder(b)
 	ctx := b.Context()
-	q := &column.Seek{Field: "n", Desc: true}
+	var reader RowReader
+	q := &column.Seek{Context: ctx, Reader: &reader, Field: "n", Desc: true}
 	read := func() string {
-		next, release, err := items.orderedCursor(ctx, q)
+		_, release, err := items.Cursor(q)
 		if err != nil {
 			b.Fatal(err)
 		}
-		first, _ := next()
+		q.NextDirect()
 		release()
 		q.ReverseID = !q.ReverseID
-		return first.ID()
+		return reader.ID()
 	}
 	read()
 	read()
@@ -550,7 +650,8 @@ func BenchmarkOrderPair(b *testing.B) {
 func BenchmarkOrderAfterWrite(b *testing.B) {
 	items, id := seedOrder(b)
 	ctx := b.Context()
-	q := &column.Seek{Field: "n", Probe: true, Desc: true}
+	var reader RowReader
+	q := &column.Seek{Context: ctx, Reader: &reader, Field: "n", Probe: true, Desc: true}
 	i, scans := 10000, 0
 	b.ReportAllocs()
 	for b.Loop() {
@@ -559,17 +660,17 @@ func BenchmarkOrderAfterWrite(b *testing.B) {
 		if row.ID() == "" {
 			b.Fatal(receipt.Wait())
 		}
-		next, release, err := items.orderedCursor(ctx, q)
+		_, release, err := items.Cursor(q)
 		if err != nil {
 			b.Fatal(err)
 		}
-		if next == nil {
+		if q.NextDirect == nil {
 			scans++
 			continue
 		}
-		first, ok := next()
+		ok := q.NextDirect()
 		release()
-		if !ok || first.ID() != id {
+		if !ok || reader.ID() != id {
 			b.Fatal("stale index")
 		}
 	}
@@ -579,11 +680,10 @@ func BenchmarkOrderAfterWrite(b *testing.B) {
 func TestCoveredRange(t *testing.T) {
 	items := benchmarkReadTable()
 	items.initColumns()
-	var key, id any
 	offset := 1
-	q := &column.Seek{Field: nameField, Text: true, Desc: true, KeysOnly: true, Offset: &offset,
-		Low: &column.Bound{Value: "row-0001"}, High: &column.Bound{Value: "row-0005"}, Projection: &key, ProjectID: &id}
-	next, release, err := items.orderedCursor(t.Context(), q)
+	q := &column.Seek{Field: nameField, Text: true, Desc: true, Context: t.Context(), Offset: &offset,
+		Low: &column.Bound{Value: "row-0001"}, High: &column.Bound{Value: "row-0005"}}
+	next, release, err := items.Cursor(q)
 	require.NoError(t, err)
 	require.Nil(t, next)
 	require.NotNil(t, release)
@@ -591,15 +691,15 @@ func TestCoveredRange(t *testing.T) {
 	require.NotNil(t, q.NextDirect)
 	for _, want := range []string{"row-0003", "row-0002"} {
 		require.True(t, q.NextDirect())
-		require.Equal(t, want, key)
-		require.Equal(t, want, id)
+		require.Equal(t, want, q.BoxedKey())
+		require.Equal(t, want, q.BoxedID())
 	}
 	require.False(t, q.NextDirect())
 }
 
 func TestDenseOrder(t *testing.T) {
 	for _, keys := range [][]int64{
-		nil, {9}, {-10, 0, 30}, {-2, -3, -4}, {3, 1, 3, 4}, {4, 1, 1, 2}, {1<<63 - 1, -1 << 63}, {-1<<63 + 1, -1 << 63}, {1<<63 - 1, 1<<63 - 3, 1<<63 - 2},
+		nil, {9}, {-1, 0, 1}, {-10, 0, 30}, {-2, -3, -4}, {3, 1, 3, 4}, {4, 1, 1, 2}, {1<<63 - 1, -1 << 63}, {-1<<63 + 1, -1 << 63}, {1<<63 - 1, 1<<63 - 3, 1<<63 - 2},
 	} {
 		var idx orderedIndex
 		var entries []entry[int64]
@@ -609,52 +709,103 @@ func TestDenseOrder(t *testing.T) {
 		}
 		want := slices.Clone(entries)
 		slices.SortFunc(want, func(a, b entry[int64]) int { return compareEntry(a, &idx, b, &idx) })
-		sortEntries(&idx, entries, 0)
+		idx.dense = sortEntries(&idx, entries, 0)
 		require.Equal(t, want, entries)
+		dense := len(entries) > 1
+		for i := 1; i < len(entries); i++ {
+			dense = dense && entries[i].key == entries[i-1].key+1
+		}
+		require.Equal(t, dense, idx.dense)
+	}
+}
+
+func TestDenseBounds(t *testing.T) {
+	// Compare both cuts with binary search, including the empty suffix
+	// when a lower bound skips the entire index.
+	for _, start := range []int64{-1 << 63, -2, 1<<63 - 4} {
+		idx := orderedIndex{dense: true}
+		var entries []entry[int64]
+		for i := range 4 {
+			idx.delta = append(idx.delta, viewRow{id: "b"})
+			entries = append(entries, entry[int64]{start + int64(i), location{slot: uint32(i)}})
+		}
+		ordinary := idx
+		ordinary.dense = false
+		check := func(q *column.Seek) {
+			t.Helper()
+			require.Equal(t, restrict(&ordinary, q, entries), restrict(&idx, q, entries))
+		}
+		for _, key := range []int64{-1 << 63, start, start + 2, start + 3, 1<<63 - 1} {
+			for _, id := range []string{"", "a", "b", "c"} {
+				for _, inclusive := range []bool{true, false} {
+					bound := &column.Bound{Value: key, ID: id, Tuple: id != "", Inclusive: inclusive}
+					check(&column.Seek{Low: bound})
+					check(&column.Seek{High: bound})
+					check(&column.Seek{Low: bound, High: &column.Bound{Value: start + 3}})
+				}
+			}
+		}
 	}
 }
 
 func TestDirectIntegerCursor(t *testing.T) {
-	run := orderRun[int64]{entries: []entry[int64]{
-		{location: location{page: missingPage}}, {key: 0}, {key: 1<<53 + 1},
-	}}
-	q := &column.Seek{DirectInt: true, Desc: true}
-	cursor := orderCursor[int64]{edits: run, seek: q}
-	next := cursor.nextDirect
-	for _, want := range []int64{1<<53 + 1, 0} {
-		require.True(t, next())
-		require.True(t, q.IntValid)
-		require.Equal(t, want, q.IntValue)
+	items := orderedTable(t)
+	ctx := t.Context()
+	writeValues(t, items, ctx, "a", map[string]any{"n": 0})
+	writeValues(t, items, ctx, "b", map[string]any{"n": 1})
+	writeValues(t, items, ctx, "c", map[string]any{nameField: "c"})
+	q := &column.Seek{Field: "n", Context: t.Context(), Desc: true, Offset: new(int)}
+	for _, v := range []int64{1, 1<<53 + 1} {
+		if v != 1 {
+			writeValues(t, items, ctx, "b", map[string]any{"n": v})
+		}
+		next, release, err := items.Cursor(q)
+		require.NoError(t, err)
+		require.Nil(t, next)
+		for _, want := range []struct {
+			id  string
+			key int64
+		}{{"b", v}, {"a", 0}, {"c", 0}} {
+			require.True(t, q.NextDirect())
+			require.Equal(t, want.id, q.ID())
+			require.Equal(t, want.id != "c", q.KeyValid)
+			if q.KeyValid {
+				require.Equal(t, want.key, q.IntValue)
+			}
+		}
+		require.False(t, q.NextDirect())
+		release()
 	}
-	require.True(t, next())
-	require.False(t, q.IntValid)
-	require.False(t, next())
 }
 
 func TestOrderScratch(t *testing.T) {
 	items := benchmarkReadTable()
 	items.initColumns()
-	var scratch any
-	var key any
+	var reader RowReader
 	var offset int
-	q := &column.Seek{Field: nameField, Text: true, Scratch: &scratch, Offset: &offset, Projection: &key}
+	q := &column.Seek{Field: nameField, Text: true, Context: t.Context(), Offset: &offset}
 	for _, covered := range []bool{false, true, false} {
-		q.KeysOnly = covered
-		q.NextDirect = nil
-		next, release, err := items.orderedCursor(t.Context(), q)
-		require.NoError(t, err)
-		if covered {
-			require.True(t, q.NextDirect())
-		} else {
-			_, ok := next()
-			require.True(t, ok)
+		q.Reader = nil
+		if !covered {
+			q.Reader = &reader
 		}
-		release()
-		c, ok := scratch.(*orderCursor[string])
+		next, release, err := items.Cursor(q)
+		require.NoError(t, err)
+		require.Nil(t, next)
+		require.True(t, q.NextDirect())
+		require.Equal(t, "row-0000", q.TextValue)
+		if !covered {
+			require.Equal(t, q.TextValue, reader.ID())
+		}
+		require.Equal(t, q.TextValue, q.ID())
+		c, ok := q.Scratch.(*orderCursor[string])
 		require.True(t, ok)
-		require.Nil(t, c.table)
+		require.Zero(t, c.current.keys)
+		require.Zero(t, c.current.ids)
+		release()
+		require.Nil(t, c.current)
 		require.Nil(t, c.seek)
-		require.Nil(t, c.reader)
+		require.Nil(t, c.dst)
 		require.Zero(t, c.edits)
 		require.Zero(t, c.base)
 	}
@@ -665,8 +816,8 @@ func TestDirectReader(t *testing.T) {
 	items.initColumns()
 	var reader RowReader
 	offset := 1
-	q := &column.Seek{Field: nameField, Text: true, Desc: true, Offset: &offset, Reader: &reader}
-	next, release, err := items.orderedCursor(t.Context(), q)
+	q := &column.Seek{Field: nameField, Text: true, Desc: true, Offset: &offset, Reader: &reader, Context: t.Context()}
+	next, release, err := items.Cursor(q)
 	require.NoError(t, err)
 	defer release()
 	require.Nil(t, next)

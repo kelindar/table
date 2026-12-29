@@ -8,83 +8,79 @@ import (
 	engine "github.com/kelindar/table/internal/sql"
 )
 
-// A small FIFO shared by the pool. Never hold the lock while parsing or
-// executing. Active rows keep their own statement reference after eviction.
-type statementCache struct {
-	sync.RWMutex
-	byText map[string]*stmt
-	keys   [32]string
-	next   int
+// Depth validation walks and rewrites AST pointers. Validate before sharing
+// a plan and only reuse it for pools with the same limit.
+type planKey struct {
+	query string
+	depth int
 }
 
-// Pools share prepared plans. Each execution checks its schema
-// before reusing readers and never shares a cursor with another query.
-var sharedPlans statementCache
+type prepared struct {
+	query string
+	sql   engine.Statement
+}
+
+var sharedPlans statementCache[planKey, prepared]
 
 func (c *connector) statement(query string) (*stmt, error) {
-	o := c.engine.Options
+	o := &c.engine.Options
 	if n := o.MaxStatementBytes; n > 0 && len(query) > n {
 		return nil, engine.Failure("limit", fmt.Errorf("statement exceeds %d bytes", n))
 	}
-	cache := &c.cache
-	if cached := cache.get(query); cached != nil {
+	if cached := c.cache.get(query); cached != nil {
 		return cached, nil
 	}
+	key := planKey{query, max(0, o.MaxExpressionDepth)}
 	keep := len(query) <= 4096
-	var p engine.Statement
-	var err error
 	if keep {
-		p, err = sharedPlans.plan(query)
-	} else {
-		p, err = engine.Parse(query)
+		if plan := sharedPlans.get(key); plan != nil {
+			return c.cache.put(plan.query, &stmt{c.engine, plan}), nil
+		}
+		key.query = strings.Clone(query)
 	}
+	p, err := engine.Parse(key.query)
 	if err != nil {
 		return nil, engine.Failure("syntax", err)
 	}
-	if err = p.CheckDepth(o.MaxExpressionDepth); err != nil {
+	if err := p.CheckDepth(key.depth); err != nil {
 		return nil, engine.Failure("limit", err)
 	}
-	if !keep {
-		p.Prepare()
-	}
-	s := &stmt{engine: c.engine, sql: p}
-	if !keep {
-		return s, nil
-	}
-	return cache.put(strings.Clone(query), s), nil
-}
-
-func (cache *statementCache) plan(query string) (engine.Statement, error) {
-	if s := cache.get(query); s != nil {
-		return s.sql, nil
-	}
-	query = strings.Clone(query)
-	p, err := engine.Parse(query)
-	if err != nil {
-		return p, err
-	}
 	p.Prepare()
-	return cache.put(query, &stmt{sql: p}).sql, nil
+	plan := &prepared{sql: p}
+	if !keep {
+		return &stmt{c.engine, plan}, nil
+	}
+	plan.query = key.query
+	plan = sharedPlans.put(key, plan)
+	return c.cache.put(plan.query, &stmt{c.engine, plan}), nil
 }
 
-func (cache *statementCache) get(query string) *stmt {
+// Both caches evict in FIFO order. Active rows retain their own references.
+type statementCache[K comparable, V any] struct {
+	sync.RWMutex
+	entries map[K]*V
+	keys    [32]K
+	next    int
+}
+
+func (cache *statementCache[K, V]) get(key K) *V {
 	cache.RLock()
 	defer cache.RUnlock()
-	return cache.byText[query]
+	return cache.entries[key]
 }
 
-func (cache *statementCache) put(query string, s *stmt) *stmt {
+func (cache *statementCache[K, V]) put(key K, s *V) *V {
 	cache.Lock()
 	defer cache.Unlock()
-	if cache.byText == nil {
-		cache.byText = make(map[string]*stmt)
+	if cache.entries == nil {
+		cache.entries = make(map[K]*V)
 	}
-	if existing := cache.byText[query]; existing != nil {
+	if existing := cache.entries[key]; existing != nil {
 		return existing
 	}
-	delete(cache.byText, cache.keys[cache.next])
-	cache.keys[cache.next] = query
+	delete(cache.entries, cache.keys[cache.next])
+	cache.keys[cache.next] = key
 	cache.next = (cache.next + 1) % len(cache.keys)
-	cache.byText[query] = s
+	cache.entries[key] = s
 	return s
 }

@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"context"
 	"database/sql"
 	"database/sql/driver"
 	"fmt"
@@ -16,9 +17,9 @@ import (
 
 func TestStreamLimit(t *testing.T) {
 	calls := 0
-	next := func() (table.Row, bool) { calls++; return table.Row{}, true }
+	next := func() bool { calls++; return true }
 	f := record.Expression{Read: func(*table.RowReader) any { return int64(calls) }}
-	stream := rowStream{binder: &binder{}, reader: new(table.RowReader), next: next, fields: []record.Expression{f}, limit: 1, offset: 2}
+	stream := rowStream{binder: &binder{reader: new(table.RowReader)}, next: next, fields: []record.Expression{f}, limit: 1, offset: 2}
 	read := stream.rows(t.Context())
 	require.Zero(t, calls)
 	dest := make([]driver.Value, 1)
@@ -36,8 +37,8 @@ func TestWideProjection(t *testing.T) {
 	wide := planWide(fields)
 	require.NotNil(t, wide)
 	require.Equal(t, 3, wide.id)
-	next := func() (table.Row, bool) { return table.Row{}, true }
-	stream := rowStream{binder: &binder{}, reader: new(table.RowReader), next: next, fields: fields, limit: 1, wide: wide}
+	next := func() bool { return true }
+	stream := rowStream{binder: &binder{reader: new(table.RowReader)}, next: next, fields: fields, limit: 1, wide: wide}
 	read := stream.rows(t.Context())
 	dest := make([]driver.Value, len(fields))
 	require.NoError(t, read(dest))
@@ -86,11 +87,14 @@ func TestProjectionIsolation(t *testing.T) {
 	for range 3 {
 		t.Run("read", func(t *testing.T) {
 			t.Parallel()
-			var cursors []Result
+			var cursors []driver.Rows
 			for i := int64(1); i <= 3; i++ {
 				out, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: i}}, true)
 				require.NoError(t, err)
-				cursors = append(cursors, out)
+				rows := stmt.Rows(out)
+				require.IsType(t, &driverRows{}, rows)
+				require.Same(t, out.Cursor, rows)
+				cursors = append(cursors, rows)
 			}
 			for i := len(cursors) - 1; i >= 0; i-- {
 				out := cursors[i]
@@ -98,7 +102,7 @@ func TestProjectionIsolation(t *testing.T) {
 				require.NoError(t, out.Next(dst))
 				require.Equal(t, []driver.Value{int64(i + 1), int64(i+1) * 10}, dst)
 				require.ErrorIs(t, out.Next(dst), io.EOF)
-				out.Release()
+				require.NoError(t, out.Close())
 			}
 		})
 	}
@@ -132,13 +136,13 @@ func TestStreamScratch(t *testing.T) {
 	var e execution
 	b := binder{execution: &e}
 	plan := &selection{limit: 1}
-	s := b.streamFor(plan, &e.reader)
+	s := b.streamFor(plan)
 	s.values = []any{[]byte("small"), make([]byte, 65537)}
-	s.id = "previous"
+	s.request.TextValue = "previous"
 	s.rows(t.Context())
 	e.reset()
 	require.Nil(t, s.ctx)
-	require.Nil(t, s.id)
+	require.Empty(t, s.request.TextValue)
 	require.Equal(t, []byte("small"), s.values[0])
 	require.Nil(t, s.values[1])
 	require.NotNil(t, s.read)
@@ -152,7 +156,7 @@ func TestStreamScratch(t *testing.T) {
 	require.Nil(t, s.values)
 	require.Nil(t, s.projected)
 	require.Zero(t, testing.AllocsPerRun(50, func() {
-		b.streamFor(plan, &e.reader).rows(t.Context())
+		b.streamFor(plan).rows(t.Context())
 		e.reset()
 	}))
 }
@@ -162,14 +166,13 @@ func TestDirectScan(t *testing.T) {
 	mustRun(t, e, "CREATE TABLE samples(n INTEGER, data BLOB)")
 	mustRun(t, e, "INSERT INTO samples(n,data) VALUES (1,x'61'),(3,x'62')")
 	mustRun(t, e, "INSERT INTO samples(n) VALUES(2)")
-	open := func(field string) record.ColumnScanner {
+	open := func(field string) driver.RowsColumnScanner {
 		t.Helper()
 		q := "SELECT " + field + " FROM samples WHERE n>=1 ORDER BY n"
 		pageValues(t, mustRun(t, e, q))
 		out := mustRun(t, e, q)
-		require.NotNil(t, out.Scanner)
 		t.Cleanup(out.Release)
-		return out.Scanner
+		return directScanner(t, out)
 	}
 	var ctx driver.ScanContext
 	keys := open("n")
@@ -203,6 +206,33 @@ func TestDirectScan(t *testing.T) {
 	require.Equal(t, []byte("x"), owned)
 }
 
+func TestEditedPage(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE edits(n INTEGER, tag TEXT)")
+	mustRun(t, e, "INSERT INTO edits(n,tag) VALUES (1,'a'),(2,'b'),(3,'c'),(4,'d')")
+	const page = "SELECT n,tag FROM edits ORDER BY n LIMIT 3 OFFSET 1"
+	for range 2 {
+		pageValues(t, mustRun(t, e, page))
+	}
+	mustRun(t, e, "UPDATE edits SET n=5 WHERE n=2")
+	mustRun(t, e, "DELETE FROM edits WHERE n=3")
+	mustRun(t, e, "INSERT INTO edits(tag) VALUES ('missing')")
+	open := mustRun(t, e, page)
+	openStream, ok := open.Cursor.(*rowStream)
+	require.True(t, ok)
+	require.NotNil(t, openStream.order.NextDirect)
+	require.Same(t, openStream.reader, openStream.order.Reader)
+	mustRun(t, e, "UPDATE edits SET n=6 WHERE n=1")
+	require.Equal(t, []any{int64(1), "a", int64(4), "d", int64(5), "b"}, pageValues(t, open))
+	require.Equal(t, []any{int64(4), "d", int64(5), "b", int64(6), "a"}, pageValues(t, mustRun(t, e, page)))
+	covered := mustRun(t, e, "SELECT n FROM edits ORDER BY n DESC,_id DESC LIMIT 4 OFFSET 1")
+	coveredStream, ok := covered.Cursor.(*rowStream)
+	require.True(t, ok)
+	require.NotNil(t, coveredStream.order.NextDirect)
+	require.Nil(t, coveredStream.order.Reader)
+	require.Equal(t, []any{int64(5), int64(4), nil}, pageValues(t, covered))
+}
+
 func TestMixedScan(t *testing.T) {
 	e, _ := testEngine(t)
 	mustRun(t, e, "CREATE TABLE trials(n INTEGER,arm INTEGER,x REAL,data BLOB)")
@@ -212,31 +242,31 @@ func TestMixedScan(t *testing.T) {
 	for _, start := range []int64{1, 2, 1} {
 		out, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: start}}, true)
 		require.NoError(t, err)
-		require.NotNil(t, out.Scanner)
+		scanner := directScanner(t, out)
 		var ctx driver.ScanContext
 		var id string
 		var key, arm int64
 		var x float64
 		var a, b sql.RawBytes
 		for i := start; i <= 2; i++ {
-			require.NoError(t, out.Scanner.NextRow())
+			require.NoError(t, scanner.NextRow())
 			for j, dest := range []any{&key, &arm, &x, &a, &b, &id} {
-				require.NoError(t, out.Scanner.ScanColumn(ctx, j, dest))
+				require.NoError(t, scanner.ScanColumn(ctx, j, dest))
 			}
 			require.Equal(t, i, key)
 			require.Equal(t, i-1, arm)
 			require.Equal(t, float64(i)+0.5, x)
 			require.NotEmpty(t, id)
 			var boxed any
-			require.NoError(t, out.Scanner.ScanColumn(ctx, 5, &boxed))
+			require.NoError(t, scanner.ScanColumn(ctx, 5, &boxed))
 			require.Equal(t, id, boxed)
-			require.NoError(t, out.Scanner.ScanColumn(ctx, 0, &boxed))
+			require.NoError(t, scanner.ScanColumn(ctx, 0, &boxed))
 			require.Equal(t, i, boxed)
 			require.Equal(t, sql.RawBytes{byte(96 + i)}, a)
 			a[0] = 0
 			require.Equal(t, sql.RawBytes{byte(96 + i)}, b)
 		}
-		require.ErrorIs(t, out.Scanner.NextRow(), io.EOF)
+		require.ErrorIs(t, scanner.NextRow(), io.EOF)
 		out.Release()
 	}
 }
@@ -250,15 +280,15 @@ func TestTrialScan(t *testing.T) {
 	pageValues(t, mustRun(t, e, query))
 	for range 2 {
 		out := mustRun(t, e, query)
-		require.NotNil(t, out.Scanner)
+		scanner := directScanner(t, out)
 		var ctx driver.ScanContext
 		var raw sql.RawBytes
 		for i, want := range []sql.RawBytes{{'a'}, {}, nil} {
-			require.NoError(t, out.Scanner.NextRow())
+			require.NoError(t, scanner.NextRow())
 			var pos int64
 			var arm, name string
 			for j, dest := range []any{&pos, &raw, &arm, &name} {
-				require.NoError(t, out.Scanner.ScanColumn(ctx, j, dest))
+				require.NoError(t, scanner.ScanColumn(ctx, j, dest))
 			}
 			require.Equal(t, int64(i+1), pos)
 			require.Equal(t, fmt.Sprint(i+2), arm)
@@ -268,7 +298,7 @@ func TestTrialScan(t *testing.T) {
 				raw[0] = 'x'
 			}
 		}
-		require.ErrorIs(t, out.Scanner.NextRow(), io.EOF)
+		require.ErrorIs(t, scanner.NextRow(), io.EOF)
 		out.Release()
 	}
 }
@@ -298,11 +328,12 @@ func TestMultiBlob(t *testing.T) {
 	pageValues(t, mustRun(t, e, q))
 	for range 2 {
 		out := mustRun(t, e, q)
+		scanner := directScanner(t, out)
 		var a, b, c sql.RawBytes
 		for i, want := range []sql.RawBytes{{1}, {}, nil} {
-			require.NoError(t, out.Scanner.NextRow())
+			require.NoError(t, scanner.NextRow())
 			for j, d := range []*sql.RawBytes{&a, &b, &c} {
-				require.NoError(t, out.Scanner.ScanColumn(driver.ScanContext{}, j, d))
+				require.NoError(t, scanner.ScanColumn(driver.ScanContext{}, j, d))
 			}
 			require.Equal(t, want, a)
 			require.Equal(t, len(a), cap(a))
@@ -314,4 +345,71 @@ func TestMultiBlob(t *testing.T) {
 		}
 		out.Release()
 	}
+}
+
+func TestCursorDocuments(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE docs (n INTEGER, body JSON)")
+	mustRun(t, e, `INSERT INTO docs(n,body) VALUES (1,'{"v":11}'),(2,'{"v":22}'),(3,'{"v":33}')`)
+	const query = "SELECT n,json_extract(body,'$.v') FROM docs"
+	check := func(rows Result) {
+		values := pageValues(t, rows)
+		require.Len(t, values, 6)
+		require.ElementsMatch(t, [][]any{{int64(1), int64(11)}, {int64(2), int64(22)}, {int64(3), int64(33)}}, [][]any{values[:2], values[2:4], values[4:]})
+	}
+	check(mustRun(t, e, query))
+	ordered := mustPrepare(t, query+" ORDER BY n")
+	for range 2 {
+		rows, err := ordered.Run(t.Context(), e, nil, true)
+		require.NoError(t, err)
+		check(rows)
+	}
+	page := mustRun(t, e, query+" WHERE n>=2 LIMIT 1 OFFSET 1")
+	require.NotNil(t, page.Next)
+	values := pageValues(t, page)
+	require.Contains(t, [][]any{{int64(2), int64(22)}, {int64(3), int64(33)}}, values)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	rows, err := ordered.Run(ctx, e, nil, true)
+	require.NoError(t, err)
+	require.NotNil(t, rows.Next)
+	defer rows.Release()
+	dest := make([]driver.Value, 2)
+	require.NoError(t, rows.Next(dest))
+	cancel()
+	require.ErrorIs(t, rows.Next(dest), context.Canceled)
+}
+
+func TestTextScan(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE tags(tag TEXT, n INTEGER)")
+	mustRun(t, e, "INSERT INTO tags(tag,n) VALUES ('b',1),('',2),('a',3)")
+	mustRun(t, e, "INSERT INTO tags(n) VALUES (4)")
+	const query = "SELECT tag,_id FROM tags ORDER BY tag DESC"
+	pageValues(t, mustRun(t, e, query))
+	out := mustRun(t, e, query)
+	scanner := directScanner(t, out)
+	defer out.Release()
+	var ctx driver.ScanContext
+	var kept []any
+	for _, want := range []any{"b", "a", "", nil} {
+		require.NoError(t, scanner.NextRow())
+		var text, id string
+		require.NoError(t, scanner.ScanColumn(ctx, 1, &id))
+		require.NotEmpty(t, id)
+		err := scanner.ScanColumn(ctx, 0, &text)
+		if want == nil {
+			require.Error(t, err)
+		} else {
+			require.NoError(t, err)
+			require.Equal(t, want, text)
+		}
+		var key, boxedID any
+		require.NoError(t, scanner.ScanColumn(ctx, 0, &key))
+		require.NoError(t, scanner.ScanColumn(ctx, 1, &boxedID))
+		require.Equal(t, id, boxedID)
+		kept = append(kept, key)
+	}
+	require.ErrorIs(t, scanner.NextRow(), io.EOF)
+	require.Equal(t, []any{"b", "a", "", nil}, kept)
 }

@@ -205,7 +205,11 @@ func LookupInteger(data []byte, field string) (int64, bool) {
 		}
 		return ParseInteger(v.Raw)
 	}
-	n, size := integerToken(raw[off:])
+	raw = raw[off:]
+	if n, ok := singleDigit(raw); ok {
+		return n, true
+	}
+	n, size := decimal(raw)
 	return n, size != 0
 }
 
@@ -221,42 +225,31 @@ func (r IntegerRow) Decode(fields []string, out *[3]int64) bool {
 	raw := string(r)
 	var seen uint
 	for range fields {
-		i, tail := matchInteger(raw, fields)
-		if i < 0 || seen&(1<<i) != 0 {
+		if len(raw) < 6 || (raw[0] != '{' && raw[0] != ',') {
+			return false
+		}
+		raw = raw[1:]
+		i := slices.IndexFunc(fields, func(f string) bool {
+			return len(f) > 1 && raw[1] == f[1] && strings.HasPrefix(raw, f)
+		})
+		if i < 0 {
 			return false
 		}
 		seen |= 1 << i
-		n, size := integerToken(tail)
+		raw = raw[len(fields[i]):]
+		if n, ok := singleDigit(raw); ok {
+			out[i] = n
+			raw = raw[1:]
+			continue
+		}
+		n, size := decimal(raw)
 		if size == 0 {
 			return false
 		}
 		out[i] = n
-		raw = tail[size:]
+		raw = raw[size:]
 	}
-	return true
-}
-
-// Reject different initials before comparing entire quoted names.
-func matchInteger(raw string, fields []string) (int, string) {
-	if len(raw) >= 6 && (raw[0] == '{' || raw[0] == ',') {
-		for i, f := range fields {
-			if len(f) > 1 && raw[2] == f[1] && strings.HasPrefix(raw[1:], f) {
-				return i, raw[1+len(f):]
-			}
-		}
-	}
-	return -1, ""
-}
-
-func integerToken(tail string) (int64, int) {
-	if len(tail) > 1 && tail[0]-'0' <= 9 && (tail[1] == ',' || tail[1] == '}') {
-		return int64(tail[0] - '0'), 1
-	}
-	n, i := decimal(tail)
-	if i < len(tail) && tail[i] != ',' && tail[i] != '}' && tail[i] > ' ' {
-		return 0, 0
-	}
-	return n, i
+	return seen == 1<<len(fields)-1
 }
 
 // ParseInteger requires the entire token to be a signed decimal.
@@ -266,6 +259,15 @@ func ParseInteger(raw string) (int64, bool) {
 		return 0, false
 	}
 	return n, true
+}
+
+// Keep common small group keys in the caller's scan loop.
+func singleDigit(s string) (int64, bool) {
+	if len(s) < 2 {
+		return 0, false
+	}
+	d := s[0] - '0'
+	return int64(d), d <= 9 && (s[1] == ',' || s[1] == '}')
 }
 
 // Every 19-digit magnitude fits in uint64, including abs(MinInt64).
@@ -278,7 +280,7 @@ func decimal(s string) (int64, int) {
 	}
 	var n uint64
 	i := start
-	for ; i < len(s) && i-start < 19; i++ {
+	for end := min(len(s), start+19); i < end; i++ {
 		d := s[i] - '0'
 		if d > 9 {
 			break
@@ -286,6 +288,8 @@ func decimal(s string) (int64, int) {
 		n = n*10 + uint64(d)
 	}
 	switch {
+	case i < len(s) && s[i] != ',' && s[i] != '}' && s[i] > ' ':
+		return 0, 0
 	case i == start || i > start+1 && s[start] == '0':
 		return 0, 0
 	case negative && n <= 1<<63:
@@ -301,15 +305,11 @@ func decimal(s string) (int64, int) {
 func Lookup(data []byte, field string) gjson.Result {
 	raw := Borrow(data)
 	off := simd.FieldOffset(raw, field)
-	if off == 0 {
-		return gjson.Get(raw, Path(field))
-	}
-	tail := raw[off:]
 	// Parse consumes the entire suffix for containers, so use a bounded lookup.
-	if tail[0] <= ' ' || tail[0] == '{' || tail[0] == '[' {
+	if off == 0 || raw[off] <= ' ' || raw[off] == '{' || raw[off] == '[' {
 		return gjson.Get(raw, Path(field))
 	}
-	return parseScalar(tail, off)
+	return parseScalar(raw[off:], off)
 }
 
 // parseScalar reads the first validated scalar in tail.

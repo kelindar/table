@@ -8,7 +8,14 @@ import (
 )
 
 func TestDocuments(t *testing.T) {
+	const original = `{"x":1}`
 	for q, want := range map[string]string{
+		`json_remove('{"x":1}','$.missing')`:             original,
+		`json_replace('{"x":1}','$',json_array(2))`:      `[2]`,
+		`json_insert('{"x":1}','$',2)`:                   original,
+		`json_insert('{"x":1}','$.x',2)`:                 original,
+		`json_replace('{"x":1}','$.x',2)`:                `{"x":2}`,
+		`json_remove('[1,2,3]','$[1]','$[0]')`:           `[3]`,
 		`json_object('a',json_array(1,NULL,'x'))`:        `{"a":[1,null,"x"]}`,
 		`json_set('{"a":[1]}','$.a[#]',2,'$.b',NULL)`:    `{"a":[1,2],"b":null}`,
 		`json_patch('{"a":1,"b":2}','{"a":null,"c":3}')`: `{"b":2,"c":3}`,
@@ -26,18 +33,36 @@ func TestDocuments(t *testing.T) {
 }
 
 func TestStoredJSON(t *testing.T) {
-	var present bool
-	doc := gjson.Parse(`{"n":42}`)
-	p, err := Compile(sql.MustParseExprString("json_extract(doc,'$.n')"), func(sql.Expr) (Input, error) {
-		return Input{Kind: "json", Document: func() (gjson.Result, bool) { return doc, present }, Read: func() any { t.Fatal("literal path should use the parsed document"); return nil }}, nil
-	})
-	require.NoError(t, err)
-	run := p.Runner()
-	v, err := run(nil)
-	require.NoError(t, err)
-	require.Nil(t, v)
-	present = true
-	v, err = run(nil)
-	require.NoError(t, err)
-	require.Equal(t, int64(42), v)
+	doc := gjson.Parse(`{"n":42,"items":[null,true]}`)
+	for q, want := range map[string]any{
+		"json_extract(doc,'$.n')":          int64(42),
+		"json_type(doc)":                   "object",
+		"json_type(doc,'$.n')":             kindInteger,
+		"json_type(doc,'$.items')":         "array",
+		"json_array_length(doc,'$.items')": int64(2),
+		"json_array_length(doc)":           int64(0),
+		"json_exists(doc,'$.items[0]')":    true,
+		"json_exists(doc,'$.missing')":     false,
+	} {
+		var present bool
+		p, err := Compile(sql.MustParseExprString(q), func(sql.Expr) (Input, error) {
+			return Input{Kind: "json", Document: func() (gjson.Result, bool) { return doc, present }, Read: func() any { t.Fatal("literal path should use the parsed document"); return nil }}, nil
+		})
+		require.NoError(t, err)
+		run := p.Runner()
+		v, err := run(nil)
+		require.NoError(t, err, q)
+		require.Nil(t, v, q)
+		present = true
+		v, err = run(nil)
+		require.NoError(t, err, q)
+		require.Equal(t, want, v, q)
+	}
+}
+
+func TestInvalidMutationPaths(t *testing.T) {
+	for _, path := range []string{"missing", "$[", "$.a[bad]", "$.0", "$.a:b", "$.*", "$.a.", "$.x[4294967296]"} {
+		_, err := mutationPath(path, []byte("{}"), false)
+		require.Error(t, err, path)
+	}
 }

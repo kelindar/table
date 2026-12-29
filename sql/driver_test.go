@@ -1712,6 +1712,33 @@ func TestWideBlobs(t *testing.T) {
 	}
 }
 
+func TestFilteredReads(t *testing.T) {
+	db, _ := database(t)
+	execSQL(t, db, "CREATE TABLE samples(i INTEGER,f REAL)")
+	execSQL(t, db, "INSERT INTO samples(i,f) VALUES (9007199254740993,1.5),(42,2.0)")
+	execSQL(t, db, "INSERT INTO samples(i) VALUES(7)")
+	stmt := prepareSQL(t, db, "SELECT count(*),sum(i),min(i) FROM samples WHERE i >= ?")
+	defer func() { assert.NoError(t, stmt.Close()) }()
+	for _, tc := range []struct{ limit, count, sum int64 }{
+		{42, 2, 9007199254741035}, {9007199254740993, 1, 9007199254740993}, {7, 3, 9007199254741042},
+	} {
+		var count, sum, minimum int64
+		require.NoError(t, stmt.QueryRow(tc.limit).Scan(&count, &sum, &minimum))
+		require.Equal(t, []int64{tc.count, tc.sum, tc.limit}, []int64{count, sum, minimum})
+	}
+	rows := querySQL(t, db, "SELECT i,f FROM samples WHERE f >= ?", 1.5)
+	defer func() { assert.NoError(t, rows.Close()) }()
+	got := map[int64]float64{}
+	for rows.Next() {
+		var i int64
+		var f float64
+		require.NoError(t, rows.Scan(&i, &f))
+		got[i] = f
+	}
+	require.NoError(t, rows.Err())
+	require.Equal(t, map[int64]float64{42: 2, 9007199254740993: 1.5}, got)
+}
+
 func TestSharedFilters(t *testing.T) {
 	db, _ := database(t)
 	execSQL(t, db, "CREATE TABLE samples(i INTEGER,f REAL)")
@@ -1751,4 +1778,19 @@ func TestBlobScratch(t *testing.T) {
 	a[0] = 'z'
 	require.Equal(t, payload, []byte(b))
 	require.NoError(t, rows.Close())
+}
+
+func TestDriverArguments(t *testing.T) {
+	db, _ := database(t)
+	for _, value := range []any{
+		nil, true, int(-1), int(math.MaxInt), int64(math.MinInt64), 1.25, "hello", []byte{0, 255},
+		int32(7), sql.NullInt64{Int64: 55, Valid: true}, sql.NullInt64{},
+	} {
+		want, err := driver.DefaultParameterConverter.ConvertValue(value)
+		require.NoError(t, err)
+		var got any
+		require.NoError(t, db.QueryRow("SELECT ?", value).Scan(&got))
+		assert.Equal(t, want, got)
+	}
+	require.ErrorContains(t, db.QueryRow("SELECT ?", uint64(math.MaxUint64)).Err(), "high bit")
 }

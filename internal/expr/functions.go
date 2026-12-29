@@ -77,51 +77,70 @@ func bindExtremum(t *translator, name string, args []term) (term, error) {
 }
 
 func unaryMath(fn func(float64) float64) scalarDef {
-	return numericCall(1, 1, func(a []any) float64 { return fn(numberArg(a[0])) })
+	return numericCall(1, 1, fn, nil)
 }
 
 func binaryMath(fn func(float64, float64) float64) scalarDef {
-	return numericCall(2, 2, func(a []any) float64 { return fn(numberArg(a[0]), numberArg(a[1])) })
+	return numericCall(2, 2, nil, fn)
 }
 
-func numberArg(v any) float64 {
-	if x, ok := v.(float64); ok {
-		return x
-	}
-	n, ok := v.(int64)
-	if !ok {
-		panic("expected number")
-	}
-	return float64(n)
-}
-
-func logarithm(a []any) float64 {
-	x := numberArg(a[0])
-	if len(a) == 1 {
-		return math.Log10(x)
-	}
-	if x <= 0 || x == 1 {
+func logarithm(base, x float64) float64 {
+	if base <= 0 || base == 1 {
 		return math.NaN()
 	}
-	return math.Log(numberArg(a[1])) / math.Log(x)
+	return math.Log(x) / math.Log(base)
 }
 
-func numericCall(min, max int, fn func([]any) float64) scalarDef {
-	eval := func(a []any) (any, error) {
-		x := fn(a)
-		if math.IsNaN(x) || math.IsInf(x, 0) {
-			return nil, nil
-		}
-		return x, nil
+func round(x, digits float64) float64 {
+	scale := math.Pow10(int(max(-308, min(308, digits))))
+	if math.IsInf(x*scale, 0) {
+		return x
 	}
-	return bound(min, max, func(t *translator, name string, args []term) (term, error) {
-		for _, a := range args {
-			if !numeric(a.kind) && a.kind != "null" {
+	return math.Round(x*scale) / scale
+}
+
+func numericCall(lo, hi int, unary func(float64) float64, binary func(float64, float64) float64) scalarDef {
+	return bound(lo, hi, func(_ *translator, name string, args []term) (term, error) {
+		rounding := name == "round"
+		if rounding && (!args[0].arithmetic() || len(args) == 2 && !args[1].accepts(kindInteger)) {
+			return term{}, fmt.Errorf("round expects a number and optional integer precision")
+		}
+		for i := range args {
+			if !args[i].arithmetic() {
 				return term{}, fmt.Errorf("%s expects numbers", name)
 			}
 		}
-		return t.invoke("number", args, eval), nil
+		return term{kind: kindNumber, eval: mathEvaluator(args, unary, binary, rounding)}, nil
 	})
+}
+
+func mathEvaluator(args []term, unary func(float64) float64, binary func(float64, float64) float64, rounding bool) evaluator {
+	return func(f *frame) (scalar, error) {
+		// Like other strict calls, evaluate every argument even after a NULL.
+		var a [2]float64
+		valid := true
+		for i := range args {
+			v, err := args[i].readScalar(f)
+			if err != nil {
+				return scalar{}, err
+			}
+			valid = valid && v.valid
+			a[i] = v.f
+			if args[i].kind == kindInteger {
+				a[i] = float64(v.i)
+			}
+		}
+		if !valid {
+			return scalar{}, nil
+		}
+		var x float64
+		if len(args) == 1 {
+			x = unary(a[0])
+		} else {
+			x = binary(a[0], a[1])
+		}
+		return scalar{f: x, valid: rounding || math.Abs(x) <= math.MaxFloat64}, nil
+	}
 }
 
 func signCall(a []any) (any, error) {
@@ -138,6 +157,8 @@ func signCall(a []any) (any, error) {
 	return int64(0), nil
 }
 
+var errNumber = fmt.Errorf("expected a number")
+
 func real(v any) (float64, error) {
 	switch x := v.(type) {
 	case int64:
@@ -145,7 +166,7 @@ func real(v any) (float64, error) {
 	case float64:
 		return x, nil
 	}
-	return 0, fmt.Errorf("expected a number")
+	return 0, errNumber
 }
 
 func stringCall(name string, a []any) (any, error) {

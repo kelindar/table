@@ -186,7 +186,7 @@ func (s *Statement) metadata(ctx context.Context, b *binder) (Result, error) {
 		return Result{Columns: []string{tableColumn, "sql"}, Values: []any{s.Name, ddl}}, nil
 	}
 	out.Columns = []string{"field", "type"}
-	out.Values = append(out.Values, "_id", "TEXT")
+	out.Values = append(out.Values, "_id", plainText)
 	for _, name := range names {
 		out.Values = append(out.Values, name, b.schema[name])
 	}

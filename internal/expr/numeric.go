@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"math"
+	"slices"
 
 	sql "github.com/rqlite/sql"
 )
@@ -149,20 +150,21 @@ func fuse(op sql.Token, kind string, a, b term, reuse bool) evaluator {
 
 // Boxed operands and typed readers use identical arithmetic.
 func arithmetic(op sql.Token, x, y any) (any, error) {
-	a, b := number(x), number(y)
-	if !a.valid || !b.valid {
-		return nil, fmt.Errorf("%s requires numeric values", op)
-	}
-	_, af := x.(float64)
-	_, bf := y.(float64)
-	if !af && !bf && op != sql.SLASH {
-		v, err := integer(op, a.i, b.i)
+	i, xi := x.(int64)
+	j, yi := y.(int64)
+	if xi && yi && op != sql.SLASH {
+		v, err := integer(op, i, j)
 		if !v.valid {
 			return nil, err
 		}
 		return v.i, nil
 	}
-	v, err := realOp(op, numberArg(x), numberArg(y))
+	a, left := real(x)
+	b, right := real(y)
+	if left != nil || right != nil {
+		return nil, fmt.Errorf("%s requires numeric values", op)
+	}
+	v, err := realOp(op, a, b)
 	if !v.valid {
 		return nil, err
 	}
@@ -185,6 +187,17 @@ func realOp(op sql.Token, x, y float64) (scalar, error) {
 		return scalar{}, fmt.Errorf("remainder requires integers")
 	}
 	return scalar{f: x, valid: true}, nil
+}
+
+// ExactReal guards the round trip because MaxInt64 rounds up to 2^63,
+// which can saturate back to MaxInt64 on some architectures.
+func ExactReal(i int64) bool {
+	return float64(i) < 1<<63 && int64(float64(i)) == i
+}
+
+// ExactInteger reports whether a real has an identical signed integer.
+func ExactInteger(f float64) bool {
+	return f >= -1<<63 && f < 1<<63 && float64(int64(f)) == f
 }
 
 // CompareReal compares an integer with a real without rounding a large integer.
@@ -277,21 +290,14 @@ func sameNumeric(x, y sql.Expr) bool {
 		return ok && a.Value == b.Value
 	case *sql.BinaryExpr:
 		b, ok := y.(*sql.BinaryExpr)
-		return ok && a.Op == b.Op && sameNumeric(a.X, b.X) && sameNumeric(a.Y, b.Y)
+		return ok && a.Op == b.Op && a.EscapeExpr == nil && b.EscapeExpr == nil && sameNumeric(a.X, b.X) && sameNumeric(a.Y, b.Y)
 	case *sql.StringLit:
 		b, ok := y.(*sql.StringLit)
 		return ok && a.Value == b.Value
 	case *sql.Call:
 		b, ok := y.(*sql.Call)
-		if !ok || a.Name.Name != b.Name.Name || len(a.Args) != len(b.Args) || a.Filter != nil || b.Filter != nil || a.Over != nil || b.Over != nil || VectorFunction(a.Name.Name) {
-			return false
-		}
-		for i, x := range a.Args {
-			if !sameNumeric(x, b.Args[i]) {
-				return false
-			}
-		}
-		return true
+		return ok && a.Name.Name == b.Name.Name && plainCall(a) && plainCall(b) &&
+			!VectorFunction(a.Name.Name) && slices.EqualFunc(a.Args, b.Args, sameNumeric)
 	case *sql.CastExpr:
 		b, ok := y.(*sql.CastExpr)
 		return ok && a.Type.String() == b.Type.String() && sameNumeric(a.X, b.X)

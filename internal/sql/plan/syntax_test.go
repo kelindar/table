@@ -11,6 +11,9 @@ import (
 func TestSyntax(t *testing.T) {
 	for _, q := range []string{
 		"SELECT try_cast(abs(n) AS INTEGER) FROM t",
+		"SELECT try_cast(try_cast(n AS TEXT) AS INTEGER) FROM t",
+		"SELECT try_cast(n AS INTEGER),sum(n) OVER w FROM t WINDOW w AS (ORDER BY n)",
+		"SELECT group_concat(try_cast(n AS TEXT) ORDER BY n),try_cast FROM t GROUP BY try_cast",
 		"SELECT group_concat(n ORDER BY n) FROM t",
 		"SELECT name FROM t WHERE name ILIKE 'a%'",
 		"SELECT 'ilike :x'",
@@ -62,6 +65,9 @@ func TestArguments(t *testing.T) {
 		})
 	}
 	positional := mustParse(t, "SELECT ?")
+	got, err = positional.Arguments([]driver.NamedValue{p})
+	require.NoError(t, err)
+	assert.Equal(t, []driver.NamedValue{p}, got)
 	for message, args := range map[string][]driver.NamedValue{
 		"unexpected named argument": {n},
 		"too many SQL arguments":    {p, p},
@@ -99,4 +105,15 @@ func TestBindingOrder(t *testing.T) {
 	}
 	_, err := stmt.Arguments([]driver.NamedValue{n, m, a})
 	assert.ErrorContains(t, err, "missing positional argument")
+}
+
+func TestOrderedArguments(t *testing.T) {
+	stmt := mustParse(t, "SELECT :n, ?, @m")
+	args := []driver.NamedValue{{Name: "n"}, {Value: int64(2)}, {Name: "m"}}
+	got, err := stmt.Arguments(args)
+	require.NoError(t, err)
+	assert.Same(t, &args[0], &got[0])
+	stmt = mustParse(t, "SELECT :n, ?, @n")
+	_, err = stmt.Arguments([]driver.NamedValue{args[0], args[1], args[0]})
+	assert.ErrorContains(t, err, "duplicate argument")
 }

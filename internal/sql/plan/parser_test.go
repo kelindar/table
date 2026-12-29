@@ -109,3 +109,13 @@ func TestExplainModes(t *testing.T) {
 		assert.Equal(t, tc.verbose, s.Analyze)
 	}
 }
+
+func TestUnicodeOffsets(t *testing.T) {
+	stmt := mustParse(t, "/* 雪 */ CREATE TABLE t (a TEXT CHECK (a <> '雪'), b TEXT CHECK (length(b) > 0 AND b <> 'é'))")
+	assert.Equal(t, "TEXT CHECK (a <> '雪')", stmt.Schema["a"])
+	assert.Equal(t, "TEXT CHECK (length(b) > 0 AND b <> 'é')", stmt.Schema["b"])
+	for _, prefix := range []string{"FORMAT JSON", "ANALYZE VERBOSE", "VALIDATE"} {
+		s := mustParse(t, "EXPLAIN /* 雪 */ "+prefix+" SELECT 'é' FROM t")
+		assert.Equal(t, "t", s.Name)
+	}
+}

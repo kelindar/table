@@ -166,15 +166,13 @@ func TestDirectScan(t *testing.T) {
 	items := benchmarkReadTable()
 	items.initColumns()
 	reader := RowReader{doc: new(jsonField)}
-	var scratch any
-	q := &column.Seek{Reader: &reader, Scratch: &scratch}
-	ctx := context.WithValue(t.Context(), column.SeekKey{}, q)
+	q := &column.Seek{Context: t.Context(), Reader: &reader}
 	for _, tc := range []struct {
 		name string
 		size int
 	}{{"early close", 1}, {"reuse", 1024}} {
 		t.Run(tc.name, func(t *testing.T) {
-			next, release, err := items.Cursor(ctx)
+			next, release, err := items.Cursor(q)
 			require.NoError(t, err)
 			require.Nil(t, next)
 			for range tc.size {
@@ -185,14 +183,15 @@ func TestDirectScan(t *testing.T) {
 				reader.row.data = []byte{1}
 			}
 			release()
-			c, ok := scratch.(*directCursor)
+			c, ok := q.Scratch.(*directCursor)
 			require.True(t, ok)
 			require.Nil(t, c.reader)
 			require.Zero(t, c.scan)
 		})
 	}
-	canceled, cancel := context.WithCancel(ctx)
+	canceled, cancel := context.WithCancel(q.Context)
 	cancel()
-	_, _, err := items.Cursor(canceled)
+	q.Context = canceled
+	_, _, err := items.Cursor(q)
 	require.ErrorIs(t, err, context.Canceled)
 }

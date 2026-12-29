@@ -96,6 +96,7 @@ func TestRebind(t *testing.T) {
 		query      string
 		args, want []any
 	}{
+		{"SELECT ? = 9223372036854775808.0", []any{int64(1), int64(math.MaxInt64), float64(1 << 63), int64(math.MaxInt64)}, []any{false, false, true, false}},
 		{"SELECT ? + 1", []any{1.5, 2.5, int64(2), int64(9007199254740993)}, []any{2.5, 3.5, int64(3), int64(9007199254740994)}},
 		{"SELECT 'abc' LIKE ?", []any{"a%", "%z", "a%"}, []any{true, false, true}},
 		{"SELECT NOT ?", []any{true, false, nil}, []any{false, true, nil}},
@@ -163,6 +164,8 @@ func TestGroupReuse(t *testing.T) {
 		cache   bool
 		results [][]any
 	}{
+		{"SELECT count(*) FROM labels WHERE n <= ? LIMIT 1", true, [][]any{{int64(2)}, {int64(4)}}},
+		{"SELECT count(*) FROM labels WHERE n > ? LIMIT 1 OFFSET 1", true, [][]any{nil, nil}},
 		{"SELECT count(*) FROM labels WHERE n <= ? GROUP BY lower(name)", true, [][]any{{int64(2)}, {int64(2), int64(2)}}},
 		{"SELECT DISTINCT count(*) FROM labels WHERE n <= ? GROUP BY lower(name)", true, [][]any{{int64(2)}, {int64(2)}}},
 		{"SELECT DISTINCT lower(name) AS k FROM labels WHERE n <= ? ORDER BY k", true, [][]any{{"a"}, {"a", "b"}}},
@@ -178,6 +181,9 @@ func TestGroupReuse(t *testing.T) {
 				out, err := stmt.Run(ctx, e, args, true)
 				require.NoError(t, err)
 				assert.Equal(t, tc.results[i%2], out.Values)
+				if out.Release != nil {
+					out.Release()
+				}
 			}
 		})
 	}
@@ -217,4 +223,34 @@ func TestFiniteBindings(t *testing.T) {
 		}
 		state.reset()
 	}
+}
+
+func TestIDIntersection(t *testing.T) {
+	s := mustParse(t, "SELECT _id FROM t WHERE _id IN ('c','b','a','b','',NULL) AND _id IN (?,?,?,?) AND _id IN ('a','b','c')")
+	b := binder{args: []driver.NamedValue{{Value: "a"}, {Value: "a"}, {Value: "c"}, {Value: "d"}}}
+	var scratch [1]string
+	ids, err := b.bindIDs(s.Access, scratch[:0])
+	require.NoError(t, err)
+	assert.Equal(t, []string{"c", "a"}, ids)
+	assert.Empty(t, b.args)
+
+	// An empty intersection must not hide a later invalid argument.
+	s = mustParse(t, "SELECT _id FROM t WHERE _id='a' AND _id='b' AND _id=?")
+	b.args = []driver.NamedValue{{Value: int64(1)}}
+	_, err = b.bindIDs(s.Access, scratch[:0])
+	require.Error(t, err)
+}
+
+func TestIDAllocations(t *testing.T) {
+	s := mustParse(t, "SELECT _id FROM t WHERE _id=? AND _id IN ("+strings.Repeat("'b',", 1024)+"'a')")
+	args := []driver.NamedValue{{Value: "a"}}
+	var scratch [1]string
+	allocs := testing.AllocsPerRun(20, func() {
+		b := binder{args: args}
+		ids, err := b.bindIDs(s.Access, scratch[:0])
+		if err != nil || len(ids) != 1 || ids[0] != "a" {
+			t.Fatal(ids, err)
+		}
+	})
+	assert.Zero(t, allocs)
 }

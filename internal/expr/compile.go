@@ -228,6 +228,12 @@ func (l local) wrap(body term) term {
 	}}
 }
 
+// Aggregate modifiers belong to the group binder. They also prevent
+// treating two calls with identical arguments as the same scalar.
+func plainCall(n *sql.Call) bool {
+	return n.Schema == nil && n.Filter == nil && n.Over == nil && !n.Distinct.IsValid() && !n.All.IsValid() && !n.Star.IsValid()
+}
+
 func (t *translator) translate(x sql.Expr) (term, error) {
 	if t.resolve != nil {
 		in, err := t.resolve(x)
@@ -291,7 +297,7 @@ func (t *translator) translate(x sql.Expr) (term, error) {
 			return term{}, fmt.Errorf("unsupported unary %s on %s", n.Op, a.kind)
 		}
 	case *sql.Call:
-		if n.Schema != nil || n.Filter != nil || n.Over != nil || n.Distinct.IsValid() || n.All.IsValid() || n.Star.IsValid() {
+		if !plainCall(n) {
 			return term{}, fmt.Errorf("unsupported function clause")
 		}
 		if !VectorFunction(n.Name.Name) {

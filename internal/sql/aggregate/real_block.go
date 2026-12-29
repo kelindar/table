@@ -9,33 +9,15 @@ import (
 // Reduce both extrema of a stored REAL together. Keep SUM and AVG on
 // their scalar paths to preserve their accumulation order.
 type extremaBlock struct {
+	read    func(*table.RowReader) (float64, bool)
 	data    [128]float64
 	n, rows int
-}
-
-func (p *Plan) canBatch() bool {
-	if len(p.keys) != 0 || len(p.inputs) != 1 || len(p.filters) != 0 || p.inputs[0].Number == nil {
-		return false
-	}
-	var low, high bool
-	for _, a := range p.aggregates {
-		switch a.op {
-		case "min":
-			low = true
-		case "max":
-			high = true
-		case countOp:
-		default:
-			return false
-		}
-	}
-	return low && high
 }
 
 func (p *Plan) addReal(r *table.RowReader) {
 	b := p.block
 	b.rows++
-	if v, ok := p.inputs[0].Number(r); ok {
+	if v, ok := b.read(r); ok {
 		b.data[b.n] = v
 		b.n++
 		if b.n == len(b.data) {
@@ -50,7 +32,8 @@ func (p *Plan) flushReal() {
 	if b.n > 0 {
 		low, high = simd.Extrema(b.data[:b.n])
 	}
-	for i, a := range p.aggregates {
+	for i := range p.aggregates {
+		a := &p.aggregates[i]
 		s := &p.states[i]
 		if a.input < 0 {
 			s.count += int64(b.rows)
@@ -64,7 +47,7 @@ func (p *Plan) flushReal() {
 		if a.op == "max" {
 			v = high
 		}
-		s.extremum(&a, record.Value{Valid: true, Real: v})
+		s.extremum(a, record.Value{Valid: true, Real: v})
 	}
 	b.n, b.rows = 0, 0
 }

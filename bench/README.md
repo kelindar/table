@@ -80,13 +80,15 @@ in the uninstrumented Linux test.
 | Quick case | Go benchmark | Workload | Allocations |
 | --- | --- | --- | ---: |
 | `read/directory` | `Directory` | Look up a row in a compact 1,024-row directory | 0 |
+| `sql/text-sort` | `SQLScale/sort` | Scan 1,000 ordered text keys into strings | 16 |
 | `sql/pinned` | `CachedPage` | Fetch 20 keys from 10,000 pinned events with a changing cursor | 16 |
 | `sql/results` | `Experiment/20` | Fetch position, payload, ID and active flag | 16 |
 | `sql/trials` | `Experiment/1000` | Scan positions and decode 1,000 borrowed payloads | 16 |
 | `sql/blob` | `BlobDecode/owned` | Decode 1,000 owned 128-byte BLOBs | 1,016 |
 | `sql/raw` | `BlobDecode/borrowed` | Decode the same BLOBs with `sql.RawBytes` | 16 |
 | `sql/filter-avg` | `GroupedFilter` | Group 1,000 rows by one integer and run COUNT, SUM and filtered AVG | 20 |
-| `sql/arm-bucket` | `ArmBucket` | Run those aggregates with two integer keys | 20 |
+| `sql/arm-bucket` | `ArmBucket` | Group 1,000 rows by two integer keys into four groups | 20 |
+| — | `ArmBucketWide` | Same query with 100 groups to exercise the hash index | — |
 
 Run `go test -run TestReadBudgets -count=1` from this directory without
 `-race`. The check uses the lowest of three warmed batches to tolerate

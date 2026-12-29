@@ -16,19 +16,19 @@ type integerPair struct {
 }
 
 type groupIndex struct {
-	pairs   map[integerPair]int
-	numeric map[uint64]int
-	missing int
-	stored  strings.Builder
-	multi   map[string]int
-	buf     []byte
+	pairs         map[integerPair]int
+	numeric       map[uint64]int
+	missing, hint int
+	stored        strings.Builder
+	multi         map[string]int
+	buf           []byte
 }
 
 // Only one key type is active for a given grouping. NULL belongs to the
 // same sequence of groups but is stored outside the map.
 func (m *groupIndex) add[K string | uint64 | integerPair](index *map[K]int, key K) (int, bool) {
 	if *index == nil {
-		*index = make(map[K]int)
+		*index = make(map[K]int, m.hint)
 	}
 	i := len(*index)
 	if m.missing != 0 {
@@ -63,16 +63,16 @@ func (m *groupIndex) number(v record.Value) (int, bool) {
 }
 
 // A borrowed text key needs a stable copy only the first time it occurs.
-func (m *groupIndex) text(row *table.RowReader, f record.Expression, v *record.Value, fold bool) (int, bool) {
+func (m *groupIndex) text(row *table.RowReader, shared *record.ScanKey, f record.Expression, v *record.Value, fold bool) (int, bool) {
 	borrowed := f.DirectText()
-	if borrowed {
+	if borrowed && shared == nil {
 		var id int64
 		v.Text, id, v.Valid = row.BorrowTextKey(f.Name)
 		if id > 0 && !fold {
 			return m.number(record.Value{Int: id, Valid: true})
 		}
 	} else {
-		*v = record.ReadValue(f, row)
+		*v = shared.Borrow(&f, row)
 	}
 	if !v.Valid {
 		return m.null()
@@ -117,7 +117,7 @@ func (m *groupIndex) save(data []byte) string {
 	}
 	if m.stored.Cap()-m.stored.Len() < len(data) {
 		m.stored.Reset()
-		m.stored.Grow(max(1024, len(data)))
+		m.stored.Grow(max(1024, min(m.hint, 32<<10), len(data)))
 	}
 	start := m.stored.Len()
 	m.stored.Write(data)

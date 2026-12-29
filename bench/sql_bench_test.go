@@ -46,19 +46,25 @@ func BenchmarkSQL(b *testing.B) {
 	}{
 		{"enum-group", "SELECT count(*) AS k FROM events GROUP BY label ORDER BY k DESC LIMIT 1", 334},
 		{"json-doc", "SELECT sum(CAST(json_extract(doc,'$.x') AS REAL)+CAST(json_extract(doc,'$.y') AS REAL)) FROM events", 999000},
+		{"json-math", "SELECT sum(CAST(json_extract(doc,'$.x') + json_extract(doc,'$.y') AS REAL)) FROM events", 999000},
+		{"filter-sum", "SELECT SUM(score) FROM items WHERE score >= 100", 494550},
+		{"filtered-real", "SELECT sum(score) FILTER(WHERE score>=100) FROM items", 494550},
 		{"extrema", "SELECT max(score)-min(score) FROM items", 999},
 		{"window", "SELECT row_number() OVER(ORDER BY score) AS rn FROM items ORDER BY score DESC LIMIT 1", 1000},
 		{"cte", "WITH x AS (SELECT score FROM items WHERE score>=500) SELECT SUM(score) FROM x", 374750},
 		{"group-param", "SELECT score FROM items WHERE score>=? GROUP BY score ORDER BY score DESC LIMIT 1", 999},
 		{"shared", "SELECT sum(abs(score)+abs(score)) FROM items", 999000},
+		{"math", "SELECT SUM(round(sqrt(pow(score,2)),1)) FROM items", 499500},
 		{"json-fields", `SELECT sum(CAST(json_extract(json_object('s',score),'$.s') AS REAL)+CAST(json_extract(json_object('s',score),'$.s') AS REAL)) FROM items`, 999000},
 		{"percentiles", "SELECT round(median(score)+percentile(score,90)+percentile(score,99)) FROM items", 2388},
+		{"mixed-aggregate", "SELECT count(*)+sum(score)+avg(score)+min(score)+max(score)+median(score) FROM items", 502498},
 		{"pattern", "SELECT COUNT(*) FROM items WHERE name REGEXP ?", 100},
 		{"text-eq", "SELECT COUNT(*) FROM items WHERE name='row-42'", 1},
 		{"int-group", "SELECT CAST(score AS INTEGER) FROM items GROUP BY 1 ORDER BY 1 DESC LIMIT 1", 999},
 		{"top-name", "SELECT score FROM items ORDER BY name DESC LIMIT 1", 999},
 		{"analytics", "SELECT round(weighted_avg(score,score)+corr(score,score)) FROM items", 667},
 		{"in256", "SELECT COUNT(*) FROM items WHERE score IN (" + strings.Join(list, ",") + ")", 256},
+		{"id-intersect", "SELECT COUNT(*) FROM items WHERE _id=? AND _id IN ('" + strings.Join(list, "','") + "',?)", 1},
 		{"fold", "SELECT SUM(score+(2+3)*(7-4)) FROM items", 514500},
 		{"strings", "SELECT length(lower(?))", 5},
 		{"keyset", "SELECT COUNT(*) FROM items WHERE (score,_id) > (899,'')", 101},
@@ -83,6 +89,8 @@ func BenchmarkSQL(b *testing.B) {
 				var row *sql.Row
 				if tc.name == "group-param" {
 					row = stmt.QueryRow(500)
+				} else if tc.name == "id-intersect" {
+					row = stmt.QueryRow(id, id)
 				} else if tc.name == "pattern" {
 					row = stmt.QueryRow("^row-9[0-9]{2}$")
 				} else if tc.name == "strings" {
@@ -693,22 +701,7 @@ func benchScale(b *testing.B, n int) {
 		require.NoError(b, err)
 		defer stmt.Close()
 		for b.Loop() {
-			rows, err := stmt.QueryContext(ctx)
-			if err != nil {
-				b.Fatal(err)
-			}
-			var prev, name string
-			count := 0
-			for rows.Next() {
-				if err := rows.Scan(&name); err != nil || name <= prev {
-					b.Fatal(name, prev, err)
-				}
-				prev = name
-				count++
-			}
-			if err := rows.Err(); err != nil || count != n {
-				b.Fatal(count, err)
-			}
+			scanNames(ctx, stmt, n)
 		}
 	})
 }

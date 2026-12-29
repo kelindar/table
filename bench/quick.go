@@ -39,7 +39,7 @@ type fixture struct {
 	version                             table.Version
 	id                                  string
 	row                                 table.Row
-	lookup, sum, page                   *sql.Stmt
+	lookup, sum, page, textSort         *sql.Stmt
 }
 
 func bucketFor(server *mock.Server) *s3.Bucket {
@@ -78,6 +78,8 @@ func withFixture(run func(*fixture)) {
 	f.lookup = prepare("SELECT score FROM items WHERE _id=?")
 	f.sum = prepare("SELECT SUM(score) FROM items")
 	f.page = prepare("SELECT score FROM items ORDER BY name DESC LIMIT 1")
+	f.textSort = prepare("SELECT name FROM items ORDER BY name")
+	defer f.textSort.Close()
 	defer f.lookup.Close()
 	defer f.sum.Close()
 	defer f.page.Close()
@@ -105,7 +107,7 @@ func withFixture(run func(*fixture)) {
 	f.results, f.trials = experiment(scans, 20), experiment(scans, 1000)
 	f.native, f.multiBlob, f.sharedFilter = nativePage(scans), multiBlob(scans), sharedFilter(scans)
 	f.owned, f.raw = blobDecode(scans, false), blobDecode(scans, true)
-	f.aggregate, f.pairs = groupedFilter(live), armBucket(live)
+	f.aggregate, f.pairs = groupedFilter(live), armBucket(live, 2)
 	run(f)
 }
 
@@ -193,6 +195,7 @@ func cases(f *fixture, run func(string, func(int), ...int)) {
 	run("pin/read", func(int) { must(f.view.Read(ctx, f.id)) })
 	run("sql/lookup", func(int) { verify(f.lookup.QueryRow(f.id), 999) })
 	run("sql/first", func(int) { verify(f.page.QueryRow(), 999) })
+	run("sql/text-sort", func(int) { scanNames(ctx, f.textSort, 1000) })
 	run("sql/sum", func(int) { verify(f.sum.QueryRow(), 499500) })
 	run("sql/page", func(int) {
 		var v int64

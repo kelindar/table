@@ -3,6 +3,7 @@ package sql_test
 import (
 	"database/sql"
 	"fmt"
+	"strings"
 	"testing"
 
 	tablesql "github.com/kelindar/table/sql"
@@ -163,5 +164,35 @@ func TestBoundPlanSchemas(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 		}
 		require.NoError(t, pool.Close())
+	}
+}
+
+func TestDepthPools(t *testing.T) {
+	db, store := database(t)
+	const query = "SELECT abs(abs(?))"
+	var got int
+	require.NoError(t, db.QueryRow(query, -7).Scan(&got))
+	require.Equal(t, 7, got)
+	// Statements too large to cache still need validation before execution.
+	long := query + strings.Repeat(" ", 4096)
+	require.NoError(t, db.QueryRow(long, -8).Scan(&got))
+	require.Equal(t, 8, got)
+	// All pools see the same SQL, but each must enforce its own depth limit.
+	for i := range 12 {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			t.Parallel()
+			depth := 2 + i%2
+			pool := tablesql.OpenWithOptions(store, tablesql.Options{MaxExpressionDepth: depth})
+			defer func() { assert.NoError(t, pool.Close()) }()
+			var n int
+			err := pool.QueryRow(query, -i).Scan(&n)
+			if depth == 2 {
+				require.ErrorContains(t, err, "depth exceeded")
+				require.ErrorContains(t, pool.QueryRow(long, -i).Scan(&n), "depth exceeded")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, i, n)
+		})
 	}
 }

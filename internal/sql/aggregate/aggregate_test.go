@@ -25,7 +25,7 @@ func TestAccumulator(t *testing.T) {
 }
 
 func TestStatistics(t *testing.T) {
-	for _, op := range []string{"sum", "variance", "weighted_avg"} {
+	for _, op := range []string{"sum", "avg", "total", "variance", "weighted_avg"} {
 		t.Run(op, func(t *testing.T) {
 			x := record.ScalarValue(math.MaxFloat64)
 			a := aggregate{reducer: reducers.Lookup(op), kind: kindNumber}
@@ -35,11 +35,14 @@ func TestStatistics(t *testing.T) {
 				assert.ErrorContains(t, s.pair(&a, x, x), "non-finite")
 				return
 			}
+			if op == "total" {
+				x.Real = -x.Real
+			}
 			require.NoError(t, s.add(&a, input{Value: x}, nil))
 			if op == "variance" {
 				x.Real = -x.Real
 			}
-			assert.ErrorContains(t, s.add(&a, input{Value: x}, nil), "non-finite")
+			assert.EqualError(t, s.add(&a, input{Value: x}, nil), "non-finite "+op)
 		})
 	}
 }
@@ -47,15 +50,13 @@ func TestStatistics(t *testing.T) {
 func TestNumericInput(t *testing.T) {
 	var n, calls, reals int64
 	p := Plan{
-		inputs: []record.Expression{{Name: "n", Integer: func(*table.RowReader) (int64, bool) {
+		inputs: []inputSlot{{Expression: record.Expression{Name: "n", Integer: func(*table.RowReader) (int64, bool) {
 			calls++
 			return n, n != 0
-		}}, {Name: "price", Number: func(*table.RowReader) (float64, bool) {
+		}}}, {Expression: record.Expression{Name: "price", Number: func(*table.RowReader) (float64, bool) {
 			reals++
 			return 1.5, n <= 0
-		}}},
-		scratch: make([]record.Value, 2),
-		loaded:  make([]bool, 2),
+		}}}},
 		aggregates: []aggregate{
 			{reducer: reducers.Lookup("sum"), kind: kindInteger},
 			{reducer: reducers.Lookup("count"), kind: kindInteger},
@@ -64,8 +65,8 @@ func TestNumericInput(t *testing.T) {
 		},
 		states: make([]accumulator, 4),
 	}
+	p.bindInputs()
 	require.NoError(t, p.Init(nil))
-	require.True(t, p.numeric)
 	for _, n = range []int64{0, -5, 8} {
 		require.NoError(t, p.Add(nil))
 	}
@@ -77,6 +78,4 @@ func TestNumericInput(t *testing.T) {
 	require.Equal(t, int64(2), p.states[1].count)
 	n = math.MaxInt64
 	require.ErrorContains(t, p.Add(nil), "overflow")
-	p.aggregates[0].distinct = true
-	require.False(t, p.canReduceNumeric())
 }

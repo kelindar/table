@@ -2,6 +2,7 @@ package sql_test
 
 import (
 	"database/sql"
+	"database/sql/driver"
 	"reflect"
 	"strings"
 	"testing"
@@ -172,4 +173,32 @@ func TestIntegerLayout(t *testing.T) {
 		require.False(t, rows.Next())
 		require.NoError(t, rows.Err())
 	}
+}
+
+// A driver consumer can use Next even when the cursor also supports ScanColumn.
+func TestStatementRows(t *testing.T) {
+	db, _ := database(t)
+	execSQL(t, db, "CREATE TABLE points(n INTEGER)")
+	execSQL(t, db, "INSERT INTO points(n) VALUES (42)")
+	conn, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, conn.Close()) }()
+	err = conn.Raw(func(raw any) error {
+		c, ok := raw.(driver.Conn)
+		require.True(t, ok)
+		stmt, err := c.Prepare("SELECT n FROM points WHERE n>?")
+		require.NoError(t, err)
+		query, ok := stmt.(driver.StmtQueryContext)
+		require.True(t, ok)
+		dest := make([]driver.Value, 1)
+		for range 2 {
+			rows, err := query.QueryContext(t.Context(), []driver.NamedValue{{Ordinal: 1, Value: int64(40)}})
+			require.NoError(t, err)
+			require.NoError(t, rows.Next(dest))
+			require.NoError(t, rows.Close())
+			require.Equal(t, int64(42), dest[0])
+		}
+		return stmt.Close()
+	})
+	require.NoError(t, err)
 }

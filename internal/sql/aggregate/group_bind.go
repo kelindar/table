@@ -74,15 +74,43 @@ func (p *Plan) Bind(ctx context.Context, b Binder, n *ast.SelectStatement) error
 		p.Rows = 1
 		p.states = make([]accumulator, len(p.aggregates))
 	}
+	p.bindInputs()
+	return nil
+}
+
+func (p *Plan) bindInputs() {
 	p.scratch = make([]record.Value, len(p.keys)+len(p.inputs))
-	p.loaded = make([]bool, len(p.inputs))
-	if p.canReduceNumeric() {
-		p.integerFields = p.integerColumns()
-		for i := range p.filters {
-			p.filters[i].bind(p)
+	p.integerFields = p.integerColumns()
+	for i := range p.filters {
+		p.filters[i].bind(p)
+	}
+	if p.bindReducers() && len(p.keys) == 0 && len(p.filters) == 0 && len(p.inputs) == 1 && p.inputs[0].Number != nil && p.inputs[0].Name != "" {
+		p.block = &extremaBlock{read: p.inputs[0].Number}
+	}
+}
+
+// Direct reducers can coexist with generic ones. Only paired extrema
+// and counts can run in blocks without changing summation order.
+func (p *Plan) bindReducers() bool {
+	var low, high, scalar bool
+	for i := range p.aggregates {
+		a := &p.aggregates[i]
+		switch {
+		case a.distinct:
+			scalar = true
+		case a.op == countOp:
+			a.direct = countInput
+		case a.op == "min":
+			a.direct, low = orderedInput, true
+		case a.op == "max":
+			a.direct, high = orderedInput, true
+		case a.op == "sum", a.op == "avg", a.op == "total":
+			a.direct, scalar = numericInput, true
+		default:
+			scalar = true
 		}
 	}
-	return nil
+	return low && high && !scalar
 }
 
 // Resolve whole group keys before descending into their expressions.
@@ -202,11 +230,10 @@ func (p *Plan) aggregate(ctx context.Context, b Binder, c *ast.Call) (groupField
 		a.order = len(p.orders)
 	}
 	if c.Filter != nil {
-		match, err := b.Where(ctx, c.Filter.X)
+		a.filter, err = p.filter(ctx, b, c.Filter.X)
 		if err != nil {
 			return groupField{}, err
 		}
-		a.filter = p.filter(c.Filter.X, match)
 	}
 	i := p.accumulator(a)
 	return groupField{Kind: a.kind, Read: func() any {
@@ -219,17 +246,19 @@ func (p *Plan) aggregate(ctx context.Context, b Binder, c *ast.Call) (groupField
 
 // Each positional placeholder has its own argument, even if the printed
 // predicates look identical. The first reducer evaluates the shared test.
-func (p *Plan) filter(x ast.Expr, match record.Predicate) int {
+func (p *Plan) filter(ctx context.Context, b Binder, x ast.Expr) (int, error) {
 	name := x.String()
 	if !strings.Contains(name, "?") {
-		for i := range p.filters {
-			if p.filters[i].name == name {
-				return i + 1
-			}
+		if i := slices.IndexFunc(p.filters, func(f inputFilter) bool { return f.name == name }); i >= 0 {
+			return i + 1, nil
 		}
 	}
+	match, err := b.Where(ctx, x)
+	if err != nil {
+		return 0, err
+	}
 	p.filters = append(p.filters, inputFilter{x: x, name: name, match: match, first: len(p.aggregates)})
-	return len(p.filters)
+	return len(p.filters), nil
 }
 
 func (f *inputFilter) accepts(row *table.RowReader, i int) bool {
@@ -240,8 +269,8 @@ func (f *inputFilter) accepts(row *table.RowReader, i int) bool {
 }
 
 // Bind after all aggregate inputs are known. Even COUNT(*) can reuse
-// a column decoded for a later SUM or AVG. Mixed types keep the SQL
-// comparator so large integers are never rounded to float64.
+// a column decoded for a later SUM or AVG. Only convert the literal if the
+// input type can represent it exactly. Otherwise keep the SQL comparator.
 type inputFilter struct {
 	x     ast.Expr
 	name  string
@@ -259,7 +288,7 @@ func (f *inputFilter) bind(p *Plan) {
 	if !ok {
 		return
 	}
-	slot := slices.IndexFunc(p.inputs, func(in record.Expression) bool { return in.Name == field.Name })
+	slot := slices.IndexFunc(p.inputs, func(in inputSlot) bool { return in.Name == field.Name })
 	if slot < 0 {
 		return
 	}
@@ -267,20 +296,17 @@ func (f *inputFilter) bind(p *Plan) {
 	if err != nil {
 		return
 	}
-	switch n := value.(type) {
-	case int64:
-		if p.inputs[slot].Integer != nil {
-			f.match = func(row *table.RowReader) bool {
-				v := p.value(row, slot)
-				return v.Valid && expr.Compare(test.Op, v.Int, n)
-			}
+	i, threshold, exact := p.inputs[slot].NumericTarget(value)
+	switch {
+	case p.inputs[slot].Integer != nil && exact:
+		f.match = func(row *table.RowReader) bool {
+			v := p.value(row, slot)
+			return v.Valid && expr.Compare(test.Op, v.Int, i)
 		}
-	case float64:
-		if p.inputs[slot].Number != nil {
-			f.match = func(row *table.RowReader) bool {
-				v := p.value(row, slot)
-				return v.Valid && expr.Compare(test.Op, v.Real, n)
-			}
+	case p.inputs[slot].Number != nil && exact:
+		f.match = func(row *table.RowReader) bool {
+			v := p.value(row, slot)
+			return v.Valid && expr.Compare(test.Op, v.Real, threshold)
 		}
 	}
 }
@@ -303,7 +329,7 @@ func (p *Plan) accumulator(slot aggregate) int {
 // two-argument reducers always bind independently in SQL argument order.
 func (p *Plan) slot(ctx context.Context, b Binder, x ast.Expr, name string) (int, error) {
 	if name != "" && !strings.Contains(name, "?") {
-		if i := slices.Index(p.inputNames, name); i >= 0 {
+		if i := slices.IndexFunc(p.inputs, func(in inputSlot) bool { return in.sql == name }); i >= 0 {
 			return i, nil
 		}
 	}
@@ -311,8 +337,7 @@ func (p *Plan) slot(ctx context.Context, b Binder, x ast.Expr, name string) (int
 	if err != nil {
 		return -1, err
 	}
-	p.inputNames = append(p.inputNames, name)
-	p.inputs = append(p.inputs, f)
+	p.inputs = append(p.inputs, inputSlot{Expression: f, sql: name})
 	return len(p.inputs) - 1, nil
 }
 
@@ -399,7 +424,7 @@ func (p *Plan) integerColumns() []string {
 	}
 	fields := make([]string, len(p.keys)+1)
 	for i := range fields {
-		f := &p.inputs[0]
+		f := &p.inputs[0].Expression
 		if i < len(p.keys) {
 			f = &p.keys[i]
 		}

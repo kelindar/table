@@ -34,6 +34,7 @@ func TestCompile(t *testing.T) {
 		want   any
 	}{
 		{"coalesce(0, 2.5)", 0.0}, {"CASE WHEN FALSE THEN 1.5 ELSE 0 END", 0.0},
+		{"iif('a%' LIKE 'a!%' ESCAPE '!',1,2) - iif('a%' LIKE 'a!%' ESCAPE '#',1,2)", int64(-1)},
 		{"x * 2 + 3", int64(11)}, {"x / 2", 2.0}, {"x / 0", nil}, {"x % 3", int64(1)},
 		{"x IN (1,4,NULL)", true}, {"x NOT IN (1,3,NULL)", nil}, {"x BETWEEN 3 AND 5", true}, {"x NOT BETWEEN 3 AND 5", false},
 		{"NOT (x = NULL)", nil}, {"NULL AND FALSE", false}, {"NULL OR TRUE", true}, {"TRUE AND NULL", nil}, {"FALSE OR NULL", nil},

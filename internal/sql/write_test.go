@@ -136,7 +136,7 @@ func TestVectorRecheck(t *testing.T) {
 	require.False(t, b.now.IsZero())
 	_, r = items.Write(ctx, first.ID(), func(row *table.Row) error { return row.Set("vec", []float32{0, 1}) })
 	require.NoError(t, r.Wait())
-	w := batch{b: &b, reader: new(table.RowReader)}
+	w := batch{b: &b}
 	out, err := w.write(ctx, items, ids, len(ids))
 	require.NoError(t, err)
 	require.Zero(t, out.Affected)
@@ -181,7 +181,7 @@ func TestWriteBudgets(t *testing.T) {
 		_, err := runSQL(t, engine, tc.sql)
 		require.ErrorContains(t, err, tc.message)
 		rows := mustRun(t, engine, "SELECT n FROM jobs ORDER BY n")
-		require.Equal(t, []any{int64(1), int64(2), int64(3)}, rows.Values)
+		require.Equal(t, []any{int64(1), int64(2), int64(3)}, pageValues(t, rows))
 	}
 }
 
