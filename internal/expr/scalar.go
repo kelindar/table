@@ -197,28 +197,21 @@ func textCall(name string, a []any) (any, error) {
 	}
 }
 
+var castKinds = map[string]string{
+	"TEXT": kindText, "STRING": kindText,
+	"INTEGER": kindInteger, "INT": kindInteger,
+	"REAL": kindNumber, "FLOAT": kindNumber, "DOUBLE": kindNumber,
+	"BOOLEAN": kindBoolean, "BOOL": kindBoolean,
+	"DATETIME": kindDate, "BLOB": kindBlob, "JSON": kindJSON,
+}
+
 func (t *translator) convert(c *sql.CastExpr, try bool) (term, error) {
 	v, err := t.translate(c.X)
 	if err != nil {
 		return term{}, err
 	}
-	var kind string
-	switch strings.ToUpper(c.Type.Name.Name) {
-	case "TEXT", "STRING":
-		kind = "text"
-	case "INTEGER", "INT":
-		kind = "integer"
-	case "REAL", "FLOAT", "DOUBLE":
-		kind = "number"
-	case "BOOLEAN", "BOOL":
-		kind = "boolean"
-	case "DATETIME":
-		kind = "date"
-	case "BLOB":
-		kind = "blob"
-	case "JSON":
-		kind = "json"
-	default:
+	kind := castKinds[strings.ToUpper(c.Type.Name.Name)]
+	if kind == "" {
 		return term{}, fmt.Errorf("unsupported cast to %s", c.Type.Name.Name)
 	}
 	if v.eval != nil && numeric(v.kind) && numeric(kind) {
@@ -242,63 +235,73 @@ func (t *translator) convert(c *sql.CastExpr, try bool) (term, error) {
 			return scalar{i: int64(n.f), valid: true}, nil
 		}}, nil
 	}
-	return t.invoke(kind, []term{v}, func(a []any) (result any, err error) {
-		if try {
-			defer func() {
-				if err != nil {
-					result, err = nil, nil
-				}
-			}()
+	return term{kind: kind, run: func(f *frame) (any, error) {
+		x, err := v.read(f)
+		if err != nil || x == nil {
+			return nil, err
 		}
-		x := a[0]
-		if kind == "date" {
-			return dateValue(x)
+		out, err := cast(kind, x)
+		if try && err != nil {
+			out, err = nil, nil // TRY_CAST maps conversion errors to SQL NULL.
 		}
-		if kind == "integer" {
-			switch n := x.(type) {
-			case bool:
-				if n {
-					return int64(1), nil
-				}
-				return int64(0), nil
-			case float64:
-				if n < math.MinInt64 || n >= 1<<63 {
-					return nil, fmt.Errorf("integer overflow")
-				}
-				return int64(n), nil
-			}
+		return out, err
+	}}, nil
+}
+
+func cast(kind string, x any) (any, error) {
+	switch kind {
+	case kindDate:
+		return dateValue(x)
+	case kindInteger:
+		return castInteger(x)
+	case kindNumber:
+		switch x.(type) {
+		case int64, float64:
+			return result(numberArg(x), nil)
 		}
-		var s string
-		switch n := x.(type) {
-		case []byte:
-			s = string(n)
-		case time.Time:
-			s = n.UTC().Format(time.RFC3339Nano)
-		default:
-			s = fmt.Sprint(n)
+		return result(strconv.ParseFloat(strings.TrimSpace(castText(x)), 64))
+	case kindBoolean:
+		return strconv.ParseBool(castText(x))
+	case kindJSON, kindBlob:
+		raw := []byte(castText(x))
+		if kind == kindJSON && !json.Valid(raw) {
+			return nil, fmt.Errorf("invalid JSON")
 		}
-		switch kind {
-		case "integer":
-			return strconv.ParseInt(strings.TrimSpace(s), 10, 64)
-		case "number":
-			n, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
-			if err == nil && (math.IsInf(n, 0) || math.IsNaN(n)) {
-				err = fmt.Errorf("non-finite result")
-			}
-			return n, err
-		case "boolean":
-			return strconv.ParseBool(s)
-		case "json":
-			if !json.Valid([]byte(s)) {
-				return nil, fmt.Errorf("invalid JSON")
-			}
-			return []byte(s), nil
-		case "blob":
-			return []byte(s), nil
-		default:
-			return s, nil
+		return raw, nil
+	default:
+		return castText(x), nil
+	}
+}
+
+func castInteger(x any) (any, error) {
+	switch n := x.(type) {
+	case int64:
+		return x, nil
+	case bool:
+		if n {
+			return int64(1), nil
 		}
-	}), nil
+		return int64(0), nil
+	case float64:
+		if n < math.MinInt64 || n >= 1<<63 {
+			return nil, fmt.Errorf("integer overflow")
+		}
+		return int64(n), nil
+	}
+	return strconv.ParseInt(strings.TrimSpace(castText(x)), 10, 64)
+}
+
+func castText(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case []byte:
+		return string(v)
+	case time.Time:
+		return v.UTC().Format(time.RFC3339Nano)
+	default:
+		return fmt.Sprint(v)
+	}
 }
 
 func jsonCall(name string, a []any) (any, error) {
@@ -327,18 +330,22 @@ func jsonCall(name string, a []any) (any, error) {
 // A literal path on a stored JSON field needs no argument slice or
 // repeated validation. The row reader owns the cached document.
 func (t *translator) extract(name, kind string, args []term) term {
-	if read := args[0].document; read != nil && len(args) == 2 {
-		if path, ok := args[1].literal(); ok && path != nil {
-			return term{kind: kind, run: func(*frame) (any, error) {
-				v, ok := read()
-				if !ok {
-					return nil, nil
-				}
-				return jsonPathValue(name, v, path)
-			}}
-		}
+	read := args[0].document
+	var path any
+	literal := true
+	if len(args) == 2 {
+		path, literal = args[1].literal()
 	}
-	return t.invoke(kind, args, named(name, jsonCall))
+	if read == nil || !literal || len(args) == 2 && path == nil {
+		return t.invoke(kind, args, named(name, jsonCall))
+	}
+	return term{kind: kind, run: func(*frame) (any, error) {
+		v, ok := read()
+		if !ok {
+			return nil, nil
+		}
+		return jsonPathValue(name, v, path)
+	}}
 }
 
 func jsonPathValue(name string, v gjson.Result, input any) (any, error) {
@@ -382,7 +389,7 @@ func lookupPath(v gjson.Result, name string, input any) (gjson.Result, error) {
 	}
 	for path = path[1:]; len(path) > 0; {
 		index := path[0] == '['
-		key, rest, err := pathStep(path)
+		key, rest, err := pathStep(path, false)
 		if err != nil {
 			return gjson.Result{}, err
 		}
@@ -395,7 +402,7 @@ func lookupPath(v gjson.Result, name string, input any) (gjson.Result, error) {
 	return v, nil
 }
 
-func pathStep(path string) (string, string, error) {
+func pathStep(path string, edit bool) (string, string, error) {
 	switch path[0] {
 	case '.':
 		path = path[1:]
@@ -410,8 +417,13 @@ func pathStep(path string) (string, string, error) {
 		return key, path[end:], nil
 	case '[':
 		key, rest, ok := strings.Cut(path[1:], "]")
-		if _, err := strconv.ParseUint(key, 10, 32); !ok || err != nil {
-			return "", "", fmt.Errorf("invalid JSON array index")
+		if edit && !ok {
+			return "", "", fmt.Errorf("invalid JSON path")
+		}
+		if !edit {
+			if _, err := strconv.ParseUint(key, 10, 32); !ok || err != nil {
+				return "", "", fmt.Errorf("invalid JSON array index")
+			}
 		}
 		return key, rest, nil
 	}
@@ -419,34 +431,30 @@ func pathStep(path string) (string, string, error) {
 }
 
 func jsonScalar(name string, v gjson.Result) (any, error) {
-	kind := v.Type.String()
-	switch v.Type {
-	case gjson.JSON:
-		kind = "object"
-		if v.IsArray() {
-			kind = "array"
-		}
-	case gjson.String:
-		kind = "text"
-	case gjson.Number:
-		kind = "integer"
-		if strings.ContainsAny(v.Raw, ".eE") {
-			kind = "real"
-		}
-	default:
-		kind = strings.ToLower(kind)
-	}
+	integer := v.Type == gjson.Number && !strings.ContainsAny(v.Raw, ".eE")
 	if name == "json_type" {
-		return kind, nil
+		switch {
+		case integer:
+			return kindInteger, nil
+		case v.IsArray():
+			return "array", nil
+		default:
+			return jsonTypes[v.Type], nil
+		}
 	}
-	switch kind {
-	case "integer":
+	switch {
+	case integer:
 		return strconv.ParseInt(v.Raw, 10, 64)
-	case "array", "object":
+	case v.Type == gjson.JSON:
 		return v.Raw, nil
 	default:
 		return v.Value(), nil
 	}
+}
+
+var jsonTypes = [...]string{
+	gjson.Null: kindNull, gjson.False: "false", gjson.True: "true",
+	gjson.Number: "real", gjson.String: kindText, gjson.JSON: "object",
 }
 
 // Suggest handles common single-character edits and adjacent transpositions.
