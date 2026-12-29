@@ -193,13 +193,13 @@ func collectOrder[T cmp.Ordered, K string | int64](ctx context.Context, t *Table
 	add := func(loc location) {
 		r.base, r.payload = v.at(loc)
 		r.data = nil
-		key, ok := r.read[T](q.Field, &buf)
+		key, ok := r.read[T](q.Field, &buf, false)
 		if !ok {
 			loc.page |= missingPage
 			v.missing++
 		}
 		if groups != nil {
-			prefix, valid := r.read[K](q.Prefix, &buf)
+			prefix, valid := r.read[K](q.Prefix, &buf, false)
 			if !valid {
 				return
 			}

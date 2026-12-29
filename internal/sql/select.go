@@ -264,6 +264,11 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 	if !stmt.CacheProjection || b.catalog != nil {
 		cache = nil
 	}
+	if b.mode == directSelect && stmt.Access.Before != nil && len(n.GroupByExprs) == 1 {
+		if id, ok := n.GroupByExprs[0].(*ast.Ident); ok {
+			b.group = id.Name
+		}
+	}
 	reuse := cache != nil && cache.projection.out.Columns != nil
 	if reuse {
 		s.projection = cache.projection

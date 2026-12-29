@@ -190,6 +190,7 @@ func TestOrderedPages(t *testing.T) {
 		{"SELECT tag AS label,n FROM page ORDER BY 2,label COLLATE NOCASE NULLS LAST", []any{"A", int64(1), "b", int64(1), "c", int64(1), "d", int64(2), nil, int64(2)}},
 		{"SELECT n,tag FROM page ORDER BY tag COLLATE NOCASE NULLS LAST,-n", []any{int64(1), "A", int64(1), "b", int64(1), "c", int64(2), "d", int64(2), nil}},
 		{"SELECT n,count(*) AS size FROM page GROUP BY n ORDER BY size DESC,1", []any{int64(1), int64(3), int64(2), int64(2)}},
+		{"SELECT n,count(*) FROM page WHERE tag IS NULL OR n=1 GROUP BY n ORDER BY n", []any{int64(1), int64(3), int64(2), int64(1)}},
 	} {
 		t.Run(tc.query, func(t *testing.T) {
 			stmt := mustPrepare(t, tc.query+" LIMIT ? OFFSET ?")

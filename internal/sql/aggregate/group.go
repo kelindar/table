@@ -256,30 +256,13 @@ type distinctKey[T comparable] struct {
 
 type distinctSet[T comparable] map[distinctKey[T]]struct{}
 
-func (s *distinctSet[T]) add(slot int, value T) bool {
-	if *s == nil {
-		*s = make(distinctSet[T])
+func (p *Plan) countDistinct[T comparable](set *distinctSet[T], slot int, value T, size int) error {
+	if *set == nil {
+		*set = make(distinctSet[T])
 	}
-	n := len(*s)
-	(*s)[distinctKey[T]{slot, value}] = struct{}{}
-	return len(*s) != n
-}
-
-func (p *Plan) countDistinct(slot int, a *aggregate, row *table.RowReader) error {
-	v := p.value(row, a.input)
-	if !v.Valid {
-		return nil
-	}
-	var fresh bool
-	var size int
-	if a.source == textKind {
-		text := v.Key(a.nocase).Text
-		fresh = p.distinctText.add(slot, text)
-		size = len(text)
-	} else {
-		fresh = p.distinctInts.add(slot, v.Int)
-	}
-	if !fresh {
+	n := len(*set)
+	(*set)[distinctKey[T]{slot, value}] = struct{}{}
+	if len(*set) == n {
 		return nil
 	}
 	p.states[slot].count++
@@ -291,11 +274,7 @@ func (p *Plan) Add(row *table.RowReader) error {
 		p.addReal(row)
 		return nil
 	}
-	if len(p.loaded) == 1 {
-		p.loaded[0] = false
-	} else {
-		clear(p.loaded)
-	}
+	clear(p.loaded)
 	key := p.scratch[:len(p.keys)]
 	index := 0
 	if len(key) > 0 {
@@ -321,10 +300,8 @@ func (p *Plan) Add(row *table.RowReader) error {
 		state := &p.states[slot]
 		var err error
 		switch {
-		case a.distinct && a.op == countOp && (a.source == kindInteger || a.source == textKind):
-			err = p.countDistinct(slot, a, row)
 		case !p.numeric:
-			err = p.addValue(row, state, a)
+			err = p.addValue(row, slot, a)
 		case a.input < 0:
 			state.count++
 		default:
@@ -485,11 +462,22 @@ func (s *accumulator) addNumeric(a *aggregate, v *record.Value) error {
 	}
 }
 
-func (p *Plan) addValue(row *table.RowReader, state *accumulator, a *aggregate) error {
-	v := input{Value: record.Value{Valid: true}, key: a.separator}
+func (p *Plan) addValue(row *table.RowReader, slot int, a *aggregate) error {
+	state := &p.states[slot]
+	value := &record.Value{Valid: true}
 	if a.input >= 0 {
-		v.Value = *p.value(row, a.input)
+		value = p.value(row, a.input)
 	}
+	if a.distinct && a.op == countOp && value.Valid {
+		switch a.source {
+		case kindInteger:
+			return p.countDistinct(&p.distinctInts, slot, value.Int, 0)
+		case textKind:
+			text := value.Key(a.nocase).Text
+			return p.countDistinct(&p.distinctText, slot, text, len(text))
+		}
+	}
+	v := input{Value: *value, key: a.separator}
 	if a.op == objectOp {
 		key := p.value(row, a.key)
 		if !key.Valid {
