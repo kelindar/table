@@ -50,6 +50,8 @@ func BenchmarkSQL(b *testing.B) {
 		{"filter-sum", "SELECT SUM(score) FROM items WHERE score >= 100", 494550},
 		{"filtered-real", "SELECT sum(score) FILTER(WHERE score>=100) FROM items", 494550},
 		{"extrema", "SELECT max(score)-min(score) FROM items", 999},
+		{"date-diff", "SELECT sum(date_diff('day','1970-01-01',CAST(score AS INTEGER)*86400)) FROM items", 499500},
+		{"strftime", "SELECT count(*) FROM items WHERE strftime('%Y-%m-%d %H:%M:%S', CAST(score AS INTEGER)) < '1970-01-01 00:10:00'", 600},
 		{"window", "SELECT row_number() OVER(ORDER BY score) AS rn FROM items ORDER BY score DESC LIMIT 1", 1000},
 		{"cte", "WITH x AS (SELECT score FROM items WHERE score>=500) SELECT SUM(score) FROM x", 374750},
 		{"group-param", "SELECT score FROM items WHERE score>=? GROUP BY score ORDER BY score DESC LIMIT 1", 999},

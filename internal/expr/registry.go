@@ -140,7 +140,7 @@ func init() {
 	add("substring", "text, start [, length]", "text", bound(2, 3, bindText))
 	add("tan", "number", "real", unaryMath(math.Tan))
 	clock("time", "date, modifiers...", "text", 1)
-	family("timediff", "date, date", "text", 2, 2, calendar)
+	add("timediff", "date, date", "text", strict(2, 2, timeDiff))
 	add("trim", "text [, characters]", "text", bound(1, 2, bindText))
 	add("trunc", "number", "real", unaryMath(math.Trunc))
 	add("try_cast", "value AS type", "type", scalarDef{min: 1, max: 1, special: (*translator).special})
