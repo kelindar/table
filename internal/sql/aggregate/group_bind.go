@@ -92,7 +92,7 @@ func (p *Plan) bindInputs() {
 		p.Rows = 1
 		p.states = make([]accumulator, len(p.aggregates))
 	}
-	p.scratch = make([]record.Value, len(p.keys)+len(p.inputs))
+	p.scratch = make([]record.Value, len(p.keys))
 	p.integerFields = p.integerColumns()
 	for i := range p.filters {
 		p.filters[i].bind(p)
