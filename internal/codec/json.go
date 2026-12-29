@@ -221,31 +221,26 @@ func (r IntegerRow) Decode(fields []string, out *[3]int64) bool {
 	raw := string(r)
 	var seen uint
 	for range fields {
-		i, tail := matchInteger(raw, fields)
+		if len(raw) < 6 || (raw[0] != '{' && raw[0] != ',') {
+			return false
+		}
+		raw = raw[1:]
+		i := slices.IndexFunc(fields, func(f string) bool {
+			return len(f) > 1 && raw[1] == f[1] && strings.HasPrefix(raw, f)
+		})
 		if i < 0 {
 			return false
 		}
 		seen |= 1 << i
-		n, size := decimal(tail)
+		raw = raw[len(fields[i]):]
+		n, size := decimal(raw)
 		if size == 0 {
 			return false
 		}
 		out[i] = n
-		raw = tail[size:]
+		raw = raw[size:]
 	}
 	return seen == 1<<len(fields)-1
-}
-
-// Reject different initials before comparing entire quoted names.
-func matchInteger(raw string, fields []string) (int, string) {
-	if len(raw) >= 6 && (raw[0] == '{' || raw[0] == ',') {
-		for i, f := range fields {
-			if len(f) > 1 && raw[2] == f[1] && strings.HasPrefix(raw[1:], f) {
-				return i, raw[1+len(f):]
-			}
-		}
-	}
-	return -1, ""
 }
 
 // ParseInteger requires the entire token to be a signed decimal.

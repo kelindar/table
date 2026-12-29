@@ -539,13 +539,14 @@ func TestIntegerProjection(t *testing.T) {
 			loaded:     make([]bool, 1),
 		}
 		p.integerFields = p.integerColumns()
-		_, fresh := p.lookup(&reader, p.scratch[:tc.keys])
+		p.loaded[0] = tc.reads != 0 // The fallback must forget the previous input.
+		_, fresh := p.lookup(&reader, p.scratch[1:])
 		require.True(t, fresh)
 		require.Equal(t, tc.reads, reads)
 		require.Equal(t, tc.reads == 0, p.loaded[0])
-		require.Equal(t, int64(1), p.scratch[0].Int)
+		require.Equal(t, int64(1), p.scratch[1].Int)
 		if p.loaded[0] {
-			require.Equal(t, int64(9), p.scratch[tc.keys].Int)
+			require.Equal(t, int64(9), p.scratch[0].Int)
 		}
 	}
 }

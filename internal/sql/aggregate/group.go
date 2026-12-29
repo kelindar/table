@@ -41,7 +41,7 @@ type Plan struct {
 
 	fold    record.Collations
 	index   groupIndex
-	scratch []record.Value
+	scratch []record.Value // Input slots followed by group keys.
 	// Store keys and accumulators in flat slices indexed by group number.
 	Rows         int
 	keyData      []record.Value
@@ -178,25 +178,23 @@ type groupOrder struct {
 }
 
 func (p *Plan) lookup(row *table.RowReader, key []record.Value) (int, bool) {
-	if p.integerFields == nil || row == nil {
-		return p.lookupFields(row, key)
+	if p.integerFields != nil && row != nil {
+		var nums [3]int64
+		if raw, ok := row.Get[codec.IntegerRow](""); ok && raw.Decode(p.integerFields, &nums) {
+			// Decode keys first, then the single shared input.
+			p.scratch[0].Int, p.scratch[0].Valid, p.loaded[0] = nums[len(key)], true, true
+			if len(key) == 2 {
+				return p.pair(key, integerPair{nums[0], nums[1], true, true})
+			}
+			key[0].Int, key[0].Valid = nums[0], true
+			return p.index.number(key[0])
+		}
 	}
-	raw, ok := row.Get[codec.IntegerRow]("")
-	var nums [3]int64
-	if !ok || !raw.Decode(p.integerFields, &nums) {
-		return p.lookupFields(row, key)
-	}
-	// The final slot is the shared aggregate input, after the group keys.
-	in := &p.scratch[len(key)]
-	in.Int, in.Valid, p.loaded[0] = nums[len(key)], true, true
-	if len(key) == 2 {
-		return p.pair(key, integerPair{nums[0], nums[1], true, true})
-	}
-	key[0].Int, key[0].Valid = nums[0], true
-	return p.index.number(key[0])
+	return p.lookupFields(row, key)
 }
 
 func (p *Plan) lookupFields(row *table.RowReader, key []record.Value) (int, bool) {
+	clear(p.loaded)
 	switch {
 	case len(key) == 1:
 		f := &p.keys[0]
@@ -304,21 +302,22 @@ func (p *Plan) Add(row *table.RowReader) error {
 		p.addReal(row)
 		return nil
 	}
-	clear(p.loaded)
-	key := p.scratch[:len(p.keys)]
-	index := 0
-	if len(key) > 0 {
-		var fresh bool
+	key := p.scratch[len(p.inputs):]
+	var index int
+	var fresh bool
+	if len(key) == 0 {
+		clear(p.loaded)
+	} else {
 		index, fresh = p.lookup(row, key)
-		if fresh {
-			if err := p.newGroup(key); err != nil {
-				return err
-			}
+	}
+	if fresh {
+		if err := p.newGroup(key); err != nil {
+			return err
 		}
-		if p.counts != nil {
-			p.counts[index]++
-			return nil
-		}
+	}
+	if p.counts != nil {
+		p.counts[index]++
+		return nil
 	}
 	for i := range p.aggregates {
 		a := &p.aggregates[i]
@@ -433,10 +432,14 @@ func (p *Plan) FrameValue() any { return p.fields[0].Read() }
 // Decode on first use so rejected filters skip their inputs and matching
 // reducers share the same value, including NULL.
 func (p *Plan) value(row *table.RowReader, slot int) *record.Value {
-	v := &p.scratch[len(p.keys)+slot]
+	v := &p.scratch[slot]
 	if p.loaded[slot] {
 		return v
 	}
+	return p.load(row, slot, v)
+}
+
+func (p *Plan) load(row *table.RowReader, slot int, v *record.Value) *record.Value {
 	p.loaded[slot] = true
 	f := &p.inputs[slot]
 	switch {
