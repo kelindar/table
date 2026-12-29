@@ -219,6 +219,7 @@ func TestEditedPage(t *testing.T) {
 	openStream, ok := open.Scanner.(*rowStream)
 	require.True(t, ok)
 	require.NotNil(t, openStream.order.NextDirect)
+	require.Same(t, openStream.reader, openStream.order.Reader)
 	mustRun(t, e, "UPDATE edits SET n=6 WHERE n=1")
 	require.Equal(t, []any{int64(1), "a", int64(4), "d", int64(5), "b"}, pageValues(t, open))
 	require.Equal(t, []any{int64(4), "d", int64(5), "b", int64(6), "a"}, pageValues(t, mustRun(t, e, page)))
@@ -226,6 +227,7 @@ func TestEditedPage(t *testing.T) {
 	coveredStream, ok := covered.Scanner.(*rowStream)
 	require.True(t, ok)
 	require.NotNil(t, coveredStream.order.NextDirect)
+	require.Nil(t, coveredStream.order.Reader)
 	require.Equal(t, []any{int64(5), int64(4), nil}, pageValues(t, covered))
 }
 

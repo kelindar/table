@@ -74,34 +74,15 @@ func (s *rowStream) reset() {
 	*s = rowStream{scratch: s.scratch, values: values, read: s.read, projected: projected, raw: s.raw}
 }
 
-func (s *rowStream) bindOrder() {
-	s.order.Offset = &s.offset
-	s.order.Limit = s.limit
-	if s.meter != nil {
-		s.order.Reader = s.reader
-	}
-	for i, f := range s.fields {
-		switch f.Name {
-		case s.order.Field:
-			if s.scan.enabled {
-				s.scan.columns[i] = scanKeyValue
-			}
-		case "_id":
-			if s.scan.enabled {
-				s.scan.columns[i] = scanID
-			}
-		default:
-			s.order.Reader = s.reader
-		}
-	}
-}
-
 // Ordered and sequential scans advance the same reader in place. A short
 // snapshot is sufficient only when no predicate can reject its rows.
 func (s *rowStream) cursor(ctx context.Context, t *table.Table, size int) (func(), error) {
 	q := s.order
 	if q != nil {
-		s.bindOrder()
+		q.Offset, q.Limit = &s.offset, s.limit
+		if !s.scan.covered || s.meter != nil {
+			q.Reader = s.reader
+		}
 	} else {
 		q = &s.request.Seek
 		q.Reader = s.reader
@@ -200,16 +181,27 @@ type scanPlan struct {
 	columns [7]scanKind
 	blobs   int8
 	enabled bool
+	covered bool // All projected values come from the index.
 }
 
-func planScan(fields []record.Expression) (p scanPlan) {
+// Both scan paths need stored columns. Computed distances and JSON
+// require their bound expression readers.
+func directField(f record.Expression) bool {
+	return f.Name != "" && f.Name != cosineDistance && f.Kind != kindJSON
+}
+
+func planScan(fields []record.Expression, key string) (p scanPlan) {
 	if len(fields) == 0 || len(fields) > len(p.columns) {
 		return p
 	}
 	for i, f := range fields {
 		switch {
-		case f.Name == "" || f.Kind == kindVector || f.Kind == kindJSON || f.Name == cosineDistance:
+		case !directField(f) || f.Kind == kindVector:
 			return scanPlan{}
+		case f.Name == key:
+			p.columns[i] = scanKeyValue
+		case key != "" && f.Name == "_id":
+			p.columns[i] = scanID
 		case f.DirectBlob():
 			p.columns[i] = scanBlob
 			p.blobs++
@@ -435,7 +427,7 @@ func planWide(fields []record.Expression) *widePlan {
 			p.id = i
 			continue
 		}
-		if _, dup := p.columns[f.Name]; dup || f.Name == "" || f.Name == cosineDistance || f.Kind == kindJSON {
+		if _, dup := p.columns[f.Name]; dup || !directField(f) {
 			return nil
 		}
 		if f.Kind == "blob" {

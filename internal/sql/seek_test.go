@@ -156,6 +156,7 @@ func TestRangeRebind(t *testing.T) {
 	e, _ := testEngine(t)
 	mustRun(t, e, "CREATE TABLE feed(n INTEGER)")
 	mustRun(t, e, "INSERT INTO feed(n) VALUES(1),(2),(3),(4)")
+	pageValues(t, mustRun(t, e, "SELECT n FROM feed ORDER BY n"))
 	stmt := mustPrepare(t, "SELECT n FROM feed WHERE n>=? AND n<? ORDER BY n LIMIT ?")
 	for _, tc := range []struct {
 		high any
@@ -169,6 +170,14 @@ func TestRangeRebind(t *testing.T) {
 	} {
 		r, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: int64(2)}, {Value: tc.high}, {Value: int64(2)}}, true)
 		require.NoError(t, err)
+		if _, indexed := tc.high.(int64); indexed {
+			stream, ok := r.Scanner.(*rowStream)
+			require.True(t, ok)
+			require.Nil(t, stream.order.Reader)
+			require.Equal(t, scanKeyValue, stream.scan.columns[0])
+		} else {
+			require.Nil(t, r.Scanner)
+		}
 		require.Equal(t, tc.want, pageValues(t, r))
 	}
 }

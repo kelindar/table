@@ -337,10 +337,16 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 		err = s.bindOrder(ctx, b, n.OrderingTerms)
 		if err == nil && b.mode == directSelect && b.schema != nil && optimize && ids == nil {
 			s.order = s.ranked.seek(n.WhereExpr, filterArgs, b)
-			if s.order != nil && cache != nil && cache.projection.seek == nil {
-				q := s.order
-				cache.projection.seek = &column.Seek{Probe: true, Field: q.Field, Text: q.Text, Desc: q.Desc, ReverseID: q.ReverseID, NullsHigh: q.NullsHigh}
-			}
+		}
+	}
+	if q := s.order; q != nil && s.seek == nil {
+		s.direct = planScan(s.fields, q.Field)
+		s.direct.covered = !slices.ContainsFunc(s.fields, func(f record.Expression) bool {
+			return f.Name != q.Field && f.Name != "_id"
+		})
+		if cache != nil {
+			cache.projection.direct = s.direct
+			cache.projection.seek = &column.Seek{Probe: true, Field: q.Field, Text: q.Text, Desc: q.Desc, ReverseID: q.ReverseID, NullsHigh: q.NullsHigh}
 		}
 	}
 	if err == nil {
@@ -366,12 +372,10 @@ func (s *selection) project(ctx context.Context, b *binder, n *ast.SelectStateme
 		}
 	default:
 		s.fields, err = b.Project(ctx, n.Columns, &s.out)
-		if b.schema != nil && b.mode == directSelect {
-			s.direct = planScan(s.fields)
-			s.stream = len(n.OrderingTerms) == 0 && stmt.Access.IDs == nil
-			if s.stream {
-				s.wide = planWide(s.fields)
-			}
+		s.stream = b.schema != nil && b.mode == directSelect && len(n.OrderingTerms) == 0 && stmt.Access.IDs == nil
+		if s.stream {
+			s.direct = planScan(s.fields, "")
+			s.wide = planWide(s.fields)
 		}
 	}
 	return err
