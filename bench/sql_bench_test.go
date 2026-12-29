@@ -707,3 +707,23 @@ func benchScale(b *testing.B, n int) {
 		}
 	})
 }
+
+// Use two full blocks so reads exercise the boolean masks, including NULLs.
+func BenchmarkSQLBooleans(b *testing.B) {
+	db := tablesql.Open(storeFor(b, serverFor(b)))
+	defer db.Close()
+	must(db.Exec("CREATE TABLE flags(n INTEGER,active BOOLEAN)"))
+	must(db.Exec("INSERT INTO flags(n,active) VALUES " + strings.TrimSuffix(strings.Repeat("(1,true),(2,false),(3,true),", 512), ",")))
+	must(db.Exec("INSERT INTO flags(n) VALUES " + strings.TrimSuffix(strings.Repeat("(4),", 512), ",")))
+	stmt := must(db.Prepare("SELECT count_if(active),bool_and(active),bool_or(active) FROM flags"))
+	defer stmt.Close()
+	var count int
+	var all, anyTrue bool
+	b.ReportAllocs()
+	for b.Loop() {
+		check(stmt.QueryRow().Scan(&count, &all, &anyTrue))
+		if count != 1024 || all || !anyTrue {
+			b.Fatal(count, all, anyTrue)
+		}
+	}
+}

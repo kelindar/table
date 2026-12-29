@@ -345,6 +345,9 @@ func (p *Plan) reduce(row *table.RowReader, base int) error {
 			}
 		case a.direct == orderedInput:
 			state.extremum(a, *v)
+		case a.direct == boolInput:
+			state.count += v.Int
+			continue
 		}
 		state.count++
 	}

@@ -1012,6 +1012,12 @@ func TestSQLAnalytics(t *testing.T) {
 	assert.Equal(t, 3, count)
 	assert.False(t, all)
 	assert.True(t, some)
+	var filtered, unique int
+	require.NoError(t, db.QueryRow("SELECT count_if(active) FILTER(WHERE n<=2),count_if(DISTINCT active),bool_and(DISTINCT active),bool_or(DISTINCT active) FROM metrics").Scan(&filtered, &unique, &all, &some))
+	assert.Equal(t, 1, filtered)
+	assert.Equal(t, 1, unique)
+	assert.False(t, all)
+	assert.True(t, some)
 	var joined, array string
 	require.NoError(t, db.QueryRow("SELECT group_concat(DISTINCT word COLLATE NOCASE ORDER BY n DESC), json_group_array(word ORDER BY n DESC) FILTER (WHERE n>?) FROM metrics", 2).Scan(&joined, &array))
 	assert.Equal(t, "c,B,a", joined)

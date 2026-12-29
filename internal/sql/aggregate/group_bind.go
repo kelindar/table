@@ -98,6 +98,10 @@ func (p *Plan) bindReducers() bool {
 		switch {
 		case a.distinct:
 			scalar = true
+		case a.op == "count_if":
+			a.direct, scalar = boolInput, true
+		case a.op == "bool_and", a.op == "bool_or":
+			a.direct, scalar = orderedInput, true
 		case a.op == countOp:
 			a.direct = countInput
 		case a.op == "min":

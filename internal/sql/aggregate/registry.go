@@ -56,8 +56,8 @@ func init() {
 	}
 	add(countOp, "* or value", kindInteger, countInput, nil, finishCount).onEmpty = true
 	add("count_if", "boolean", kindInteger, boolInput, nil, finishCount).onEmpty = true
-	add("bool_and", "boolean", "boolean", boolInput, addBool, nil)
-	add("bool_or", "boolean", "boolean", boolInput, addBool, nil)
+	add("bool_and", "boolean", "boolean", boolInput, addExtremum, nil)
+	add("bool_or", "boolean", "boolean", boolInput, addExtremum, nil)
 	add("sum", "number", "number", numericInput, addSum, nil)
 	add("avg", "number", "real", numericInput, addSum, finishAverage)
 	add("total", "number", "real", numericInput, addSum, finishTotal).onEmpty = true

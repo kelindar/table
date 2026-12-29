@@ -97,12 +97,6 @@ func (s *accumulator) result(a aggregate) any {
 	}
 	return s.Value.Result(a.kind)
 }
-func addBool(s *accumulator, a *aggregate, v input) error {
-	if s.count == 1 || a.op == "bool_or" && v.Int != 0 || a.op == "bool_and" && v.Int == 0 {
-		s.Value = v.Value
-	}
-	return nil
-}
 func addVariance(s *accumulator, a *aggregate, v input) error {
 	// Welford's online variance. The mean and squared deviations use
 	// separate slots, independent of the number of samples.
@@ -193,7 +187,7 @@ func addExtremum(s *accumulator, a *aggregate, v input) error {
 }
 
 func (s *accumulator) extremum(a *aggregate, v record.Value) {
-	order := record.Direction{Desc: a.op == "max", NoCase: a.nocase, NullsLast: true}
+	order := record.Direction{Desc: a.op == "max" || a.op == "bool_or", NoCase: a.nocase, NullsLast: true}
 	if order.Compare(&v, &s.Value) < 0 {
 		s.Value = v
 	}

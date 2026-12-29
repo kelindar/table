@@ -96,6 +96,13 @@ func (b *numbers) Expr(_ context.Context, x ast.Expr) (record.Expression, error)
 		return record.Expression{}, errors.New("expected column")
 	}
 	switch id.Name {
+	case "active":
+		return record.Expression{Kind: kindBoolean, Read: func(*table.RowReader) any {
+			if b.n == 2 {
+				return nil
+			}
+			return b.n == 1
+		}}, nil
 	case "price":
 		return record.Expression{Name: id.Name, Kind: kindNumber, Number: func(*table.RowReader) (float64, bool) {
 			return float64(b.n) / 2, b.n != 4
@@ -153,6 +160,7 @@ func (b *numbers) plan(t *testing.T, query string) (*Plan, error) {
 func TestReductions(t *testing.T) {
 	for query, want := range map[string][]any{
 		"sum(n),sum(n)," + orderedConcat + ",count(*),group_concat(n,__table_order() OVER (ORDER BY n DESC)) FILTER (WHERE n>1)": {int64(6), int64(6), "1,2,3", int64(3), "3,2"},
+		"count_if(active),bool_and(active),bool_or(active) GROUP BY n ORDER BY n":                                                {int64(1), true, true, int64(0), nil, nil, int64(0), false, false},
 		"n+1 GROUP BY n ORDER BY n": {int64(2), int64(3), int64(4)},
 		"count(label)-count(distinct label),abs(count(distinct label))+abs(count(label))": {int64(2), int64(4)},
 		"sum(n)+1,abs(min(n)-3)":                  {int64(7), int64(2)},
