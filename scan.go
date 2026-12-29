@@ -45,20 +45,20 @@ type directCursor struct {
 	release func()
 }
 
-func (t *Table) directCursor(ctx context.Context, q *column.Seek, reader *RowReader) (func() (Row, bool), func(), error) {
-	s, err := t.scan(ctx, q.Limit)
+func (t *Table) directCursor(q *column.Seek, reader *RowReader) (func(), error) {
+	s, err := t.scan(q.Context, q.Limit)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	c, ok := (*q.Scratch).(*directCursor)
+	c, ok := q.Scratch.(*directCursor)
 	if !ok {
 		c = new(directCursor)
 		c.next = func() bool { return c.advance(c.reader.nextRow()) }
 		c.release = func() { c.scan, c.reader = scan{}, nil }
-		*q.Scratch = c
+		q.Scratch = c
 	}
 	c.scan, c.reader = s, reader
 	c.reader.Reset(t.row("", nil))
 	q.NextDirect = c.next
-	return nil, c.release, nil
+	return c.release, nil
 }

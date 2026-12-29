@@ -22,7 +22,6 @@ type rowStream struct {
 	key, id       any
 	request       seekRequest
 	scratch       any
-	seek          seekContext
 	borrowed      any
 	raw           []byte
 	fields        []record.Expression
@@ -76,24 +75,12 @@ func (s *rowStream) reset() {
 	*s = rowStream{scratch: s.scratch, values: values, read: s.read, projected: projected, raw: s.raw}
 }
 
-// Cursor reads the seek only while opening. Keep the context wrapper
-// in the pooled stream and clear it with the rest of the cursor.
-type seekContext struct {
-	context.Context
-	order *column.Seek
-}
-
-func (c *seekContext) Value(key any) any {
-	if _, ok := key.(column.SeekKey); ok {
-		return c.order
-	}
-	return c.Context.Value(key)
-}
-
 func (s *rowStream) bindOrder() {
 	s.order.Offset = &s.offset
 	s.order.Limit = s.limit
-	s.order.KeysOnly = s.meter == nil
+	if s.meter != nil {
+		s.order.Reader = s.reader
+	}
 	for i, f := range s.fields {
 		switch f.Name {
 		case s.order.Field:
@@ -107,7 +94,7 @@ func (s *rowStream) bindOrder() {
 				s.scan.columns[i] = scanID
 			}
 		default:
-			s.order.KeysOnly = false
+			s.order.Reader = s.reader
 		}
 	}
 
@@ -123,17 +110,14 @@ func (s *rowStream) cursor(ctx context.Context, t *table.Table, size int) (func(
 		s.bindOrder()
 	} else {
 		q = &s.request.Seek
+		q.Reader = s.reader
 		if s.match == nil && size <= 64 {
 			q.Limit = size
 		}
 	}
-	q.Scratch = &s.scratch
-	if !q.KeysOnly {
-		q.Reader = s.reader
-	}
-	s.seek = seekContext{ctx, q}
-	_, release, err := t.Cursor(&s.seek)
-	s.next = q.NextDirect
+	q.Context, q.Scratch = ctx, s.scratch
+	_, release, err := t.Cursor(q)
+	s.next, s.scratch = q.NextDirect, q.Scratch
 	return release, err
 }
 

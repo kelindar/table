@@ -130,9 +130,10 @@ func (d *orderDelta) capture(t *Table) *readView {
 
 // Keep two orderings per snapshot. A cursor retains its own slice
 // across eviction. No table lock is held during decoding or sorting.
-func (t *Table) orderedCursor(ctx context.Context, q *column.Seek) (func() (Row, bool), func(), error) {
+func (t *Table) orderedCursor(q *column.Seek) (func(), error) {
+	ctx := q.Context
 	if err := t.lockRows(ctx, t.mu.RLocker()); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	var v *readView
 	count := t.columns.Visible
@@ -145,12 +146,12 @@ func (t *Table) orderedCursor(ctx context.Context, q *column.Seek) (func() (Row,
 	t.mu.RUnlock()
 	idx, err := v.indexFor(ctx, t, q, count)
 	if err != nil || idx == nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if q.Text {
-		return orderedRange(t, idx, q, func(i *orderedIndex) []entry[string] { return i.labels })
+		return orderedRange(t, idx, q, func(i *orderedIndex) []entry[string] { return i.labels }), nil
 	}
-	return orderedRange(t, idx, q, func(i *orderedIndex) []entry[int64] { return i.numbers })
+	return orderedRange(t, idx, q, func(i *orderedIndex) []entry[int64] { return i.numbers }), nil
 }
 
 func (v *readView) indexFor(ctx context.Context, t *Table, q *column.Seek, count int) (*orderedIndex, error) {
@@ -470,30 +471,20 @@ func projectionBatch[T any](values *[32]T, n int) reflect.Value {
 // executions, and drop both snapshots and the bound arguments on release.
 type orderCursor[T cmp.Ordered] struct {
 	edits, base orderRun[T]
-	table       *Table
 	seek        *column.Seek
-	next        func() (Row, bool)
-	direct      func() bool
+	next        func() bool
 	dst         *RowReader
 	release     func()
 }
 
-func orderedRange[T cmp.Ordered](t *Table, idx *orderedIndex, q *column.Seek, keys func(*orderedIndex) []entry[T]) (func() (Row, bool), func(), error) {
-	var c *orderCursor[T]
-	if q.Scratch != nil {
-		if cached, ok := (*q.Scratch).(*orderCursor[T]); ok {
-			c = cached
-		}
-	}
-	if c == nil {
+func orderedRange[T cmp.Ordered](t *Table, idx *orderedIndex, q *column.Seek, keys func(*orderedIndex) []entry[T]) func() {
+	c, ok := q.Scratch.(*orderCursor[T])
+	if !ok {
 		c = new(orderCursor[T])
-		c.next, c.release = c.nextRow, c.close
-		c.direct = func() bool { return c.advance(c.dst.nextRow()) }
-		if q.Scratch != nil {
-			*q.Scratch = c
-		}
+		c.next, c.release = c.advance, c.close
+		q.Scratch = c
 	}
-	c.table, c.seek = t, q
+	c.seek = q
 	c.edits = orderRun[T]{index: idx, entries: restrict(idx, q, keys(idx))}
 	if b := idx.base; b != nil {
 		c.base = orderRun[T]{index: b, entries: restrict(b, q, keys(b))}
@@ -505,29 +496,17 @@ func orderedRange[T cmp.Ordered](t *Table, idx *orderedIndex, q *column.Seek, ke
 		reader.Reset(t.row("", nil))
 		c.dst = reader
 	}
-	if q.KeysOnly || c.dst != nil {
-		q.NextDirect = c.direct
-		return nil, c.release, nil
-	}
-	return c.next, c.release, nil
+	q.NextDirect = c.next
+	return c.release
 }
 
 func (c *orderCursor[T]) close() {
 	c.edits, c.base = orderRun[T]{}, orderRun[T]{}
-	c.table, c.seek, c.dst = nil, nil, nil
+	c.seek, c.dst = nil, nil
 }
 
-func (c *orderCursor[T]) nextRow() (Row, bool) {
-	row := c.table.row("", nil)
-	if !c.advance(&row) {
-		return Row{}, false
-	}
-	return row, true
-}
-
-// Merge the edits and the immutable base before projecting. Covered
-// scans pass nil and never have to resolve a row.
-func (c *orderCursor[T]) advance(row *Row) bool {
+// Merge the edits and the immutable base before projecting.
+func (c *orderCursor[T]) advance() bool {
 	r, base, q := &c.edits, &c.base, c.seek
 	desc := q.Desc
 	for len(base.entries) > 0 {
@@ -545,7 +524,7 @@ func (c *orderCursor[T]) advance(row *Row) bool {
 		return false
 	}
 	e := r.head(desc)
-	if row != nil {
+	if row := c.dst.nextRow(); row != nil {
 		row.base, row.payload = r.index.at(e.location)
 	}
 	// Driver scans consume integers directly. Box only for a driver.Value.

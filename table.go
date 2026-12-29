@@ -275,11 +275,14 @@ func (t *Table) Snapshot(ctx context.Context, limit int) (func() (Row, bool), er
 // Cursor returns a single-consumer snapshot. Call close to release it.
 // Context controls opening only. Do not call next and close concurrently.
 func (t *Table) Cursor(ctx context.Context) (next func() (Row, bool), close func(), err error) {
-	if q, ok := ctx.Value(column.SeekKey{}).(*column.Seek); ok {
-		if reader, direct := q.Reader.(*RowReader); direct && q.Field == "" && q.Scratch != nil {
-			return t.directCursor(ctx, q, reader)
+	if q, ok := ctx.(*column.Seek); ok {
+		q.NextDirect = nil
+		if reader, ok := q.Reader.(*RowReader); ok && q.Field == "" {
+			release, err := t.directCursor(q, reader)
+			return nil, release, err
 		}
-		return t.orderedCursor(ctx, q)
+		release, err := t.orderedCursor(q)
+		return nil, release, err
 	}
 	s, err := t.scan(ctx, 0)
 	if err != nil {
