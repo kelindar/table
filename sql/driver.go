@@ -55,7 +55,7 @@ func (d transport) Open(dsn string) (driver.Conn, error) {
 }
 
 type connector struct {
-	cache  statementCache
+	cache  statementCache[string, stmt]
 	engine *engine.Engine
 	owned  bool
 }
@@ -119,7 +119,7 @@ func (c *conn) CheckNamedValue(v *driver.NamedValue) error {
 
 type stmt struct {
 	engine *engine.Engine
-	sql    engine.Statement
+	*prepared
 }
 
 func (s *stmt) Close() error  { return nil }

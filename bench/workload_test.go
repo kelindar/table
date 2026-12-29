@@ -225,3 +225,15 @@ func BenchmarkDirect(b *testing.B) {
 	b.Run("multi-blob", func(b *testing.B) { measure(b, multiBlob(db)) })
 	b.Run("filter-share", func(b *testing.B) { measure(b, sharedFilter(db)) })
 }
+
+// Measure the first page on a new connection pool sharing a prepared plan.
+func BenchmarkRebindPage(b *testing.B) {
+	ctx := b.Context()
+	items, ids := seedEvents(ctx, storeFor(b, serverFor(b)), 1000)
+	view := must(items.Version(ctx, must(items.Pin(ctx))))
+	measure(b, func(i int) {
+		db := tablesql.OpenTable(view)
+		cachedPage(db, ids)(i)
+		check(db.Close())
+	})
+}

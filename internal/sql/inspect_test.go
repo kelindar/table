@@ -57,10 +57,14 @@ func TestAnalyzeIndex(t *testing.T) {
 	cold := mustRun(t, e, query)
 	require.Contains(t, cold.Values[0], "TOP N")
 	require.Equal(t, int64(4), cold.Values[1])
+	e.Options = Options{MaxExpressionDepth: 8, MaxStatementBytes: 256, MaxAffectedRows: 1, MaxReturningRows: 1}
 	warm := mustRun(t, e, query)
 	assert.Equal(t, "SEARCH readings USING ORDERED INDEX (n)", warm.Values[0])
 	assert.Equal(t, []any{int64(2), int64(2), int64(2)}, warm.Values[1:4])
 	assert.Equal(t, int64(0), warm.Values[6])
+	page := mustRun(t, e, "SELECT n FROM readings WHERE n>=2 ORDER BY n LIMIT 2")
+	require.NotNil(t, page.Scanner)
+	require.Equal(t, []any{int64(2), int64(3)}, pageValues(t, page))
 	e.Options.MaxScannedRows = 1
 	_, err := runSQL(t, e, query)
 	require.ErrorContains(t, err, "scan exceeds")

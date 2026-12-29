@@ -181,7 +181,7 @@ func TestWriteBudgets(t *testing.T) {
 		_, err := runSQL(t, engine, tc.sql)
 		require.ErrorContains(t, err, tc.message)
 		rows := mustRun(t, engine, "SELECT n FROM jobs ORDER BY n")
-		require.Equal(t, []any{int64(1), int64(2), int64(3)}, rows.Values)
+		require.Equal(t, []any{int64(1), int64(2), int64(3)}, pageValues(t, rows))
 	}
 }
 
