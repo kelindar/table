@@ -55,6 +55,7 @@ func BenchmarkSQL(b *testing.B) {
 		{"extrema", "SELECT max(score)-min(score) FROM items", 999},
 		{"date-diff", "SELECT sum(date_diff('day','1970-01-01',CAST(score AS INTEGER)*86400)) FROM items", 499500},
 		{"strftime", "SELECT count(*) FROM items WHERE strftime('%Y-%m-%d %H:%M:%S', CAST(score AS INTEGER)) < '1970-01-01 00:10:00'", 600},
+		{"window-sum", "SELECT sum(score) OVER (ORDER BY score ROWS BETWEEN 4 PRECEDING AND CURRENT ROW) FROM items ORDER BY score DESC LIMIT 1", 4985},
 		{"window", "SELECT row_number() OVER(ORDER BY score) AS rn FROM items ORDER BY score DESC LIMIT 1", 1000},
 		{"union", "SELECT count(*) FROM (SELECT score FROM items WHERE score<750 UNION SELECT score FROM items WHERE score>=250)", 1000},
 		{"intersect", "SELECT count(*) FROM (SELECT score FROM items WHERE score<750 INTERSECT SELECT score FROM items WHERE score>=250)", 500},

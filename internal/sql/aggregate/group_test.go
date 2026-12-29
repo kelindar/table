@@ -49,6 +49,23 @@ func TestGroupAllocations(t *testing.T) {
 	assert.Zero(t, allocs)
 }
 
+func TestFrame(t *testing.T) {
+	call, ok := ast.MustParseExprString("count(*) OVER ()").(*ast.Call)
+	require.True(t, ok)
+	p, kind, err := NewFrame(t.Context(), nil, *call)
+	require.NoError(t, err)
+	require.NotNil(t, call.Over)
+	require.Equal(t, kindInteger, kind)
+	require.NoError(t, p.Add(nil))
+	require.Equal(t, int64(1), p.FrameValue())
+	p.Reset()
+	require.Equal(t, int64(0), p.FrameValue())
+
+	call.Name.Name = "sum"
+	_, _, err = NewFrame(t.Context(), nil, *call)
+	require.ErrorContains(t, err, "only COUNT(*)")
+}
+
 func TestExtrema(t *testing.T) {
 	var score int
 	p := Plan{
@@ -59,7 +76,6 @@ func TestExtrema(t *testing.T) {
 			{resultSpec: resultSpec{reducer: reducers.Lookup("count")}},
 			{resultSpec: resultSpec{reducer: reducers.Lookup("count")}, input: -1},
 		},
-		states: make([]accumulator, 4),
 	}
 	p.bindInputs()
 	require.NotNil(t, p.block)

@@ -142,7 +142,7 @@ type function struct {
 	shift           int
 	agg             *aggregate.Plan
 	frame           frame
-	frameBytes      int64
+	retained        int64 // Input, keys and output cells that outlive a frame.
 }
 
 func (f *function) bind(ctx context.Context, c *ast.Call) error {
@@ -152,9 +152,11 @@ func (f *function) bind(ctx context.Context, c *ast.Call) error {
 		if len(c.Args) != 0 || c.Star.IsValid() || c.Filter != nil {
 			return fmt.Errorf("%s takes no arguments", f.name)
 		}
+		f.frame.peers = f.name != rowNumber
 		f.kind = "integer"
 		return nil
 	case "lag", lead:
+		f.frame.peers = false
 		return f.bindValue(ctx, c, 3)
 	case firstValue, lastValue:
 		return f.bindValue(ctx, c, 1)
@@ -162,16 +164,9 @@ func (f *function) bind(ctx context.Context, c *ast.Call) error {
 	if aggregate.Name(f.name) == "" {
 		return fmt.Errorf("unsupported window function %q", f.name)
 	}
-	fn := *c
-	fn.Over = nil
-	n := &ast.SelectStatement{Columns: []*ast.ResultColumn{{Expr: &fn}}}
-	p, err := aggregate.New(ctx, f.Binder, n, true)
-	if err != nil {
-		return err
-	}
-	f.agg = p
-	f.kind = p.Kinds[0]
-	return p.Bind(ctx, f.Binder, n)
+	var err error
+	f.agg, f.kind, err = aggregate.NewFrame(ctx, f.Binder, *c)
+	return err
 }
 
 func (f *function) bindValue(ctx context.Context, c *ast.Call, arity int) error {
@@ -225,11 +220,11 @@ func (w *Engine) Eval(ctx context.Context, c *ast.Call, d *ast.WindowDefinition)
 	}
 	out.Kinds = []string{f.kind}
 	out.Values = make([]any, w.Size)
-	err = f.evaluate(ctx, out.Values)
-	if f.Meter != nil {
-		f.Meter.Memory -= f.frameBytes
+	if w.Meter != nil {
+		f.retained = w.Meter.Memory
+		defer func() { w.Meter.Memory = f.retained }()
 	}
-	return out, err
+	return out, f.evaluate(ctx, out.Values)
 }
 
 // Partition offsets refer to the shared ordering. Starting a partition
@@ -261,18 +256,19 @@ func (f *function) evaluate(ctx context.Context, dst []any) error {
 		if i == f.end {
 			f.partition = partition{begin: i, end: f.groupEnd(i, f.Size, 0, f.parts), peer: i, left: -1}
 		}
-		if i == f.peer {
+		if f.frame.peers && i == f.peer {
 			f.peer = f.groupEnd(i, f.end, f.parts, len(f.fields))
 			f.rank = i - f.begin + 1
 			f.dense++
 		}
-		v, err := f.at(ctx, i)
-		if err != nil {
+		var err error
+		if dst[id], err = f.at(ctx, i); err != nil {
 			return err
 		}
-		dst[id] = v
 		if f.Meter != nil {
-			if err := f.Meter.Reserve(limit.RowBytes(dst[id:id+1]) - 16); err != nil {
+			size := limit.RowBytes(dst[id:id+1]) - 16
+			f.retained += size
+			if err := f.Meter.Reserve(size); err != nil {
 				return err
 			}
 		}
@@ -281,11 +277,6 @@ func (f *function) evaluate(ctx context.Context, dst []any) error {
 }
 
 func (f *function) at(ctx context.Context, i int) (any, error) {
-	lo := min(f.end, max(f.begin, i+f.frame.start))
-	hi := max(f.begin, min(f.end, i+f.frame.end+1))
-	if f.frame.peers {
-		hi = f.peer
-	}
 	j := i + f.shift
 	switch f.name {
 	case rowNumber:
@@ -295,7 +286,22 @@ func (f *function) at(ctx context.Context, i int) (any, error) {
 	case denseRank:
 		return int64(f.dense), nil
 	case "lag", lead:
-	case firstValue, lastValue:
+		if j < f.begin || j >= f.end {
+			if f.fallback.Kind == "" {
+				return nil, nil
+			}
+			*f.Current = f.ids[i]
+			return f.fallback.Value(&f.reader), nil
+		}
+	default:
+		lo := min(f.end, max(f.begin, i+f.frame.start))
+		hi := f.peer
+		if !f.frame.peers {
+			hi = max(f.begin, min(f.end, i+f.frame.end+1))
+		}
+		if f.agg != nil {
+			return f.reduce(ctx, lo, hi)
+		}
 		if lo >= hi {
 			return nil, nil
 		}
@@ -303,22 +309,9 @@ func (f *function) at(ctx context.Context, i int) (any, error) {
 		if f.name == lastValue {
 			j = hi - 1
 		}
-	default:
-		return f.reduce(ctx, lo, hi)
 	}
-	return f.lookup(i, j), nil
-}
-
-func (f *function) lookup(i, j int) any {
-	if j >= f.begin && j < f.end {
-		*f.Current = f.ids[j]
-		return f.value.Value(&f.reader)
-	}
-	if f.fallback.Kind != "" {
-		*f.Current = f.ids[i]
-		return f.fallback.Value(&f.reader)
-	}
-	return nil
+	*f.Current = f.ids[j]
+	return f.value.Value(&f.reader), nil
 }
 
 // Extend cumulative frames once per row. Equal peers share one result.
@@ -326,16 +319,10 @@ func (f *function) reduce(ctx context.Context, lo, hi int) (any, error) {
 	if lo == f.left && hi == f.right {
 		return f.result, nil
 	}
-	// Only the current aggregate frame is live. Retain the charges for
-	// result cells and shared sort keys across frame resets.
-	var before int64
-	if f.Meter != nil {
-		before = f.Meter.Memory - f.frameBytes
-	}
 	if lo != f.left {
 		f.agg.Reset()
 		if f.Meter != nil {
-			f.Meter.Memory = before
+			f.Meter.Memory = f.retained
 			if err := f.agg.Init(f.Meter); err != nil {
 				return nil, err
 			}
@@ -350,9 +337,6 @@ func (f *function) reduce(ctx context.Context, lo, hi int) (any, error) {
 		if err := f.agg.Add(&f.reader); err != nil {
 			return nil, err
 		}
-	}
-	if f.Meter != nil {
-		f.frameBytes = f.Meter.Memory - before
 	}
 	f.right = max(lo, hi)
 	f.result = f.agg.FrameValue()

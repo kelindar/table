@@ -90,6 +90,25 @@ func TestWindowMemory(t *testing.T) {
 	}
 }
 
+func TestFrameStorage(t *testing.T) {
+	// Each moving frame holds one accumulator and one five-byte string.
+	// Only the output strings, sort keys and row positions survive the frame.
+	call, ok := ast.MustParseExprString("group_concat(label) OVER (ORDER BY n ROWS BETWEEN CURRENT ROW AND CURRENT ROW)").(*ast.Call)
+	require.True(t, ok)
+	s := new(series)
+	m := &limit.Meter{}
+	w := Engine{Current: &s.current, Size: 3, Binder: s, Meter: m}
+	for i := 1; i <= 2; i++ {
+		retained := int64(3*(8+40) + i*3*(16+5))
+		m.Options.MaxBufferedBytes = retained + 96 + 5
+		out, err := w.Eval(t.Context(), call, call.Over.Definition)
+		require.NoError(t, err)
+		require.Equal(t, []any{"value", "value", "value"}, out.Values)
+		require.Equal(t, retained, m.Memory)
+		require.Equal(t, m.Options.MaxBufferedBytes, m.Peak)
+	}
+}
+
 func TestFrames(t *testing.T) {
 	for query, want := range map[string][]any{
 		"rank() OVER (PARTITION BY 0 ORDER BY 0)":                                          {int64(1), int64(1), int64(1)},
@@ -98,7 +117,13 @@ func TestFrames(t *testing.T) {
 		"first_value(n) OVER (ORDER BY n ROWS 1 PRECEDING)":                                {int64(1), int64(1), int64(2)},
 		"last_value(n) OVER (ORDER BY n ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING)": {int64(3), int64(3), nil},
 		"sum(n) OVER (ORDER BY n ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)":                {int64(3), int64(6), int64(5)},
-		"sum(n) OVER ()": {int64(6), int64(6), int64(6)},
+		"rank() OVER (ORDER BY 0 ROWS CURRENT ROW)":                                        {int64(1), int64(1), int64(1)},
+		"dense_rank() OVER (ORDER BY 0 ROWS CURRENT ROW)":                                  {int64(1), int64(1), int64(1)},
+		"row_number() OVER (ORDER BY 0 ROWS CURRENT ROW)":                                  {int64(1), int64(2), int64(3)},
+		"sum(n) OVER (ORDER BY 0 ROWS CURRENT ROW)":                                        {int64(1), int64(2), int64(3)},
+		"last_value(n) OVER (ORDER BY 0)":                                                  {int64(3), int64(3), int64(3)},
+		"sum(n) OVER (ORDER BY 0)":                                                         {int64(6), int64(6), int64(6)},
+		"sum(n) OVER ()":                                                                   {int64(6), int64(6), int64(6)},
 	} {
 		t.Run(query, func(t *testing.T) {
 			got, err := eval(t, query)
