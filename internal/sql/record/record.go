@@ -109,6 +109,30 @@ func KeyBytes(key []Value) int64 {
 	return size
 }
 
+// ScanKey holds a predicate value until the next row. A short-circuited
+// predicate leaves Name empty, so grouping and sorting read the field normally.
+type ScanKey struct {
+	Name  string
+	Value Value
+}
+
+// Text reads the shared column once, including when its value is NULL.
+func (k *ScanKey) Text(r *table.RowReader, name string) (string, bool) {
+	if k.Name == "" {
+		k.Name = name
+		k.Value.Text, k.Value.Valid = Text(r, name)
+	}
+	return k.Value.Text, k.Value.Valid
+}
+
+// Borrow reuses the predicate value only for the same stored column.
+func (k *ScanKey) Borrow(f *Expression, row *table.RowReader) Value {
+	if k != nil && k.Name != "" && k.Name == f.Name {
+		return k.Value
+	}
+	return f.Borrow(row)
+}
+
 // Text borrows a column for a predicate. The synthetic row ID is always present.
 func Text(r *table.RowReader, name string) (string, bool) {
 	if name == "_id" {

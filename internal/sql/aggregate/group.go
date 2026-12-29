@@ -17,6 +17,7 @@ import (
 // A plan belongs to one execution. Reads in the result expressions refer
 // to the current group, never to an arbitrary input row.
 type Plan struct {
+	Shared         *record.ScanKey // Plain text already read by WHERE on this row.
 	numeric        bool
 	integerFields  []string
 	block          *extremaBlock
@@ -201,7 +202,7 @@ func (p *Plan) lookupFields(row *table.RowReader, key []record.Value) (int, bool
 		f := &p.keys[0]
 		switch f.Kind {
 		case textKind:
-			return p.index.text(row, *f, &key[0], p.fold.At(0) == expr.NoCase)
+			return p.index.text(row, p.Shared, *f, &key[0], p.fold.At(0) == expr.NoCase)
 		case kindInteger, kindNumber, kindNull, kindBoolean:
 			key[0] = f.Borrow(row)
 			return p.index.number(key[0])
@@ -213,7 +214,7 @@ func (p *Plan) lookupFields(row *table.RowReader, key []record.Value) (int, bool
 		return p.pair(key, k)
 	}
 	for i := range p.keys {
-		key[i] = p.keys[i].Borrow(row)
+		key[i] = p.Shared.Borrow(&p.keys[i], row)
 	}
 	index, fresh := p.index.find(key, p.fold)
 	if fresh {
@@ -254,6 +255,9 @@ type distinctKey[T comparable] struct {
 	value T
 }
 
+// Limit initial capacity estimates, never the number of groups.
+const maxHint = 1 << 17
+
 type distinctSet[T comparable] struct {
 	keys map[distinctKey[T]]struct{}
 	hint int
@@ -263,7 +267,7 @@ type distinctSet[T comparable] struct {
 // before reuse so no text or counts survive a change of arguments.
 func (s *distinctSet[T]) reset() {
 	if len(s.keys) > 4096 || s.hint > 4096 {
-		*s = distinctSet[T]{hint: min(len(s.keys), 1<<17)}
+		*s = distinctSet[T]{hint: min(len(s.keys), maxHint)}
 		return
 	}
 	clear(s.keys)
@@ -363,7 +367,7 @@ func (p *Plan) Reset() {
 	if p.Rows > 4096 || cap(p.states) > 8192 || cap(p.keyData) > 8192 || cap(p.index.buf) > 65536 || cap(p.sortKeys) > 4096 {
 		p.ranks = record.Top[groupRank]{}
 		p.sortKeys = nil
-		p.index = groupIndex{hint: min(p.Rows, (1<<16)/len(p.keys))}
+		p.index = groupIndex{hint: min(p.Rows, maxHint/len(p.keys))}
 		p.states = nil
 		p.counts = nil
 		p.keyData = nil

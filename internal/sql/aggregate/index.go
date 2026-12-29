@@ -63,16 +63,16 @@ func (m *groupIndex) number(v record.Value) (int, bool) {
 }
 
 // A borrowed text key needs a stable copy only the first time it occurs.
-func (m *groupIndex) text(row *table.RowReader, f record.Expression, v *record.Value, fold bool) (int, bool) {
+func (m *groupIndex) text(row *table.RowReader, shared *record.ScanKey, f record.Expression, v *record.Value, fold bool) (int, bool) {
 	borrowed := f.DirectText()
-	if borrowed {
+	if borrowed && shared == nil {
 		var id int64
 		v.Text, id, v.Valid = row.BorrowTextKey(f.Name)
 		if id > 0 && !fold {
 			return m.number(record.Value{Int: id, Valid: true})
 		}
 	} else {
-		*v = record.ReadValue(f, row)
+		*v = shared.Borrow(&f, row)
 	}
 	if !v.Valid {
 		return m.null()

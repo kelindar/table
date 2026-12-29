@@ -302,3 +302,27 @@ func pageValues(t *testing.T, r Result) []any {
 		}
 	}
 }
+
+// The left side of OR can accept a row without loading its text key.
+// A subsequent group lookup must then read that row, including a NULL.
+func TestSharedTextGroups(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE visits (n INTEGER, phrase TEXT)")
+	mustRun(t, e, "INSERT INTO visits(n,phrase) VALUES (0,'a'),(1,'b'),(0,'a'),(0,'')")
+	mustRun(t, e, "INSERT INTO visits(n) VALUES (1),(0)")
+	for query, want := range map[string][]any{
+		"phrase,count(*) FROM visits WHERE n=? OR phrase<>'' GROUP BY phrase ORDER BY phrase":       {nil, int64(1), "a", int64(2), "b", int64(1)},
+		"n,phrase,count(*) FROM visits WHERE n=? OR phrase<>'' GROUP BY n,phrase ORDER BY n,phrase": {int64(0), "a", int64(2), int64(1), nil, int64(1), int64(1), "b", int64(1)},
+	} {
+		stmt := mustPrepare(t, "SELECT "+query)
+		for _, n := range []int64{1, 2, 1} {
+			out, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: n}}, true)
+			require.NoError(t, err)
+			if n == 1 {
+				require.Equal(t, want, out.Values)
+			} else {
+				require.NotContains(t, out.Values, nil)
+			}
+		}
+	}
+}

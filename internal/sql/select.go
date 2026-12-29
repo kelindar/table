@@ -266,14 +266,18 @@ func (s *selection) reduce(ctx context.Context, b *binder, t *table.Table, reade
 
 // Keep parameter binding in SQL order: projection, filter, grouping and order.
 func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement, stmt *Statement, scratch *[1]string) ([]string, error) {
+	const plainText = "TEXT" // Dictionary groups use their integer IDs.
 	b.shareDistance = b.mode == writeCandidates || n.WhereExpr != nil || len(n.Columns) > 1 || len(n.OrderingTerms) > 1
 	cache := b.execution
 	if !stmt.CacheProjection || b.catalog != nil {
 		cache = nil
 	}
-	if b.mode == directSelect && stmt.Access.Before != nil && len(n.GroupByExprs) == 1 {
-		if id, ok := n.GroupByExprs[0].(*ast.Ident); ok {
-			b.shared = id.Name
+	if b.mode == directSelect && stmt.Access.Before != nil {
+		for _, x := range n.GroupByExprs {
+			if id, ok := x.(*ast.Ident); ok && (len(n.GroupByExprs) == 1 || b.schema[id.Name] == plainText) {
+				b.shared = id.Name
+				break
+			}
 		}
 	}
 	reuse := cache != nil && cache.projection.out.Columns != nil
@@ -322,6 +326,9 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 	}
 	switch {
 	case s.groups != nil:
+		if b.schema[b.shared] == plainText {
+			s.groups.Shared = &b.key
+		}
 		s.distinct = !stmt.Grouped && len(n.OrderingTerms) == 0
 		err = s.groups.Init(b.meter)
 	case len(n.OrderingTerms) > 0:
@@ -568,10 +575,7 @@ func (r *ranking) keepText(slot int, text string) string {
 // slot. In particular, vector distances need only one numeric read.
 func (r *ranking) candidate(b *binder, id string, reader *table.RowReader) []record.Value {
 	f := &r.terms[0]
-	key := b.key.value
-	if b.key.name == "" || b.key.name != f.Name {
-		key = f.Borrow(reader)
-	}
+	key := b.key.Borrow(&f.Expression, reader)
 	if len(r.terms) > 1 {
 		return r.tuple(key, id, reader)
 	}

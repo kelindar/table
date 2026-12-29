@@ -33,7 +33,7 @@ const (
 // Bind arguments in SQL text order, before entering any scan or write callback.
 type binder struct {
 	shared  string
-	key     scanKey
+	key     record.ScanKey
 	meter   *limit.Meter
 	match   record.Predicate
 	filters []column.Filter
@@ -59,7 +59,7 @@ func (b *binder) accept(reader *table.RowReader, row *table.Row) (bool, error) {
 	if row != nil {
 		reader.Reset(*row)
 	}
-	b.key.name = ""
+	b.key.Name = ""
 	if err := b.meter.Scan(); err != nil {
 		return false, err
 	}
@@ -108,11 +108,11 @@ func numericColumn[T codec.BoundInteger | codec.BoundReal, V int64 | float64](b 
 		}
 	}
 	return func(r *table.RowReader) (V, bool) {
-		if b.key.name == "" {
+		if b.key.Name == "" {
 			n, ok := r.Get[T](name)
-			b.key.name, *dst, b.key.value.Valid = name, V(n), ok
+			b.key.Name, *dst, b.key.Value.Valid = name, V(n), ok
 		}
-		return *dst, b.key.value.Valid
+		return *dst, b.key.Value.Valid
 	}
 }
 
@@ -127,7 +127,7 @@ func (b *binder) field(name string) (record.Expression, error) {
 	case typ == "TEXT":
 		return read[string](name, "text"), nil
 	case typ == "INTEGER":
-		return record.Expression{Name: name, Kind: kindInteger, Integer: numericColumn[codec.BoundInteger](b, name, &b.key.value.Int)}, nil
+		return record.Expression{Name: name, Kind: kindInteger, Integer: numericColumn[codec.BoundInteger](b, name, &b.key.Value.Int)}, nil
 	case typ == "BOOLEAN":
 		return read[bool](name, "boolean"), nil
 	case typ == "BLOB":
@@ -135,7 +135,7 @@ func (b *binder) field(name string) (record.Expression, error) {
 	case typ == "JSON":
 		return read[[]byte](name, "json"), nil
 	case typ == "REAL":
-		return record.Expression{Name: name, Kind: kindNumber, Number: numericColumn[codec.BoundReal](b, name, &b.key.value.Real)}, nil
+		return record.Expression{Name: name, Kind: kindNumber, Number: numericColumn[codec.BoundReal](b, name, &b.key.Value.Real)}, nil
 	case typ == "DATETIME":
 		return read[time.Time](name, "date"), nil
 	case strings.HasPrefix(typ, "VECTOR"):
@@ -270,21 +270,6 @@ func (b *binder) compareColumn(ctx context.Context, n *ast.BinaryExpr) (record.P
 	return columnFilter(col, n.Op, value), nil
 }
 
-// A cursor such as score > ? OR (score = ? AND _id > ?) can use the
-// leading order key three times. Borrow it once, until the next row.
-type scanKey struct {
-	name  string
-	value record.Value
-}
-
-func (k *scanKey) text(r *table.RowReader, name string) (string, bool) {
-	if k.name == "" {
-		k.name = name
-		k.value.Text, k.value.Valid = record.Text(r, name)
-	}
-	return k.value.Text, k.value.Valid
-}
-
 // Compare documents in the same key order used by stored JSON cells.
 func jsonTarget(name string, value any) ([]byte, error) {
 	var raw []byte
@@ -306,7 +291,7 @@ func jsonTarget(name string, value any) ([]byte, error) {
 func (b *binder) textFilter(name string, op ast.Token, text string) record.Predicate {
 	if b.shared == name && name != "" {
 		return func(r *table.RowReader) bool {
-			v, ok := b.key.text(r, name)
+			v, ok := b.key.Text(r, name)
 			return ok && expr.Compare(op, v, text)
 		}
 	}
@@ -488,7 +473,7 @@ func (b *binder) input(ctx context.Context, leaf ast.Expr) (expr.Input, error) {
 	switch {
 	case b.shared == name && f.DirectText():
 		in.Text = func() (string, bool) {
-			return b.key.text(b.current, name)
+			return b.key.Text(b.current, name)
 		}
 	case b.catalog == nil && f.Kind == "json" && name != "":
 		in.Document = func() (gjson.Result, bool) { return b.current.Get[gjson.Result](name) }

@@ -298,3 +298,22 @@ func TestTopPages(t *testing.T) {
 		require.Equal(t, len(got), m.Sorted)
 	}
 }
+
+func TestScanKey(t *testing.T) {
+	var key ScanKey
+	var row table.RowReader
+	f := Expression{Name: "phrase", Kind: textKind}
+	_, ok := key.Text(&row, f.Name)
+	require.False(t, ok)
+	// Cached NULL is a hit. Neither lookup needs a reader.
+	_, ok = key.Text(nil, f.Name)
+	require.False(t, ok)
+	require.False(t, key.Borrow(&f, nil).Valid)
+
+	key.Value = Value{Text: "cached", Valid: true}
+	require.Equal(t, "cached", key.Borrow(&f, nil).Text)
+	other := Expression{Name: "_id", Kind: textKind}
+	require.Equal(t, Value{Valid: true}, key.Borrow(&other, &row))
+	key.Name = ""
+	require.False(t, key.Borrow(&f, &row).Valid)
+}
