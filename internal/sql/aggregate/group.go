@@ -255,6 +255,7 @@ type distinctKey[T comparable] struct {
 
 // Limit initial capacity estimates, never the number of groups.
 const maxHint = 1 << 17
+const maxStates = 8192
 
 type distinctSet[T comparable] struct {
 	plain map[T]struct{}
@@ -376,7 +377,7 @@ func (p *Plan) Reset() {
 		}
 		return
 	}
-	if p.Rows > 4096 || cap(p.states) > 8192 || cap(p.keyData) > 8192 || cap(p.index.buf) > 65536 || cap(p.sortKeys) > 4096 {
+	if p.Rows > 4096 || cap(p.states) > maxStates || cap(p.keyData) > 8192 || cap(p.index.buf) > 65536 || cap(p.sortKeys) > 4096 {
 		p.ranks = record.Top[groupRank]{}
 		p.sortKeys = nil
 		p.index = groupIndex{hint: min(p.Rows, maxHint/len(p.keys))}
@@ -414,11 +415,14 @@ func (p *Plan) Init(m *limit.Meter) error {
 	if m != nil {
 		p.index.hint, p.distinctInts.hint, p.distinctText.hint = 0, 0, 0
 	}
-	if n := p.index.hint; n > 0 {
-		p.keyData = make([]record.Value, 0, n*len(p.keys))
-	}
 	if len(p.keys) > 0 && len(p.aggregates) == 1 && p.aggregates[0].input < 0 && p.aggregates[0].filter == 0 && p.counts == nil {
 		p.counts = make([]int64, 0, p.index.hint)
+	}
+	if n := p.index.hint; n > 0 {
+		p.keyData = make([]record.Value, 0, n*len(p.keys))
+		if p.counts == nil {
+			p.states = make([]accumulator, 0, min(n*len(p.aggregates), maxStates))
+		}
 	}
 	if p.Rows > 0 {
 		return m.Group(p.Rows, int64(96*len(p.aggregates)))

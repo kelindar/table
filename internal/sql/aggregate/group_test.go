@@ -332,11 +332,37 @@ func TestGroupReset(t *testing.T) {
 	assert.Nil(t, p.sortKeys)
 	require.NoError(t, p.Init(nil))
 	require.GreaterOrEqual(t, cap(p.keyData), 4097)
+	require.Nil(t, p.states)
+	require.GreaterOrEqual(t, cap(p.counts), 4097)
 	b.n = 9
 	require.NoError(t, p.Add(nil))
 	out, err = p.Finish(t.Context(), record.Result{}, 0, 1)
 	require.NoError(t, err)
 	require.Equal(t, []any{int64(9)}, out.Values)
+}
+
+func TestGroupCapacity(t *testing.T) {
+	b := new(numbers)
+	p, err := b.plan(t, "n,sum(n),count(*),avg(price),count(distinct n) GROUP BY n ORDER BY n")
+	require.NoError(t, err)
+	for i := range 2 {
+		require.NoError(t, p.Init(nil))
+		if i > 0 {
+			require.Equal(t, maxStates, cap(p.states))
+		}
+		for b.n = 0; b.n <= 4096; b.n++ {
+			require.NoError(t, p.Add(nil))
+		}
+		b.n = 4
+		require.NoError(t, p.Add(nil))
+		out, err := p.Finish(t.Context(), record.Result{}, 4, 1)
+		require.NoError(t, err)
+		require.Equal(t, []any{int64(4), int64(8), int64(2), nil, int64(1)}, out.Values)
+		p.Reset()
+		require.Nil(t, p.states)
+	}
+	require.NoError(t, p.Init(&limit.Meter{}))
+	require.Nil(t, p.states)
 }
 
 func TestDistinctReuse(t *testing.T) {
