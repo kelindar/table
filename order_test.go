@@ -615,20 +615,33 @@ func TestDenseOrder(t *testing.T) {
 }
 
 func TestDirectIntegerCursor(t *testing.T) {
-	run := orderRun[int64]{entries: []entry[int64]{
-		{location: location{page: missingPage}}, {key: 0}, {key: 1<<53 + 1},
-	}}
-	q := &column.Seek{DirectInt: true, Desc: true}
-	cursor := orderCursor[int64]{edits: run, seek: q}
-	next := cursor.nextDirect
-	for _, want := range []int64{1<<53 + 1, 0} {
-		require.True(t, next())
-		require.True(t, q.IntValid)
-		require.Equal(t, want, q.IntValue)
+	items := orderedTable(t)
+	ctx := t.Context()
+	writeValues(t, items, ctx, "a", map[string]any{"n": 0})
+	writeValues(t, items, ctx, "b", map[string]any{"n": 1})
+	writeValues(t, items, ctx, "c", map[string]any{nameField: "c"})
+	q := &column.Seek{Field: "n", DirectInt: true, KeysOnly: true, Desc: true, ProjectID: new(any), Offset: new(int)}
+	for _, v := range []int64{1, 1<<53 + 1} {
+		if v != 1 {
+			writeValues(t, items, ctx, "b", map[string]any{"n": v})
+		}
+		next, release, err := items.orderedCursor(ctx, q)
+		require.NoError(t, err)
+		require.Nil(t, next)
+		for _, want := range []struct {
+			id  string
+			key int64
+		}{{"b", v}, {"a", 0}, {"c", 0}} {
+			require.True(t, q.NextDirect())
+			require.Equal(t, want.id, q.IDValue)
+			require.Equal(t, want.id != "c", q.IntValid)
+			if q.IntValid {
+				require.Equal(t, want.key, q.IntValue)
+			}
+		}
+		require.False(t, q.NextDirect())
+		release()
 	}
-	require.True(t, next())
-	require.False(t, q.IntValid)
-	require.False(t, next())
 }
 
 func TestOrderScratch(t *testing.T) {
@@ -654,7 +667,7 @@ func TestOrderScratch(t *testing.T) {
 		require.True(t, ok)
 		require.Nil(t, c.table)
 		require.Nil(t, c.seek)
-		require.Nil(t, c.reader)
+		require.Nil(t, c.dst)
 		require.Zero(t, c.edits)
 		require.Zero(t, c.base)
 	}

@@ -203,6 +203,31 @@ func TestDirectScan(t *testing.T) {
 	require.Equal(t, []byte("x"), owned)
 }
 
+func TestEditedPage(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE edits(n INTEGER, tag TEXT)")
+	mustRun(t, e, "INSERT INTO edits(n,tag) VALUES (1,'a'),(2,'b'),(3,'c'),(4,'d')")
+	const page = "SELECT n,tag FROM edits ORDER BY n LIMIT 3 OFFSET 1"
+	for range 2 {
+		pageValues(t, mustRun(t, e, page))
+	}
+	mustRun(t, e, "UPDATE edits SET n=5 WHERE n=2")
+	mustRun(t, e, "DELETE FROM edits WHERE n=3")
+	mustRun(t, e, "INSERT INTO edits(tag) VALUES ('missing')")
+	open := mustRun(t, e, page)
+	openStream, ok := open.Scanner.(*rowStream)
+	require.True(t, ok)
+	require.NotNil(t, openStream.order.NextDirect)
+	mustRun(t, e, "UPDATE edits SET n=6 WHERE n=1")
+	require.Equal(t, []any{int64(1), "a", int64(4), "d", int64(5), "b"}, pageValues(t, open))
+	require.Equal(t, []any{int64(4), "d", int64(5), "b", int64(6), "a"}, pageValues(t, mustRun(t, e, page)))
+	covered := mustRun(t, e, "SELECT n FROM edits ORDER BY n DESC,_id DESC LIMIT 4 OFFSET 1")
+	coveredStream, ok := covered.Scanner.(*rowStream)
+	require.True(t, ok)
+	require.NotNil(t, coveredStream.order.NextDirect)
+	require.Equal(t, []any{int64(5), int64(4), nil}, pageValues(t, covered))
+}
+
 func TestMixedScan(t *testing.T) {
 	e, _ := testEngine(t)
 	mustRun(t, e, "CREATE TABLE trials(n INTEGER,arm INTEGER,x REAL,data BLOB)")

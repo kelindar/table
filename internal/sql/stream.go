@@ -422,32 +422,32 @@ func (s *rowStream) copyBlob(i int, raw []byte) any {
 
 func (s *rowStream) advance(ctx context.Context) error {
 	for s.limit > 0 {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if s.order != nil && s.order.NextDirect != nil {
-			if !s.order.NextDirect() {
-				break
-			}
-			s.limit--
-			return nil
-		}
-		row, ok := s.next()
-		if !ok {
-			break
-		}
-		matched, err := s.accept(s.reader, &row)
-		switch {
+		switch err := ctx.Err(); {
 		case err != nil:
 			return err
-		case !matched:
-			continue
-		case s.offset > 0:
-			s.offset--
+		case s.next == nil:
+			if !s.order.NextDirect() {
+				return io.EOF
+			}
 		default:
-			s.limit--
-			return nil
+			row, ok := s.next()
+			if !ok {
+				return io.EOF
+			}
+			matched, err := s.accept(s.reader, &row)
+			if err != nil {
+				return err
+			}
+			if !matched {
+				continue
+			}
 		}
+		if s.offset > 0 {
+			s.offset--
+			continue
+		}
+		s.limit--
+		return nil
 	}
 	return io.EOF
 }

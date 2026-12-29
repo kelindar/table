@@ -163,6 +163,31 @@ func BenchmarkCachedPage(b *testing.B) {
 	measure(b, cachedPage(db, ids))
 }
 
+func BenchmarkPageAfterWrite(b *testing.B) {
+	ctx := b.Context()
+	store := storeFor(b, serverFor(b), table.WithoutWAL(), table.WithFlushInterval(time.Hour))
+	items, ids := seedEvents(ctx, store, 10000)
+	db := tablesql.OpenTable(items)
+	defer db.Close()
+	const query = "SELECT n FROM events ORDER BY n DESC, _id DESC LIMIT 20"
+	var n int64
+	read := func() { drain(must(db.Query(query)), 20, &n) }
+	read()
+	read()
+	measure(b, func(i int) {
+		if i > 0 && i%1024 == 0 {
+			b.StopTimer()
+			check(store.Flush(ctx))
+			b.StartTimer()
+		}
+		update(ctx, items, ids[0], int64(10000+i))
+		read()
+		if n != 9981 {
+			b.Fatal("unexpected page boundary", n)
+		}
+	})
+}
+
 func BenchmarkGroupedFilter(b *testing.B) {
 	db := tablesql.Open(storeFor(b, serverFor(b)))
 	defer db.Close()

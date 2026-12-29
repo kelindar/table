@@ -397,21 +397,8 @@ func (r *orderRun[T]) skip(n int, desc bool) {
 // Box a small immutable array once. Its non-addressable elements can be
 // returned as driver values without a second decode or a box per row.
 // Scan into any may retain a scalar after the cursor advances.
-func (r *orderRun[T]) project(q *column.Seek) {
-	if q.DirectInt {
-		e := r.head(q.Desc)
-		if q.ProjectID != nil {
-			q.IDValue = r.index.id(e.location)
-		}
-		q.IntValue, q.IntValid = any(e.key).(int64)
-		q.IntValid = q.IntValid && e.page&missingPage == 0
-		return
-	}
-	if q.Projection == nil && q.ProjectID == nil {
-		return
-	}
+func (r *orderRun[T]) project(q *column.Seek, e entry[T]) {
 	if q.Limit == 1 {
-		e := r.head(q.Desc)
 		if q.ProjectID != nil {
 			*q.ProjectID = r.index.id(e.location)
 		}
@@ -434,7 +421,7 @@ func (r *orderRun[T]) project(q *column.Seek) {
 	}
 	if q.Projection != nil {
 		*q.Projection = nil
-		if r.head(q.Desc).page&missingPage == 0 {
+		if e.page&missingPage == 0 {
 			*q.Projection = r.boxed.Index(i).Interface()
 		}
 	}
@@ -487,7 +474,7 @@ type orderCursor[T cmp.Ordered] struct {
 	seek        *column.Seek
 	next        func() (Row, bool)
 	direct      func() bool
-	reader      *RowReader
+	dst         *Row
 	release     func()
 }
 
@@ -500,7 +487,8 @@ func orderedRange[T cmp.Ordered](t *Table, idx *orderedIndex, q *column.Seek, ke
 	}
 	if c == nil {
 		c = new(orderCursor[T])
-		c.next, c.direct, c.release = c.nextRow, c.nextDirect, c.close
+		c.next, c.release = c.nextRow, c.close
+		c.direct = func() bool { return c.advance(c.dst) }
 		if q.Scratch != nil {
 			*q.Scratch = c
 		}
@@ -512,58 +500,65 @@ func orderedRange[T cmp.Ordered](t *Table, idx *orderedIndex, q *column.Seek, ke
 	} else if q.Offset != nil {
 		c.edits.skip(*q.Offset, q.Desc)
 		*q.Offset = 0
-		if reader, ok := q.Reader.(*RowReader); ok {
-			c.reader = reader
-			reader.Reset(t.row("", nil))
-		}
-		if q.KeysOnly || c.reader != nil {
-			q.NextDirect = c.direct
-			return nil, c.release, nil
-		}
+	}
+	if reader, ok := q.Reader.(*RowReader); ok {
+		reader.Reset(t.row("", nil))
+		c.dst = &reader.row
+	}
+	if q.KeysOnly || c.dst != nil {
+		q.NextDirect = c.direct
+		return nil, c.release, nil
 	}
 	return c.next, c.release, nil
 }
 
 func (c *orderCursor[T]) close() {
 	c.edits, c.base = orderRun[T]{}, orderRun[T]{}
-	c.table, c.seek, c.reader = nil, nil, nil
-}
-
-func (c *orderCursor[T]) nextDirect() bool {
-	if len(c.edits.entries) == 0 {
-		return false
-	}
-	if r := c.reader; r != nil {
-		r.row.base, r.row.payload = c.edits.index.at(c.edits.head(c.seek.Desc).location)
-		r.row.data = nil
-	}
-	c.edits.project(c.seek)
-	c.edits.skip(1, c.seek.Desc)
-	return true
+	c.table, c.seek, c.dst = nil, nil, nil
 }
 
 func (c *orderCursor[T]) nextRow() (Row, bool) {
-	edits, base, q := &c.edits, &c.base, c.seek
+	row := c.table.row("", nil)
+	if !c.advance(&row) {
+		return Row{}, false
+	}
+	return row, true
+}
+
+// Merge the edits and the immutable base before projecting. Covered
+// scans pass nil and never have to resolve a row.
+func (c *orderCursor[T]) advance(row *Row) bool {
+	r, base, q := &c.edits, &c.base, c.seek
 	desc := q.Desc
 	for len(base.entries) > 0 {
 		old := base.head(desc)
-		if _, changed := edits.index.changed[base.index.id(old.location)]; !changed {
-			break
+		if _, changed := r.index.changed[base.index.id(old.location)]; changed {
+			base.skip(1, desc)
+			continue
 		}
-		base.skip(1, desc)
-	}
-	r := edits
-	switch {
-	case len(base.entries) == 0:
-		if len(edits.entries) == 0 {
-			return Row{}, false
+		if len(r.entries) == 0 || (compareEntry(old, base.index, r.head(desc), r.index) < 0) != desc {
+			r = base
 		}
-	case len(edits.entries) == 0 || (compareEntry(base.head(desc), base.index, edits.head(desc), edits.index) < 0) != desc:
-		r = base
+		break
 	}
-	r.project(q)
-	row := c.table.row("", nil)
-	row.base, row.payload = r.index.at(r.head(desc).location)
+	if len(r.entries) == 0 {
+		return false
+	}
+	e := r.head(desc)
+	if row != nil {
+		row.base, row.payload = r.index.at(e.location)
+		row.data = nil
+	}
+	// Driver scans consume integers directly. Box only for a driver.Value.
+	if q.DirectInt {
+		if q.ProjectID != nil {
+			q.IDValue = r.index.id(e.location)
+		}
+		q.IntValue, q.IntValid = any(e.key).(int64)
+		q.IntValid = q.IntValid && e.page&missingPage == 0
+	} else if q.Projection != nil || q.ProjectID != nil {
+		r.project(q, e)
+	}
 	r.skip(1, desc)
-	return row, true
+	return true
 }
