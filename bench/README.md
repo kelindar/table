@@ -80,6 +80,7 @@ in the uninstrumented Linux test.
 | Quick case | Go benchmark | Workload | Allocations |
 | --- | --- | --- | ---: |
 | `read/directory` | `Directory` | Look up a row in a compact 1,024-row directory | 0 |
+| `sql/text-sort` | `SQLScale/sort` | Scan 1,000 ordered text keys into strings | 16 |
 | `sql/pinned` | `CachedPage` | Fetch 20 keys from 10,000 pinned events with a changing cursor | 16 |
 | `sql/results` | `Experiment/20` | Fetch position, payload, ID and active flag | 16 |
 | `sql/trials` | `Experiment/1000` | Scan positions and decode 1,000 borrowed payloads | 16 |

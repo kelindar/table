@@ -24,14 +24,13 @@ type Filters struct{}
 // never match a range. A bound may include the row ID for keyset pages.
 type Seek struct {
 	context.Context
-	Scratch               any  // Cursor storage owned by one pooled SQL execution.
-	DirectInt             bool // Ordered integer projected through the SQL driver.
-	IDValue               string
+	Scratch any // Cursor storage owned by one pooled SQL execution.
+	Projection
 	IntValue              int64
-	IntValid              bool
+	TextValue             string
+	KeyValid              bool
 	Limit                 int  // Projection batch hint. Zero leaves the batch unrestricted.
 	Offset                *int // Remaining offset after positioning a single sorted run.
-	Projection, ProjectID *any // Optional destination for the current key, owned by one cursor.
 	Field                 string
 	NextDirect            func() bool // Advances the reader or covered projection.
 	Reader                any         // *table.RowReader, nil for covered projections.
@@ -41,6 +40,13 @@ type Seek struct {
 	Low, High             *Bound
 	Prefix                string
 	Equal                 any
+}
+
+// Projection boxes only values requested by a generic SQL destination.
+type Projection interface {
+	ID() string
+	BoxedKey() any
+	BoxedID() any
 }
 
 // IndexName describes the columns used by an opened ordered cursor.

@@ -19,7 +19,6 @@ type rowStream struct {
 	ctx           context.Context
 	read          func([]driver.Value) error
 	order         *column.Seek
-	key, id       any
 	request       seekRequest
 	scratch       any
 	borrowed      any
@@ -84,12 +83,10 @@ func (s *rowStream) bindOrder() {
 	for i, f := range s.fields {
 		switch f.Name {
 		case s.order.Field:
-			s.order.Projection = &s.key
 			if s.scan.enabled {
 				s.scan.columns[i] = scanKeyValue
 			}
 		case "_id":
-			s.order.ProjectID = &s.id
 			if s.scan.enabled {
 				s.scan.columns[i] = scanID
 			}
@@ -97,9 +94,6 @@ func (s *rowStream) bindOrder() {
 			s.order.Reader = s.reader
 		}
 	}
-
-	q := s.order
-	q.DirectInt = s.scan.enabled && s.meter == nil && !q.Text && q.Projection != nil
 }
 
 // Ordered and sequential scans advance the same reader in place. A short
@@ -166,19 +160,6 @@ func (s *rowStream) NextRow() error {
 		return Failure("execution", err)
 	}
 	return nil
-}
-
-func (s *rowStream) directValue(value *any) any {
-	if s.order.DirectInt {
-		// A destination such as *any may retain the key. Resume the
-		// ordinary batched boxing path for the rest of this cursor.
-		s.key = record.Box(s.order.IntValue, s.order.IntValid)
-		if s.order.ProjectID != nil {
-			s.id = s.order.IDValue
-		}
-		s.order.DirectInt = false
-	}
-	return *value
 }
 
 // Only simple columns can defer decoding to Scan. Expressions must still
@@ -269,16 +250,21 @@ func (s *rowStream) ScanColumn(ctx driver.ScanContext, i int, dest any) error {
 	f := &s.fields[i]
 	switch s.scan.columns[i] {
 	case scanKeyValue:
-		if s.order.DirectInt && s.order.IntValid && scanIntegerValue(dest, s.order.IntValue) {
+		q := s.order
+		if q.KeyValid && !q.Text && scanIntegerValue(dest, q.IntValue) {
 			return nil
 		}
-		return sql.ConvertAssign(ctx, dest, s.directValue(&s.key))
+		if ptr, ok := dest.(*string); ok && ptr != nil && q.Text && q.KeyValid {
+			*ptr = q.TextValue
+			return nil
+		}
+		return sql.ConvertAssign(ctx, dest, s.order.BoxedKey())
 	case scanID:
-		if id, ok := dest.(*string); ok && id != nil && s.order.DirectInt {
-			*id = s.order.IDValue
+		if id, ok := dest.(*string); ok && id != nil {
+			*id = s.order.ID()
 			return nil
 		}
-		return sql.ConvertAssign(ctx, dest, s.directValue(&s.id))
+		return sql.ConvertAssign(ctx, dest, s.order.BoxedID())
 	case scanInteger:
 		v, ok := f.Integer(s.reader)
 		if ok && scanIntegerValue(dest, v) {
@@ -343,9 +329,9 @@ func (s *rowStream) project(dest []driver.Value) error {
 		for i, f := range s.fields {
 			switch {
 			case s.order != nil && f.Name == s.order.Field:
-				dest[i] = s.directValue(&s.key)
+				dest[i] = s.order.BoxedKey()
 			case s.order != nil && f.Name == "_id":
-				dest[i] = s.directValue(&s.id)
+				dest[i] = s.order.BoxedID()
 			case f.DirectBlob():
 				dest[i] = s.blob(i, f.Name)
 			default:

@@ -693,22 +693,7 @@ func benchScale(b *testing.B, n int) {
 		require.NoError(b, err)
 		defer stmt.Close()
 		for b.Loop() {
-			rows, err := stmt.QueryContext(ctx)
-			if err != nil {
-				b.Fatal(err)
-			}
-			var prev, name string
-			count := 0
-			for rows.Next() {
-				if err := rows.Scan(&name); err != nil || name <= prev {
-					b.Fatal(name, prev, err)
-				}
-				prev = name
-				count++
-			}
-			if err := rows.Err(); err != nil || count != n {
-				b.Fatal(count, err)
-			}
+			scanNames(ctx, stmt, n)
 		}
 	})
 }

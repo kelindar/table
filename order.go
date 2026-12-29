@@ -371,12 +371,14 @@ func restrict[T cmp.Ordered](v *orderedIndex, q *column.Seek, entries []entry[T]
 }
 
 type orderRun[T cmp.Ordered] struct {
-	index   *orderedIndex
-	entries []entry[T]
-	boxed   reflect.Value
-	ids     reflect.Value
-	start   int
-	width   int
+	index     *orderedIndex
+	entries   []entry[T]
+	keys, ids projection
+}
+
+type projection struct {
+	values       reflect.Value
+	start, width int
 }
 
 func (r *orderRun[T]) head(desc bool) entry[T] {
@@ -395,64 +397,48 @@ func (r *orderRun[T]) skip(n int, desc bool) {
 	}
 }
 
-// Box a small immutable array once. Its non-addressable elements can be
-// returned as driver values without a second decode or a box per row.
-// Scan into any may retain a scalar after the cursor advances.
-func (r *orderRun[T]) project(q *column.Seek, e entry[T]) {
-	if q.Limit == 1 {
-		if q.ProjectID != nil {
-			*q.ProjectID = r.index.id(e.location)
-		}
-		if q.Projection == nil {
-			return
-		}
-		*q.Projection = nil
-		if e.page&missingPage == 0 {
-			*q.Projection = e.key
-		}
-		return
+// Non-addressable array elements can escape as driver values without
+// allocating a box per row. A typed destination never needs this batch.
+func (c *orderCursor[T]) boxed[V any](p *projection, read func(entry[T]) V) any {
+	entries := c.current.entries
+	n := len(entries)
+	if c.seek.Limit == 1 {
+		return read(c.current.head(c.seek.Desc))
 	}
-	n := len(r.entries)
-	if r.start == 0 || r.start-n >= r.width {
-		r.box(q)
-	}
-	i := r.start - n
-	if q.ProjectID != nil {
-		*q.ProjectID = r.ids.Index(i).Interface()
-	}
-	if q.Projection != nil {
-		*q.Projection = nil
-		if e.page&missingPage == 0 {
-			*q.Projection = r.boxed.Index(i).Interface()
+	if p.start == 0 || p.start-n >= p.width {
+		var values [32]V
+		p.start, p.width = n, min(n, len(values))
+		if c.seek.Limit > 0 {
+			p.width = min(p.width, c.seek.Limit)
 		}
+		for i := range p.width {
+			j := i
+			if c.seek.Desc {
+				j = n - 1 - i
+			}
+			values[i] = read(entries[j])
+		}
+		p.values = projectionBatch(&values, p.width)
 	}
+	return p.values.Index(p.start - n).Interface()
 }
 
-func (r *orderRun[T]) box(q *column.Seek) {
-	var keys [32]T
-	var ids [32]string
-	r.start = len(r.entries)
-	r.width = min(r.start, len(keys))
-	if q.Limit > 0 {
-		r.width = min(r.width, q.Limit)
+func (c *orderCursor[T]) ID() string {
+	if c.dst != nil {
+		return c.dst.ID()
 	}
-	for i := range r.width {
-		j := i
-		if q.Desc {
-			j = r.start - 1 - i
-		}
-		e := r.entries[j]
-		keys[i] = e.key
-		if q.ProjectID != nil {
-			ids[i] = r.index.id(e.location)
-		}
+	return c.current.index.id(c.current.head(c.seek.Desc).location)
+}
+
+func (c *orderCursor[T]) BoxedID() any {
+	return c.boxed(&c.current.ids, func(e entry[T]) string { return c.current.index.id(e.location) })
+}
+
+func (c *orderCursor[T]) BoxedKey() any {
+	if !c.seek.KeyValid {
+		return nil
 	}
-	if q.Projection != nil {
-		r.boxed = projectionBatch(&keys, r.width)
-	}
-	if q.ProjectID != nil {
-		r.ids = projectionBatch(&ids, r.width)
-	}
+	return c.boxed(&c.current.keys, func(e entry[T]) T { return e.key })
 }
 
 // Avoid retaining a full 32-element array for a short page.
@@ -471,6 +457,7 @@ func projectionBatch[T any](values *[32]T, n int) reflect.Value {
 // executions, and drop both snapshots and the bound arguments on release.
 type orderCursor[T cmp.Ordered] struct {
 	edits, base orderRun[T]
+	current     *orderRun[T]
 	seek        *column.Seek
 	next        func() bool
 	dst         *RowReader
@@ -496,19 +483,23 @@ func orderedRange[T cmp.Ordered](t *Table, idx *orderedIndex, q *column.Seek, ke
 		reader.Reset(t.row("", nil))
 		c.dst = reader
 	}
-	q.NextDirect = c.next
+	q.NextDirect, q.Projection = c.next, c
 	return c.release
 }
 
 func (c *orderCursor[T]) close() {
 	c.edits, c.base = orderRun[T]{}, orderRun[T]{}
-	c.seek, c.dst = nil, nil
+	c.seek, c.dst, c.current = nil, nil, nil
 }
 
 // Merge the edits and the immutable base before projecting.
 func (c *orderCursor[T]) advance() bool {
 	r, base, q := &c.edits, &c.base, c.seek
 	desc := q.Desc
+	// Keep the current entry available for repeated Scan calls until Next.
+	if c.current != nil {
+		c.current.skip(1, desc)
+	}
 	for len(base.entries) > 0 {
 		old := base.head(desc)
 		if _, changed := r.index.changed[base.index.id(old.location)]; changed {
@@ -521,22 +512,20 @@ func (c *orderCursor[T]) advance() bool {
 		break
 	}
 	if len(r.entries) == 0 {
+		c.current = nil
 		return false
 	}
 	e := r.head(desc)
 	if row := c.dst.nextRow(); row != nil {
 		row.base, row.payload = r.index.at(e.location)
 	}
-	// Driver scans consume integers directly. Box only for a driver.Value.
-	if q.DirectInt {
-		if q.ProjectID != nil {
-			q.IDValue = r.index.id(e.location)
-		}
-		q.IntValue, q.IntValid = any(e.key).(int64)
-		q.IntValid = q.IntValid && e.page&missingPage == 0
-	} else if q.Projection != nil || q.ProjectID != nil {
-		r.project(q, e)
+	c.current = r
+	q.KeyValid = e.page&missingPage == 0
+	switch key := any(e.key).(type) {
+	case int64:
+		q.IntValue = key
+	case string:
+		q.TextValue = key
 	}
-	r.skip(1, desc)
 	return true
 }

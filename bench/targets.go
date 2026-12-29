@@ -51,6 +51,24 @@ func pinnedDB(ctx context.Context, items *table.Table) *sql.DB {
 	return tablesql.OpenTable(must(items.Version(ctx, must(items.Pin(ctx)))))
 }
 
+func scanNames(ctx context.Context, stmt *sql.Stmt, want int) {
+	rows := must(stmt.QueryContext(ctx))
+	var prev, name string
+	count := 0
+	for rows.Next() {
+		check(rows.Scan(&name))
+		if name <= prev {
+			panic("unexpected text order")
+		}
+		prev = name
+		count++
+	}
+	check(rows.Err())
+	if count != want {
+		panic(count)
+	}
+}
+
 func cachedPage(db *sql.DB, ids []string) func(int) {
 	const query = "SELECT n FROM events WHERE (n,_id)>(?,?) ORDER BY n,_id LIMIT 20"
 	var n int64

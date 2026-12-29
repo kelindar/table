@@ -135,11 +135,11 @@ func TestStreamScratch(t *testing.T) {
 	plan := &selection{limit: 1}
 	s := b.streamFor(plan, &e.reader)
 	s.values = []any{[]byte("small"), make([]byte, 65537)}
-	s.id = "previous"
+	s.request.TextValue = "previous"
 	s.rows(t.Context())
 	e.reset()
 	require.Nil(t, s.ctx)
-	require.Nil(t, s.id)
+	require.Empty(t, s.request.TextValue)
 	require.Equal(t, []byte("small"), s.values[0])
 	require.Nil(t, s.values[1])
 	require.NotNil(t, s.read)
@@ -373,4 +373,38 @@ func TestCursorDocuments(t *testing.T) {
 	require.NoError(t, rows.Next(dest))
 	cancel()
 	require.ErrorIs(t, rows.Next(dest), context.Canceled)
+}
+
+func TestTextScan(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE tags(tag TEXT, n INTEGER)")
+	mustRun(t, e, "INSERT INTO tags(tag,n) VALUES ('b',1),('',2),('a',3)")
+	mustRun(t, e, "INSERT INTO tags(n) VALUES (4)")
+	const query = "SELECT tag,_id FROM tags ORDER BY tag DESC"
+	pageValues(t, mustRun(t, e, query))
+	out := mustRun(t, e, query)
+	require.NotNil(t, out.Scanner)
+	defer out.Release()
+	var ctx driver.ScanContext
+	var kept []any
+	for _, want := range []any{"b", "a", "", nil} {
+		require.NoError(t, out.Scanner.NextRow())
+		var text, id string
+		require.NoError(t, out.Scanner.ScanColumn(ctx, 1, &id))
+		require.NotEmpty(t, id)
+		err := out.Scanner.ScanColumn(ctx, 0, &text)
+		if want == nil {
+			require.Error(t, err)
+		} else {
+			require.NoError(t, err)
+			require.Equal(t, want, text)
+		}
+		var key, boxedID any
+		require.NoError(t, out.Scanner.ScanColumn(ctx, 0, &key))
+		require.NoError(t, out.Scanner.ScanColumn(ctx, 1, &boxedID))
+		require.Equal(t, id, boxedID)
+		kept = append(kept, key)
+	}
+	require.ErrorIs(t, out.Scanner.NextRow(), io.EOF)
+	require.Equal(t, []any{"b", "a", "", nil}, kept)
 }
