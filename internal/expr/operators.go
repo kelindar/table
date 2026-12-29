@@ -124,23 +124,18 @@ func (t *translator) binary(n *sql.BinaryExpr) (term, error) {
 	if err != nil {
 		return term{}, err
 	}
-	if n.Op != sql.PLUS && n.Op != sql.MINUS && n.Op != sql.STAR || !sameNumeric(n.X, n.Y) {
-		return t.operation(n.Op, a, b)
+	op := n.Op
+	_, literal := a.literal()
+	if literal || a.kind != b.kind || (op != sql.PLUS && op != sql.MINUS && op != sql.STAR) || !sameNumeric(n.X, n.Y) {
+		return t.operation(op, a, b)
 	}
-	switch {
-	case a.eval != nil && b.eval != nil:
-		if eval := fuse(n.Op, a.kind, a, b, true); eval != nil {
-			return term{kind: a.kind, eval: eval}, nil
-		}
-	case a.eval == nil && b.eval == nil && a.kind == b.kind:
-		x, binding := t.share(a)
-		combined, err := t.operation(n.Op, x, x)
-		if err != nil {
-			return term{}, err
-		}
-		return binding.wrap(combined), nil
+	if a.kind == kindScalar {
+		return t.invoke(kindScalar, []term{a}, func(v []any) (any, error) { return arithmetic(op, v[0], v[0]) }), nil
 	}
-	return t.operation(n.Op, a, b)
+	if eval := fuse(op, a.kind, a, b, true); eval != nil {
+		return term{kind: a.kind, eval: eval}, nil
+	}
+	return t.operation(op, a, b)
 }
 
 func coerce(kind string, b term) (term, error) {

@@ -187,6 +187,29 @@ func TestNumericCasts(t *testing.T) {
 	}
 }
 
+func TestSharedNumber(t *testing.T) {
+	for _, kind := range []string{kindInteger, kindScalar} {
+		var reads int
+		var value any
+		p, err := Compile(sql.MustParseExprString("n*n"), func(sql.Expr) (Input, error) {
+			return Input{Kind: kind, Read: func() any { reads++; return value }}, nil
+		})
+		require.NoError(t, err)
+		run := p.Runner()
+		got, err := run(nil)
+		require.NoError(t, err)
+		require.Nil(t, got)
+		value = int64(9)
+		got, err = run(nil)
+		require.NoError(t, err)
+		require.Equal(t, int64(81), got)
+		value = int64(math.MaxInt64)
+		_, err = run(nil)
+		require.ErrorContains(t, err, "overflow")
+		require.Equal(t, 3, reads)
+	}
+}
+
 func TestNumericLimits(t *testing.T) {
 	bind := func(x sql.Expr) (Input, error) {
 		if id, ok := x.(*sql.Ident); ok && id.Name == "n" {
