@@ -198,6 +198,40 @@ func TestReaderBlob(t *testing.T) {
 	assert.False(t, ok)
 }
 
+func TestBlockBlob(t *testing.T) {
+	defs := mustFields(Schema{"data": blobType, "v": vec8Pair})
+	block := blocks.Block{Fields: make(map[string]*blocks.Values)}
+	block.AppendBinary("data", 0, 0, []byte{1, 2})
+	block.AppendBinary("data", 2, 0, nil)
+	block.AppendBinary("v", 0, defs["v"].Size, make([]byte, defs["v"].Size))
+	for name, field := range block.Fields {
+		require.True(t, field.Seal(3, defs[name].Size))
+	}
+	var reader RowReader
+	row := Row{schema: defs, base: blocks.Ref{Block: &block}}
+	reader.Reset(row)
+	blob, ok := reader.Get[codec.Blob]("data")
+	require.True(t, ok)
+	require.False(t, blob.Private)
+	require.Equal(t, []byte{1, 2}, blob.Bytes)
+	for _, name := range []string{"v", "absentColumn"} {
+		_, ok = reader.Get[codec.Blob](name)
+		require.False(t, ok)
+	}
+	for _, slot := range []uint32{1, 2} {
+		row.base.Slot = slot
+		reader.Reset(row)
+		blob, ok = reader.Get[codec.Blob]("data")
+		require.Equal(t, slot == 2, ok)
+		require.Empty(t, blob.Bytes)
+	}
+	require.NoError(t, row.Set("data", []byte{3}))
+	reader.Reset(row)
+	blob, ok = reader.Get[codec.Blob]("data")
+	require.True(t, ok)
+	require.Equal(t, []byte{3}, blob.Bytes)
+}
+
 func TestBoundFields(t *testing.T) {
 	defs := mustFields(Schema{"n": integerType, "x": realType, "data": blobType})
 	r := Row{schema: defs, payload: []byte(`{"n":9007199254740993,"x":2.5,"data":0}`), data: []byte{2, 0, 255}}
