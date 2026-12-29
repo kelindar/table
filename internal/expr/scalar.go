@@ -68,8 +68,8 @@ func (t *translator) call(kind string, args []term, strict bool, fn evaluatorFun
 	return term{kind: kind, run: func(f *frame) (any, error) {
 		values := f.slots[start : start+len(args) : start+len(args)]
 		missing := false
-		for i, arg := range args {
-			v, err := arg.read(f)
+		for i := range args {
+			v, err := args[i].read(f)
 			if err != nil {
 				return nil, err
 			}
@@ -304,10 +304,21 @@ func (t *translator) extract(name, kind string, args []term) term {
 	if read == nil || !literal || len(args) == 2 && path == nil {
 		return t.invoke(kind, args, named(name, jsonCall))
 	}
+	// Validate a single field once. Leave invalid paths to execution so
+	// NULLs and skipped branches still suppress their errors.
+	var field string
+	if s, ok := path.(string); ok && strings.HasPrefix(s, "$.") {
+		if key, rest, err := pathStep(s[1:], false); err == nil && rest == "" {
+			field, path = key, nil
+		}
+	}
 	return term{kind: kind, run: func(*frame) (any, error) {
 		v, ok := read()
 		if !ok {
 			return nil, nil
+		}
+		if field != "" {
+			v = v.Get(field)
 		}
 		return jsonPathValue(name, v, path)
 	}}

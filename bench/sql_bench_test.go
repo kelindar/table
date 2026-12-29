@@ -45,6 +45,8 @@ func BenchmarkSQL(b *testing.B) {
 		want        int
 	}{
 		{"enum-group", "SELECT count(*) AS k FROM events GROUP BY label ORDER BY k DESC LIMIT 1", 334},
+		{"json-edit", "SELECT sum(CAST(json_extract(json_set(doc,'$.x',7),'$.x') AS INTEGER)) FROM events", 7000},
+		{"json-contains", `SELECT count(*) FROM events WHERE json_contains(doc,'{"x":42}')`, 1},
 		{"json-doc", "SELECT sum(CAST(json_extract(doc,'$.x') AS REAL)+CAST(json_extract(doc,'$.y') AS REAL)) FROM events", 999000},
 		{"json-math", "SELECT sum(CAST(json_extract(doc,'$.x') + json_extract(doc,'$.y') AS REAL)) FROM events", 999000},
 		{"filter-sum", "SELECT SUM(score) FROM items WHERE score >= 100", 494550},
