@@ -12,15 +12,15 @@ import (
 )
 
 func TestAccumulator(t *testing.T) {
-	a := aggregate{reducer: reducers.Lookup("sum"), kind: "integer", distinct: true}
+	a := aggregate{resultSpec: resultSpec{reducer: reducers.Lookup("sum"), kind: kindInteger}, distinct: true}
 	var s accumulator
 	meter := &limit.Meter{Options: limit.Options{MaxBufferedBytes: 96}}
-	assert.Nil(t, s.result(a))
+	assert.Nil(t, s.result(a.resultSpec))
 	for _, v := range []any{nil, int64(2), int64(2), int64(-1)} {
 		require.NoError(t, s.add(&a, input{Value: record.ScalarValue(v)}, meter))
 	}
 	assert.Equal(t, int64(96), meter.Memory, "only unique non-NULL inputs consume space")
-	assert.Equal(t, int64(1), s.result(a))
+	assert.Equal(t, int64(1), s.result(a.resultSpec))
 	assert.ErrorContains(t, s.add(&a, input{Value: record.ScalarValue(int64(math.MaxInt64))}, nil), "overflow")
 }
 
@@ -28,7 +28,7 @@ func TestStatistics(t *testing.T) {
 	for _, op := range []string{"sum", "avg", "total", "variance", "weighted_avg"} {
 		t.Run(op, func(t *testing.T) {
 			x := record.ScalarValue(math.MaxFloat64)
-			a := aggregate{reducer: reducers.Lookup(op), kind: kindNumber}
+			a := aggregate{resultSpec: resultSpec{reducer: reducers.Lookup(op), kind: kindNumber}}
 			var s accumulator
 			if op == "weighted_avg" {
 				require.NoError(t, s.pair(&a, x, record.Value{}))
@@ -58,10 +58,10 @@ func TestNumericInput(t *testing.T) {
 			return 1.5, n <= 0
 		}}}},
 		aggregates: []aggregate{
-			{reducer: reducers.Lookup("sum"), kind: kindInteger},
-			{reducer: reducers.Lookup("count"), kind: kindInteger},
-			{reducer: reducers.Lookup("count"), kind: kindInteger, input: -1},
-			{reducer: reducers.Lookup("count"), kind: kindInteger, input: 1},
+			{resultSpec: resultSpec{reducer: reducers.Lookup("sum"), kind: kindInteger}},
+			{resultSpec: resultSpec{reducer: reducers.Lookup("count"), kind: kindInteger}},
+			{resultSpec: resultSpec{reducer: reducers.Lookup("count"), kind: kindInteger}, input: -1},
+			{resultSpec: resultSpec{reducer: reducers.Lookup("count"), kind: kindInteger}, input: 1},
 		},
 		states: make([]accumulator, 4),
 	}

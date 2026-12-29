@@ -20,16 +20,21 @@ const (
 	kindBoolean = "boolean"
 )
 
-type aggregate struct {
+// Output expressions can share a sample set but request different percentiles.
+type resultSpec struct {
 	*reducer
-	kind              string
+	kind     string
+	quantile float64
+}
+
+type aggregate struct {
+	resultSpec
 	filter            int
 	source, separator string
 	input, key        int // -1 for absent inputs
 	distinct, nocase  bool
 	direct            inputKind // Update the accumulator without building a generic input.
 	order             int
-	quantile          float64
 }
 
 type accumulator struct {
@@ -88,7 +93,7 @@ func (s *accumulator) charge(a *aggregate, meter *limit.Meter, v input, size int
 	return nil
 }
 
-func (s *accumulator) result(a aggregate) any {
+func (s *accumulator) result(a resultSpec) any {
 	if s.count == 0 && !a.onEmpty {
 		return nil
 	}
@@ -192,7 +197,7 @@ func (s *accumulator) extremum(a *aggregate, v record.Value) {
 		s.Value = v
 	}
 }
-func finishJSON(s *accumulator, a aggregate) any {
+func finishJSON(s *accumulator, a resultSpec) any {
 	left, right := byte('['), byte(']')
 	if a.op == objectOp {
 		left, right = '{', '}'
@@ -204,7 +209,7 @@ func finishJSON(s *accumulator, a aggregate) any {
 	return result
 }
 
-func finishMoment(s *accumulator, a aggregate) any {
+func finishMoment(s *accumulator, a resultSpec) any {
 	b := s.buffer
 	if a.op == "corr" {
 		if b.xx == 0 || b.yy == 0 {
@@ -226,14 +231,14 @@ func finishMoment(s *accumulator, a aggregate) any {
 	return v
 }
 
-func finishWeighted(s *accumulator, a aggregate) any {
+func finishWeighted(s *accumulator, _ resultSpec) any {
 	if s.buffer.sum == 0 {
 		return nil
 	}
 	return s.Real / s.buffer.sum
 }
 
-func finishQuantile(s *accumulator, a aggregate) any {
+func finishQuantile(s *accumulator, a resultSpec) any {
 	samples := s.buffer.samples
 	if !s.buffer.sorted {
 		slices.Sort(samples)

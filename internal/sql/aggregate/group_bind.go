@@ -89,22 +89,12 @@ func (p *Plan) bindInputs() {
 	var low, high, scalar bool
 	for i := range p.aggregates {
 		a := &p.aggregates[i]
-		if a.distinct {
-			scalar = true
-			continue
+		if !a.distinct && slices.Contains([]inputKind{orderedInput, countInput, sumInput, countIfInput}, a.reducer.input) {
+			a.direct = a.reducer.input
 		}
-		switch a.reducer.input {
-		case orderedInput:
-			a.direct = orderedInput
-			low = low || a.op == "min"
-			high = high || a.op == "max"
-		case countInput:
-			a.direct = countInput
-		case sumInput, countIfInput:
-			a.direct, scalar = a.reducer.input, true
-		case anyInput, pairInput, quantileInput, jsonInput, concatInput:
-			scalar = true
-		}
+		low = low || a.op == "min"
+		high = high || a.op == "max"
+		scalar = scalar || a.direct != orderedInput && a.direct != countInput
 	}
 	if low && high && !scalar && len(p.keys) == 0 && len(p.filters) == 0 && len(p.inputs) == 1 && p.inputs[0].Number != nil && p.inputs[0].Name != "" {
 		p.block = &extremaBlock{read: p.inputs[0].Number}
@@ -211,7 +201,7 @@ type orderedAggregate struct {
 }
 
 func (p *Plan) aggregate(ctx context.Context, b Binder, c *ast.Call) (groupField, error) {
-	a := aggregate{reducer: reducers.Lookup(c.Name.Name), kind: kindInteger, input: -1, key: -1, distinct: c.Distinct.IsValid()}
+	a := aggregate{resultSpec: resultSpec{reducer: reducers.Lookup(c.Name.Name), kind: kindInteger}, input: -1, key: -1, distinct: c.Distinct.IsValid()}
 	order, err := a.bindCall(ctx, b, p, c)
 	if err != nil {
 		return groupField{}, err
@@ -234,11 +224,12 @@ func (p *Plan) aggregate(ctx context.Context, b Binder, c *ast.Call) (groupField
 		}
 	}
 	i := p.accumulator(a)
+	result := a.resultSpec
 	return groupField{Kind: a.kind, Read: func() any {
 		if p.counts != nil {
 			return p.counts[p.current]
 		}
-		return p.states[p.current*len(p.aggregates)+i].result(a)
+		return p.states[p.current*len(p.aggregates)+i].result(result)
 	}}, nil
 }
 

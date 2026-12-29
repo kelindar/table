@@ -27,7 +27,7 @@ type reducer struct {
 	onEmpty     bool
 	input       inputKind
 	step        func(*accumulator, *aggregate, input) error
-	finish      func(*accumulator, aggregate) any
+	finish      func(*accumulator, resultSpec) any
 }
 
 var reducers function.Registry[reducer]
@@ -50,7 +50,7 @@ func Nullable(name string) (bool, bool) {
 }
 
 func init() {
-	add := func(name, args, returns string, input inputKind, step func(*accumulator, *aggregate, input) error, finish func(*accumulator, aggregate) any) *reducer {
+	add := func(name, args, returns string, input inputKind, step func(*accumulator, *aggregate, input) error, finish func(*accumulator, resultSpec) any) *reducer {
 		reducers.Add(name, args, returns, reducer{op: name, returns: returns, input: input, step: step, finish: finish})
 		return reducers.Lookup(name)
 	}
@@ -83,10 +83,10 @@ func init() {
 		add(name, "number, number", "real", pairInput, nil, finishMoment)
 	}
 }
-func finishCount(s *accumulator, _ aggregate) any   { return s.count }
-func finishTotal(s *accumulator, _ aggregate) any   { return s.Real }
-func finishText(s *accumulator, _ aggregate) any    { return string(s.data) }
-func finishAverage(s *accumulator, _ aggregate) any { return s.Real / float64(s.count) }
+func finishCount(s *accumulator, _ resultSpec) any   { return s.count }
+func finishTotal(s *accumulator, _ resultSpec) any   { return s.Real }
+func finishText(s *accumulator, _ resultSpec) any    { return string(s.data) }
+func finishAverage(s *accumulator, _ resultSpec) any { return s.Real / float64(s.count) }
 
 const (
 	countOp    = "count"

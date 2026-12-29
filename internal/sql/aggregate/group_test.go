@@ -21,10 +21,14 @@ import (
 func TestGroupAllocations(t *testing.T) {
 	var score float64
 	p := Plan{
-		keys:       []record.Expression{{Kind: "integer", Integer: func(*table.RowReader) (int64, bool) { return int64(score) % 10, true }}},
-		inputs:     []inputSlot{{Expression: record.Expression{Kind: kindNumber, Number: func(*table.RowReader) (float64, bool) { return score, true }}}},
-		aggregates: []aggregate{{reducer: reducers.Lookup("count"), kind: "integer", input: -1}, {reducer: reducers.Lookup("sum"), kind: "number", input: 0}, {reducer: reducers.Lookup("max"), kind: "number", input: 0}},
-		scratch:    make([]record.Value, 2),
+		keys:   []record.Expression{{Kind: kindInteger, Integer: func(*table.RowReader) (int64, bool) { return int64(score) % 10, true }}},
+		inputs: []inputSlot{{Expression: record.Expression{Kind: kindNumber, Number: func(*table.RowReader) (float64, bool) { return score, true }}}},
+		aggregates: []aggregate{
+			{resultSpec: resultSpec{reducer: reducers.Lookup("count"), kind: kindInteger}, input: -1},
+			{resultSpec: resultSpec{reducer: reducers.Lookup("sum"), kind: kindNumber}, input: 0},
+			{resultSpec: resultSpec{reducer: reducers.Lookup("max"), kind: kindNumber}, input: 0},
+		},
+		scratch: make([]record.Value, 2),
 	}
 	for i := range 10 {
 		score = float64(i)
@@ -49,10 +53,10 @@ func TestExtrema(t *testing.T) {
 	p := Plan{
 		inputs: []inputSlot{{Expression: record.Expression{Name: "score", Kind: kindNumber, Number: func(*table.RowReader) (float64, bool) { return float64(score), score != 0 }}}},
 		aggregates: []aggregate{
-			{reducer: reducers.Lookup("min"), kind: "number"},
-			{reducer: reducers.Lookup("max"), kind: "number"},
-			{reducer: reducers.Lookup("count")},
-			{reducer: reducers.Lookup("count"), input: -1},
+			{resultSpec: resultSpec{reducer: reducers.Lookup("min"), kind: kindNumber}},
+			{resultSpec: resultSpec{reducer: reducers.Lookup("max"), kind: kindNumber}},
+			{resultSpec: resultSpec{reducer: reducers.Lookup("count")}},
+			{resultSpec: resultSpec{reducer: reducers.Lookup("count")}, input: -1},
 		},
 		states: make([]accumulator, 4),
 	}
@@ -175,6 +179,7 @@ func TestReductions(t *testing.T) {
 		"arg_min(n,tag),arg_max(n,tag)":                                      {int64(1), int64(3)},
 		"min(n),max(n),arg_min(n,n),arg_max(n,n)":                            {int64(1), int64(3), int64(1), int64(3)},
 		"mode(label COLLATE nocase),max(label COLLATE nocase)":               {"x", "x"},
+		"percentile_disc(n,1),percentile(n,75),median(n)":                    {3.0, 2.5, 2.0},
 		"median(n),percentile(n,25),percentile_disc(n,0)":                    {2.0, 1.5, 1.0},
 		"variance(n),var_pop(n),covar_pop(n,price),covar_samp(n,price)":      {2.0 / 3, 2.0 / 3, 1.0 / 3, 0.5},
 		"stddev_samp(n),var_samp(n),covar_samp(n,n),weighted_avg(n,n)":       {1.0, 1.0, 1.0, 14.0 / 6.0},

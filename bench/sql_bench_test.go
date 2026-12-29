@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/kelindar/table"
+	engine "github.com/kelindar/table/internal/sql"
 	tablesql "github.com/kelindar/table/sql"
 	"github.com/stretchr/testify/require"
 )
@@ -115,6 +116,19 @@ func BenchmarkSQL(b *testing.B) {
 			}
 		})
 	}
+	b.Run("bind-aggregates", func(b *testing.B) {
+		// Parse once, skip Prepare to bind fresh reducers on each point query.
+		e := &engine.Engine{Store: store}
+		stmt, err := engine.Parse("SELECT count(*),sum(score),avg(score) FROM items WHERE _id='" + id + "'")
+		require.NoError(b, err)
+		b.ReportAllocs()
+		for b.Loop() {
+			out, err := stmt.Run(ctx, e, nil, true)
+			if err != nil || len(out.Values) != 3 || out.Values[0] != int64(1) || out.Values[1] != 999.0 || out.Values[2] != 999.0 {
+				b.Fatal(out.Values, err)
+			}
+		}
+	})
 	b.Run("adhoc", func(b *testing.B) {
 		b.ReportAllocs()
 		var count int
