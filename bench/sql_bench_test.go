@@ -83,6 +83,7 @@ func BenchmarkSQL(b *testing.B) {
 		{"changing", "SELECT COUNT(*) FROM items WHERE score * 2 >= ?", 100},
 		{"group-top", "SELECT score FROM items GROUP BY score ORDER BY score DESC LIMIT 1", 999},
 		{"repeated", "SELECT SUM(score*score + score*score) FROM items", 665667000},
+		{"self-divide", "SELECT SUM(score/score) FROM items", 999},
 		{"conditional", "SELECT COUNT(*) FILTER (WHERE score >= 900) FROM items", 100},
 		{"json", "SELECT json_extract(json_set('{}', '$.n', 42),'$.n')", 42},
 	} {

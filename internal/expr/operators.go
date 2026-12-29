@@ -109,33 +109,29 @@ func (t *translator) binary(n *sql.BinaryExpr) (term, error) {
 			return term{kind: kindBoolean, eval: eval}, nil
 		}
 		v, binding := t.share(a)
-		left, err := t.operation(sql.GE, v, lo)
+		left, err := comparison(sql.GE, v, lo, false)
 		if err != nil {
 			return term{}, err
 		}
-		right, err := t.operation(sql.LE, v, hi)
+		right, err := comparison(sql.LE, v, hi, false)
 		if err != nil {
 			return term{}, err
 		}
 		result := logic(sql.AND, n.Op == sql.NOTBETWEEN, left, right)
 		return binding.wrap(result), nil
 	}
-	b, err := t.translate(n.Y)
-	if err != nil {
-		return term{}, err
-	}
-	op := n.Op
+	// Bind identical numeric subtrees once. Positional arguments and
+	// native vector calls are deliberately excluded by sameNumeric.
 	_, literal := a.literal()
-	if literal || a.kind != b.kind || (op != sql.PLUS && op != sql.MINUS && op != sql.STAR) || !sameNumeric(n.X, n.Y) {
-		return t.operation(op, a, b)
+	reuse := !literal && (numeric(a.kind) || a.kind == kindScalar) && sameNumeric(n.X, n.Y)
+	b := a
+	if !reuse {
+		b, err = t.translate(n.Y)
+		if err != nil {
+			return term{}, err
+		}
 	}
-	if a.kind == kindScalar {
-		return boxedOp(op, kindScalar, a, b, true), nil
-	}
-	if eval := fuse(op, a.kind, a, b, true); eval != nil {
-		return term{kind: a.kind, eval: eval}, nil
-	}
-	return t.operation(op, a, b)
+	return t.operation(n.Op, a, b, reuse)
 }
 
 func coerce(kind string, b term) (term, error) {
@@ -182,7 +178,7 @@ func comparisonOperand(a, b term) (term, error) {
 	return coerce(a.kind, b)
 }
 
-func (t *translator) operation(op sql.Token, a, b term) (term, error) {
+func (t *translator) operation(op sql.Token, a, b term, reuse bool) (term, error) {
 	switch op {
 	case sql.JSON_EXTRACT_JSON:
 		return t.extract("->", kindJSON, []term{a, b}), nil
@@ -198,21 +194,21 @@ func (t *translator) operation(op sql.Token, a, b term) (term, error) {
 	case sql.LIKE, sql.NOTLIKE, sql.MATCH, sql.NOTMATCH, sql.GLOB, sql.NOTGLOB, sql.REGEXP, sql.NOTREGEXP:
 		return t.like(op, a, b, "")
 	case sql.BITAND, sql.BITOR, sql.LSHIFT, sql.RSHIFT, sql.PLUS, sql.MINUS, sql.STAR, sql.SLASH, sql.REM:
-		return t.mathOp(op, a, b)
+		return mathOp(op, a, b, reuse)
 	case sql.CONCAT:
 		return t.concat(a, b)
 	case sql.EQ, sql.NE, sql.GE, sql.GT, sql.LE, sql.LT:
-		return t.comparison(op, a, b)
+		return comparison(op, a, b, reuse)
 	}
 	return term{}, fmt.Errorf("unsupported SQL operator %s", op)
 }
 
-func (t *translator) comparison(op sql.Token, a, b term) (term, error) {
+func comparison(op sql.Token, a, b term, reuse bool) (term, error) {
 	b, err := comparisonOperand(a, b)
 	if err != nil {
 		return term{}, err
 	}
-	return t.combine(op, kindBoolean, a, b), nil
+	return combine(op, kindBoolean, a, b, reuse), nil
 }
 
 func (t *translator) concat(a, b term) (term, error) {
@@ -222,28 +218,28 @@ func (t *translator) concat(a, b term) (term, error) {
 	if a.kind != kindText || b.kind != kindText {
 		return term{}, fmt.Errorf("concatenation requires text")
 	}
-	return t.combine(sql.CONCAT, kindText, a, b), nil
+	return boxedOp(sql.CONCAT, kindText, a, b, false), nil
 }
 
-func (t *translator) mathOp(op sql.Token, a, b term) (term, error) {
+func mathOp(op sql.Token, a, b term, reuse bool) (term, error) {
 	switch op {
 	case sql.BITAND, sql.BITOR, sql.LSHIFT, sql.RSHIFT:
 		if !a.accepts(kindInteger) || !b.accepts(kindInteger) {
 			return term{}, fmt.Errorf("bitwise operators require integers")
 		}
-		return t.combine(op, kindInteger, a, b), nil
+		return combine(op, kindInteger, a, b, reuse), nil
 	}
 	switch {
 	case dynamicPair(a, b):
-		return boxedOp(op, kindScalar, a, b, false), nil
+		return boxedOp(op, kindScalar, a, b, reuse), nil
 	case !a.arithmetic() || !b.arithmetic():
 		return term{}, fmt.Errorf("%s requires numeric values", op)
 	case a.accepts(kindInteger) && b.accepts(kindInteger) && op != sql.SLASH:
-		return t.combine(op, kindInteger, a, b), nil
+		return combine(op, kindInteger, a, b, reuse), nil
 	case op == sql.REM:
 		return term{}, fmt.Errorf("remainder requires integers")
 	default:
-		return t.combine(op, kindNumber, a, b), nil
+		return combine(op, kindNumber, a, b, reuse), nil
 	}
 }
 
@@ -251,13 +247,13 @@ func dynamicPair(a, b term) bool        { return a.kind == kindScalar || b.kind 
 func (v term) accepts(kind string) bool { return v.kind == kind || v.kind == kindNull }
 func (v term) arithmetic() bool         { return numeric(v.kind) || v.kind == kindNull }
 
-func (t *translator) combine(op sql.Token, kind string, a, b term) term {
-	v := term{kind: kind, eval: fuse(op, kind, a, b, false)}
+func combine(op sql.Token, kind string, a, b term, reuse bool) term {
+	v := term{kind: kind, eval: fuse(op, kind, a, b, reuse)}
 	if v.eval == nil {
 		if kind == kindBoolean {
 			return term{kind: kind, eval: compareStep(op, a, b, false)}
 		}
-		return boxedOp(op, kind, a, b, false)
+		return boxedOp(op, kind, a, b, reuse)
 	}
 	if a.eval == nil && b.eval == nil && a.run == nil && b.run == nil {
 		if x, err := v.boxed(nil); err == nil && x != nil {

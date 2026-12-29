@@ -192,7 +192,7 @@ func membership[T comparable](a term, items []term, negate bool, read func(*fram
 func (t *translator) identity(op sql.Token, a, b term) (term, error) {
 	// IS TRUE and IS FALSE test numeric truth rather than equality to 1 or 0.
 	if _, literal := b.literal(); literal && b.kind == kindBoolean && numeric(a.kind) {
-		a = t.combine(sql.NE, kindBoolean, a, term{kind: kindInteger, value: int64(0)})
+		a = combine(sql.NE, kindBoolean, a, term{kind: kindInteger, value: int64(0)}, false)
 	}
 	if a.kind != kindNull && b.kind != kindNull {
 		var err error
@@ -354,7 +354,7 @@ func (t *translator) rowComparison(op sql.Token, parts []term, n int) (term, err
 	if op == sql.EQ || op == sql.NE {
 		matches := make([]term, n)
 		for i := range n {
-			eq, err := t.operation(sql.EQ, parts[i], parts[i+n])
+			eq, err := comparison(sql.EQ, parts[i], parts[i+n], false)
 			if err != nil {
 				return term{}, err
 			}
@@ -378,7 +378,7 @@ func (t *translator) rowComparison(op sql.Token, parts []term, n int) (term, err
 			steps[i] = compareStep(0, a, right, false)
 		}
 	}
-	last, err := t.comparison(op, parts[n-1], parts[2*n-1])
+	last, err := comparison(op, parts[n-1], parts[2*n-1], false)
 	if err != nil {
 		return term{}, err
 	}

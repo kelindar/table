@@ -102,7 +102,10 @@ func fuse(op sql.Token, kind string, a, b term, reuse bool) evaluator {
 		return nil
 	}
 	left, l := a.operand()
-	right, r := b.operand()
+	right, r := left, l
+	if !reuse {
+		right, r = b.operand()
+	}
 	if left == nil && !l.valid || right == nil && !r.valid {
 		return nil
 	}
