@@ -70,12 +70,24 @@ func combine(ctx context.Context, op *ast.SelectStatement, a, b Result, m *limit
 		return a, nil
 	}
 	set := rowSet{op: op, seen: make(map[string]struct{}), meter: m}
+	// Both stages own their buffers. Compact the first emitted side in
+	// place: UNION starts on the right, INTERSECT and EXCEPT on the left.
 	left := a.Values
-	a.Values = nil
+	storage := left
+	if op.Union.IsValid() {
+		storage = b.Values
+	}
+	a.Values = storage[:0]
 	if err := set.merge(ctx, &a, b.Values, true); err != nil {
 		return Result{}, err
 	}
 	err := set.merge(ctx, &a, left, false)
+	// Keep empty results nil and release oversized buffers for sparse results.
+	if len(a.Values) <= len(storage)/4 {
+		a.Values = append([]any(nil), a.Values...)
+	} else if len(a.Values) < len(storage) {
+		clear(storage[len(a.Values):])
+	}
 	return a, err
 }
 
