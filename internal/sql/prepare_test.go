@@ -180,6 +180,9 @@ func TestGroupReuse(t *testing.T) {
 				out, err := stmt.Run(ctx, e, args, true)
 				require.NoError(t, err)
 				assert.Equal(t, tc.results[i%2], out.Values)
+				if out.Release != nil {
+					out.Release()
+				}
 			}
 		})
 	}

@@ -89,3 +89,33 @@ func TestRowMetadata(t *testing.T) {
 		require.Equal(t, tc.scan, r.ColumnTypeScanType(1))
 	}
 }
+
+// Buffered rows stay private through partial reads, overlapping queries and Close.
+func TestGroupRows(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE samples(n INTEGER)")
+	mustRun(t, e, "INSERT INTO samples(n) VALUES(1),(2),(3)")
+	stmt := mustPrepare(t, "SELECT n, SUM(n) FROM samples WHERE n >= ? GROUP BY n ORDER BY n")
+	open := func(start int64) driver.Rows {
+		r, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: start}}, true)
+		require.NoError(t, err)
+		require.NotNil(t, r.Release)
+		return stmt.Rows(r)
+	}
+	a, b := open(1), open(2)
+	dest := make([]driver.Value, 2)
+	check := func(r driver.Rows, n int64) {
+		require.NoError(t, r.Next(dest))
+		require.Equal(t, []driver.Value{n, n}, dest)
+	}
+	check(a, 1)
+	check(b, 2)
+	require.NoError(t, a.Close())
+	c := open(3)
+	check(b, 3)
+	require.ErrorIs(t, b.Next(dest), io.EOF)
+	require.NoError(t, b.Close())
+	check(c, 3)
+	require.ErrorIs(t, c.Next(dest), io.EOF)
+	require.NoError(t, c.Close())
+}

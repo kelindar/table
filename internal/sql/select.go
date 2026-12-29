@@ -281,6 +281,7 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 	reuse := cache != nil && cache.projection.out.Columns != nil
 	if reuse {
 		s.projection = cache.projection
+		cache.projection.out.Values = nil // Transfer the empty buffer, even on error.
 	} else if err := s.project(ctx, b, n, stmt); err != nil {
 		return nil, err
 	}

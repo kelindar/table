@@ -37,7 +37,7 @@ func (p *Plan) Finish(ctx context.Context, out record.Result, offset, limit int)
 		clear(p.index.multi)
 		p.index.missing = 0
 	}
-	out.Values = make([]any, 0, size*len(p.fields))
+	out.Values = slices.Grow(out.Values[:0], size*len(p.fields))
 	for i := range p.Rows {
 		if err := ctx.Err(); err != nil {
 			return record.Result{}, err

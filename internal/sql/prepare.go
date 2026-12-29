@@ -146,6 +146,10 @@ func (b *binder) rowReader() *table.RowReader {
 }
 
 func (e *execution) reset() {
+	if e.release != nil {
+		e.release()
+		e.release = nil
+	}
 	e.stream.reset()
 	e.binding = binder{}
 	e.reader.Reset(table.Row{})
@@ -281,22 +285,28 @@ func (s *Statement) execute(ctx context.Context, b binder, t *table.Table) (Resu
 	state.binding = b
 	out, err := s.dispatch(ctx, &state.binding, t)
 	if out.Next == nil || err != nil {
+		// Drop group state immediately, even for a small LIMIT over many
+		// groups. Only the output slots stay live through Rows.Close.
 		state.reset()
-		s.pool.Put(state)
-	} else {
-		state.release = out.Release
-		if state.recycle == nil {
-			pool := s.pool
-			state.recycle = func() {
-				if state.release != nil {
-					state.release()
-					state.release = nil
-				}
-				state.reset()
-				pool.Put(state)
-			}
+		if err != nil || state.projection.groups == nil || b.meter != nil || len(out.Values) == 0 || cap(out.Values) > 4096 {
+			s.pool.Put(state)
+			return out, err
 		}
-		out.Release = state.recycle
+		state.projection.out.Values = out.Values
 	}
+	state.release = out.Release
+	if state.recycle == nil {
+		pool := s.pool
+		state.recycle = func() {
+			if values := state.projection.out.Values; values != nil {
+				clear(values)
+				state.projection.out.Values = values[:0]
+			} else {
+				state.reset()
+			}
+			pool.Put(state)
+		}
+	}
+	out.Release = state.recycle
 	return out, err
 }
