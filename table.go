@@ -43,6 +43,7 @@ type Table struct {
 	known         map[string]segmentState // last listing or local upload generation
 	generation    uint64
 	clock         stamp
+	sleepUntil    atomic.Int64 // Sleeping sweep relative to store.started, zero while active.
 	lastUsed      atomic.Int64 // elapsed nanoseconds since store.started.
 	lastRefresh   time.Time
 	refreshErr    error
@@ -188,12 +189,11 @@ func (t *Table) replaceRows(records map[string]recordState, index row.Index) {
 // tail need copying. Readers share this view until the next mutation.
 type readView struct {
 	snapshotRows
-	base      *orderedIndex
+	base      orderPair
 	changed   map[string]struct{}
 	orderMu   sync.Mutex
 	requested string
-	order     *orderedIndex
-	previous  *orderedIndex
+	orderPair
 }
 
 type snapshotRows struct {

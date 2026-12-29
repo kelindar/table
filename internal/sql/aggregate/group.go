@@ -318,7 +318,7 @@ func (p *Plan) Add(row *table.RowReader) error {
 // bounded scratch for a subsequent execution of this prepared statement.
 func (p *Plan) Reset() {
 	if p.block != nil {
-		p.block.n = 0
+		p.block.n, p.block.rows = 0, 0
 	}
 	p.err = nil
 	p.distinctInts = nil
@@ -383,10 +383,10 @@ func (p *Plan) Init(m *limit.Meter) error {
 	if len(p.keys) > 0 && len(p.aggregates) == 1 && p.aggregates[0].input < 0 && p.aggregates[0].filter == 0 && p.counts == nil {
 		p.counts = make([]int64, 0)
 	}
-	if p.block == nil && p.canBatch() {
+	p.numeric = p.canReduceNumeric()
+	if p.numeric && p.block == nil && p.canBatch() {
 		p.block = new(extremaBlock)
 	}
-	p.numeric = p.block == nil && p.canReduceNumeric()
 	if p.Rows > 0 {
 		return m.Group(p.Rows, int64(96*len(p.aggregates)))
 	}
@@ -424,19 +424,15 @@ func (p *Plan) canReduceNumeric() bool {
 // Decode on first use so rejected filters skip their inputs and matching
 // reducers share the same value, including NULL.
 func (p *Plan) value(row *table.RowReader, slot int) *record.Value {
-	if !p.loaded[slot] {
-		p.decode(row, slot)
+	v := &p.scratch[len(p.keys)+slot]
+	if p.loaded[slot] {
+		return v
 	}
-	return &p.scratch[len(p.keys)+slot]
-}
-
-func (p *Plan) decode(row *table.RowReader, slot int) {
-	f, v := &p.inputs[slot], &p.scratch[len(p.keys)+slot]
+	p.loaded[slot] = true
+	f := &p.inputs[slot]
 	switch {
-	case p.numeric && f.Integer != nil:
-		v.Int, v.Valid = f.Integer(row)
 	case p.numeric:
-		v.Real, v.Valid = f.Number(row)
+		*v = f.Borrow(row)
 	case len(p.orders) > 0 && f.DirectText():
 		// Ordered groups retain their text until sorting.
 		s, ok := row.BorrowText(f.Name)
@@ -444,7 +440,7 @@ func (p *Plan) decode(row *table.RowReader, slot int) {
 	default:
 		*v = record.ReadValue(*f, row)
 	}
-	p.loaded[slot] = true
+	return v
 }
 
 func (s *accumulator) addNumeric(a *aggregate, v *record.Value) error {
@@ -458,7 +454,8 @@ func (s *accumulator) addNumeric(a *aggregate, v *record.Value) error {
 	case a.reducer.input == numericInput:
 		return s.sum(a, v)
 	default:
-		return addExtremum(s, a, input{Value: *v})
+		s.extremum(a, *v)
+		return nil
 	}
 }
 

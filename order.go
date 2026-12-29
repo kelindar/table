@@ -63,12 +63,25 @@ func (v *snapshotRows) id(loc location) string {
 // Track only distinct IDs since the last full sort. A cursor owns an
 // immutable copy of the edits and never follows a chain of older indexes.
 type orderDelta struct {
-	base *orderedIndex
+	base orderPair
 	ids  map[string]struct{}
 	view atomic.Pointer[readView]
 }
 
-const maxOrderEdits = 128
+// Retain both immutable orderings while writes accumulate in one shared delta.
+type orderPair struct{ order, previous *orderedIndex }
+
+func (p orderPair) find(q *column.Seek) *orderedIndex {
+	if p.order.matches(q) {
+		return p.order
+	}
+	if p.previous.matches(q) {
+		return p.previous
+	}
+	return nil
+}
+
+const minOrderEdits = 128
 
 // Called under the row write lock. A concurrent build can finish for its
 // own reader, but writers never wait for it.
@@ -77,15 +90,16 @@ func (t *Table) changeOrder(id string) {
 		// Remember demand across mutations. The new snapshot still builds
 		// from its own rows, even if every request follows a write.
 		t.orderHint = v.requested
-		if idx := v.order; idx != nil && idx.base == nil {
-			t.ordered = &orderDelta{base: idx, ids: make(map[string]struct{})}
+		if v.order != nil {
+			t.ordered = &orderDelta{base: v.orderPair, ids: make(map[string]struct{})}
 		}
 		v.orderMu.Unlock()
 	}
 	if d := t.ordered; d != nil {
 		d.view.Store(nil)
 		d.ids[id] = struct{}{}
-		if len(d.ids) > maxOrderEdits {
+		// Bound re-sorting work on every read while amortizing large rebuilds.
+		if len(d.ids) > min(2048, max(minOrderEdits, t.columns.Visible/256)) {
 			t.ordered = nil
 		}
 	}
@@ -122,7 +136,7 @@ func (t *Table) orderedCursor(ctx context.Context, q *column.Seek) (func() (Row,
 	}
 	var v *readView
 	count := t.columns.Visible
-	if d := t.ordered; d != nil && d.base.matches(q) {
+	if d := t.ordered; d != nil && d.base.find(q) != nil {
 		v = d.capture(t)
 		count = len(v.delta)
 	} else {
@@ -145,20 +159,18 @@ func (v *readView) indexFor(ctx context.Context, t *Table, q *column.Seek, count
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	idx := v.order
-	if idx.matches(q) {
+	if idx := v.find(q); idx != nil {
+		if idx != v.order {
+			v.order, v.previous = idx, v.order
+		}
 		return idx, nil
 	}
-	if v.previous.matches(q) {
-		v.order, v.previous = v.previous, v.order
-		return v.order, nil
-	}
 	// A nil cursor tells the requesting planner to keep its scan plan.
-	if v.base == nil && q.Probe && !t.historical && v.requested != q.Field {
+	if v.base.order == nil && q.Probe && !t.historical && v.requested != q.Field {
 		v.requested = q.Field
 		return nil, nil
 	}
-	idx = &orderedIndex{snapshotRows: v.snapshotRows, base: v.base, changed: v.changed}
+	idx := &orderedIndex{snapshotRows: v.snapshotRows, base: v.base.find(q), changed: v.changed}
 	idx.prefix = q.Prefix
 	idx.field, idx.reverseID, idx.nullsHigh = q.Field, q.ReverseID, q.NullsHigh
 	if q.Text {

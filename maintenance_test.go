@@ -68,10 +68,12 @@ func TestIdlePolling(t *testing.T) {
 	mustRead(ctx, t, items, row.ID())
 	poll(0)
 	hibernateTable(ctx, t, items)
+	require.Greater(t, items.sleepUntil.Load(), int64(time.Since(store.started)))
 	items.sweepAt = time.Now().Add(-time.Hour)
 	poll(0)
 	mustRead(ctx, t, items, row.ID())
 	require.True(t, items.sweepDue(false))
+	require.Zero(t, items.sleepUntil.Load())
 }
 
 func TestCompactBacklog(t *testing.T) {
@@ -176,6 +178,7 @@ func TestRemoteRelease(t *testing.T) {
 			b := openShards(t, server.URL())
 			hibernateTable(ctx, t, b)
 			require.NoError(t, b.Unpin(ctx, v))
+			require.Zero(t, b.sleepUntil.Load())
 			require.Len(t, server.ListObjects(a.key("segments/")), 1)
 			switch runner {
 			case "active peer":
@@ -289,6 +292,9 @@ func TestRefreshFairness(t *testing.T) {
 			}
 			s.opened = append(s.opened, a)
 		}
+		sleeping := &Table{store: s, id: "fast", storageGate: wait.NewGate(), records: make(map[string]recordState)}
+		sleeping.sleepUntil.Store(int64(time.Hour))
+		s.opened = append(s.opened, sleeping)
 		go s.maintain()
 		synctest.Wait()
 		for i := range 3 {
@@ -500,14 +506,20 @@ func BenchmarkTenants(b *testing.B) {
 		t.pollDelay, t.skipPolls = 60, i%60
 	}
 	before := s.Stats()
+	dispatched := 0
 	for b.Loop() {
+		now := int64(time.Since(s.started))
 		for i, t := range s.opened {
 			if i < active {
 				t.touch()
 			}
-			t.maintain(ctx)
+			if t.sleepUntil.Load() <= now {
+				dispatched++
+				t.maintain(ctx)
+			}
 		}
 	}
+	b.ReportMetric(float64(dispatched)/float64(b.N), "dispatches/pass")
 	after := s.Stats()
 	b.ReportMetric(float64(heap)/float64(n), "heap-B/table")
 	b.ReportMetric(float64(after.Lists-before.Lists)/float64(b.N), "lists/pass")

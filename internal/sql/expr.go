@@ -32,13 +32,13 @@ const (
 
 // Bind arguments in SQL text order, before entering any scan or write callback.
 type binder struct {
-	seek, group string
-	key         scanKey
-	meter       *limit.Meter
-	match       record.Predicate
-	filters     []column.Filter
-	push        bool
-	reader      *table.RowReader
+	shared  string
+	key     scanKey
+	meter   *limit.Meter
+	match   record.Predicate
+	filters []column.Filter
+	push    bool
+	reader  *table.RowReader
 	// Compiled scalar readers borrow the row only while their runner executes.
 	current       *table.RowReader
 	evalErr       error
@@ -101,6 +101,24 @@ func read[T any](name, kind string) record.Expression {
 	}}
 }
 
+// A predicate and its leading order or group key share a typed read.
+// accept clears the key on each row, including after a rejected predicate.
+func numericColumn[T codec.BoundInteger | codec.BoundReal, V int64 | float64](b *binder, name string, dst *V) func(*table.RowReader) (V, bool) {
+	if b.shared != name || name == "" {
+		return func(r *table.RowReader) (V, bool) {
+			n, ok := r.Get[T](name)
+			return V(n), ok
+		}
+	}
+	return func(r *table.RowReader) (V, bool) {
+		if b.key.name == "" {
+			n, ok := r.Get[T](name)
+			b.key.name, *dst, b.key.value.Valid = name, V(n), ok
+		}
+		return *dst, b.key.value.Valid
+	}
+}
+
 func (b *binder) field(name string) (record.Expression, error) {
 	if b.catalog != nil {
 		return b.catalog.field(name)
@@ -112,20 +130,7 @@ func (b *binder) field(name string) (record.Expression, error) {
 	case typ == "TEXT":
 		return read[string](name, "text"), nil
 	case typ == "INTEGER":
-		// The predicate and the group share one integer until accept advances.
-		if b.group == name {
-			return record.Expression{Name: name, Kind: kindInteger, Integer: func(r *table.RowReader) (int64, bool) {
-				if b.key.name == "" {
-					n, ok := r.Get[codec.BoundInteger](name)
-					b.key.name, b.key.value.Int, b.key.value.Valid = name, int64(n), ok
-				}
-				return b.key.value.Int, b.key.value.Valid
-			}}, nil
-		}
-		return record.Expression{Name: name, Kind: kindInteger, Integer: func(r *table.RowReader) (int64, bool) {
-			n, ok := r.Get[codec.BoundInteger](name)
-			return int64(n), ok
-		}}, nil
+		return record.Expression{Name: name, Kind: kindInteger, Integer: numericColumn[codec.BoundInteger](b, name, &b.key.value.Int)}, nil
 	case typ == "BOOLEAN":
 		return read[bool](name, "boolean"), nil
 	case typ == "BLOB":
@@ -133,10 +138,7 @@ func (b *binder) field(name string) (record.Expression, error) {
 	case typ == "JSON":
 		return read[[]byte](name, "json"), nil
 	case typ == "REAL":
-		return record.Expression{Name: name, Kind: kindNumber, Number: func(r *table.RowReader) (float64, bool) {
-			n, ok := r.Get[codec.BoundReal](name)
-			return float64(n), ok
-		}}, nil
+		return record.Expression{Name: name, Kind: kindNumber, Number: numericColumn[codec.BoundReal](b, name, &b.key.value.Real)}, nil
 	case typ == "DATETIME":
 		return read[time.Time](name, "date"), nil
 	case strings.HasPrefix(typ, "VECTOR"):
@@ -265,9 +267,6 @@ func (b *binder) compareColumn(ctx context.Context, n *ast.BinaryExpr) (record.P
 	if err != nil || !expr.Compatible(kind, target.Kind) {
 		return nil, fmt.Errorf("incompatible comparison for %q", col.Name)
 	}
-	if b.seek != "" && b.seek == col.Name && kind == target.Kind && (col.Integer != nil || col.Number != nil || col.DirectText()) {
-		return b.key.filter(col, n.Op, value), nil
-	}
 	if text, ok := value.(string); ok && b.catalog == nil {
 		return b.textFilter(col.Name, n.Op, text), nil
 	}
@@ -281,20 +280,12 @@ type scanKey struct {
 	value record.Value
 }
 
-func (k *scanKey) read(col *record.Expression, r *table.RowReader) *record.Value {
+func (k *scanKey) text(r *table.RowReader, name string) (string, bool) {
 	if k.name == "" {
-		k.name, k.value = col.Name, col.Borrow(r)
+		k.name = name
+		k.value.Text, k.value.Valid = record.Text(r, name)
 	}
-	return &k.value
-}
-
-func (k *scanKey) filter(col record.Expression, op ast.Token, value any) record.Predicate {
-	target := record.ScalarValue(value)
-	target.Tag = 0 // Direct columns have a fixed type and omit the tag.
-	return func(r *table.RowReader) bool {
-		v := k.read(&col, r)
-		return v.Valid && expr.Compare(op, record.Direction{}.Compare(v, &target), 0)
-	}
+	return k.value.Text, k.value.Valid
 }
 
 // Compare documents in the same key order used by stored JSON cells.
@@ -316,6 +307,12 @@ func jsonTarget(name string, value any) ([]byte, error) {
 }
 
 func (b *binder) textFilter(name string, op ast.Token, text string) record.Predicate {
+	if b.shared == name && name != "" {
+		return func(r *table.RowReader) bool {
+			v, ok := b.key.text(r, name)
+			return ok && expr.Compare(op, v, text)
+		}
+	}
 	if (op == ast.EQ || op == ast.NE) && strings.HasPrefix(b.schema[name], "TEXT CHECK") {
 		return func(r *table.RowReader) bool {
 			same, ok := r.TextEqual(name, text)
@@ -483,18 +480,7 @@ func (b *binder) input(ctx context.Context, leaf ast.Expr) (expr.Input, error) {
 	if err != nil {
 		return expr.Input{}, err
 	}
-	shared := b.seek != "" && b.seek == f.Name
 	switch {
-	case shared && f.Integer != nil:
-		return expr.Input{Kind: f.Kind, Integer: func() (int64, bool) {
-			v := b.key.read(&f, b.current)
-			return v.Int, v.Valid
-		}}, nil
-	case shared && f.Number != nil:
-		return expr.Input{Kind: f.Kind, Real: func() (float64, bool) {
-			v := b.key.read(&f, b.current)
-			return v.Real, v.Valid
-		}}, nil
 	case f.Number != nil:
 		return expr.Input{Kind: f.Kind, Real: func() (float64, bool) { return f.Number(b.current) }}, nil
 	case f.Integer != nil:
@@ -503,10 +489,9 @@ func (b *binder) input(ctx context.Context, leaf ast.Expr) (expr.Input, error) {
 	in := expr.Input{Kind: f.Kind, Collation: b.Source().ColumnCollation(leaf), Read: func() any { return f.Read(b.current) }}
 	name := f.Name
 	switch {
-	case shared && f.DirectText():
+	case b.shared == name && f.DirectText():
 		in.Text = func() (string, bool) {
-			v := b.key.read(&f, b.current)
-			return v.Text, v.Valid
+			return b.key.text(b.current, name)
 		}
 	case b.catalog == nil && f.Kind == "json" && name != "":
 		in.Document = func() (gjson.Result, bool) { return b.current.Get[gjson.Result](name) }

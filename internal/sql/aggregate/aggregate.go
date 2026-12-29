@@ -187,11 +187,15 @@ func (s *accumulator) sum(a *aggregate, v *record.Value) error {
 	return nil
 }
 func addExtremum(s *accumulator, a *aggregate, v input) error {
-	order := record.Direction{Desc: a.op == "max", NoCase: a.nocase, NullsLast: true}
-	if order.Compare(&v.Value, &s.Value) < 0 {
-		s.Value = v.Value
-	}
+	s.extremum(a, v.Value)
 	return nil
+}
+
+func (s *accumulator) extremum(a *aggregate, v record.Value) {
+	order := record.Direction{Desc: a.op == "max", NoCase: a.nocase, NullsLast: true}
+	if order.Compare(&v, &s.Value) < 0 {
+		s.Value = v
+	}
 }
 func finishJSON(s *accumulator, a aggregate) any {
 	left, right := byte('['), byte(']')
