@@ -25,7 +25,7 @@ func TestAccumulator(t *testing.T) {
 }
 
 func TestStatistics(t *testing.T) {
-	for _, op := range []string{"sum", "variance", "weighted_avg"} {
+	for _, op := range []string{"sum", "avg", "total", "variance", "weighted_avg"} {
 		t.Run(op, func(t *testing.T) {
 			x := record.ScalarValue(math.MaxFloat64)
 			a := aggregate{reducer: reducers.Lookup(op), kind: kindNumber}
@@ -35,11 +35,14 @@ func TestStatistics(t *testing.T) {
 				assert.ErrorContains(t, s.pair(&a, x, x), "non-finite")
 				return
 			}
+			if op == "total" {
+				x.Real = -x.Real
+			}
 			require.NoError(t, s.add(&a, input{Value: x}, nil))
 			if op == "variance" {
 				x.Real = -x.Real
 			}
-			assert.ErrorContains(t, s.add(&a, input{Value: x}, nil), "non-finite")
+			assert.EqualError(t, s.add(&a, input{Value: x}, nil), "non-finite "+op)
 		})
 	}
 }

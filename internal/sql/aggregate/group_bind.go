@@ -85,35 +85,31 @@ func (p *Plan) bindInputs() {
 	for i := range p.filters {
 		p.filters[i].bind(p)
 	}
-	extrema := p.bindReducers()
-	if extrema && len(p.keys) == 0 && len(p.filters) == 0 && len(p.inputs) == 1 && p.inputs[0].Number != nil && p.inputs[0].Name != "" {
+	if p.bindReducers() && len(p.keys) == 0 && len(p.filters) == 0 && len(p.inputs) == 1 && p.inputs[0].Number != nil && p.inputs[0].Name != "" {
 		p.block = &extremaBlock{read: p.inputs[0].Number}
 	}
 }
 
-// Bind each direct reducer independently. Only paired extrema and counts
-// can run in blocks without changing summation order.
+// Direct reducers can coexist with generic ones. Only paired extrema
+// and counts can run in blocks without changing summation order.
 func (p *Plan) bindReducers() bool {
 	var low, high, scalar bool
 	for i := range p.aggregates {
 		a := &p.aggregates[i]
-		if a.distinct {
+		switch {
+		case a.distinct:
 			scalar = true
-			continue
-		}
-		switch a.op {
-		case "min":
-			low = true
-		case "max":
-			high = true
-		case countOp:
-		case "sum", "avg", "total":
-			scalar = true
+		case a.op == countOp:
+			a.direct = countInput
+		case a.op == "min":
+			a.direct, low = orderedInput, true
+		case a.op == "max":
+			a.direct, high = orderedInput, true
+		case a.op == "sum", a.op == "avg", a.op == "total":
+			a.direct, scalar = numericInput, true
 		default:
 			scalar = true
-			continue
 		}
-		a.direct = a.reducer.input
 	}
 	return low && high && !scalar
 }
