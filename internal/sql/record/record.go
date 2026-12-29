@@ -555,7 +555,7 @@ type Result struct {
 	Values     []any // Row-major, with len(Columns) entries per row.
 	Affected   int64
 	Next       func([]driver.Value) error
-	Scanner    driver.RowsColumnScanner
+	Cursor     driver.Rows // Reusable driver storage, initialized by Statement.Rows.
 	Release    func()
 }
 

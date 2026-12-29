@@ -12,11 +12,15 @@ import (
 // Buffered results and expression projections use ordinary driver rows.
 func (s *Statement) Rows(r Result) driver.Rows {
 	rows := driverRows{columns: r.Columns, kinds: r.Kinds, values: r.Values, next: r.Next, release: r.Release, statement: s}
-	if stream, ok := r.Scanner.(*rowStream); ok {
-		stream.driverRows = rows
-		return stream
+	switch cursor := r.Cursor.(type) {
+	case *rowStream:
+		cursor.driverRows = rows
+	case *driverRows:
+		*cursor = rows
+	default:
+		return new(rows)
 	}
-	return new(rows)
+	return r.Cursor
 }
 
 type driverRows struct {

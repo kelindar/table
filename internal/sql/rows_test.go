@@ -11,6 +11,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func directScanner(t *testing.T, r Result) driver.RowsColumnScanner {
+	t.Helper()
+	scanner, ok := r.Cursor.(driver.RowsColumnScanner)
+	require.True(t, ok)
+	return scanner
+}
+
 func TestDriverRows(t *testing.T) {
 	e, _ := testEngine(t)
 	mustRun(t, e, "CREATE TABLE samples(n INTEGER)")
@@ -21,9 +28,8 @@ func TestDriverRows(t *testing.T) {
 		r, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: start}}, true)
 		require.NoError(t, err)
 		rows := stmt.Rows(r)
-		require.NotNil(t, r.Scanner)
-		require.Same(t, r.Scanner, rows)
-		return r.Scanner
+		require.Same(t, r.Cursor, rows)
+		return directScanner(t, r)
 	}
 	first, second := open(1), open(2)
 	require.NoError(t, first.NextRow())
@@ -100,7 +106,10 @@ func TestGroupRows(t *testing.T) {
 		r, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: start}}, true)
 		require.NoError(t, err)
 		require.NotNil(t, r.Release)
-		return stmt.Rows(r)
+		rows := stmt.Rows(r)
+		require.IsType(t, &driverRows{}, rows)
+		require.Same(t, r.Cursor, rows)
+		return rows
 	}
 	a, b := open(1), open(2)
 	dest := make([]driver.Value, 2)

@@ -112,7 +112,9 @@ func (s *rowStream) open(ctx context.Context, t *table.Table, out Result, size i
 	}
 	out.Next = s.rows(ctx)
 	if s.meter == nil && s.scan.enabled {
-		out.Scanner = s
+		out.Cursor = s
+	} else {
+		out.Cursor = &s.driverRows
 	}
 	return out, nil
 }

@@ -63,7 +63,7 @@ func TestAnalyzeIndex(t *testing.T) {
 	assert.Equal(t, []any{int64(2), int64(2), int64(2)}, warm.Values[1:4])
 	assert.Equal(t, int64(0), warm.Values[6])
 	page := mustRun(t, e, "SELECT n FROM readings WHERE n>=2 ORDER BY n LIMIT 2")
-	require.NotNil(t, page.Scanner)
+	directScanner(t, page)
 	require.Equal(t, []any{int64(2), int64(3)}, pageValues(t, page))
 	e.Options.MaxScannedRows = 1
 	_, err := runSQL(t, e, query)

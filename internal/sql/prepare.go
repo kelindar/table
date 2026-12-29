@@ -298,6 +298,7 @@ func (s *Statement) execute(ctx context.Context, b binder, t *table.Table) (Resu
 			return out, err
 		}
 		state.projection.out.Values = out.Values
+		out.Cursor = &state.stream.driverRows
 	}
 	state.release = out.Release
 	if state.recycle == nil {
