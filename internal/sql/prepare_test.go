@@ -120,6 +120,8 @@ func TestGroupBindings(t *testing.T) {
 		query      string
 		args, want []any
 	}{
+		{"SELECT weighted_avg(?,?),weighted_avg(?,?)", []any{int64(3), int64(0), int64(4), int64(2)}, []any{nil, 4.0}},
+		{"WITH r AS (SELECT 2.5 AS x) SELECT total(x),sum(x),avg(x) FROM r WHERE false", nil, []any{0.0, nil, nil}},
 		{"SELECT ? AS x, COUNT(*) GROUP BY 1,x", []any{int64(2)}, []any{int64(2), int64(1)}},
 		{"SELECT ? AS x, COUNT(*) GROUP BY 1,1", []any{int64(2)}, []any{int64(2), int64(1)}},
 		{"SELECT ? AS x, COUNT(*) GROUP BY x,x", []any{int64(2)}, []any{int64(2), int64(1)}},
@@ -166,6 +168,10 @@ func TestGroupReuse(t *testing.T) {
 	}{
 		{"SELECT count(*) FROM labels WHERE n <= ? LIMIT 1", true, [][]any{{int64(2)}, {int64(4)}}},
 		{"SELECT count(*) FROM labels WHERE n > ? LIMIT 1 OFFSET 1", true, [][]any{nil, nil}},
+		{"SELECT lower(name) AS k,sum(n),total(n),avg(n),covar_pop(n,n),covar_samp(n,n) FROM labels WHERE n <= ? GROUP BY k ORDER BY k", true, [][]any{
+			{"a", int64(3), 3.0, 1.5, 0.25, 0.5},
+			{"a", int64(3), 3.0, 1.5, 0.25, 0.5, "b", int64(7), 7.0, 3.5, 0.25, 0.5},
+		}},
 		{"SELECT count(*) FROM labels WHERE n <= ? GROUP BY lower(name)", true, [][]any{{int64(2)}, {int64(2), int64(2)}}},
 		{"SELECT DISTINCT count(*) FROM labels WHERE n <= ? GROUP BY lower(name)", true, [][]any{{int64(2)}, {int64(2)}}},
 		{"SELECT DISTINCT lower(name) AS k FROM labels WHERE n <= ? ORDER BY k", true, [][]any{{"a"}, {"a", "b"}}},

@@ -3,6 +3,7 @@ package aggregate
 import (
 	"context"
 	"errors"
+	"math"
 	"strconv"
 	"strings"
 	"testing"
@@ -317,10 +318,42 @@ func TestRepeatedKeys(t *testing.T) {
 	}
 }
 
+func TestSharedStates(t *testing.T) {
+	b := new(numbers)
+	for _, tc := range []struct {
+		query string
+		slots int
+		want  []any
+	}{
+		{"avg(price),total(price),sum(price),sum(distinct price)", 2, []any{1.0, 4.0, 4.0, 3.0}},
+		{"sum(n),avg(n),total(n),avg(n) filter(where n>1)", 3, []any{int64(12), 2.4, 12.0, 2.75}},
+		{"var_pop(price),var_samp(price),stddev_pop(price),covar_pop(n,price),covar_samp(n,price)", 2, []any{0.125, 1.0 / 6, math.Sqrt(0.125), 0.25, 1.0 / 3}},
+		{"covar_pop(n,n),covar_pop(n,price),covar_pop(price,price)", 3, []any{1.04, 0.25, 0.125}},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			p, err := b.plan(t, tc.query)
+			require.NoError(t, err)
+			require.Len(t, p.aggregates, tc.slots)
+			for range 2 {
+				require.NoError(t, p.Init(nil))
+				for _, b.n = range []int64{1, 2, 3, 2, 4} {
+					require.NoError(t, p.Add(nil))
+				}
+				out, err := p.Finish(t.Context(), record.Result{}, 0, 1)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, out.Values)
+				p.Reset()
+			}
+		})
+	}
+}
+
 func TestGroupReset(t *testing.T) {
 	b := new(numbers)
 	p, err := b.plan(t, "var_samp(n),covar_samp(n,n),weighted_avg(n,n),corr(n,n)")
 	require.NoError(t, err)
+	require.Len(t, p.inputs, 1)
+	require.Len(t, p.aggregates, 3)
 	require.NoError(t, p.Add(nil))
 	out, err := p.Finish(t.Context(), record.Result{}, 0, 1)
 	require.NoError(t, err)

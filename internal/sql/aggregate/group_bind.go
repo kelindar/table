@@ -300,22 +300,22 @@ func (f *inputFilter) bind(p *Plan) {
 	}
 }
 
-// Percentiles over the same input share one sample set and sort.
+// Share the running state, but keep each output's finalizer. The result kind
+// keeps integer SUM (with overflow checks) separate from AVG and TOTAL.
 func (p *Plan) accumulator(slot aggregate) int {
-	if slot.reducer.input == quantileInput {
-		slot.reducer = reducers.Lookup("median")
-		slot.quantile = 0
+	for i, prev := range p.aggregates {
+		if prev.family == slot.family {
+			prev.reducer, prev.quantile = slot.reducer, slot.quantile
+			if prev == slot {
+				return i
+			}
+		}
 	}
-	i := slices.Index(p.aggregates, slot)
-	if i < 0 {
-		i = len(p.aggregates)
-		p.aggregates = append(p.aggregates, slot)
-	}
-	return i
+	p.aggregates = append(p.aggregates, slot)
+	return len(p.aggregates) - 1
 }
 
-// Only named inputs without placeholders can share a reader. Keys of
-// two-argument reducers always bind independently in SQL argument order.
+// Bind placeholders in SQL argument order, even for identical expressions.
 func (p *Plan) slot(ctx context.Context, b Binder, x ast.Expr, name string) (int, error) {
 	if name != "" && !strings.Contains(name, "?") {
 		if i := slices.IndexFunc(p.inputs, func(in inputSlot) bool { return in.sql == name }); i >= 0 {
@@ -347,7 +347,7 @@ func (a *aggregate) bind(ctx context.Context, b Binder, p *Plan, args []ast.Expr
 			return err
 		}
 		var name string
-		if i != key {
+		if _, column := arg.(*ast.Ident); column || i != key {
 			name = arg.String()
 		}
 		slot, err := p.slot(ctx, b, arg, name)
