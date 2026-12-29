@@ -223,3 +223,33 @@ func TestFiniteBindings(t *testing.T) {
 		state.reset()
 	}
 }
+
+func TestIDIntersection(t *testing.T) {
+	s := mustParse(t, "SELECT _id FROM t WHERE _id IN ('c','b','a','b','',NULL) AND _id IN (?,?,?,?) AND _id IN ('a','b','c')")
+	b := binder{args: []driver.NamedValue{{Value: "a"}, {Value: "a"}, {Value: "c"}, {Value: "d"}}}
+	var scratch [1]string
+	ids, err := b.bindIDs(s.Access, scratch[:0])
+	require.NoError(t, err)
+	assert.Equal(t, []string{"c", "a"}, ids)
+	assert.Empty(t, b.args)
+
+	// An empty intersection must not hide a later invalid argument.
+	s = mustParse(t, "SELECT _id FROM t WHERE _id='a' AND _id='b' AND _id=?")
+	b.args = []driver.NamedValue{{Value: int64(1)}}
+	_, err = b.bindIDs(s.Access, scratch[:0])
+	require.Error(t, err)
+}
+
+func TestIDAllocations(t *testing.T) {
+	s := mustParse(t, "SELECT _id FROM t WHERE _id=? AND _id IN ("+strings.Repeat("'b',", 1024)+"'a')")
+	args := []driver.NamedValue{{Value: "a"}}
+	var scratch [1]string
+	allocs := testing.AllocsPerRun(20, func() {
+		b := binder{args: args}
+		ids, err := b.bindIDs(s.Access, scratch[:0])
+		if err != nil || len(ids) != 1 || ids[0] != "a" {
+			t.Fatal(ids, err)
+		}
+	})
+	assert.Zero(t, allocs)
+}

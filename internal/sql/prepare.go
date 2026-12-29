@@ -37,33 +37,39 @@ func (b *binder) bindIDs(p plan.Access, ids []string) ([]string, error) {
 		}
 		return append(ids, id), nil
 	}
-	seen := make(map[string]bool, len(p.IDs))
-	seen[""] = true // NULL and empty IDs never match.
-	for _, x := range p.IDs {
-		id, err := b.bindID(x)
-		if err != nil {
-			return nil, err
-		}
-		if !seen[id] {
-			ids = append(ids, id)
-			seen[id] = true
-		}
-	}
-	for _, set := range p.Intersect {
-		clear(seen)
+	// Count consecutive sets matched, once per ID per set. Only the first
+	// set can add candidates, even when later IN lists are much larger.
+	seen := make(map[string]int, len(p.IDs))
+	ids = slices.Grow(ids, len(p.IDs))
+	for i, set := 0, p.IDs; ; i++ {
 		for _, x := range set {
 			id, err := b.bindID(x)
 			if err != nil {
 				return nil, err
 			}
-			seen[id] = true
+			if id == "" || seen[id] != i {
+				continue
+			}
+			if i == 0 {
+				ids = append(ids, id)
+			}
+			seen[id] = i + 1
 		}
-		ids = slices.DeleteFunc(ids, func(id string) bool { return !seen[id] })
+		if i == len(p.Intersect) {
+			break
+		}
+		set = p.Intersect[i]
+	}
+	if len(p.Intersect) > 0 {
+		ids = slices.DeleteFunc(ids, func(id string) bool { return seen[id] <= len(p.Intersect) })
 	}
 	return ids, nil
 }
 
 func (b *binder) bindID(x ast.Expr) (string, error) {
+	if lit, ok := x.(*ast.StringLit); ok {
+		return lit.Value, nil
+	}
 	v, err := b.Value(x)
 	if err != nil || v == nil {
 		return "", err

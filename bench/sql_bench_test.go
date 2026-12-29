@@ -61,6 +61,7 @@ func BenchmarkSQL(b *testing.B) {
 		{"top-name", "SELECT score FROM items ORDER BY name DESC LIMIT 1", 999},
 		{"analytics", "SELECT round(weighted_avg(score,score)+corr(score,score)) FROM items", 667},
 		{"in256", "SELECT COUNT(*) FROM items WHERE score IN (" + strings.Join(list, ",") + ")", 256},
+		{"id-intersect", "SELECT COUNT(*) FROM items WHERE _id=? AND _id IN ('" + strings.Join(list, "','") + "',?)", 1},
 		{"fold", "SELECT SUM(score+(2+3)*(7-4)) FROM items", 514500},
 		{"strings", "SELECT length(lower(?))", 5},
 		{"keyset", "SELECT COUNT(*) FROM items WHERE (score,_id) > (899,'')", 101},
@@ -85,6 +86,8 @@ func BenchmarkSQL(b *testing.B) {
 				var row *sql.Row
 				if tc.name == "group-param" {
 					row = stmt.QueryRow(500)
+				} else if tc.name == "id-intersect" {
+					row = stmt.QueryRow(id, id)
 				} else if tc.name == "pattern" {
 					row = stmt.QueryRow("^row-9[0-9]{2}$")
 				} else if tc.name == "strings" {
