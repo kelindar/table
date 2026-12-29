@@ -91,7 +91,7 @@ func init() {
 	add("if", "boolean, value, fallback", "value", scalarDef{min: 3, max: 3, special: (*translator).special})
 	add("ifnull", "value, value", "value", bound(2, 2, (*translator).nullable))
 	add("iif", "boolean, value, fallback", "value", scalarDef{min: 3, max: 3, special: (*translator).special})
-	family("instr", "text, substring", "integer", 2, 2, stringCall)
+	family("instr", "text, substring", "integer", 2, 2, textCall)
 	add("json_array", "values...", "json", bound(0, -1, (*translator).document))
 	path("json_array_length", "document [, path]", "integer", 1)
 	family("json_contains", "document, candidate", "boolean", 2, 2, jsonQuery)

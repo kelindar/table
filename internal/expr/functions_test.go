@@ -1,6 +1,7 @@
 package expr
 
 import (
+	"math"
 	"testing"
 
 	sql "github.com/rqlite/sql"
@@ -40,6 +41,12 @@ func TestExtraFunctions(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 		})
 	}
+}
+
+func TestSignNaN(t *testing.T) {
+	got, err := signCall([]any{math.NaN()})
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), got)
 }
 
 func TestNumericCall(t *testing.T) {

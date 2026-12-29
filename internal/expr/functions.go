@@ -1,6 +1,7 @@
 package expr
 
 import (
+	"cmp"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -45,20 +46,17 @@ func bindConcat(t *translator, name string, args []term) (term, error) {
 func bindExtremum(t *translator, name string, args []term) (term, error) {
 	kind := args[0].kind
 	for _, v := range args {
-		if v.kind == "null" {
+		if v.kind == kindNull {
 			continue
 		}
-		if kind == "null" {
+		if kind == kindNull {
 			kind = v.kind
 		}
-		if numeric(v.kind) && numeric(kind) {
-			if v.kind != kind {
-				kind = "number"
-			}
-			continue
-		}
-		if v.kind != "text" || kind != "text" {
+		if !Compatible(kind, v.kind) || kind != kindText && !numeric(kind) {
 			return term{}, fmt.Errorf("%s expects text or numbers", name)
+		}
+		if kind != v.kind {
+			kind = kindNumber
 		}
 	}
 	return t.invoke(kind, args, func(a []any) (any, error) {
@@ -69,7 +67,7 @@ func bindExtremum(t *translator, name string, args []term) (term, error) {
 				best = v
 			}
 		}
-		if kind == "number" {
+		if kind == kindNumber {
 			return real(best)
 		}
 		return best, nil
@@ -148,13 +146,10 @@ func signCall(a []any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if x < 0 {
-		return int64(-1), nil
+	if math.IsNaN(x) {
+		return int64(0), nil
 	}
-	if x > 0 {
-		return int64(1), nil
-	}
-	return int64(0), nil
+	return int64(cmp.Compare(x, 0)), nil
 }
 
 var errNumber = fmt.Errorf("expected a number")
@@ -182,7 +177,14 @@ func stringCall(name string, a []any) (any, error) {
 		}
 		switch name {
 		case "hex":
-			return strings.ToUpper(hex.EncodeToString(data)), nil
+			const digits = "0123456789ABCDEF"
+			var b strings.Builder
+			b.Grow(2 * len(data))
+			for _, c := range data {
+				b.WriteByte(digits[c>>4])
+				b.WriteByte(digits[c&15])
+			}
+			return b.String(), nil
 		case "base64":
 			return base64.StdEncoding.EncodeToString(data), nil
 		default:
@@ -210,16 +212,6 @@ func stringCall(name string, a []any) (any, error) {
 			s = s[:len(s)-n]
 		}
 		return b.String(), nil
-	case "instr":
-		sub, ok := a[1].(string)
-		if !ok {
-			return nil, fmt.Errorf("instr expects text")
-		}
-		i := strings.Index(s, sub)
-		if i < 0 {
-			return int64(0), nil
-		}
-		return int64(simd.RuneCount(s[:i]) + 1), nil
 	}
 	pos := 1
 	if name == "split_part" {
@@ -259,17 +251,21 @@ func stringCall(name string, a []any) (any, error) {
 			return nil, fmt.Errorf("repeat too large")
 		}
 		return strings.Repeat(s, int(n)), nil
+	case "left":
+		if n < 0 {
+			n += int64(simd.RuneCount(s))
+		}
+		return s[:PrefixBytes(s, max(0, n))], nil
+	case "right":
+		if n >= 0 {
+			n = int64(simd.RuneCount(s)) - n
+		} else {
+			// Clamp before negating so MinInt64 cannot overflow.
+			n = -max(n, -int64(len(s)))
+		}
+		return s[PrefixBytes(s, max(0, n)):], nil
 	}
 	size := int64(simd.RuneCount(s))
-	if name == "left" || name == "right" {
-		if n < 0 {
-			n += size
-		}
-		n = max(0, min(size, n))
-		if name == "right" {
-			return s[PrefixBytes(s, size-n):], nil
-		}
-	}
 	if n <= size {
 		return s[:PrefixBytes(s, max(0, n))], nil
 	}
@@ -282,22 +278,23 @@ func stringCall(name string, a []any) (any, error) {
 	}
 	count := int64(simd.RuneCount(pad))
 	times := (n - size) / count
-	if times > int64(maxExpansion/len(pad)) {
-		return nil, fmt.Errorf("padding too large")
-	}
 	tail := PrefixBytes(pad, (n-size)%count)
-	if times*int64(len(pad))+int64(tail) > maxExpansion {
+	if tail > maxExpansion || times > int64((maxExpansion-tail)/len(pad)) {
 		return nil, fmt.Errorf("padding too large")
 	}
+	width := int(times)*len(pad) + tail
 	var b strings.Builder
-	b.Grow(len(s) + int(times)*len(pad) + tail)
+	b.Grow(len(s) + width)
 	if name == "rpad" {
 		b.WriteString(s)
 	}
-	for range times {
-		b.WriteString(pad)
+	start := b.Len()
+	end := start + width
+	// Double the completed padding on each iteration.
+	for b.Len() < end {
+		b.WriteString(pad[:min(len(pad), end-b.Len())])
+		pad = b.String()[start:]
 	}
-	b.WriteString(pad[:tail])
 	if name == "lpad" {
 		b.WriteString(s)
 	}

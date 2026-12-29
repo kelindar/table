@@ -142,6 +142,12 @@ func textCall(name string, a []any) (any, error) {
 		}
 	}
 	switch name {
+	case "instr":
+		i := strings.Index(s, cut)
+		if i < 0 {
+			return int64(0), nil
+		}
+		return int64(simd.RuneCount(s[:i]) + 1), nil
 	case "replace":
 		replacement, ok := a[2].(string)
 		if !ok {
