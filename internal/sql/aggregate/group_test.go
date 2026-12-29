@@ -549,3 +549,23 @@ func TestIntegerProjection(t *testing.T) {
 		}
 	}
 }
+
+func TestSingleDistinct(t *testing.T) {
+	b := new(numbers)
+	for query, want := range map[string]int64{"count(distinct n)": 3, "count(distinct tag)": 2} {
+		p, err := b.plan(t, query)
+		require.NoError(t, err)
+		for range 2 {
+			require.NoError(t, p.Init(&limit.Meter{Options: limit.Options{MaxGroups: int(want)}}))
+			for _, b.n = range []int64{1, 2, 3, 3} {
+				require.NoError(t, p.Add(nil))
+			}
+			require.Equal(t, want, p.FrameValue())
+			b.n = 4
+			require.ErrorContains(t, p.Add(nil), "groups")
+			p.Reset()
+			require.Empty(t, p.distinctInts.plain)
+			require.Empty(t, p.distinctText.plain)
+		}
+	}
+}

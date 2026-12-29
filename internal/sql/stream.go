@@ -20,12 +20,14 @@ type rowStream struct {
 	read          func([]driver.Value) error
 	order         *column.Seek
 	key, id       any
+	request       seekRequest
+	scratch       any
 	seek          seekContext
 	borrowed      any
 	raw           []byte
 	fields        []record.Expression
 	limit, offset int
-	next          func() (table.Row, bool)
+	next          func() bool
 	reader        *table.RowReader
 	wide          *widePlan
 	scan          scanPlan
@@ -71,7 +73,7 @@ func (s *rowStream) reset() {
 	if cap(s.raw) > 64<<10 {
 		s.raw = nil
 	}
-	*s = rowStream{values: values, read: s.read, projected: projected, raw: s.raw}
+	*s = rowStream{scratch: s.scratch, values: values, read: s.read, projected: projected, raw: s.raw}
 }
 
 // Cursor reads the seek only while opening. Keep the context wrapper
@@ -89,9 +91,6 @@ func (c *seekContext) Value(key any) any {
 }
 
 func (s *rowStream) bindOrder() {
-	if s.execution != nil {
-		s.order.Scratch = &s.execution.cursor
-	}
 	s.order.Offset = &s.offset
 	s.order.Limit = s.limit
 	s.order.KeysOnly = s.meter == nil
@@ -113,31 +112,37 @@ func (s *rowStream) bindOrder() {
 	}
 
 	q := s.order
-	if !q.KeysOnly && s.scan.enabled && s.meter == nil {
-		q.Reader = s.reader
-	}
 	q.DirectInt = s.scan.enabled && s.meter == nil && !q.Text && q.Projection != nil
 }
 
-func (s *rowStream) cursor(ctx context.Context, t *table.Table, out *Result, size int) error {
-	var err error
-	switch {
-	case s.order != nil:
+// Ordered and sequential scans advance the same reader in place. A short
+// snapshot is sufficient only when no predicate can reject its rows.
+func (s *rowStream) cursor(ctx context.Context, t *table.Table, size int) (func(), error) {
+	q := s.order
+	if q != nil {
 		s.bindOrder()
-		s.seek = seekContext{ctx, s.order}
-		s.next, out.Release, err = t.Cursor(&s.seek)
-	case s.match == nil && size > 0 && size <= 64:
-		s.next, err = t.Snapshot(ctx, size)
-	default:
-		s.next, out.Release, err = t.Cursor(ctx)
+	} else {
+		q = &s.request.Seek
+		if s.match == nil && size <= 64 {
+			q.Limit = size
+		}
 	}
-	return err
+	q.Scratch = &s.scratch
+	if !q.KeysOnly {
+		q.Reader = s.reader
+	}
+	s.seek = seekContext{ctx, q}
+	_, release, err := t.Cursor(&s.seek)
+	s.next = q.NextDirect
+	return release, err
 }
 
 func (s *rowStream) open(ctx context.Context, t *table.Table, out Result, size int) (Result, error) {
-	if err := s.cursor(ctx, t, &out, size); err != nil || s.next == nil && (s.order == nil || s.order.NextDirect == nil) {
+	release, err := s.cursor(ctx, t, size)
+	if err != nil || s.next == nil {
 		return Result{}, err
 	}
+	out.Release = release
 	if s.order != nil {
 		// A successful seek covers the entire predicate. The heap fallback
 		// above still needs the ordinary filter.
@@ -425,16 +430,10 @@ func (s *rowStream) advance(ctx context.Context) error {
 		switch err := ctx.Err(); {
 		case err != nil:
 			return err
-		case s.next == nil:
-			if !s.order.NextDirect() {
-				return io.EOF
-			}
-		default:
-			row, ok := s.next()
-			if !ok {
-				return io.EOF
-			}
-			matched, err := s.accept(s.reader, &row)
+		case !s.next():
+			return io.EOF
+		case s.match != nil || s.meter != nil:
+			matched, err := s.accept(s.reader, nil)
 			if err != nil {
 				return err
 			}

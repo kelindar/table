@@ -474,7 +474,7 @@ type orderCursor[T cmp.Ordered] struct {
 	seek        *column.Seek
 	next        func() (Row, bool)
 	direct      func() bool
-	dst         *Row
+	dst         *RowReader
 	release     func()
 }
 
@@ -488,7 +488,7 @@ func orderedRange[T cmp.Ordered](t *Table, idx *orderedIndex, q *column.Seek, ke
 	if c == nil {
 		c = new(orderCursor[T])
 		c.next, c.release = c.nextRow, c.close
-		c.direct = func() bool { return c.advance(c.dst) }
+		c.direct = func() bool { return c.advance(c.dst.nextRow()) }
 		if q.Scratch != nil {
 			*q.Scratch = c
 		}
@@ -503,7 +503,7 @@ func orderedRange[T cmp.Ordered](t *Table, idx *orderedIndex, q *column.Seek, ke
 	}
 	if reader, ok := q.Reader.(*RowReader); ok {
 		reader.Reset(t.row("", nil))
-		c.dst = &reader.row
+		c.dst = reader
 	}
 	if q.KeysOnly || c.dst != nil {
 		q.NextDirect = c.direct
@@ -547,7 +547,6 @@ func (c *orderCursor[T]) advance(row *Row) bool {
 	e := r.head(desc)
 	if row != nil {
 		row.base, row.payload = r.index.at(e.location)
-		row.data = nil
 	}
 	// Driver scans consume integers directly. Box only for a driver.Value.
 	if q.DirectInt {

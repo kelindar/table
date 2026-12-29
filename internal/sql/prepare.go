@@ -128,8 +128,6 @@ func rows(ctx context.Context, t *table.Table, c *catalog, ids []string) iter.Se
 type execution struct {
 	schema     table.Schema
 	stream     rowStream
-	request    seekRequest
-	cursor     any
 	release    func()
 	recycle    func()
 	binding    binder
@@ -149,7 +147,6 @@ func (b *binder) rowReader() *table.RowReader {
 
 func (e *execution) reset() {
 	e.stream.reset()
-	e.request = seekRequest{}
 	e.binding = binder{}
 	e.reader.Reset(table.Row{})
 	if e.projection.groups != nil {

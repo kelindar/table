@@ -235,18 +235,15 @@ func (s *selection) scan(ctx context.Context, b *binder, t *table.Table, reader 
 // Consume the snapshot in bounded batches. Each reducer sees the current
 // reader before advancing, preserving input order and borrowed lifetimes.
 func (s *selection) reduce(ctx context.Context, b *binder, t *table.Table, reader *table.RowReader) error {
-	e := b.execution
-	q := &e.request.Seek
-	*q = column.Seek{Reader: reader, Scratch: &e.cursor}
-	e.stream.seek = seekContext{ctx, q}
-	_, release, err := t.Cursor(&e.stream.seek)
+	stream := b.streamFor(s, reader)
+	release, err := stream.cursor(ctx, t, 0)
 	if err != nil {
 		return err
 	}
 	defer release()
 	for ctx.Err() == nil {
 		for range 64 {
-			if !q.NextDirect() {
+			if !stream.next() {
 				return ctx.Err()
 			}
 			if b.match != nil {
@@ -297,7 +294,7 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 	// Only the order shape is retained. Rebind bounds and page arguments
 	// for each call, falling back for different types and NULLs.
 	if reuse && s.seek != nil && b.push && !b.validate && b.mode == directSelect {
-		q := &cache.request
+		q := &cache.stream.request
 		q.Seek = *s.seek
 		input := binder{schema: b.schema, args: b.args}
 		if input.bounds(q, n.WhereExpr) {

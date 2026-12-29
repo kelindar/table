@@ -27,7 +27,7 @@ func (r *ranking) seek(where ast.Expr, args []driver.NamedValue, b *binder) *col
 	}
 	var q *seekRequest
 	if b.execution != nil {
-		q = &b.execution.request
+		q = &b.execution.stream.request
 	} else {
 		q = new(seekRequest)
 	}

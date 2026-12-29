@@ -110,7 +110,7 @@ func TestSeekReuse(t *testing.T) {
 		}
 		e.reset()
 	}))
-	require.Zero(t, e.request)
+	require.Zero(t, e.stream.request)
 }
 
 func TestKeysetRebind(t *testing.T) {

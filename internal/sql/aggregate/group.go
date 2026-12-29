@@ -259,27 +259,40 @@ type distinctKey[T comparable] struct {
 const maxHint = 1 << 17
 
 type distinctSet[T comparable] struct {
-	keys map[distinctKey[T]]struct{}
-	hint int
+	plain map[T]struct{}
+	keys  map[distinctKey[T]]struct{}
+	hint  int
 }
 
 // Retain only a bounded size estimate for large sets. Clear small maps
 // before reuse so no text or counts survive a change of arguments.
 func (s *distinctSet[T]) reset() {
-	if len(s.keys) > 4096 || s.hint > 4096 {
-		*s = distinctSet[T]{hint: min(len(s.keys), maxHint)}
+	if n := len(s.plain) + len(s.keys); n > 4096 || s.hint > 4096 {
+		*s = distinctSet[T]{hint: min(n, maxHint)}
 		return
 	}
+	clear(s.plain)
 	clear(s.keys)
 }
 
-func (p *Plan) countDistinct[T comparable](set *distinctSet[T], slot int, value T, size int) error {
-	if set.keys == nil {
-		set.keys = make(map[distinctKey[T]]struct{}, set.hint)
+func mark[K comparable](set *map[K]struct{}, hint int, key K) bool {
+	if *set == nil {
+		*set = make(map[K]struct{}, hint)
 	}
-	n := len(set.keys)
-	set.keys[distinctKey[T]{slot, value}] = struct{}{}
-	if len(set.keys) == n {
+	n := len(*set)
+	(*set)[key] = struct{}{}
+	return len(*set) != n
+}
+
+func (p *Plan) countDistinct[T comparable](set *distinctSet[T], slot int, value T, size int) error {
+	// A single ungrouped COUNT needs no slot in each hash key.
+	var fresh bool
+	if len(p.keys) == 0 && len(p.aggregates) == 1 {
+		fresh = mark(&set.plain, set.hint, value)
+	} else {
+		fresh = mark(&set.keys, set.hint, distinctKey[T]{slot, value})
+	}
+	if !fresh {
 		return nil
 	}
 	p.states[slot].count++

@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"context"
 	"database/sql"
 	"database/sql/driver"
 	"fmt"
@@ -16,7 +17,7 @@ import (
 
 func TestStreamLimit(t *testing.T) {
 	calls := 0
-	next := func() (table.Row, bool) { calls++; return table.Row{}, true }
+	next := func() bool { calls++; return true }
 	f := record.Expression{Read: func(*table.RowReader) any { return int64(calls) }}
 	stream := rowStream{binder: &binder{}, reader: new(table.RowReader), next: next, fields: []record.Expression{f}, limit: 1, offset: 2}
 	read := stream.rows(t.Context())
@@ -36,7 +37,7 @@ func TestWideProjection(t *testing.T) {
 	wide := planWide(fields)
 	require.NotNil(t, wide)
 	require.Equal(t, 3, wide.id)
-	next := func() (table.Row, bool) { return table.Row{}, true }
+	next := func() bool { return true }
 	stream := rowStream{binder: &binder{}, reader: new(table.RowReader), next: next, fields: fields, limit: 1, wide: wide}
 	read := stream.rows(t.Context())
 	dest := make([]driver.Value, len(fields))
@@ -339,4 +340,37 @@ func TestMultiBlob(t *testing.T) {
 		}
 		out.Release()
 	}
+}
+
+func TestCursorDocuments(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE docs (n INTEGER, body JSON)")
+	mustRun(t, e, `INSERT INTO docs(n,body) VALUES (1,'{"v":11}'),(2,'{"v":22}'),(3,'{"v":33}')`)
+	const query = "SELECT n,json_extract(body,'$.v') FROM docs"
+	check := func(rows Result) {
+		values := pageValues(t, rows)
+		require.Len(t, values, 6)
+		require.ElementsMatch(t, [][]any{{int64(1), int64(11)}, {int64(2), int64(22)}, {int64(3), int64(33)}}, [][]any{values[:2], values[2:4], values[4:]})
+	}
+	check(mustRun(t, e, query))
+	ordered := mustPrepare(t, query+" ORDER BY n")
+	for range 2 {
+		rows, err := ordered.Run(t.Context(), e, nil, true)
+		require.NoError(t, err)
+		check(rows)
+	}
+	page := mustRun(t, e, query+" WHERE n>=2 LIMIT 1 OFFSET 1")
+	require.NotNil(t, page.Next)
+	values := pageValues(t, page)
+	require.Contains(t, [][]any{{int64(2), int64(22)}, {int64(3), int64(33)}}, values)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	rows, err := ordered.Run(ctx, e, nil, true)
+	require.NoError(t, err)
+	require.NotNil(t, rows.Next)
+	defer rows.Release()
+	dest := make([]driver.Value, 2)
+	require.NoError(t, rows.Next(dest))
+	cancel()
+	require.ErrorIs(t, rows.Next(dest), context.Canceled)
 }
