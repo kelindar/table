@@ -33,7 +33,7 @@ func TestQualifyClause(t *testing.T) {
 		}
 	}
 	for _, q := range []string{stmt + " ORDER rn", "SELECT (qualify) FROM t"} {
-		assert.Equal(t, q, qualifyClause(q))
+		assert.Equal(t, q, extendedSQL(q))
 	}
 }
 

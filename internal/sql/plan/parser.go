@@ -111,15 +111,14 @@ func Parse(text string) (Statement, error) {
 			return s, err
 		}
 		list, err := ast.NewParser(strings.NewReader(text)).ParseStatements()
-		// Allow qualify as a column or alias when the ordinary grammar accepts it.
-		if err != nil && containsFold(text, "qualify") {
-			text = qualifyClause(text)
-			list, err = ast.NewParser(strings.NewReader(text)).ParseStatements()
-		}
-		if err != nil && (containsFold(text, "try_cast") || containsFold(text, "order")) {
-			if extended := extendedCalls(text); extended != text {
-				list, err = ast.NewParser(strings.NewReader(extended)).ParseStatements()
+		// Extended calls and QUALIFY can each require a retry.
+		for retry := 0; err != nil && retry < 2; retry++ {
+			next := extendedSQL(text)
+			if next == text {
+				break
 			}
+			text = next
+			list, err = ast.NewParser(strings.NewReader(text)).ParseStatements()
 		}
 		if err != nil {
 			return s, err

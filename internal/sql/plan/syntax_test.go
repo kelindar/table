@@ -11,6 +11,9 @@ import (
 func TestSyntax(t *testing.T) {
 	for _, q := range []string{
 		"SELECT try_cast(abs(n) AS INTEGER) FROM t",
+		"SELECT try_cast(try_cast(n AS TEXT) AS INTEGER) FROM t",
+		"SELECT try_cast(n AS INTEGER),sum(n) OVER w FROM t WINDOW w AS (ORDER BY n)",
+		"SELECT group_concat(try_cast(n AS TEXT) ORDER BY n),try_cast FROM t GROUP BY try_cast",
 		"SELECT group_concat(n ORDER BY n) FROM t",
 		"SELECT name FROM t WHERE name ILIKE 'a%'",
 		"SELECT 'ilike :x'",
