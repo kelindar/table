@@ -80,7 +80,8 @@ const orderedConcat = "group_concat(n,__table_order() OVER (ORDER BY n))"
 
 // Bind a single integer column to exercise the plan independently of storage.
 type numbers struct {
-	named bool
+	filters int
+	named   bool
 	Binder
 	n int64
 }
@@ -129,6 +130,7 @@ func (*numbers) Value(x ast.Expr) (any, error) {
 }
 
 func (b *numbers) Where(_ context.Context, x ast.Expr) (record.Predicate, error) {
+	b.filters++
 	if id, ok := x.(*ast.Ident); ok && id.Name == "missing" {
 		return nil, errors.New("unknown filter")
 	}
@@ -166,6 +168,7 @@ func TestReductions(t *testing.T) {
 		"min(n),max(n),arg_min(n,n),arg_max(n,n)":                            {int64(1), int64(3), int64(1), int64(3)},
 		"mode(label COLLATE nocase),max(label COLLATE nocase)":               {"x", "x"},
 		"median(n),percentile(n,25),percentile_disc(n,0)":                    {2.0, 1.5, 1.0},
+		"variance(n),var_pop(n),covar_pop(n,price),covar_samp(n,price)":      {2.0 / 3, 2.0 / 3, 1.0 / 3, 0.5},
 		"stddev_samp(n),var_samp(n),covar_samp(n,n),weighted_avg(n,n)":       {1.0, 1.0, 1.0, 14.0 / 6.0},
 		"json_group_object(label,n) FILTER (WHERE n>1)":                      {[]byte(`{"x":2,"x":3}`)},
 		"count(*) GROUP BY label COLLATE nocase":                             {int64(3)},
@@ -304,6 +307,15 @@ func TestGroupReset(t *testing.T) {
 	out, err := p.Finish(t.Context(), record.Result{}, 0, 1)
 	require.NoError(t, err)
 	assert.Equal(t, []any{nil, nil, nil, nil}, out.Values)
+	p.Reset()
+	require.NoError(t, p.Init(nil))
+	for _, b.n = range []int64{-1, 1} {
+		require.NoError(t, p.Add(nil))
+	}
+	out, err = p.Finish(t.Context(), record.Result{}, 0, 1)
+	require.NoError(t, err)
+	assert.Equal(t, []any{2.0, 2.0, nil}, out.Values[:3])
+	assert.InDelta(t, 1.0, out.Values[3], 1e-14)
 
 	p, err = b.plan(t, "n GROUP BY n ORDER BY count(*)")
 	require.NoError(t, err)
@@ -447,6 +459,7 @@ func TestFilterReuse(t *testing.T) {
 		b := &numbers{named: numeric}
 		p, err := b.plan(t, "count(*) FILTER(WHERE n+0>1),sum(n) FILTER(WHERE n+0>1),avg(n) FILTER(WHERE n+0>1)")
 		require.NoError(t, err)
+		require.Equal(t, 1, b.filters)
 		require.Len(t, p.filters, 1)
 		calls, reads := 0, 0
 		p.filters[0].match = func(*table.RowReader) bool { calls++; return b.n > 1 }
@@ -471,6 +484,7 @@ func TestFilterParameters(t *testing.T) {
 	b := &numbers{named: true}
 	p, err := b.plan(t, "sum(n) FILTER(WHERE n>?),sum(n) FILTER(WHERE n>?)")
 	require.NoError(t, err)
+	require.Equal(t, 2, b.filters)
 	require.Len(t, p.filters, 2)
 }
 

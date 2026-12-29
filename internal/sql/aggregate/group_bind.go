@@ -242,11 +242,10 @@ func (p *Plan) aggregate(ctx context.Context, b Binder, c *ast.Call) (groupField
 		a.order = len(p.orders)
 	}
 	if c.Filter != nil {
-		match, err := b.Where(ctx, c.Filter.X)
+		a.filter, err = p.filter(ctx, b, c.Filter.X)
 		if err != nil {
 			return groupField{}, err
 		}
-		a.filter = p.filter(c.Filter.X, match)
 	}
 	i := p.accumulator(a)
 	return groupField{Kind: a.kind, Read: func() any {
@@ -259,17 +258,19 @@ func (p *Plan) aggregate(ctx context.Context, b Binder, c *ast.Call) (groupField
 
 // Each positional placeholder has its own argument, even if the printed
 // predicates look identical. The first reducer evaluates the shared test.
-func (p *Plan) filter(x ast.Expr, match record.Predicate) int {
+func (p *Plan) filter(ctx context.Context, b Binder, x ast.Expr) (int, error) {
 	name := x.String()
 	if !strings.Contains(name, "?") {
-		for i := range p.filters {
-			if p.filters[i].name == name {
-				return i + 1
-			}
+		if i := slices.IndexFunc(p.filters, func(f inputFilter) bool { return f.name == name }); i >= 0 {
+			return i + 1, nil
 		}
 	}
+	match, err := b.Where(ctx, x)
+	if err != nil {
+		return 0, err
+	}
 	p.filters = append(p.filters, inputFilter{x: x, name: name, match: match, first: len(p.aggregates)})
-	return len(p.filters)
+	return len(p.filters), nil
 }
 
 func (f *inputFilter) accepts(row *table.RowReader, i int) bool {

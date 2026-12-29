@@ -109,8 +109,8 @@ func addVariance(s *accumulator, a *aggregate, v input) error {
 	x := v.Real + float64(v.Int)
 	d := x - s.Real
 	s.Real += d / float64(s.count)
-	b.m2 += d * (x - s.Real)
-	if math.IsInf(b.m2, 0) || math.IsNaN(b.m2) {
+	b.moment += d * (x - s.Real)
+	if math.IsInf(b.moment, 0) || math.IsNaN(b.moment) {
 		return fmt.Errorf("non-finite %s", a.op)
 	}
 	return nil
@@ -208,7 +208,15 @@ func finishJSON(s *accumulator, a aggregate) any {
 	result[len(result)-1] = right
 	return result
 }
-func finishVariance(s *accumulator, a aggregate) any {
+
+func finishMoment(s *accumulator, a aggregate) any {
+	b := s.buffer
+	if a.op == "corr" {
+		if b.xx == 0 || b.yy == 0 {
+			return nil
+		}
+		return b.moment / math.Sqrt(b.xx) / math.Sqrt(b.yy)
+	}
 	n := s.count
 	if strings.HasSuffix(a.op, "_samp") {
 		n--
@@ -216,35 +224,20 @@ func finishVariance(s *accumulator, a aggregate) any {
 	if n == 0 {
 		return nil
 	}
-	v := s.buffer.m2 / float64(n)
+	v := b.moment / float64(n)
 	if strings.HasPrefix(a.op, "stddev") {
 		return math.Sqrt(v)
 	}
 	return v
 }
+
 func finishWeighted(s *accumulator, a aggregate) any {
 	if s.buffer.sum == 0 {
 		return nil
 	}
 	return s.Real / s.buffer.sum
 }
-func finishPair(s *accumulator, a aggregate) any {
-	b := s.buffer
-	if a.op == "corr" {
-		if b.xx == 0 || b.yy == 0 {
-			return nil
-		}
-		return b.xy / math.Sqrt(b.xx) / math.Sqrt(b.yy)
-	}
-	n := s.count
-	if a.op == "covar_samp" {
-		n--
-	}
-	if n == 0 {
-		return nil
-	}
-	return b.xy / float64(n)
-}
+
 func finishQuantile(s *accumulator, a aggregate) any {
 	samples := s.buffer.samples
 	if !s.buffer.sorted {
@@ -262,15 +255,15 @@ func finishQuantile(s *accumulator, a aggregate) any {
 
 // Only ordered and statistical aggregates need extra storage.
 type aggregateBuffer struct {
-	frequencies        map[record.Value]int
-	best               int
-	key                record.Value
-	sum, xx, yy, xy, y float64
-	samples            []float64
-	sorted             bool
-	m2                 float64
-	rows               []orderedValue
-	keys               []record.Value
+	frequencies    map[record.Value]int
+	best           int
+	key            record.Value
+	sum, xx, yy, y float64
+	samples        []float64
+	sorted         bool
+	moment         float64 // Centered sum of squares or cross products.
+	rows           []orderedValue
+	keys           []record.Value
 }
 
 // An input retains its JSON object key or text separator through ordering.
@@ -343,9 +336,9 @@ func (s *accumulator) pair(a *aggregate, x, y record.Value) error {
 		b.y += dy / float64(s.count)
 		b.xx += dx * (u - s.Real)
 		b.yy += dy * (v - b.y)
-		b.xy += dx * (v - b.y)
+		b.moment += dx * (v - b.y)
 	}
-	if math.IsInf(s.Real, 0) || math.IsInf(b.sum, 0) || math.IsInf(b.xy, 0) || math.IsNaN(b.xy) {
+	if math.IsInf(s.Real, 0) || math.IsInf(b.sum, 0) || math.IsInf(b.moment, 0) || math.IsNaN(b.moment) {
 		return fmt.Errorf("non-finite %s", a.op)
 	}
 	return nil

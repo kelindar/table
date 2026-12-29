@@ -205,7 +205,11 @@ func LookupInteger(data []byte, field string) (int64, bool) {
 		}
 		return ParseInteger(v.Raw)
 	}
-	n, size := decimal(raw[off:])
+	raw = raw[off:]
+	if n, ok := singleDigit(raw); ok {
+		return n, true
+	}
+	n, size := decimal(raw)
 	return n, size != 0
 }
 
@@ -233,6 +237,11 @@ func (r IntegerRow) Decode(fields []string, out *[3]int64) bool {
 		}
 		seen |= 1 << i
 		raw = raw[len(fields[i]):]
+		if n, ok := singleDigit(raw); ok {
+			out[i] = n
+			raw = raw[1:]
+			continue
+		}
 		n, size := decimal(raw)
 		if size == 0 {
 			return false
@@ -252,12 +261,18 @@ func ParseInteger(raw string) (int64, bool) {
 	return n, true
 }
 
+// Keep common small group keys in the caller's scan loop.
+func singleDigit(s string) (int64, bool) {
+	if len(s) < 2 {
+		return 0, false
+	}
+	d := s[0] - '0'
+	return int64(d), d <= 9 && (s[1] == ',' || s[1] == '}')
+}
+
 // Every 19-digit magnitude fits in uint64, including abs(MinInt64).
 // Check the signed bound just once after accumulating the digits.
 func decimal(s string) (int64, int) {
-	if len(s) > 1 && s[0]-'0' <= 9 && (s[1] == ',' || s[1] == '}') {
-		return int64(s[0] - '0'), 1
-	}
 	negative := strings.HasPrefix(s, "-")
 	start := 0
 	if negative {
@@ -290,15 +305,11 @@ func decimal(s string) (int64, int) {
 func Lookup(data []byte, field string) gjson.Result {
 	raw := Borrow(data)
 	off := simd.FieldOffset(raw, field)
-	if off == 0 {
-		return gjson.Get(raw, Path(field))
-	}
-	tail := raw[off:]
 	// Parse consumes the entire suffix for containers, so use a bounded lookup.
-	if tail[0] <= ' ' || tail[0] == '{' || tail[0] == '[' {
+	if off == 0 || raw[off] <= ' ' || raw[off] == '{' || raw[off] == '[' {
 		return gjson.Get(raw, Path(field))
 	}
-	return parseScalar(tail, off)
+	return parseScalar(raw[off:], off)
 }
 
 // parseScalar reads the first validated scalar in tail.
