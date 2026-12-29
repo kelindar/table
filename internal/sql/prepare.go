@@ -138,11 +138,10 @@ type execution struct {
 }
 
 // Reuse one reader across buffered stages. Streams retain it until Close.
-func (b *binder) rowReader() *table.RowReader {
+func (b *binder) initReader() {
 	if b.reader == nil {
 		b.reader = new(table.RowReader)
 	}
-	return b.reader
 }
 
 func (e *execution) reset() {

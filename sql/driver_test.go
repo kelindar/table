@@ -1752,3 +1752,15 @@ func TestBlobScratch(t *testing.T) {
 	require.Equal(t, payload, []byte(b))
 	require.NoError(t, rows.Close())
 }
+
+func TestDriverArguments(t *testing.T) {
+	db, _ := database(t)
+	for _, value := range []any{int(-1), int64(math.MinInt64), "hello", int32(7), sql.NullInt64{Int64: 55, Valid: true}, sql.NullInt64{}} {
+		want, err := driver.DefaultParameterConverter.ConvertValue(value)
+		require.NoError(t, err)
+		var got any
+		require.NoError(t, db.QueryRow("SELECT ?", value).Scan(&got))
+		assert.Equal(t, want, got)
+	}
+	require.ErrorContains(t, db.QueryRow("SELECT ?", uint64(math.MaxUint64)).Err(), "high bit")
+}

@@ -20,7 +20,6 @@ type batch struct {
 	b         *binder
 	out       Result
 	returning []record.Expression
-	reader    *table.RowReader
 	insert    bool
 
 	// One row-major buffer holds INSERT tuples or a single UPDATE list.
@@ -60,7 +59,7 @@ func (w *batch) run(ctx context.Context, t *table.Table, s *Statement, returning
 	if w.b.validate {
 		return Result{}, nil
 	}
-	w.reader = w.b.rowReader()
+	w.b.initReader()
 	if w.insert {
 		return w.write(ctx, t, nil, len(w.values)/len(w.columns))
 	}
@@ -88,8 +87,8 @@ func (w *batch) flush(pending []table.Receipt, cause error) (Result, error) {
 // Assignments and the predicate see the same row before any edits.
 // DELETE has no assignments and returns that original row.
 func (w *batch) apply(row *table.Row, tuple int) error {
-	defer w.reader.Reset(table.Row{}) // Release the borrowed row before the callback returns.
-	if keep, err := w.b.accept(w.reader, row); !keep {
+	defer w.b.reader.Reset(table.Row{}) // Release the borrowed row before the callback returns.
+	if keep, err := w.b.accept(row); !keep {
 		return cmp.Or(err, errSkip)
 	}
 	start := tuple * len(w.columns)
@@ -112,8 +111,8 @@ func (w *batch) apply(row *table.Row, tuple int) error {
 		}
 	}
 	if w.returning != nil {
-		w.reader.Reset(*row)
-		w.out.AppendRow(w.reader, w.returning)
+		w.b.reader.Reset(*row)
+		w.out.AppendRow(w.b.reader, w.returning)
 	}
 	return w.b.evalErr
 }
@@ -235,7 +234,7 @@ func (w *batch) evaluate(start int) error {
 		if f.Kind == "" {
 			continue
 		}
-		v := f.Value(w.reader)
+		v := f.Value(w.b.reader)
 		if err := w.b.evalErr; err != nil {
 			return err
 		}

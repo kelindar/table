@@ -158,12 +158,12 @@ func (s *selection) run(ctx context.Context, b *binder, t *table.Table, n *ast.S
 	if len(b.filters) > 0 {
 		ctx = context.WithValue(ctx, column.Filters{}, b.filters)
 	}
-	reader := b.rowReader()
+	b.initReader()
 	if s.stream || s.order != nil {
 		// The driver owns the bound readers until Close. Release the input
 		// arguments and vector search cache once binding is complete.
 		b.args, b.distance = nil, nil
-		stream := b.streamFor(s, reader)
+		stream := b.streamFor(s)
 		out, err := stream.open(ctx, t, s.out, s.keep)
 		if out.Next != nil || err != nil {
 			return out, err
@@ -182,30 +182,36 @@ func (s *selection) run(ctx context.Context, b *binder, t *table.Table, n *ast.S
 			}
 		}
 	}
-	err = s.scan(ctx, b, t, reader, ids)
+	err = s.scan(ctx, b, t, ids)
 	if err = cmp.Or(ctx.Err(), err); err != nil {
 		return Result{}, err
 	}
-	return s.finish(ctx, b, reader)
+	return s.finish(ctx, b)
 }
 
 // Use the same decoded row for filtering, ordering and projection.
-func (s *selection) scan(ctx context.Context, b *binder, t *table.Table, reader *table.RowReader, ids []string) error {
-	full := t != nil && ids == nil
-	switch {
-	case s.counting && full && b.match == nil:
-		total, err := t.Count(ctx)
-		s.count = int64(total)
-		return err
-	// Read aggregate inputs in place. Keep the regular scan for ID
-	// lookups, DISTINCT pagination and instrumentation.
-	case full && (s.counting || s.groups != nil) && b.meter == nil && !s.distinct && b.execution != nil:
-		return s.reduce(ctx, b, t, reader)
-	case s.ranked != nil:
+func (s *selection) scan(ctx context.Context, b *binder, t *table.Table, ids []string) error {
+	if t != nil && ids == nil {
+		if s.counting && b.match == nil {
+			total, err := t.Count(ctx)
+			s.count = int64(total)
+			return err
+		}
+		// DISTINCT pagination and instrumentation need the buffered scan.
+		if (s.counting || s.groups != nil) && b.meter == nil && !s.distinct && b.execution != nil {
+			return s.reduce(ctx, b, t)
+		}
+	}
+	if s.ranked != nil {
 		if err := s.ranked.init(ctx, b, t, ids != nil, s.keep); err != nil {
 			return err
 		}
 	}
+	return s.collect(ctx, b, t, ids)
+}
+
+// Buffered plans can also read a catalog or an explicit list of IDs.
+func (s *selection) collect(ctx context.Context, b *binder, t *table.Table, ids []string) error {
 	if start := b.meter.Start(); !start.IsZero() {
 		defer func() { b.meter.ScanTime += time.Since(start) }()
 	}
@@ -213,16 +219,16 @@ func (s *selection) scan(ctx context.Context, b *binder, t *table.Table, reader 
 		if err != nil {
 			return err
 		}
-		keep, err := b.accept(reader, &row)
+		keep, err := b.accept(&row)
 		if err != nil {
 			return err
 		}
 		if !keep {
 			continue
 		}
-		err = s.add(b, &row, reader)
-		if err != nil || b.evalErr != nil {
-			return cmp.Or(b.evalErr, err)
+		err = s.add(b, &row)
+		if err = cmp.Or(b.evalErr, err); err != nil {
+			return err
 		}
 		// Unordered DISTINCT needs only enough groups to fill the page.
 		if s.limit == 0 || s.distinct && s.groups.Rows >= s.keep {
@@ -234,30 +240,27 @@ func (s *selection) scan(ctx context.Context, b *binder, t *table.Table, reader 
 
 // Consume the snapshot in bounded batches. Each reducer sees the current
 // reader before advancing, preserving input order and borrowed lifetimes.
-func (s *selection) reduce(ctx context.Context, b *binder, t *table.Table, reader *table.RowReader) error {
-	stream := b.streamFor(s, reader)
+func (s *selection) reduce(ctx context.Context, b *binder, t *table.Table) error {
+	stream := b.streamFor(s)
 	release, err := stream.cursor(ctx, t, 0)
 	if err != nil {
 		return err
 	}
 	defer release()
-	for ctx.Err() == nil {
-		for range 64 {
-			if !stream.next() {
-				return ctx.Err()
+	for i := 0; stream.next(); i++ {
+		if i%64 == 0 && ctx.Err() != nil {
+			break
+		}
+		if b.match != nil && !b.matches() {
+			if b.evalErr != nil {
+				return b.evalErr
 			}
-			if b.match != nil {
-				if ok, err := b.accept(reader, nil); err != nil {
-					return err
-				} else if !ok {
-					continue
-				}
-			}
-			if s.counting {
-				s.count++
-			} else if err := s.groups.Add(reader); err != nil || b.evalErr != nil {
-				return cmp.Or(b.evalErr, err)
-			}
+			continue
+		}
+		if s.counting {
+			s.count++
+		} else if err := s.groups.Add(b.reader); err != nil || b.evalErr != nil {
+			return cmp.Or(b.evalErr, err)
 		}
 	}
 	return ctx.Err()
@@ -286,26 +289,26 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 		return nil, err
 	}
 	b.filters = nil
+	optimize := b.meter == nil || b.meter.Observe
+	b.push = stmt.Access.IDs == nil && optimize && b.catalog == nil
+	// Only the order shape is retained. Rebind bounds and page arguments
+	// for each call, falling back for different types and NULLs.
+	filterArgs := b.args
+	if reuse && s.seek != nil && b.push && !b.validate && b.mode == directSelect {
+		q := &cache.stream.request
+		q.Seek = *s.seek
+		if b.bounds(q, n.WhereExpr) {
+			b.push = false
+			s.order = &q.Seek
+			return nil, s.page(b, n)
+		}
+		b.args = filterArgs
+	}
 	if b.mode == directSelect && b.schema != nil && s.groups == nil && n.WhereExpr != nil && len(n.OrderingTerms) > 0 {
 		if id, ok := n.OrderingTerms[0].X.(*ast.Ident); ok {
 			b.shared = id.Name
 		}
 	}
-	optimize := b.meter == nil || b.meter.Observe
-	b.push = stmt.Access.IDs == nil && optimize && b.catalog == nil
-	// Only the order shape is retained. Rebind bounds and page arguments
-	// for each call, falling back for different types and NULLs.
-	if reuse && s.seek != nil && b.push && !b.validate && b.mode == directSelect {
-		q := &cache.stream.request
-		q.Seek = *s.seek
-		input := binder{schema: b.schema, args: b.args}
-		if input.bounds(q, n.WhereExpr) {
-			b.push, b.shared = false, ""
-			s.order, b.args = &q.Seek, input.args
-			return nil, s.page(b, n)
-		}
-	}
-	filterArgs := b.args
 	ids, err := b.bindAccess(ctx, stmt.Access, scratch)
 	b.push = false
 	if s.groups == nil {
@@ -391,14 +394,11 @@ func (s *selection) page(b *binder, n *ast.SelectStatement) error {
 	return nil
 }
 
-func (s *selection) add(b *binder, row *table.Row, reader *table.RowReader) error {
+func (s *selection) add(b *binder, row *table.Row) error {
 	switch {
 	case s.groups != nil:
-		if b.meter == nil {
-			return s.groups.Add(reader)
-		}
 		start := b.meter.Start()
-		err := s.groups.Add(reader)
+		err := s.groups.Add(b.reader)
 		if !start.IsZero() {
 			b.meter.GroupTime += time.Since(start)
 		}
@@ -409,7 +409,7 @@ func (s *selection) add(b *binder, row *table.Row, reader *table.RowReader) erro
 	case s.counting:
 		s.count++
 	case s.ranked != nil:
-		return s.ranked.add(b, row, reader)
+		return s.ranked.add(b, row)
 	case s.offset > 0:
 		s.offset--
 	case b.mode == writeCandidates:
@@ -424,26 +424,26 @@ func (s *selection) add(b *binder, row *table.Row, reader *table.RowReader) erro
 				return err
 			}
 		}
-		s.out.AppendRow(reader, s.fields)
+		s.out.AppendRow(b.reader, s.fields)
 		s.limit--
 		return b.meter.Retain(s.out.Values, len(s.fields))
 	}
 	return nil
 }
 
-func (s *selection) finish(ctx context.Context, b *binder, reader *table.RowReader) (Result, error) {
+func (s *selection) finish(ctx context.Context, b *binder) (Result, error) {
 	switch {
 	case s.groups != nil:
 		return s.groups.Finish(ctx, s.out, s.offset, s.limit)
 	case s.counting && s.offset == 0:
 		s.out.Values = []any{s.count}
 	case s.ranked != nil:
-		return s.sorted(ctx, b, reader)
+		return s.sorted(ctx, b)
 	}
 	return s.out, ctx.Err()
 }
 
-func (s *selection) sorted(ctx context.Context, b *binder, reader *table.RowReader) (Result, error) {
+func (s *selection) sorted(ctx context.Context, b *binder) (Result, error) {
 	hits := s.ranked.Page(b.meter, s.offset, s.limit, s.ranked.compare)
 	if b.mode == writeCandidates {
 		if err := b.checkWrites(len(hits), s.returning); err != nil {
@@ -465,24 +465,24 @@ func (s *selection) sorted(ctx context.Context, b *binder, reader *table.RowRead
 		if b.catalog != nil {
 			b.catalog.current = h.catalogRow
 		}
-		reader.Reset(h.row)
-		// Reuse a projected sort key, except when the key would lose the time zone.
-		fields := s.fields
-		key := &s.ranked.keys[(slot+1)*len(s.ranked.terms)-1]
-		if j := s.ranked.index; j >= 0 && key.Tag != record.DateTag {
-			s.out.AppendRow(reader, fields[:j])
-			s.out.Values = append(s.out.Values, key.Result(fields[j].Kind))
-			fields = fields[j+1:]
-		}
-		s.out.AppendRow(reader, fields)
-		if err := b.meter.Retain(s.out.Values, len(s.fields)); err != nil {
-			return Result{}, err
-		}
-		if err := b.evalErr; err != nil {
+		b.reader.Reset(h.row)
+		s.ranked.project(&s.out, b.reader, s.fields, slot)
+		if err := cmp.Or(b.meter.Retain(s.out.Values, len(s.fields)), b.evalErr); err != nil {
 			return Result{}, err
 		}
 	}
 	return s.out, ctx.Err()
+}
+
+// Reuse a projected sort key unless that would lose its time zone.
+func (r *ranking) project(out *Result, reader *table.RowReader, fields []record.Expression, slot int) {
+	key := &r.keys[(slot+1)*len(r.terms)-1]
+	if j := r.index; j >= 0 && key.Tag != record.DateTag {
+		out.AppendRow(reader, fields[:j])
+		out.Values = append(out.Values, key.Result(fields[j].Kind))
+		fields = fields[j+1:]
+	}
+	out.AppendRow(reader, fields)
 }
 
 func (s *selection) bindOrder(ctx context.Context, b *binder, terms []*ast.OrderingTerm) error {
@@ -572,11 +572,11 @@ func (r *ranking) keepText(slot int, text string) string {
 
 // A single sort key can be tested on the stack before touching a heap
 // slot. In particular, vector distances need only one numeric read.
-func (r *ranking) candidate(b *binder, id string, reader *table.RowReader) []record.Value {
+func (r *ranking) candidate(b *binder, id string) []record.Value {
 	f := &r.terms[0]
-	key := b.key.Borrow(&f.Expression, reader)
+	key := b.key.Borrow(&f.Expression, b.reader)
 	if len(r.terms) > 1 {
-		return r.tuple(key, id, reader)
+		return r.tuple(key, id, b.reader)
 	}
 	if len(r.Ranks) == r.Limit {
 		top := r.Ranks[0]
@@ -615,8 +615,8 @@ func (r *ranking) tuple(first record.Value, id string, reader *table.RowReader) 
 	return keys
 }
 
-func (r *ranking) add(b *binder, row *table.Row, reader *table.RowReader) error {
-	keys := r.candidate(b, row.ID(), reader)
+func (r *ranking) add(b *binder, row *table.Row) error {
+	keys := r.candidate(b, row.ID())
 	if keys == nil {
 		return nil
 	}

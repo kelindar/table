@@ -1,9 +1,11 @@
 package sql
 
 import (
+	"context"
 	"database/sql/driver"
 	"errors"
 	"io"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -70,13 +72,13 @@ func TestOrderAllocations(t *testing.T) {
 	m.Limit = 1
 	var b binder
 	var row table.Row
-	require.NoError(t, m.add(&b, &row, nil))
+	require.NoError(t, m.add(&b, &row))
 	allocs := testing.AllocsPerRun(100, func() {
 		for i := range 1000 {
 			if i%2 == 0 {
 				m.keys[2*m.Ranks[0]].Real++
 			}
-			if err := m.add(&b, &row, nil); err != nil {
+			if err := m.add(&b, &row); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -151,11 +153,11 @@ func TestRankBudget(t *testing.T) {
 		{"dddd", 244}, {"zzz-ignored", 244}, {"c", 241}, {"bbb", 243},
 	} {
 		key = tc.text
-		require.NoError(t, r.add(&b, &row, nil))
+		require.NoError(t, r.add(&b, &row))
 		require.Equal(t, tc.retained, b.meter.Memory)
 	}
 	key = "aaaaa"
-	require.ErrorContains(t, r.add(&b, &row, nil), "buffer exceeds")
+	require.ErrorContains(t, r.add(&b, &row), "buffer exceeds")
 	require.Equal(t, "bbb", r.keys[2*r.Ranks[0]+1].Text)
 }
 
@@ -323,6 +325,41 @@ func TestSharedTextGroups(t *testing.T) {
 			} else {
 				require.NotContains(t, out.Values, nil)
 			}
+		}
+	}
+}
+
+func TestReduceCancel(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE samples (n INTEGER)")
+	mustRun(t, e, "INSERT INTO samples(n) VALUES "+strings.Repeat("(1),", 128)+"(1)")
+	items, err := e.Store.Open(t.Context(), "samples", nil)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	b := binder{reader: new(table.RowReader), match: func(*table.RowReader) bool {
+		cancel()
+		return true
+	}}
+	s := selection{projection: projection{counting: true}}
+	require.ErrorIs(t, s.reduce(ctx, &b, items), context.Canceled)
+	require.Positive(t, s.count)
+	require.Less(t, s.count, int64(129))
+}
+
+func TestReduceOverflow(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE samples (n INTEGER)")
+	mustRun(t, e, "INSERT INTO samples(n) VALUES(1),(9223372036854775807)")
+	stmt := mustPrepare(t, "SELECT sum(n) FROM samples WHERE n<=?")
+	for range 2 {
+		_, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: int64(math.MaxInt64)}}, true)
+		require.ErrorContains(t, err, "overflow")
+		r, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: int64(1)}}, true)
+		require.NoError(t, err)
+		require.Equal(t, []any{int64(1)}, r.Values)
+		if r.Release != nil {
+			r.Release()
 		}
 	}
 }

@@ -19,7 +19,7 @@ func TestStreamLimit(t *testing.T) {
 	calls := 0
 	next := func() bool { calls++; return true }
 	f := record.Expression{Read: func(*table.RowReader) any { return int64(calls) }}
-	stream := rowStream{binder: &binder{}, reader: new(table.RowReader), next: next, fields: []record.Expression{f}, limit: 1, offset: 2}
+	stream := rowStream{binder: &binder{reader: new(table.RowReader)}, next: next, fields: []record.Expression{f}, limit: 1, offset: 2}
 	read := stream.rows(t.Context())
 	require.Zero(t, calls)
 	dest := make([]driver.Value, 1)
@@ -38,7 +38,7 @@ func TestWideProjection(t *testing.T) {
 	require.NotNil(t, wide)
 	require.Equal(t, 3, wide.id)
 	next := func() bool { return true }
-	stream := rowStream{binder: &binder{}, reader: new(table.RowReader), next: next, fields: fields, limit: 1, wide: wide}
+	stream := rowStream{binder: &binder{reader: new(table.RowReader)}, next: next, fields: fields, limit: 1, wide: wide}
 	read := stream.rows(t.Context())
 	dest := make([]driver.Value, len(fields))
 	require.NoError(t, read(dest))
@@ -133,7 +133,7 @@ func TestStreamScratch(t *testing.T) {
 	var e execution
 	b := binder{execution: &e}
 	plan := &selection{limit: 1}
-	s := b.streamFor(plan, &e.reader)
+	s := b.streamFor(plan)
 	s.values = []any{[]byte("small"), make([]byte, 65537)}
 	s.request.TextValue = "previous"
 	s.rows(t.Context())
@@ -153,7 +153,7 @@ func TestStreamScratch(t *testing.T) {
 	require.Nil(t, s.values)
 	require.Nil(t, s.projected)
 	require.Zero(t, testing.AllocsPerRun(50, func() {
-		b.streamFor(plan, &e.reader).rows(t.Context())
+		b.streamFor(plan).rows(t.Context())
 		e.reset()
 	}))
 }

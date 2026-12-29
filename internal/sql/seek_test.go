@@ -149,3 +149,26 @@ func TestColdRange(t *testing.T) {
 		}
 	}
 }
+
+// A failed second bound must rewind both parameters before the regular
+// predicate and LIMIT consume them again.
+func TestRangeRebind(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE feed(n INTEGER)")
+	mustRun(t, e, "INSERT INTO feed(n) VALUES(1),(2),(3),(4)")
+	stmt := mustPrepare(t, "SELECT n FROM feed WHERE n>=? AND n<? ORDER BY n LIMIT ?")
+	for _, tc := range []struct {
+		high any
+		want []any
+	}{
+		{int64(4), []any{int64(2), int64(3)}},
+		{int64(5), []any{int64(2), int64(3)}},
+		{2.5, []any{int64(2)}},
+		{nil, []any{}},
+		{int64(3), []any{int64(2)}},
+	} {
+		r, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: int64(2)}, {Value: tc.high}, {Value: int64(2)}}, true)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, pageValues(t, r))
+	}
+}

@@ -27,21 +27,20 @@ type rowStream struct {
 	fields        []record.Expression
 	limit, offset int
 	next          func() bool
-	reader        *table.RowReader
 	wide          *widePlan
 	scan          scanPlan
 	values        []any
 	projected     []any
 }
 
-func (b *binder) streamFor(plan *selection, reader *table.RowReader) *rowStream {
+func (b *binder) streamFor(plan *selection) *rowStream {
 	var s *rowStream
 	if b.execution == nil {
 		s = new(rowStream)
 	} else {
 		s = &b.execution.stream
 	}
-	s.binder, s.reader = b, reader
+	s.binder = b
 	s.scan = plan.direct
 	s.fields, s.order, s.wide = plan.fields, plan.order, plan.wide
 	s.limit, s.offset = plan.limit, plan.offset
@@ -404,7 +403,7 @@ func (s *rowStream) advance(ctx context.Context) error {
 		case !s.next():
 			return io.EOF
 		case s.match != nil || s.meter != nil:
-			matched, err := s.accept(s.reader, nil)
+			matched, err := s.accept(nil)
 			if err != nil {
 				return err
 			}

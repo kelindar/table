@@ -55,19 +55,23 @@ type binder struct {
 }
 
 // A direct cursor has already advanced the reader to the current row.
-func (b *binder) accept(reader *table.RowReader, row *table.Row) (bool, error) {
+func (b *binder) accept(row *table.Row) (bool, error) {
 	if row != nil {
-		reader.Reset(*row)
+		b.reader.Reset(*row)
 	}
-	b.key.Name = ""
 	if err := b.meter.Scan(); err != nil {
 		return false, err
 	}
-	keep := (b.match == nil || b.match(reader)) && b.evalErr == nil
+	keep := b.matches()
 	if keep && b.meter != nil {
 		b.meter.Matched++
 	}
 	return keep, b.evalErr
+}
+
+func (b *binder) matches() bool {
+	b.key.Name = ""
+	return (b.match == nil || b.match(b.reader)) && b.evalErr == nil
 }
 
 func (b *binder) Value(x ast.Expr) (any, error) {
@@ -99,7 +103,7 @@ func read[T any](name, kind string) record.Expression {
 }
 
 // A predicate and its leading order or group key share a typed read.
-// accept clears the key on each row, including after a rejected predicate.
+// matches clears the key on each row, including after a rejected predicate.
 func numericColumn[T codec.BoundInteger | codec.BoundReal, V int64 | float64](b *binder, name string, dst *V) func(*table.RowReader) (V, bool) {
 	if b.shared != name || name == "" {
 		return func(r *table.RowReader) (V, bool) {
