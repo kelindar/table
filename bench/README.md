@@ -87,7 +87,8 @@ in the uninstrumented Linux test.
 | `sql/blob` | `BlobDecode/owned` | Decode 1,000 owned 128-byte BLOBs | 1,016 |
 | `sql/raw` | `BlobDecode/borrowed` | Decode the same BLOBs with `sql.RawBytes` | 16 |
 | `sql/filter-avg` | `GroupedFilter` | Group 1,000 rows by one integer and run COUNT, SUM and filtered AVG | 20 |
-| `sql/arm-bucket` | `ArmBucket` | Run those aggregates with two integer keys | 20 |
+| `sql/arm-bucket` | `ArmBucket` | Group 1,000 rows by two integer keys into four groups | 20 |
+| — | `ArmBucketWide` | Same query with 100 groups to exercise the hash index | — |
 
 Run `go test -run TestReadBudgets -count=1` from this directory without
 `-race`. The check uses the lowest of three warmed batches to tolerate

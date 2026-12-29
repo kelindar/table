@@ -107,7 +107,7 @@ func withFixture(run func(*fixture)) {
 	f.results, f.trials = experiment(scans, 20), experiment(scans, 1000)
 	f.native, f.multiBlob, f.sharedFilter = nativePage(scans), multiBlob(scans), sharedFilter(scans)
 	f.owned, f.raw = blobDecode(scans, false), blobDecode(scans, true)
-	f.aggregate, f.pairs = groupedFilter(live), armBucket(live)
+	f.aggregate, f.pairs = groupedFilter(live), armBucket(live, 2)
 	run(f)
 }
 

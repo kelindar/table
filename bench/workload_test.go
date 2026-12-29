@@ -214,7 +214,13 @@ func BenchmarkExperiment(b *testing.B) {
 func BenchmarkArmBucket(b *testing.B) {
 	db := tablesql.Open(storeFor(b, serverFor(b)))
 	defer db.Close()
-	measure(b, armBucket(db))
+	measure(b, armBucket(db, 2))
+}
+
+func BenchmarkArmBucketWide(b *testing.B) {
+	db := tablesql.Open(storeFor(b, serverFor(b)))
+	defer db.Close()
+	measure(b, armBucket(db, 50))
 }
 
 func BenchmarkDirect(b *testing.B) {

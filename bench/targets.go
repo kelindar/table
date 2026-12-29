@@ -158,9 +158,17 @@ func experiment(db *sql.DB, size int) func(int) {
 	}
 }
 
-func armBucket(db *sql.DB) func(int) {
+func armBucket(db *sql.DB, buckets int) func(int) {
 	must(db.Exec("CREATE TABLE trials(arm INTEGER,bucket INTEGER,n INTEGER)"))
-	must(db.Exec("INSERT INTO trials(arm,bucket,n) VALUES " + strings.TrimSuffix(strings.Repeat("(0,0,1),(0,1,2),(1,0,3),(1,1,4),", 250), ",")))
+	// Keep 1,000 rows for both the small linear search and the hash index.
+	size := 2 * buckets
+	values := make([]string, size)
+	for i := range values {
+		values[i] = fmt.Sprintf("(%d,%d,%d)", i/buckets, i%buckets, i+1)
+	}
+	repeats := 1000 / size
+	tuples := strings.Repeat(strings.Join(values, ",")+",", repeats)
+	must(db.Exec("INSERT INTO trials(arm,bucket,n) VALUES " + strings.TrimSuffix(tuples, ",")))
 	var arm, bucket, count, sum int64
 	var avg float64
 	return func(int) {
@@ -168,13 +176,14 @@ func armBucket(db *sql.DB) func(int) {
 		groups := 0
 		for rows.Next() {
 			check(rows.Scan(&arm, &bucket, &count, &sum, &avg))
-			if count != 250 || sum != 250*(2*arm+bucket+1) || avg != float64(sum)/250 {
+			n := int64(buckets)*arm + bucket + 1
+			if count != int64(repeats) || sum != count*n || avg != float64(n) {
 				panic(arm)
 			}
 			groups++
 		}
 		check(rows.Err())
-		if groups != 4 {
+		if groups != size {
 			panic(groups)
 		}
 	}
