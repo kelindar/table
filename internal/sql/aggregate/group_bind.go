@@ -84,37 +84,31 @@ func (p *Plan) bindInputs() {
 	for i := range p.filters {
 		p.filters[i].bind(p)
 	}
-	if p.bindReducers() && len(p.keys) == 0 && len(p.filters) == 0 && len(p.inputs) == 1 && p.inputs[0].Number != nil && p.inputs[0].Name != "" {
-		p.block = &extremaBlock{read: p.inputs[0].Number}
-	}
-}
-
-// Direct reducers can coexist with generic ones. Only paired extrema
-// and counts can run in blocks without changing summation order.
-func (p *Plan) bindReducers() bool {
+	// Only paired extrema and counts can run in blocks without changing
+	// summation order. DISTINCT always needs the generic accumulator.
 	var low, high, scalar bool
 	for i := range p.aggregates {
 		a := &p.aggregates[i]
-		switch {
-		case a.distinct:
+		if a.distinct {
 			scalar = true
-		case a.op == "count_if":
-			a.direct, scalar = boolInput, true
-		case a.op == "bool_and", a.op == "bool_or":
-			a.direct, scalar = orderedInput, true
-		case a.op == countOp:
+			continue
+		}
+		switch a.reducer.input {
+		case orderedInput:
+			a.direct = orderedInput
+			low = low || a.op == "min"
+			high = high || a.op == "max"
+		case countInput:
 			a.direct = countInput
-		case a.op == "min":
-			a.direct, low = orderedInput, true
-		case a.op == "max":
-			a.direct, high = orderedInput, true
-		case a.op == "sum", a.op == "avg", a.op == "total":
-			a.direct, scalar = numericInput, true
-		default:
+		case sumInput, countIfInput:
+			a.direct, scalar = a.reducer.input, true
+		case anyInput, pairInput, quantileInput, jsonInput, concatInput:
 			scalar = true
 		}
 	}
-	return low && high && !scalar
+	if low && high && !scalar && len(p.keys) == 0 && len(p.filters) == 0 && len(p.inputs) == 1 && p.inputs[0].Number != nil && p.inputs[0].Name != "" {
+		p.block = &extremaBlock{read: p.inputs[0].Number}
+	}
 }
 
 // Resolve whole group keys before descending into their expressions.

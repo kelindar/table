@@ -14,8 +14,8 @@ const (
 	anyInput inputKind = iota
 	countInput
 	orderedInput
-	numericInput
-	boolInput
+	sumInput
+	countIfInput
 	pairInput
 	quantileInput
 	jsonInput
@@ -55,14 +55,14 @@ func init() {
 		return reducers.Lookup(name)
 	}
 	add(countOp, "* or value", kindInteger, countInput, nil, finishCount).onEmpty = true
-	add("count_if", "boolean", kindInteger, boolInput, nil, finishCount).onEmpty = true
-	add("bool_and", "boolean", "boolean", boolInput, addExtremum, nil)
-	add("bool_or", "boolean", "boolean", boolInput, addExtremum, nil)
-	add("sum", "number", "number", numericInput, addSum, nil)
-	add("avg", "number", "real", numericInput, addSum, finishAverage)
-	add("total", "number", "real", numericInput, addSum, finishTotal).onEmpty = true
+	add("count_if", "boolean", kindInteger, countIfInput, nil, finishCount).onEmpty = true
+	add("bool_and", "boolean", "boolean", orderedInput, addExtremum, nil)
+	add("bool_or", "boolean", "boolean", orderedInput, addExtremum, nil)
+	add("sum", "number", "number", sumInput, addSum, nil)
+	add("avg", "number", "real", sumInput, addSum, finishAverage)
+	add("total", "number", "real", sumInput, addSum, finishTotal).onEmpty = true
 	for _, name := range []string{"variance", "var_pop", "var_samp", "stddev", "stddev_pop", "stddev_samp"} {
-		add(name, "number", "real", numericInput, addVariance, finishMoment)
+		add(name, "number", "real", anyInput, addVariance, finishMoment)
 	}
 	add("median", "number", "real", quantileInput, addSample, finishQuantile)
 	add("percentile", "number, percent", "real", quantileInput, addSample, finishQuantile)
@@ -145,7 +145,7 @@ func (r *reducer) resultKind(value, key string) (string, error) {
 		}
 		return kindNumber, nil
 	}
-	if r.input == boolInput && value != kindBoolean && value != kindNull {
+	if (r.input == countIfInput || r.returns == kindBoolean) && value != kindBoolean && value != kindNull {
 		return "", fmt.Errorf("%s expects booleans", r.op)
 	}
 	return r.returns, nil

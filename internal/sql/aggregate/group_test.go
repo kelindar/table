@@ -211,6 +211,7 @@ func TestReductions(t *testing.T) {
 func TestGroupErrors(t *testing.T) {
 	const badCollation = "unsupported collation"
 	const vectorOrder = "order vectors"
+	const badBoolean = "expects booleans"
 	for query, want := range map[string]string{
 		"sum(*)":              "only COUNT",
 		"count(*) GROUP BY 2": "outside",
@@ -235,6 +236,10 @@ func TestGroupErrors(t *testing.T) {
 		"corr(n)":                             "two arguments",
 		"corr(n,missing)":                     unknownColumn,
 		"corr(n,label)":                       "numbers",
+		"variance(active)":                    "numbers",
+		"count_if(n)":                         badBoolean,
+		"bool_and(n)":                         badBoolean,
+		"bool_or(tag)":                        badBoolean,
 		"arg_min(n,label COLLATE unknown)":    badCollation,
 		"arg_min(n,v)":                        vectorOrder,
 		"max(v)":                              vectorOrder,
@@ -635,10 +640,10 @@ func TestMixedReducers(t *testing.T) {
 	p, err := b.plan(t, "sum(n),sum(DISTINCT n),count(DISTINCT n),avg(n) FILTER(WHERE n>1),median(n),count(tag)")
 	require.NoError(t, err)
 	reads := 0
-	require.Equal(t, numericInput, p.aggregates[0].direct)
+	require.Equal(t, sumInput, p.aggregates[0].direct)
 	require.Equal(t, anyInput, p.aggregates[1].direct)
 	require.Equal(t, anyInput, p.aggregates[2].direct)
-	require.Equal(t, numericInput, p.aggregates[3].direct)
+	require.Equal(t, sumInput, p.aggregates[3].direct)
 	require.Equal(t, anyInput, p.aggregates[4].direct)
 	p.inputs[0].Integer = func(*table.RowReader) (int64, bool) {
 		reads++
