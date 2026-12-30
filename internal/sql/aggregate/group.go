@@ -28,7 +28,7 @@ type Plan struct {
 	keyRefs        []groupRef
 	aggregates     []aggregate
 	orders         []orderedAggregate
-	filters        []inputFilter
+	filtered       bool
 	rowNumber      uint64
 	fields         []groupField
 	having         groupField
@@ -316,7 +316,7 @@ func (p *Plan) TextInput() string {
 	if len(p.keys) == 2 && p.countAll() && p.keys[0].Integer != nil && p.keys[0].Name != "" && p.keys[1].DirectText() {
 		return p.keys[1].Name
 	}
-	if len(p.inputs) == 1 && len(p.keys) == 0 && len(p.filters) == 0 && p.inputs[0].DirectText() {
+	if len(p.inputs) == 1 && len(p.keys) == 0 && !p.filtered && p.inputs[0].DirectText() {
 		return p.inputs[0].Name
 	}
 	return ""
@@ -359,7 +359,7 @@ func (p *Plan) addGroup(row *table.RowReader, index int, fresh bool) error {
 func (p *Plan) reduce(row *table.RowReader, base int) error {
 	for i := range p.aggregates {
 		a := &p.aggregates[i]
-		if a.filter > 0 && !p.filters[a.filter-1].accepts(row, i) {
+		if a.filter != nil && !a.filter.accepts(p, row, i) {
 			continue
 		}
 		state := &p.states[base+i]
@@ -475,7 +475,7 @@ func (p *Plan) Init(m *limit.Meter) error {
 	}
 	if len(p.keys) > 0 && len(p.aggregates) == 1 && p.counts == nil {
 		a := &p.aggregates[0]
-		if a.filter == 0 && (a.input < 0 || a.direct == distinctInput) {
+		if a.filter == nil && (a.input < 0 || a.direct == distinctInput) {
 			p.counts = make([]int64, 0, p.index.hint)
 		}
 	}

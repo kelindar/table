@@ -31,7 +31,7 @@ type resultSpec struct {
 type aggregate struct {
 	resultSpec
 	shift             int64
-	filter            int
+	filter            *inputFilter
 	source, separator string
 	input, key        int // -1 for absent inputs
 	distinct, nocase  bool

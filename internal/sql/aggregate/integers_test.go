@@ -217,7 +217,7 @@ func TestColumnSums(t *testing.T) {
 
 func TestPairFilter(t *testing.T) {
 	b := numbers{named: true}
-	p, err := b.plan(t, "n,x,sum(x+2) FILTER(WHERE x>0),count(*) GROUP BY n,x ORDER BY n,x")
+	p, err := b.plan(t, "n,x,sum(x+2) FILTER(WHERE x>0),count(*),count(*) FILTER(WHERE x=0),avg(x) FILTER(WHERE x>0) GROUP BY n,x ORDER BY n,x")
 	require.NoError(t, err)
 	var key, data column.Ints
 	for i := range 512 {
@@ -230,7 +230,10 @@ func TestPairFilter(t *testing.T) {
 	require.True(t, done)
 	out, err := p.Finish(t.Context(), record.Result{}, 0, 3)
 	require.NoError(t, err)
-	require.Equal(t, []any{int64(0), int64(0), nil, int64(256), int64(1), int64(1), int64(768), int64(256)}, out.Values)
+	require.Equal(t, []any{
+		int64(0), int64(0), nil, int64(256), int64(256), nil,
+		int64(1), int64(1), int64(768), int64(256), int64(0), 1.0,
+	}, out.Values)
 }
 
 func TestIntegerBudget(t *testing.T) {

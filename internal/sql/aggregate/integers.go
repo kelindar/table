@@ -87,7 +87,7 @@ func (p *Plan) canReduceIntegers(fields []string) bool {
 	}
 	for i := range p.aggregates {
 		a := &p.aggregates[i]
-		if a.filter != 0 && (len(p.keys) == 0 || !p.filters[a.filter-1].cached) {
+		if a.filter != nil && (len(p.keys) == 0 || a.filter.op == 0) {
 			return false
 		}
 		if a.direct != sumInput && a.op != countOp {

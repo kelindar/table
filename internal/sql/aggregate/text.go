@@ -49,7 +49,7 @@ func (p *Plan) textGroupField(name string) (string, bool) {
 		return k.Name, p.countAll() && k.Integer != nil && k.Name != ""
 	case p.countAll():
 		return "", true
-	case len(p.aggregates) == 1 && p.aggregates[0].direct == distinctInput && len(p.filters) == 0:
+	case len(p.aggregates) == 1 && p.aggregates[0].direct == distinctInput && !p.filtered:
 		return p.inputs[0].Name, p.inputs[0].Name != ""
 	default:
 		return "", false

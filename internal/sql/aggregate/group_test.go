@@ -588,9 +588,9 @@ func TestFilterReuse(t *testing.T) {
 		p, err := b.plan(t, "count(*) FILTER(WHERE n+0>1),sum(n) FILTER(WHERE n+0>1),avg(n) FILTER(WHERE n+0>1)")
 		require.NoError(t, err)
 		require.Equal(t, 1, b.filters)
-		require.Len(t, p.filters, 1)
+		require.Same(t, p.aggregates[0].filter, p.aggregates[1].filter)
 		calls, reads := 0, 0
-		p.filters[0].match = func(*table.RowReader) bool { calls++; return b.n > 1 }
+		p.aggregates[0].filter.match = func(*table.RowReader) bool { calls++; return b.n > 1 }
 		p.inputs[0].Integer = func(*table.RowReader) (int64, bool) { reads++; return b.n, true }
 		for range 2 {
 			require.NoError(t, p.Init(nil))
@@ -619,7 +619,7 @@ func TestFilterParameters(t *testing.T) {
 			p, err := b.plan(t, call+","+call)
 			require.NoError(t, err)
 			require.Equal(t, want, b.filters)
-			require.Len(t, p.filters, want)
+			require.Len(t, p.aggregates, want)
 			require.Len(t, p.inputs, 1)
 		})
 	}
@@ -644,7 +644,7 @@ func TestIntegerColumns(t *testing.T) {
 	field := func(name string) record.Expression {
 		return record.Expression{Name: name, Integer: func(*table.RowReader) (int64, bool) { return 0, true }}
 	}
-	p := Plan{keys: []record.Expression{field("a"), field("b")}, inputs: []inputSlot{{Expression: field("n")}}, aggregates: []aggregate{{input: 0, filter: 1}}}
+	p := Plan{keys: []record.Expression{field("a"), field("b")}, inputs: []inputSlot{{Expression: field("n")}}, aggregates: []aggregate{{input: 0, filter: &inputFilter{}}}}
 	require.Nil(t, p.integerColumns())
 	p.aggregates = append(p.aggregates, aggregate{input: 0})
 	require.Equal(t, []string{`"a":`, `"b":`, `"n":`}, p.integerColumns())
