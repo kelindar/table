@@ -294,3 +294,33 @@ func BenchmarkWidth(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkIntegerDecode(b *testing.B) {
+	for _, tc := range []struct{ name, value string }{
+		{"small", "123"}, {"nanos", "1766677777777777777"}, {"negative", "-9223372036854775808"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			data := []byte(`{"n":` + tc.value + `}`)
+			for b.Loop() {
+				if codec.Lookup(data, "n").Raw != tc.value {
+					b.Fatal("lost integer digits")
+				}
+			}
+		})
+	}
+	fields := []string{`"arm":`, `"bucket":`, `"n":`}
+	for _, tc := range []struct{ name, row string }{
+		{"ordered", `{"arm":1,"bucket":2,"n":3}`},
+		{"shuffled", `{"n":3,"bucket":2,"arm":1}`},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var values [3]int64
+			for b.Loop() {
+				if !codec.IntegerRow(tc.row).Decode(fields, &values) {
+					b.Fatal("unexpected fallback")
+				}
+			}
+			require.Equal(b, [3]int64{1, 2, 3}, values)
+		})
+	}
+}

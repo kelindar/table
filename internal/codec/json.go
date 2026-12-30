@@ -224,30 +224,30 @@ func (r IntegerRow) Decode(fields []string, out *[3]int64) bool {
 	}
 	raw := string(r)
 	var seen uint
+next:
 	for range fields {
 		if len(raw) < 6 || (raw[0] != '{' && raw[0] != ',') {
 			return false
 		}
 		raw = raw[1:]
-		i := slices.IndexFunc(fields, func(f string) bool {
-			return len(f) > 1 && raw[1] == f[1] && strings.HasPrefix(raw, f)
-		})
-		if i < 0 {
-			return false
+		for i, field := range fields {
+			if len(field) < 2 || raw[1] != field[1] || !strings.HasPrefix(raw, field) {
+				continue
+			}
+			seen |= 1 << i
+			raw = raw[len(field):]
+			if n, ok := singleDigit(raw); ok {
+				out[i], raw = n, raw[1:]
+				continue next
+			}
+			n, size := decimal(raw)
+			if size == 0 {
+				return false
+			}
+			out[i], raw = n, raw[size:]
+			continue next
 		}
-		seen |= 1 << i
-		raw = raw[len(fields[i]):]
-		if n, ok := singleDigit(raw); ok {
-			out[i] = n
-			raw = raw[1:]
-			continue
-		}
-		n, size := decimal(raw)
-		if size == 0 {
-			return false
-		}
-		out[i] = n
-		raw = raw[size:]
+		return false
 	}
 	return seen == 1<<len(fields)-1
 }
@@ -273,9 +273,8 @@ func singleDigit(s string) (int64, bool) {
 // Every 19-digit magnitude fits in uint64, including abs(MinInt64).
 // Check the signed bound just once after accumulating the digits.
 func decimal(s string) (int64, int) {
-	negative := strings.HasPrefix(s, "-")
 	start := 0
-	if negative {
+	if strings.HasPrefix(s, "-") {
 		start = 1
 	}
 	var n uint64
@@ -292,7 +291,7 @@ func decimal(s string) (int64, int) {
 		return 0, 0
 	case i == start || i > start+1 && s[start] == '0':
 		return 0, 0
-	case negative && n <= 1<<63:
+	case start != 0 && n <= 1<<63:
 		return -int64(n), i
 	case n <= math.MaxInt64:
 		return int64(n), i
@@ -315,13 +314,12 @@ func Lookup(data []byte, field string) gjson.Result {
 // parseScalar reads the first validated scalar in tail.
 func parseScalar(tail string, off int) gjson.Result {
 	switch {
-	// Up to 15 decimal digits always fit exactly in float64. Leave signed
-	// numbers (including -0), fractions and exponents to the JSON parser.
+	// Every 19-digit magnitude fits uint64. Keep the original digits for exact reads.
 	case tail[0] >= '0' && tail[0] <= '9':
-		var n int64
+		var n uint64
 		i := 0
-		for i < len(tail) && i < 15 && tail[i] >= '0' && tail[i] <= '9' {
-			n = n*10 + int64(tail[i]-'0')
+		for i < len(tail) && i < 19 && tail[i]-'0' <= 9 {
+			n = n*10 + uint64(tail[i]-'0')
 			i++
 		}
 		if i == len(tail) || tail[i] == ',' || tail[i] == '}' {
