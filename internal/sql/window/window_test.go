@@ -167,3 +167,19 @@ func eval(t *testing.T, query string) ([]any, error) {
 	out, err := w.Eval(t.Context(), call, call.Over.Definition)
 	return out.Values, err
 }
+
+func TestOrderReuse(t *testing.T) {
+	for order, passes := range map[string]int64{`"n?"`: 1, `"n?" + ?`: 2} {
+		t.Run(order, func(t *testing.T) {
+			s := new(series)
+			w := Engine{Current: &s.current, Size: 3, Binder: s, Meter: new(limit.Meter)}
+			call, ok := ast.MustParseExprString("rank() OVER (ORDER BY " + order + ")").(*ast.Call)
+			require.True(t, ok)
+			require.NoError(t, w.order(t.Context(), call.Over.Definition))
+			first := w.Meter.Memory
+			require.Positive(t, first)
+			require.NoError(t, w.order(t.Context(), call.Over.Definition))
+			assert.Equal(t, passes*first, w.Meter.Memory)
+		})
+	}
+}

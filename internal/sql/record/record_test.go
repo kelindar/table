@@ -345,3 +345,17 @@ func TestScanKey(t *testing.T) {
 	key.Name = ""
 	require.False(t, key.Borrow(&f, &row).Valid)
 }
+
+func TestReusable(t *testing.T) {
+	for sql, want := range map[string]bool{
+		`n > 0`:              true,
+		`"a""?" = 'it''s ?'`: true,
+		`"x'?" = '"?'`:       true,
+		`"a""?" = ?`:         false,
+		`? = '?'`:            false,
+		`'it''s ?' = ?`:      false,
+	} {
+		x := ast.MustParseExprString(sql)
+		assert.Equal(t, want, Reusable(x.String()), sql)
+	}
+}

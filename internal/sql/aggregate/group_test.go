@@ -509,6 +509,29 @@ func TestSharedFilter(t *testing.T) {
 	}
 }
 
+func TestPairOffsets(t *testing.T) {
+	// The first pair fixes the origin. Adjacent values can cross the
+	// signed boundary. Distant values sharing the same low bits must not alias.
+	p := Plan{scratch: make([]record.Value, 2)}
+	for pass := range 2 {
+		for i := range 12 {
+			x := int64(math.MaxInt64) - 4 + int64(i)
+			if i == 10 {
+				x -= 1<<32 + 1
+			}
+			k := integerPair{x, 1 << 60, true, true}
+			got, fresh := p.pair(p.scratch, k)
+			require.Equal(t, i, got)
+			require.Equal(t, pass == 0, fresh)
+			if fresh {
+				require.NoError(t, p.newGroup(p.scratch))
+			}
+		}
+		assert.Len(t, p.index.numeric, 11)
+		assert.Len(t, p.index.pairs, 1)
+	}
+}
+
 func TestIntegerPairs(t *testing.T) {
 	var left, right *int64
 	field := func(ptr **int64) record.Expression {
@@ -525,6 +548,8 @@ func TestIntegerPairs(t *testing.T) {
 		{nil, nil}, {nil, new(int64(0))}, {new(int64(0)), nil}, {new(int64(0)), new(int64(0))},
 		{new(int64(1 << 53)), new(int64(-1))}, {new(int64(1<<53 + 1)), new(int64(-1))},
 		{new(int64(2)), nil}, {new(int64(3)), nil}, {new(int64(4)), nil}, {new(int64(5)), nil},
+		{new(int64(-1)), new(int64(-1))}, {new(int64(1<<32 - 1)), new(int64(-1))},
+		{new(int64(-1 << 31)), new(int64(1<<31 - 1))}, {new(int64(1 << 31)), new(int64(1<<31 - 1))},
 	}
 	for pass := range 2 {
 		for i, pair := range pairs {
@@ -539,7 +564,7 @@ func TestIntegerPairs(t *testing.T) {
 					assert.Nil(t, p.index.pairs)
 				}
 			} else {
-				assert.Len(t, p.index.pairs, i+1)
+				assert.Equal(t, i+1, len(p.index.pairs)+len(p.index.numeric))
 			}
 			assert.Equal(t, left != nil, p.keyData[2*i].Valid)
 			assert.Equal(t, right != nil, p.keyData[2*i+1].Valid)
@@ -551,7 +576,7 @@ func TestIntegerPairs(t *testing.T) {
 			require.Equal(t, i, index)
 		}
 		require.Equal(t, len(pairs), p.Rows)
-		assert.Len(t, p.index.pairs, len(pairs))
+		assert.Equal(t, len(pairs), len(p.index.pairs)+len(p.index.numeric))
 		assert.Empty(t, p.index.multi)
 		p.Reset()
 	}
@@ -583,11 +608,21 @@ func TestFilterReuse(t *testing.T) {
 }
 
 func TestFilterParameters(t *testing.T) {
-	b := &numbers{named: true}
-	p, err := b.plan(t, "sum(n) FILTER(WHERE n>?),sum(n) FILTER(WHERE n>?)")
-	require.NoError(t, err)
-	require.Equal(t, 2, b.filters)
-	require.Len(t, p.filters, 2)
+	for predicate, want := range map[string]int{
+		"n>?":             2,
+		"tag='?'":         1,
+		"tag='?' AND n>?": 2,
+	} {
+		t.Run(predicate, func(t *testing.T) {
+			b := &numbers{named: true}
+			call := `sum("n?") FILTER(WHERE ` + predicate + ")"
+			p, err := b.plan(t, call+","+call)
+			require.NoError(t, err)
+			require.Equal(t, want, b.filters)
+			require.Len(t, p.filters, want)
+			require.Len(t, p.inputs, 1)
+		})
+	}
 }
 
 func TestRealFilter(t *testing.T) {

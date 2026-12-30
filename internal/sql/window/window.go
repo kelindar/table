@@ -39,7 +39,7 @@ func (w *Engine) order(ctx context.Context, d *ast.WindowDefinition) error {
 	key := *d
 	key.Frame = nil
 	spec := key.String()
-	if w.ids != nil && w.spec == spec && !strings.Contains(spec, "?") {
+	if w.ids != nil && w.spec == spec && record.Reusable(spec) {
 		return nil
 	}
 	w.spec = spec

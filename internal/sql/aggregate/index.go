@@ -24,13 +24,11 @@ type groupIndex struct {
 	buf           []byte
 }
 
-// Only one key type is active for a given grouping. NULL belongs to the
-// same sequence of groups but is stored outside the map.
-func (m *groupIndex) add[K string | uint64 | integerPair](index *map[K]int, key K) (int, bool) {
+// NULL belongs to the same sequence of groups but lives outside the map.
+func (m *groupIndex) add[K string | uint64 | integerPair](index *map[K]int, key K, i int) (int, bool) {
 	if *index == nil {
 		*index = make(map[K]int, m.hint)
 	}
-	i := len(*index)
 	if m.missing != 0 {
 		i++
 	}
@@ -56,10 +54,17 @@ func (m *groupIndex) number(v record.Value) (int, bool) {
 	if v.Real != 0 {
 		k = math.Float64bits(v.Real)
 	}
-	if i, ok := m.numeric[k]; ok {
+	return m.integer(&m.numeric, k)
+}
+
+// Packed and full-width pairs share a group sequence.
+func (m *groupIndex) integer[K uint64 | integerPair](index *map[K]int, k K) (int, bool) {
+	if i, ok := (*index)[k]; ok {
 		return i, false
 	}
-	return m.add(&m.numeric, k)
+	i, fresh := m.add(index, k, len(m.numeric)+len(m.pairs))
+	m.hint = 0
+	return i, fresh
 }
 
 // A borrowed text key needs a stable copy only the first time it occurs.
@@ -90,7 +95,7 @@ func (m *groupIndex) text(row *table.RowReader, shared *record.ScanKey, f record
 			key = v.Text
 		}
 	}
-	return m.add(&m.multi, key)
+	return m.add(&m.multi, key, len(m.multi))
 }
 
 func (m *groupIndex) find(key []record.Value, fold record.Collations) (int, bool) {
@@ -106,7 +111,7 @@ func (m *groupIndex) insert(buf []byte) (int, bool) {
 	if i, ok := m.multi[string(buf)]; ok {
 		return i, false
 	}
-	return m.add(&m.multi, m.save(buf))
+	return m.add(&m.multi, m.save(buf), len(m.multi))
 }
 
 // Store borrowed strings and encoded keys in blocks. Start a new block

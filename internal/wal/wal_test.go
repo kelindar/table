@@ -784,9 +784,12 @@ func TestAliasRecovery(t *testing.T) {
 	alias, err := open(scopedDir(dir, bucket, ".", id))
 	require.NoError(t, err)
 	large := bytes.Repeat([]byte("a"), 1<<20)
+	_, err = alias.Append([]byte("alias"))
+	require.NoError(t, err)
 	_, err = alias.Append(large)
 	require.NoError(t, err)
-	_, err = alias.Append([]byte("alias"))
+	// A zero-byte record after the batch boundary still needs a commit.
+	_, err = alias.Append(nil)
 	require.NoError(t, err)
 	_, err = load()
 	require.ErrorIs(t, err, errWALLocked)
@@ -799,7 +802,37 @@ func TestAliasRecovery(t *testing.T) {
 			records = append(records, string(data))
 			return nil
 		}))
-		require.Equal(t, []string{"canonical", string(large), "alias"}, records)
+		require.Len(t, records, 4)
+		require.Equal(t, []string{"canonical", "alias", string(large), ""}, records)
 		require.NoError(t, log.Close())
 	}
+}
+
+func TestAliasCommitFailure(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "alias")
+	alias, err := open(path)
+	require.NoError(t, err)
+	_, err = alias.Append([]byte("pending"))
+	require.NoError(t, err)
+	require.NoError(t, alias.Close())
+
+	current, err := open(filepath.Join(dir, "current"))
+	require.NoError(t, err)
+	// Prime the index so the backing log fails at commit, after replay.
+	_, err = current.Append([]byte("first"))
+	require.NoError(t, err)
+	require.NoError(t, current.log.Close())
+	require.ErrorContains(t, current.importAlias(path), "append WAL")
+	require.NoError(t, current.Close())
+
+	alias, err = open(path)
+	require.NoError(t, err)
+	var records []string
+	require.NoError(t, alias.Replay(t.Context(), func(_ Position, data []byte) error {
+		records = append(records, string(data))
+		return nil
+	}))
+	require.Equal(t, []string{"pending"}, records)
+	require.NoError(t, alias.Close())
 }

@@ -148,26 +148,14 @@ type groupRef struct {
 // Match a position or alias by identity before formatting SQL. Scan only
 // when two different nodes have identical text containing a question mark.
 func (p *Plan) keyIndex(x ast.Expr) int {
-	if len(p.keyRefs) == 0 {
-		return -1
-	}
-	if i := slices.IndexFunc(p.keyRefs, func(ref groupRef) bool { return ref.node == x }); i >= 0 {
+	i := slices.IndexFunc(p.keyRefs, func(ref groupRef) bool { return ref.node == x })
+	if i >= 0 || len(p.keyRefs) == 0 {
 		return i
 	}
 	name := x.String()
-	i := slices.IndexFunc(p.keyRefs, func(ref groupRef) bool { return ref.name == name })
-	if i < 0 {
-		return -1
-	}
-	if strings.Contains(name, "?") {
-		scanner := ast.NewScanner(strings.NewReader(name))
-		for _, tok, _ := scanner.Scan(); tok != ast.EOF && tok != ast.ILLEGAL; _, tok, _ = scanner.Scan() {
-			if tok == ast.BIND {
-				return -1
-			}
-		}
-	}
-	return i
+	return slices.IndexFunc(p.keyRefs, func(ref groupRef) bool {
+		return ref.name == name && record.Reusable(name)
+	})
 }
 
 type groupOrder struct {
@@ -519,20 +507,30 @@ func (p *Plan) pair(key []record.Value, k integerPair) (int, bool) {
 				return i / 2, false
 			}
 		}
-	} else if i, ok := p.index.pairs[k]; ok {
-		return i, false
 	}
-	key[0] = record.Value{Int: k.left, Valid: k.hasLeft}
-	key[1] = record.Value{Int: k.right, Valid: k.hasRight}
-	switch {
-	case p.Rows < small:
-		return p.Rows, true
-	case p.Rows == small:
+	if p.Rows == small {
 		p.index.hint = max(small+1, p.index.hint)
 		for i := range p.Rows {
 			x, y := &p.keyData[2*i], &p.keyData[2*i+1]
-			p.index.add(&p.index.pairs, integerPair{x.Int, y.Int, x.Valid, y.Valid})
+			p.indexPair(integerPair{x.Int, y.Int, x.Valid, y.Valid})
 		}
 	}
-	return p.index.add(&p.index.pairs, k)
+	i, fresh := p.Rows, true
+	if i >= small {
+		i, fresh = p.indexPair(k)
+	}
+	if fresh {
+		key[0] = record.Value{Int: k.left, Valid: k.hasLeft}
+		key[1] = record.Value{Int: k.right, Valid: k.hasRight}
+	}
+	return i, fresh
+}
+
+// Use the first pair as origin so nearby timestamps also fit in 32 bits.
+func (p *Plan) indexPair(k integerPair) (int, bool) {
+	x, y := k.left-p.keyData[0].Int, k.right-p.keyData[1].Int
+	if k.hasLeft && k.hasRight && int64(int32(x)) == x && int64(int32(y)) == y {
+		return p.index.integer(&p.index.numeric, uint64(x)<<32|uint64(uint32(y)))
+	}
+	return p.index.integer(&p.index.pairs, k)
 }

@@ -185,6 +185,11 @@ func TestQueryStages(t *testing.T) {
 		"SELECT group_concat(n ORDER BY n) FROM (SELECT 2 AS n UNION ALL SELECT 1 ORDER BY n DESC LIMIT 1)":                                       {"2"},
 		"SELECT try_cast('3' AS INTEGER) AS qualify":                                                                                              {int64(3)},
 		"SELECT 1 EXCEPT SELECT 1": nil,
+		"WITH t(n) AS (VALUES (1),(2)) SELECT sum(n) AS n,row_number() OVER () AS rn FROM t QUALIFY n=3 ORDER BY n":   {int64(3), int64(1)},
+		"WITH t(n) AS (VALUES (1),(2)) SELECT sum(n) AS total,row_number() OVER () AS n FROM t QUALIFY n=1":           {int64(3), int64(1)},
+		"WITH t(n) AS (VALUES (2),(1)) SELECT row_number() OVER (ORDER BY n) AS n FROM t QUALIFY n=1 ORDER BY n":      {int64(1)},
+		"WITH t(n) AS (VALUES (2),(1)) SELECT sum(n) AS n,row_number() OVER () AS rn FROM t ORDER BY n":               {int64(3), int64(1)},
+		"WITH t(n) AS (VALUES (2),(1)) SELECT 0 AS n,row_number() OVER (ORDER BY n) FROM t":                           {int64(0), int64(2), int64(0), int64(1)},
 		"SELECT 1+1 AS length, row_number() OVER () AS rn QUALIFY length('ab')=length":                                {int64(2), int64(1)},
 		"SELECT 1+1 AS integer, row_number() OVER () AS rn QUALIFY CAST('2' AS integer)=integer":                      {int64(2), int64(1)},
 		"SELECT 1+1 AS nocase, row_number() OVER () AS rn QUALIFY 'ab' COLLATE nocase='AB'":                           {int64(2), int64(1)},
@@ -221,6 +226,10 @@ func TestSourceErrors(t *testing.T) {
 	mustRun(t, e, "CREATE TABLE dst (n INTEGER, data JSON)")
 	for _, query := range []string{
 		"SELECT 1+1 AS x, row_number() OVER () AS rn QUALIFY x.y=2",
+		"SELECT row_number() OVER () AS rn ORDER BY rn COLLATE unknown",
+		"SELECT row_number() OVER w FROM dst WINDOW w AS (ORDER BY n), W AS ()",
+		"SELECT *,row_number() OVER () FROM dst GROUP BY n",
+		"SELECT n FROM dst WINDOW w AS (ORDER BY n)",
 		"INSERT INTO dst(n) SELECT n FROM absent",
 		"INSERT INTO dst(n) SELECT bad FROM dst",
 		"INSERT INTO dst(n) SELECT 1,2",

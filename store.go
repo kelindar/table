@@ -279,7 +279,7 @@ func (s *Store) maintain() {
 		now := int64(time.Since(s.started))
 		for i := range tables {
 			t := tables[(start+i)%len(tables)]
-			if t.sleepUntil.Load() > now {
+			if !t.pollReady(now) {
 				continue
 			}
 			select {
