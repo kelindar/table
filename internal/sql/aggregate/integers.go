@@ -14,6 +14,7 @@ import (
 
 // A full scan can retain at most 32 MiB of decoded integers per view.
 const maxColumns = 4
+const integerUnits = 8_000_000 // Four-byte slots across all cached fields.
 
 // ColumnTest is one exact comparison on a stored column.
 type ColumnTest struct {
@@ -178,7 +179,7 @@ func (p *Plan) reduceIntegers(ctx context.Context, rows int, cols []column.Ints)
 		case a.kind != kindInteger:
 			s.Real = c.Total
 		case c.Small != nil && int64(int32(a.shift)) == a.shift:
-			// At most one million pairs of int32s, including every prefix.
+			// At most four million pairs of int32s, including every prefix.
 			s.Int = c.Sum + a.shift*s.count
 		default:
 			for j := range c.Len() {
@@ -207,7 +208,7 @@ func (p *Plan) distinctColumn(ctx context.Context, slot int, data *column.Ints) 
 type intScan [maxColumns]column.Ints
 
 func (cols *intScan) load(ctx context.Context, cache *column.ScanCache, row *table.RowReader, next func() bool, fields []string) bool {
-	if cache == nil || cache.Rows < 512 || cache.Rows > 1_000_000 || !cache.Mu.TryLock() {
+	if cache == nil || cache.Rows < 512 || cache.Rows > integerUnits/2 || !cache.Mu.TryLock() {
 		return false
 	}
 	defer cache.Mu.Unlock()
@@ -240,7 +241,7 @@ func (cols *intScan) decode(ctx context.Context, cache *column.ScanCache, row *t
 			units--
 		}
 	}
-	if len(cache.Fields)+len(missing) > 8 || units*cache.Rows > 8_000_000 {
+	if len(cache.Fields)+len(missing) > 8 || units*cache.Rows > integerUnits {
 		return false
 	}
 	for j := 0; next(); j++ {

@@ -267,3 +267,24 @@ func TestDistinctCounts(t *testing.T) {
 	_, err = p.Integers(t.Context(), cache, nil, nil)
 	require.ErrorContains(t, err, "exceeds 2 groups")
 }
+
+func TestScanCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rows int
+		fit  bool
+	}{
+		{"two wide columns", 2_000_000, true},
+		{"one row over", 2_000_001, false},
+		{"too large", 4_000_001, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := &column.ScanCache{Rows: tc.rows, Fields: map[string]column.Ints{"existing": {}}}
+			var cols intScan
+			scanned := false
+			ok := cols.load(t.Context(), cache, nil, func() bool { scanned = true; return false }, []string{"other"})
+			require.Equal(t, tc.fit, ok)
+			require.Equal(t, tc.fit, scanned)
+		})
+	}
+}

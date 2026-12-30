@@ -269,7 +269,7 @@ type Ints struct {
 	Small   []int32
 	Nulls   bitmap.Bitmap
 	Total   float64
-	Sum     int64 // Exact for up to one million int32 values.
+	Sum     int64 // Exact within the scan cache budget.
 	Unique  bool  // All non-NULL values are known to be distinct.
 	skipped int
 }

@@ -80,12 +80,14 @@ type scanText struct {
 	building    bool
 }
 
+const textSlotBytes = (8 << 20) + 4_000_000 // Payload and uint32 offsets.
+
 // Only build on a repeated scan of the same field. Reserve at most two
 // slots per snapshot. A nil entry means busy or over budget, so competing
 // scans never wait for a build.
 func (c *directCursor) textCursor(q *column.Seek, name string) func() {
 	cache := c.scanCache
-	if cache.Rows < 512 || cache.Rows > 1_000_000 || !cache.Mu.TryLock() {
+	if cache.Rows < 512 || cache.Rows > textSlotBytes/4 || !cache.Mu.TryLock() {
 		return c.release
 	}
 	defer cache.Mu.Unlock()
@@ -120,13 +122,13 @@ func (c *directCursor) textCursor(q *column.Seek, name string) func() {
 	}
 }
 
-// The two text slots share 16 MiB. Borrow spare capacity only after
+// Charge offsets before payload. Borrow spare capacity only after
 // the other column has been sealed, so concurrent builders stay bounded.
 func textCapacity(cache *column.ScanCache) int {
-	budget := 8 << 20
+	budget := min(8<<20, textSlotBytes-4*cache.Rows)
 	for _, other := range cache.Text {
 		if other != nil && other.Ends != nil {
-			budget = (16 << 20) - cap(other.Data)
+			budget = 2*budget - cap(other.Data)
 		}
 	}
 	return min(32*cache.Rows, budget)
