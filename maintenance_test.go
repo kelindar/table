@@ -23,8 +23,33 @@ func TestBusyPoll(t *testing.T) {
 	defer table.storageGate.Unlock()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
+	require.False(t, table.pollReady(0))
 	table.maintain(ctx)
 	require.NoError(t, ctx.Err())
+}
+
+func TestPollBackoff(t *testing.T) {
+	const tick = time.Second
+	items := &Table{store: &Store{options: options{RefreshInterval: tick}}, storageGate: wait.NewGate(), records: make(map[string]recordState)}
+	items.sweepAt = time.Now().Add(time.Hour)
+	items.skipPolls = 59
+	items.mu.Lock()
+	ready := items.pollReady(0)
+	items.mu.Unlock()
+	require.False(t, ready)
+	require.Equal(t, 59, items.skipPolls)
+	require.False(t, items.pollReady(int64(idleIntervals*tick-1)))
+	require.True(t, items.pollReady(int64(idleIntervals*tick)))
+	items.known = make(map[string]segmentState)
+	for i := range checkpointSegmentLimit {
+		items.known[strconv.Itoa(i)] = segmentState{}
+	}
+	require.True(t, items.pollReady(0))
+	items.held = 1
+	require.False(t, items.pollReady(0))
+	items.requestSweep()
+	require.True(t, items.pollReady(0))
+	require.Equal(t, 57, items.skipPolls)
 }
 
 func TestIdlePolling(t *testing.T) {
@@ -40,7 +65,11 @@ func TestIdlePolling(t *testing.T) {
 	poll := func(want int64) {
 		t.Helper()
 		calls.requests.Store(0)
-		items.maintain(ctx)
+		ready := items.pollReady(int64(time.Since(store.started)))
+		require.Equal(t, want != 0, ready)
+		if ready {
+			items.maintain(ctx)
+		}
 		assert.Equal(t, want, calls.requests.Load())
 	}
 
@@ -513,7 +542,7 @@ func BenchmarkTenants(b *testing.B) {
 			if i < active {
 				t.touch()
 			}
-			if t.sleepUntil.Load() <= now {
+			if t.pollReady(now) {
 				dispatched++
 				t.maintain(ctx)
 			}

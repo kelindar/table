@@ -58,27 +58,26 @@ func (m *maintenance) due(segments int) bool {
 	return segments-m.held >= checkpointSegmentLimit || m.sweepDue(false)
 }
 
-// tryPoll takes storageGate for a resident table or pending cleanup. Never wait while
-// holding mu, as a foreground refresh takes the locks in reverse order.
-func (t *Table) tryPoll() (segments int, ready bool) {
+// Consume quiet ticks before queueing work. Never wait on a busy table
+// or hold its locks while waiting for a worker.
+func (t *Table) pollReady(now int64) bool {
+	if t.sleepUntil.Load() > now || !t.storageGate.TryLock() {
+		return false
+	}
+	defer t.storageGate.Unlock()
 	if !t.mu.TryRLock() {
-		return 0, false
+		return false
 	}
 	defer t.mu.RUnlock()
-	if !t.storageGate.TryLock() {
-		return 0, false
+	if t.records == nil || t.skipPolls == 0 || t.idle(now) || t.due(len(t.known)) {
+		return true
 	}
-	if t.records == nil && !t.sweepDue(true) {
-		t.storageGate.Unlock()
-		return 0, false
-	}
-	return len(t.known), true
+	t.skipPolls--
+	return false
 }
 
 func (t *Table) maintain(ctx context.Context) {
-	// A busy table must not delay the rest of the store's poll.
-	segments, ready := t.tryPoll()
-	if !ready {
+	if !t.storageGate.TryLock() {
 		return
 	}
 	defer t.storageGate.Unlock()
@@ -93,18 +92,12 @@ func (t *Table) maintain(ctx context.Context) {
 	}()
 	// A hibernated handle can release a version without loading its rows.
 	if !t.isActive() {
-		if t.backgroundCompact(ctx, t.compact) {
+		if t.sweepDue(true) && t.backgroundCompact(ctx, t.compact) {
 			t.deferSleepingPoll()
 		}
 		return
 	}
-	// Local access keeps rows resident but says nothing about remote changes.
-	idle := time.Since(t.store.started) - time.Duration(t.lastUsed.Load())
-	evict := idle >= t.store.options.RefreshInterval*idleIntervals
-	if !evict && t.skipPolls > 0 && !t.due(segments) {
-		t.skipPolls--
-		return
-	}
+	evict := t.idle(int64(time.Since(t.store.started)))
 	t.skipPolls = 0
 	if !t.backgroundRefresh(ctx) {
 		return
@@ -139,11 +132,14 @@ func (t *Table) compactBacklog(ctx context.Context) error {
 	return t.compact(ctx)
 }
 
+func (t *Table) idle(now int64) bool {
+	return time.Duration(now-t.lastUsed.Load()) >= t.store.options.RefreshInterval*idleIntervals
+}
+
 // commandMu guards residency and pending writes. Take mu as well on
 // the final check to prevent new readers between the check and eviction.
 func (t *Table) idleLocked() bool {
-	return t.records != nil && t.pending == 0 &&
-		time.Since(t.store.started)-time.Duration(t.lastUsed.Load()) >= t.store.options.RefreshInterval*idleIntervals
+	return t.records != nil && t.pending == 0 && t.idle(int64(time.Since(t.store.started)))
 }
 
 func (t *Table) hibernate(ctx context.Context) {
