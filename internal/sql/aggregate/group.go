@@ -519,20 +519,30 @@ func (p *Plan) pair(key []record.Value, k integerPair) (int, bool) {
 				return i / 2, false
 			}
 		}
-	} else if i, ok := p.index.pairs[k]; ok {
-		return i, false
 	}
-	key[0] = record.Value{Int: k.left, Valid: k.hasLeft}
-	key[1] = record.Value{Int: k.right, Valid: k.hasRight}
-	switch {
-	case p.Rows < small:
-		return p.Rows, true
-	case p.Rows == small:
+	if p.Rows == small {
 		p.index.hint = max(small+1, p.index.hint)
 		for i := range p.Rows {
 			x, y := &p.keyData[2*i], &p.keyData[2*i+1]
-			p.index.add(&p.index.pairs, integerPair{x.Int, y.Int, x.Valid, y.Valid})
+			p.indexPair(integerPair{x.Int, y.Int, x.Valid, y.Valid})
 		}
 	}
-	return p.index.add(&p.index.pairs, k)
+	i, fresh := p.Rows, true
+	if i >= small {
+		i, fresh = p.indexPair(k)
+	}
+	if fresh {
+		key[0] = record.Value{Int: k.left, Valid: k.hasLeft}
+		key[1] = record.Value{Int: k.right, Valid: k.hasRight}
+	}
+	return i, fresh
+}
+
+// Use the first pair as origin so nearby timestamps also fit in 32 bits.
+func (p *Plan) indexPair(k integerPair) (int, bool) {
+	x, y := k.left-p.keyData[0].Int, k.right-p.keyData[1].Int
+	if k.hasLeft && k.hasRight && int64(int32(x)) == x && int64(int32(y)) == y {
+		return p.index.integer(&p.index.numeric, uint64(x)<<32|uint64(uint32(y)))
+	}
+	return p.index.integer(&p.index.pairs, k)
 }
