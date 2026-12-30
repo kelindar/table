@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -21,6 +22,12 @@ type Result = record.Result
 type Query struct {
 	Select func(context.Context, *ast.SelectStatement, *Result, []driver.NamedValue) (Result, error)
 	Meter  *limit.Meter
+}
+
+// execution is the visitor shared by all stages of one statement.
+type execution struct {
+	Query
+	ctx    context.Context
 	params []driver.NamedValue
 	tables map[string]*Result
 }
@@ -28,29 +35,29 @@ type Query struct {
 // Run resolves an immutable statement with execution-local bindings.
 func (q Query) Run(ctx context.Context, n *ast.SelectStatement, args []driver.NamedValue) (Result, error) {
 	// Appending subquery results must never overwrite the caller's arguments.
-	q.params = args[:len(args):len(args)]
-	return q.run(ctx, n.Clone())
+	x := execution{Query: q, ctx: ctx, params: args[:len(args):len(args)]}
+	return x.run(n.Clone())
 }
 
-func (q *Query) run(ctx context.Context, n *ast.SelectStatement) (Result, error) {
-	if err := ctx.Err(); err != nil {
+func (q *execution) run(n *ast.SelectStatement) (Result, error) {
+	if err := q.ctx.Err(); err != nil {
 		return Result{}, err
 	}
 	if with := n.WithClause; with != nil {
 		outer := q.tables
 		defer func() { q.tables = outer }()
-		if err := q.with(ctx, with); err != nil {
+		if err := q.with(with); err != nil {
 			return Result{}, err
 		}
 		n.WithClause = nil
 	}
 	if n.Compound == nil {
-		return q.part(ctx, n)
+		return q.part(n)
 	}
-	return q.compound(ctx, n)
+	return q.compound(n)
 }
 
-func (q *Query) with(ctx context.Context, with *ast.WithClause) error {
+func (q *execution) with(with *ast.WithClause) error {
 	if with.Recursive.IsValid() {
 		return fmt.Errorf("recursive CTEs are unsupported")
 	}
@@ -69,7 +76,7 @@ func (q *Query) with(ctx context.Context, with *ast.WithClause) error {
 		}
 	}
 	for _, c := range with.CTEs {
-		d, err := q.run(ctx, c.Select)
+		d, err := q.run(c.Select)
 		if err != nil {
 			return err
 		}
@@ -95,7 +102,7 @@ func rename(d *Result, cols []*ast.Ident) error {
 	return nil
 }
 
-func (q *Query) compound(ctx context.Context, n *ast.SelectStatement) (Result, error) {
+func (q *execution) compound(n *ast.SelectStatement) (Result, error) {
 	// SQLite combines compound operators left to right. ORDER and LIMIT
 	// belong to the combined relation.
 	tail := &ast.SelectStatement{OrderingTerms: n.OrderingTerms, LimitExpr: n.LimitExpr, OffsetExpr: n.OffsetExpr, OffsetComma: n.OffsetComma}
@@ -105,11 +112,11 @@ func (q *Query) compound(ctx context.Context, n *ast.SelectStatement) (Result, e
 	for n != nil {
 		next := n.Compound
 		n.Compound = nil
-		d, err := q.part(ctx, n)
+		d, err := q.part(n)
 		if err != nil {
 			return Result{}, err
 		}
-		out, err = combine(ctx, prior, out, d, q.Meter)
+		out, err = combine(q.ctx, prior, out, d, q.Meter)
 		if err == nil && prior == nil && next.Compound != nil {
 			err = setCollations(&out, next)
 		}
@@ -123,16 +130,16 @@ func (q *Query) compound(ctx context.Context, n *ast.SelectStatement) (Result, e
 	}
 	tail.Columns = []*ast.ResultColumn{{Star: ast.Pos{Line: 1, Column: 1}}}
 	tail.Source = source(nil)
-	return q.stage(ctx, tail, &out)
+	return q.stage(tail, &out)
 }
 
 func source(alias *ast.Ident) *ast.QualifiedTableName {
 	return &ast.QualifiedTableName{Name: &ast.Ident{Name: "result"}, Alias: alias}
 }
 
-func (q *Query) part(ctx context.Context, n *ast.SelectStatement) (Result, error) {
+func (q *execution) part(n *ast.SelectStatement) (Result, error) {
 	if n.Values.IsValid() {
-		return q.values(ctx, n)
+		return q.values(n)
 	}
 	var input *Result
 	switch src := n.Source.(type) {
@@ -151,7 +158,7 @@ func (q *Query) part(ctx context.Context, n *ast.SelectStatement) (Result, error
 		if !ok {
 			return Result{}, fmt.Errorf("expected derived SELECT")
 		}
-		d, err := q.run(ctx, inner)
+		d, err := q.run(inner)
 		if err != nil {
 			return Result{}, err
 		}
@@ -160,10 +167,10 @@ func (q *Query) part(ctx context.Context, n *ast.SelectStatement) (Result, error
 	default:
 		return Result{}, fmt.Errorf("expected one table per SELECT")
 	}
-	return q.stage(ctx, n, input)
+	return q.stage(n, input)
 }
 
-func (q *Query) values(ctx context.Context, n *ast.SelectStatement) (Result, error) {
+func (q *execution) values(n *ast.SelectStatement) (Result, error) {
 	// Every tuple has the same projection. Reuse its aliases and plan shape
 	// while replacing the expressions with the next row's owned AST nodes.
 	width := len(n.ValueLists[0].Exprs)
@@ -179,11 +186,11 @@ func (q *Query) values(ctx context.Context, n *ast.SelectStatement) (Result, err
 		for j, x := range list.Exprs {
 			row.Columns[j].Expr = x
 		}
-		d, err := q.stage(ctx, row, nil)
+		d, err := q.stage(row, nil)
 		if err != nil {
 			return Result{}, err
 		}
-		out, err = combine(ctx, nil, out, d, q.Meter)
+		out, err = combine(q.ctx, nil, out, d, q.Meter)
 		if err != nil {
 			return Result{}, err
 		}
@@ -191,75 +198,72 @@ func (q *Query) values(ctx context.Context, n *ast.SelectStatement) (Result, err
 	return out, nil
 }
 
-func (q *Query) bind(v any) *ast.BindExpr {
+func (q *execution) bind(v any) ast.BindExpr {
 	// Negative offsets identify generated slots, outside the source text.
 	q.params = append(q.params, driver.NamedValue{Value: v})
-	return &ast.BindExpr{Name: "?", NamePos: ast.Pos{Offset: -len(q.params)}}
+	return ast.BindExpr{Name: "?", NamePos: ast.Pos{Offset: -len(q.params)}}
 }
-func (q *Query) stage(ctx context.Context, n *ast.SelectStatement, input *Result) (Result, error) {
-	if err := q.resolve(ctx, n); err != nil {
+
+func (q *execution) stage(n *ast.SelectStatement, input *Result) (Result, error) {
+	if _, err := ast.Walk(q, n); err != nil {
 		return Result{}, err
 	}
-	return q.Select(ctx, n, input, q.params)
+	return q.Select(q.ctx, n, input, q.params)
 }
 
 // Predicate resolves uncorrelated subqueries once before a write scans or edits rows.
 func (q Query) Predicate(ctx context.Context, where ast.Expr, args []driver.NamedValue) (ast.Expr, []driver.NamedValue, error) {
-	q.params = args[:len(args):len(args)]
+	x := execution{Query: q, ctx: ctx, params: args[:len(args):len(args)]}
 	n := &ast.SelectStatement{WhereExpr: ast.CloneExpr(where)}
-	err := q.resolve(ctx, n)
-	return n.WhereExpr, q.params, err
+	_, err := ast.Walk(&x, n)
+	return n.WhereExpr, x.params, err
 }
 
 // Replace nested SELECTs with typed parameters, never interpolated SQL.
-func (q *Query) resolve(ctx context.Context, n *ast.SelectStatement) error {
-	_, err := ast.Walk(ast.VisitFunc(func(node ast.Node) (ast.Node, error) {
-		switch v := node.(type) {
-		case *ast.Exists:
-			d, err := q.run(ctx, v.Select)
-			if err != nil {
-				return nil, err
+func (q *execution) Visit(node ast.Node) (ast.Visitor, ast.Node, error) {
+	switch v := node.(type) {
+	case *ast.Exists:
+		d, err := q.run(v.Select)
+		return nil, &ast.BoolLit{Value: (len(d.Values) > 0) != v.Not.IsValid()}, err
+	case *ast.ExprList:
+		if len(v.Exprs) == 1 {
+			if sub, ok := v.Exprs[0].(ast.SelectExpr); ok {
+				return nil, v, q.list(v, sub)
 			}
-			return &ast.BoolLit{Value: (len(d.Values) > 0) != v.Not.IsValid()}, nil
-		case *ast.ExprList:
-			return v, q.list(ctx, v)
-		case ast.SelectExpr:
-			d, err := q.run(ctx, v.SelectStatement)
-			if err != nil {
-				return nil, err
-			}
-			if len(d.Columns) != 1 {
-				return nil, fmt.Errorf("scalar subquery requires a single column")
-			}
-			if len(d.Values) == 0 {
-				return &ast.NullLit{}, nil
-			}
-			return q.bind(d.Values[0]), nil
-
 		}
-		return node, nil
-	}), n)
-	return err
+	case ast.SelectExpr:
+		d, err := q.run(v.SelectStatement)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(d.Columns) != 1 {
+			return nil, nil, fmt.Errorf("scalar subquery requires a single column")
+		}
+		if len(d.Values) == 0 {
+			return nil, &ast.NullLit{}, nil
+		}
+		b := q.bind(d.Values[0])
+		return nil, &b, nil
+	}
+	return q, node, nil
 }
 
-func (q *Query) list(ctx context.Context, list *ast.ExprList) error {
-	if len(list.Exprs) != 1 {
-		return nil
-	}
-	sub, ok := list.Exprs[0].(ast.SelectExpr)
-	if !ok {
-		return nil
-	}
-	d, err := q.run(ctx, sub.SelectStatement)
+func (*execution) VisitEnd(node ast.Node) (ast.Node, error) { return node, nil }
+
+func (q *execution) list(list *ast.ExprList, sub ast.SelectExpr) error {
+	d, err := q.run(sub.SelectStatement)
 	if err != nil {
 		return err
 	}
 	if len(d.Columns) != 1 {
 		return fmt.Errorf("IN requires a single column")
 	}
-	list.Exprs = make([]ast.Expr, len(d.Values))
+	q.params = slices.Grow(q.params, len(d.Values))
+	bindings := make([]ast.BindExpr, len(d.Values))
+	list.Exprs = make([]ast.Expr, len(bindings))
 	for i, v := range d.Values {
-		list.Exprs[i] = q.bind(v)
+		bindings[i] = q.bind(v)
+		list.Exprs[i] = &bindings[i]
 	}
 	return nil
 }
