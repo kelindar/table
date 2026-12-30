@@ -15,6 +15,7 @@ import (
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/column"
 	"github.com/kelindar/table/internal/expr"
+	"github.com/kelindar/table/internal/sql/aggregate"
 	"github.com/kelindar/table/internal/sql/limit"
 	"github.com/kelindar/table/internal/sql/plan"
 	"github.com/kelindar/table/internal/sql/record"
@@ -32,6 +33,7 @@ const (
 
 // Bind arguments in SQL text order, before entering any scan or write callback.
 type binder struct {
+	test    aggregate.IntegerTest
 	shared  string
 	key     record.ScanKey
 	meter   *limit.Meter
@@ -270,7 +272,7 @@ func (b *binder) compareColumn(ctx context.Context, n *ast.BinaryExpr) (record.P
 	if text, ok := value.(string); ok && b.catalog == nil {
 		return b.textFilter(col.Name, n.Op, text), nil
 	}
-	return columnFilter(col, n.Op, value), nil
+	return b.columnFilter(col, n, value), nil
 }
 
 // Compare documents in the same key order used by stored JSON cells.
@@ -310,11 +312,15 @@ func (b *binder) textFilter(name string, op ast.Token, text string) record.Predi
 	}
 }
 
-func columnFilter(col record.Expression, op ast.Token, value any) record.Predicate {
+func (b *binder) columnFilter(col record.Expression, n *ast.BinaryExpr, value any) record.Predicate {
+	op := n.Op
 	i, threshold, exact := col.NumericTarget(value)
 	integer, number := col.Integer, col.Number
 	switch {
 	case integer != nil && exact:
+		if b.test.Node == n {
+			b.test.Name, b.test.Value = col.Name, i
+		}
 		return func(r *table.RowReader) bool { v, ok := integer(r); return ok && expr.Compare(op, v, i) }
 	case number != nil && exact:
 		return func(r *table.RowReader) bool { v, ok := number(r); return ok && expr.Compare(op, v, threshold) }

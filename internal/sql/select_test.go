@@ -440,3 +440,38 @@ func TestGroupedColumns(t *testing.T) {
 		require.Equal(t, []any{int64(3360)}, mustRun(t, e, "SELECT SUM(n) FROM samples").Values)
 	}
 }
+
+func TestFilteredCount(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE samples(k INTEGER, n INTEGER)")
+	mustRun(t, e, "INSERT INTO samples(k,n) VALUES "+strings.TrimSuffix(strings.Repeat("(1,0),(2,3),(2,-1),(1,3),", 128), ","))
+	mustRun(t, e, "INSERT INTO samples(k) VALUES(0)")
+	stmt := mustPrepare(t, "SELECT COUNT(*) FROM samples WHERE n > ?")
+	for _, tc := range []struct {
+		v    any
+		want int64
+	}{
+		{int64(0), 256}, {int64(-1), 384}, {2.5, 256}, {nil, 0}, {3.0, 0}, {int64(math.MinInt64), 512},
+	} {
+		out, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: tc.v}}, true)
+		require.NoError(t, err)
+		require.Equal(t, []any{tc.want}, out.Values)
+	}
+	for _, tc := range []struct {
+		query string
+		want  []any
+	}{
+		{"n,COUNT(*) FROM samples WHERE n<>0 GROUP BY n ORDER BY n", []any{int64(-1), int64(128), int64(3), int64(256)}},
+		{"k,COUNT(*) FROM samples WHERE n=3 GROUP BY k ORDER BY k", []any{int64(1), int64(128), int64(2), int64(128)}},
+		{"COUNT(*) FROM samples WHERE n>0 AND k=2", []any{int64(128)}},
+		{"COUNT(*) FROM samples WHERE n IS NULL", []any{int64(1)}},
+		{"COUNT(*) FROM samples WHERE n=0 OR n IS NULL", []any{int64(129)}},
+		{"SUM(k) FROM samples WHERE n=3", []any{int64(384)}},
+	} {
+		require.Equal(t, tc.want, mustRun(t, e, "SELECT "+tc.query).Values, tc.query)
+	}
+	mustRun(t, e, "UPDATE samples SET n=7 WHERE n=0")
+	for range 3 {
+		require.Equal(t, []any{int64(384)}, mustRun(t, e, "SELECT COUNT(*) FROM samples WHERE n>0").Values)
+	}
+}

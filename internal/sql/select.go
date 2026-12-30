@@ -252,7 +252,12 @@ func (s *selection) reduce(ctx context.Context, b *binder, t *table.Table) error
 		return err
 	}
 	defer release()
-	if s.groups != nil && b.match == nil {
+	if b.test.Name != "" {
+		if n, done, err := b.test.Count(ctx, stream.request.Integers, b.reader, stream.next, s.groups); done {
+			s.count = n
+			return err
+		}
+	} else if s.groups != nil && b.match == nil {
 		if done, err := s.groups.Integers(ctx, stream.request.Integers, b.reader, stream.next); done {
 			return err
 		}
@@ -346,6 +351,10 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 			return nil, s.page(b, n)
 		}
 		b.args = filterArgs
+	}
+	// Only the entire WHERE comparison can replace row-by-row filtering.
+	if n, ok := stmt.Access.Before.(*ast.BinaryExpr); ok && (s.counting || s.groups != nil) && b.meter == nil {
+		b.test.Node = n
 	}
 	ids, err := b.bindAccess(ctx, stmt.Access, scratch)
 	b.push = false

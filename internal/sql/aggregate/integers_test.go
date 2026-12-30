@@ -5,8 +5,10 @@ import (
 	"math"
 	"testing"
 
+	"github.com/kelindar/table"
 	"github.com/kelindar/table/internal/column"
 	"github.com/kelindar/table/internal/sql/record"
+	ast "github.com/rqlite/sql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -33,8 +35,11 @@ func TestIntegerCache(t *testing.T) {
 	require.True(t, done)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Empty(t, cache.Fields)
+	row, _ := projectionTable(t, table.Schema{"n": "INTEGER"}).Insert(t.Context(), func(r *table.Row) error { return r.Set("n", int64(7)) })
+	var reader table.RowReader
+	reader.Reset(row)
 	rows := cache.Rows
-	done, err = p.Integers(t.Context(), cache, nil, func() bool { rows--; return rows >= 0 })
+	done, err = p.Integers(t.Context(), cache, &reader, func() bool { rows--; return rows >= 0 })
 	require.NoError(t, err)
 	require.True(t, done)
 	run(true)
@@ -89,4 +94,35 @@ func TestGroupedIntegers(t *testing.T) {
 	require.ErrorIs(t, p.groupIntegers(ctx, cache.Rows, cols), context.Canceled)
 	data.Values[0] = math.MaxInt64
 	require.ErrorContains(t, p.groupIntegers(t.Context(), cache.Rows, cols), "overflow")
+}
+
+func TestCountColumn(t *testing.T) {
+	b := numbers{named: true}
+	p, err := b.plan(t, "n,count(*) GROUP BY n ORDER BY n")
+	require.NoError(t, err)
+	require.NoError(t, p.Init(nil))
+	f := IntegerTest{Name: "n", Value: 1, Node: &ast.BinaryExpr{Op: ast.GE}}
+	cache := &column.IntColumns{Rows: 512, Fields: map[string]column.Ints{"n": {Values: []int64{1, 0, 1, 3, -1}}}}
+	next := func() bool { t.Fatal("unexpected scan"); return false }
+	n, done, err := f.Count(t.Context(), cache, nil, next, nil)
+	require.NoError(t, err)
+	require.True(t, done)
+	require.Equal(t, int64(3), n)
+	_, done, err = f.Count(t.Context(), cache, nil, next, p)
+	require.NoError(t, err)
+	require.True(t, done)
+	out, err := p.Finish(t.Context(), record.Result{}, 0, 10)
+	require.NoError(t, err)
+	require.Equal(t, []any{int64(1), int64(2), int64(3), int64(1)}, out.Values)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, _, err = f.Count(ctx, cache, nil, next, nil)
+	require.ErrorIs(t, err, context.Canceled)
+	f.Name = "other"
+	_, done, err = f.Count(t.Context(), cache, nil, next, p)
+	require.NoError(t, err)
+	require.False(t, done)
+	_, done, err = f.Count(t.Context(), nil, nil, next, nil)
+	require.NoError(t, err)
+	require.False(t, done)
 }

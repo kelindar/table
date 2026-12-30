@@ -4,34 +4,64 @@ import (
 	"context"
 
 	"github.com/kelindar/table"
+	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/column"
+	"github.com/kelindar/table/internal/expr"
 	"github.com/kelindar/table/internal/sql/record"
+	ast "github.com/rqlite/sql"
 )
 
 // A full scan can retain at most 32 MiB of decoded integers per view.
 const maxColumns = 4
 
+// IntegerTest is one exact comparison on a stored integer column.
+type IntegerTest struct {
+	Name  string
+	Node  *ast.BinaryExpr
+	Value int64
+}
+
+// Count handles COUNT(*) and counts grouped by the tested column.
+// NULLs never match a comparison, so both consume the compact value slice.
+func (f IntegerTest) Count(ctx context.Context, cache *column.IntColumns, row *table.RowReader, next func() bool, p *Plan) (int64, bool, error) {
+	if p != nil && (p.counts == nil || len(p.keys) != 1 || p.keys[0].Name != f.Name) {
+		return 0, false, nil
+	}
+	var cols intScan
+	if !cols.load(ctx, cache, row, next, []string{f.Name}) {
+		return 0, false, nil
+	}
+	op := f.Node.Op
+	var count int64
+	for i, v := range cols[0].Values {
+		if i%1024 == 0 && ctx.Err() != nil {
+			break
+		}
+		if !expr.Compare(op, v, f.Value) {
+			continue
+		}
+		if p == nil {
+			count++
+			continue
+		}
+		p.scratch[0].Int, p.scratch[0].Valid = v, true
+		index, fresh := p.index.number(p.scratch[0])
+		if err := p.addGroup(nil, index, fresh); err != nil {
+			return 0, true, err
+		}
+	}
+	return count, true, ctx.Err()
+}
+
 // Integers reduces plain stored columns without retaining query results.
 func (p *Plan) Integers(ctx context.Context, cache *column.IntColumns, row *table.RowReader, next func() bool) (bool, error) {
-	if cache == nil || cache.Rows < 512 || cache.Rows > 1_000_000 || !p.canReduceIntegers() {
+	var cols intScan
+	var fields [maxColumns]string
+	if !p.canReduceIntegers(fields[:]) || !cols.load(ctx, cache, row, next, fields[:len(p.keys)+len(p.inputs)]) {
 		return false, nil
 	}
-	var cols [maxColumns]column.Ints
-	if !cache.Mu.TryLock() {
-		return false, nil
-	}
-	var ready bool
-	if cache.Fields == nil {
-		cache.Fields = make(map[string]column.Ints)
-	} else {
-		ready = p.decode(ctx, cache, row, next, &cols)
-	}
-	cache.Mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return true, err
-	}
-	if !ready {
-		return false, nil
 	}
 	if len(p.keys) > 0 {
 		return true, p.groupIntegers(ctx, cache.Rows, cols[:])
@@ -39,7 +69,7 @@ func (p *Plan) Integers(ctx context.Context, cache *column.IntColumns, row *tabl
 	return true, p.reduceIntegers(ctx, cache.Rows, cols[:])
 }
 
-func (p *Plan) canReduceIntegers() bool {
+func (p *Plan) canReduceIntegers(fields []string) bool {
 	if len(p.keys) > 1 || len(p.filters) != 0 || len(p.inputs) == 0 || len(p.inputs)+len(p.keys) > maxColumns {
 		return false
 	}
@@ -51,6 +81,7 @@ func (p *Plan) canReduceIntegers() bool {
 	}
 	for i := range len(p.inputs) + len(p.keys) {
 		f := p.integerField(i)
+		fields[i] = f.Name
 		if f.Integer == nil || f.Name == "" {
 			return false
 		}
@@ -123,13 +154,27 @@ func (p *Plan) distinctColumn(ctx context.Context, slot int, data []int64) error
 	return nil
 }
 
+type intScan [maxColumns]column.Ints
+
+func (cols *intScan) load(ctx context.Context, cache *column.IntColumns, row *table.RowReader, next func() bool, fields []string) bool {
+	if cache == nil || cache.Rows < 512 || cache.Rows > 1_000_000 || !cache.Mu.TryLock() {
+		return false
+	}
+	defer cache.Mu.Unlock()
+	if cache.Fields == nil {
+		cache.Fields = make(map[string]column.Ints)
+		return false
+	}
+	return cols.decode(ctx, cache, row, next, fields)
+}
+
 // A new snapshot scans normally on first use. While another reader builds
 // the columns, competing queries can continue through the ordinary scan.
-func (p *Plan) decode(ctx context.Context, cache *column.IntColumns, row *table.RowReader, next func() bool, cols *[maxColumns]column.Ints) bool {
+func (cols *intScan) decode(ctx context.Context, cache *column.IntColumns, row *table.RowReader, next func() bool, fields []string) bool {
 	var slots [maxColumns]int
 	missing := slots[:0]
-	for i := range len(p.inputs) + len(p.keys) {
-		cols[i] = cache.Fields[p.integerField(i).Name]
+	for i := range fields {
+		cols[i] = cache.Fields[fields[i]]
 		if cols[i].Values == nil {
 			missing = append(missing, i)
 		}
@@ -145,15 +190,15 @@ func (p *Plan) decode(ctx context.Context, cache *column.IntColumns, row *table.
 	}
 	for j := 0; next(); j++ {
 		if ctx.Err() != nil {
-			return false
+			return true
 		}
 		for _, i := range missing {
-			v, ok := p.integerField(i).Integer(row)
-			cols[i].Append(j, cache.Rows, v, ok)
+			v, ok := row.Get[codec.BoundInteger](fields[i])
+			cols[i].Append(j, cache.Rows, int64(v), ok)
 		}
 	}
 	for _, i := range missing {
-		cache.Fields[p.integerField(i).Name] = cols[i]
+		cache.Fields[fields[i]] = cols[i]
 	}
 	return true
 }
