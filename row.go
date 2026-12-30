@@ -184,7 +184,7 @@ func (r *Row) readJSON[T any](field string, buf *row.Buffer, doc []byte, bound b
 	return r.convert[T](field, buf)
 }
 
-func native[T any, V ~string | ~float64 | ~int64 | bool](value V, ok bool) (T, bool) {
+func native[T, V any](value V, ok bool) (T, bool) {
 	out, valid := any(value).(T)
 	return out, ok && valid
 }

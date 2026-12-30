@@ -300,7 +300,7 @@ func (s *rowStream) ScanColumn(ctx driver.ScanContext, i int, dest any) error {
 
 func (s *rowStream) scanBlob(ctx driver.ScanContext, i int, dest any) error {
 	name := s.fields[i].Name
-	data, valid := s.reader.Get[codec.Blob](name)
+	data, valid := s.reader.Get[codec.BoundBlob](name)
 	if !valid {
 		return sql.ConvertAssign(ctx, dest, nil)
 	}
@@ -316,7 +316,7 @@ func (s *rowStream) scanBlob(ctx driver.ScanContext, i int, dest any) error {
 		*ptr = raw[:len(raw):len(raw)]
 		return nil
 	}
-	return sql.ConvertAssign(ctx, dest, s.boxBlob(i, data))
+	return sql.ConvertAssign(ctx, dest, s.boxBlob(i, codec.Blob(data)))
 }
 
 func (s *rowStream) project(dest []driver.Value) error {
@@ -352,11 +352,11 @@ func (s *rowStream) project(dest []driver.Value) error {
 // database/sql borrows driver bytes until Next. Reuse a private slice and
 // its boxed header for equal-sized values. Never expose a block's bytes.
 func (s *rowStream) blob(i int, name string) any {
-	data, ok := s.reader.Get[codec.Blob](name)
+	data, ok := s.reader.Get[codec.BoundBlob](name)
 	if !ok {
 		return nil
 	}
-	return s.boxBlob(i, data)
+	return s.boxBlob(i, codec.Blob(data))
 }
 
 func (s *rowStream) boxBlob(i int, data codec.Blob) any {

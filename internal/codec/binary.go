@@ -15,6 +15,9 @@ type Blob struct {
 	Private bool // Backed by this reader's decompression scratch.
 }
 
+// BoundBlob marks a BLOB column checked by the SQL binder.
+type BoundBlob Blob
+
 // Span identifies a binary field, including any length prefix.
 type Span struct{ Offset, Size, Header int }
 

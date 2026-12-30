@@ -268,6 +268,9 @@ func TestBoundFields(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, []byte{0, 255}, data.Bytes)
 		require.False(t, data.Private)
+		bound, ok := reader.Get[codec.BoundBlob]("data")
+		require.True(t, ok)
+		require.Equal(t, data, codec.Blob(bound))
 		_, ok = reader.Get[codec.Blob]("x")
 		require.False(t, ok)
 	}
