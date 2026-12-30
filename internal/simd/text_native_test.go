@@ -39,3 +39,26 @@ func TestEscapedField(t *testing.T) {
 	}
 	assert.Zero(t, FieldOffset(`{"\u0061":0,"a":1}`, "a"))
 }
+
+func TestWideField(t *testing.T) {
+	const key = "target"
+	if !simdVector {
+		t.Skip("SIMD unavailable")
+	}
+	prefix := `{"padding":"` + strings.Repeat("x", 80) + `",`
+	for _, tc := range []struct{ tail, key string }{
+		{`"target":7}`, key},
+		{`"target":7,"target":8}`, key},
+		{`"child":{"target":1},"target":7}`, key},
+		{`"list":[{"target":1}],"target":7}`, key},
+		{`"note":"target","target":7}`, key},
+		{`"note":"\\"target\\":1","target":7}`, key},
+		{`"\\u0074arget":1,"target":7}`, key},
+		{`"x":"value","target":7}`, `x":"value","target`},
+		{`"a\\nb":1,"target":7}`, `a\\nb`},
+		{`"":1}`, ""},
+	} {
+		doc := prefix + tc.tail
+		assert.Equal(t, int(fieldSIMD(doc, tc.key)), FieldOffset(doc, tc.key), tc.tail)
+	}
+}

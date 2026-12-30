@@ -2,7 +2,10 @@
 
 package simd
 
-import "unsafe"
+import (
+	"strings"
+	"unsafe"
+)
 
 //go:generate go run github.com/kelindar/gocc/cmd/gocc@v0.4.0 csrc/text.c -p simd -o . -a arm64 -O3 -l -s _arm64
 //go:generate go run github.com/kelindar/gocc/cmd/gocc@v0.4.0 csrc/text.c -p simd -o . -a avx2 -O3 -l -s _amd64
@@ -15,10 +18,25 @@ func ascii(s string) bool {
 }
 
 func fieldOffset(doc, key string) int {
-	if simdVector {
-		return int(fieldSIMD(doc, key))
+	if !simdVector {
+		return 0
 	}
-	return 0
+	// For wide, flat objects, search for the key before walking individual
+	// fields. Escapes can hide an earlier spelling and nested keys can
+	// shadow a top-level key, so keep the structural scan for both.
+	if len(doc) > 64 && len(key) > 0 && doc[0] == '{' && doc[2] != key[0] {
+		i := strings.Index(doc, key)
+		if i < 0 {
+			return 0
+		}
+		end := i + len(key)
+		if i >= 2 && end+2 < len(doc) && doc[i-1] == '"' && doc[end:end+2] == `":` &&
+			strings.IndexByte(key, '"') < 0 && strings.IndexByte(doc[1:end], '\\') < 0 &&
+			strings.IndexByte(doc[1:i], '{') < 0 && strings.IndexByte(doc[1:i], '[') < 0 {
+			return end + 2
+		}
+	}
+	return int(fieldSIMD(doc, key))
 }
 
 func changeCase(s string, upper bool) string {
