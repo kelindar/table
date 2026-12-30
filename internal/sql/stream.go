@@ -23,13 +23,11 @@ type rowStream struct {
 	request       column.Seek
 	scratch       any
 	borrowed      any
-	raw           []byte
 	fields        []record.Expression
 	limit, offset int
 	next          func() bool
-	wide          *widePlan
 	scan          scanPlan
-	values        []any
+	blobs         []blobBuffer
 	projected     []any
 }
 
@@ -42,7 +40,7 @@ func (b *binder) streamFor(plan *selection) *rowStream {
 	}
 	s.binder = b
 	s.scan = plan.direct
-	s.fields, s.order, s.wide = plan.fields, plan.order, plan.wide
+	s.fields, s.order = plan.fields, plan.order
 	s.limit, s.offset = plan.limit, plan.offset
 	return s
 }
@@ -50,17 +48,16 @@ func (b *binder) streamFor(plan *selection) *rowStream {
 // The execution is exclusive through Close. Keep only the reusable callback
 // and bounded private scratch, never the previous cursor, context or rows.
 func (s *rowStream) reset() {
-	values := s.values
-	if len(values) > 128 {
-		values = nil
-	} else {
-		budget := 64 << 10
-		for i, v := range values {
-			if buf, ok := v.([]byte); ok && cap(buf) <= budget {
-				budget -= cap(buf)
-			} else {
-				values[i] = nil
-			}
+	blobs := s.blobs
+	if len(blobs) > 64 {
+		blobs = nil
+	}
+	budget := 64 << 10
+	for i := range blobs {
+		if n := cap(blobs[i].data); n > budget {
+			blobs[i] = blobBuffer{}
+		} else {
+			budget -= n
 		}
 	}
 	projected := s.projected
@@ -68,10 +65,7 @@ func (s *rowStream) reset() {
 		projected = nil
 	}
 	clear(projected)
-	if cap(s.raw) > 64<<10 {
-		s.raw = nil
-	}
-	*s = rowStream{scratch: s.scratch, values: values, read: s.read, projected: projected, raw: s.raw}
+	*s = rowStream{scratch: s.scratch, blobs: blobs, read: s.read, projected: projected}
 }
 
 // Ordered and sequential scans advance the same reader in place. A short
@@ -120,7 +114,7 @@ func (s *rowStream) open(ctx context.Context, t *table.Table, out Result, size i
 }
 
 func (s *rowStream) rows(ctx context.Context) func([]driver.Value) error {
-	if s.wide != nil && len(s.projected) != len(s.fields) {
+	if s.scan.wide != nil && len(s.projected) != len(s.fields) {
 		s.projected = make([]any, len(s.fields))
 	}
 	s.ctx = ctx
@@ -138,7 +132,6 @@ func (s *rowStream) rows(ctx context.Context) func([]driver.Value) error {
 // Direct scans keep the index key unboxed until the destination is known.
 // Next remains available for ordinary driver and engine consumers.
 func (s *rowStream) NextRow() error {
-	s.raw = s.raw[:0]
 	for s.limit > 0 {
 		switch err := s.ctx.Err(); {
 		case err != nil:
@@ -180,25 +173,35 @@ const (
 )
 
 type scanPlan struct {
+	wide    map[string]int // Positions for a single pass over a wide row.
 	columns [7]scanKind
 	blobs   int8
 	enabled bool
 	covered bool // All projected values come from the index.
 }
 
-// Both scan paths need stored columns. Computed distances and JSON
-// require their bound expression readers.
-func directField(f record.Expression) bool {
-	return f.Name != "" && f.Name != cosineDistance && f.Kind != kindJSON
-}
-
+// Short projections use individual field readers. Wide sequential scans
+// decode the row once when every output names a distinct stored column.
 func planScan(fields []record.Expression, key string) (p scanPlan) {
-	if len(fields) == 0 || len(fields) > len(p.columns) {
-		return p
+	if len(fields) > len(p.columns) {
+		if key != "" {
+			return p
+		}
+		p.wide = make(map[string]int, len(fields))
 	}
 	for i, f := range fields {
 		switch {
-		case !directField(f) || f.Kind == kindVector:
+		case f.Name == "" || f.Name == cosineDistance || f.Kind == kindJSON:
+			return scanPlan{}
+		case p.wide != nil:
+			if _, dup := p.wide[f.Name]; dup {
+				return scanPlan{}
+			}
+			p.wide[f.Name] = i
+			if f.DirectBlob() || f.Name == "_id" {
+				p.wide[f.Name] = -1 // Supplied by the cursor.
+			}
+		case f.Kind == kindVector:
 			return scanPlan{}
 		case f.Name == key:
 			p.columns[i] = scanKeyValue
@@ -213,7 +216,7 @@ func planScan(fields []record.Expression, key string) (p scanPlan) {
 			p.columns[i] = scanReal
 		}
 	}
-	p.enabled = true
+	p.enabled = p.wide == nil && len(fields) != 0
 	return p
 }
 
@@ -306,47 +309,35 @@ func (s *rowStream) scanBlob(ctx driver.ScanContext, i int, dest any) error {
 		return nil
 	}
 	if ptr, ok := dest.(*sql.RawBytes); ok && ptr != nil {
-		if data.Private && s.scan.blobs == 1 {
-			raw := data.Bytes
-			*ptr = raw[:len(raw):len(raw)]
-		} else {
-			// Keep shared storage immutable, even if the caller edits RawBytes.
-			if s.raw == nil {
-				s.raw = []byte{}
-			}
-			start := len(s.raw)
-			s.raw = append(s.raw, data.Bytes...)
-			*ptr = s.raw[start:len(s.raw):len(s.raw)]
+		raw := data.Bytes
+		if !data.Private || s.scan.blobs != 1 || raw == nil {
+			raw = s.copyBlob(i, raw).data[:len(raw)]
 		}
+		*ptr = raw[:len(raw):len(raw)]
 		return nil
 	}
 	return sql.ConvertAssign(ctx, dest, s.boxBlob(i, data))
 }
 
 func (s *rowStream) project(dest []driver.Value) error {
-	if s.wide != nil {
-		s.reader.Project(s.wide.columns, s.projected)
-		for _, i := range s.wide.blobs {
-			s.projected[i] = s.blob(i, s.fields[i].Name)
-		}
-		if s.wide.id >= 0 {
-			s.projected[s.wide.id] = s.reader.ID()
-		}
-		for i, v := range s.projected {
-			dest[i] = v
-		}
-	} else {
-		for i, f := range s.fields {
-			switch {
-			case s.order != nil && f.Name == s.order.Field:
-				dest[i] = s.order.BoxedKey()
-			case s.order != nil && f.Name == "_id":
-				dest[i] = s.order.BoxedID()
-			case f.DirectBlob():
-				dest[i] = s.blob(i, f.Name)
-			default:
-				dest[i] = f.Value(s.reader)
-			}
+	if s.scan.wide != nil {
+		s.reader.Project(s.scan.wide, s.projected)
+	}
+	for i := range s.fields {
+		f := &s.fields[i]
+		switch {
+		case s.order != nil && f.Name == s.order.Field:
+			dest[i] = s.order.BoxedKey()
+		case s.order != nil && f.Name == "_id":
+			dest[i] = s.order.BoxedID()
+		case f.DirectBlob():
+			dest[i] = s.blob(i, f.Name)
+		case s.scan.wide == nil:
+			dest[i] = f.Value(s.reader)
+		case f.Name == "_id":
+			dest[i] = s.reader.ID()
+		default:
+			dest[i] = s.projected[i]
 		}
 	}
 	if err := s.evalErr; err != nil {
@@ -378,63 +369,34 @@ func (s *rowStream) boxBlob(i int, data codec.Blob) any {
 		}
 		return s.borrowed
 	}
-	return s.copyBlob(i, raw)
+	buf := s.copyBlob(i, raw)
+	for _, value := range buf.boxed {
+		if prev, ok := value.([]byte); ok && len(prev) == len(raw) {
+			return value
+		}
+	}
+	buf.boxed[1], buf.boxed[0] = buf.boxed[0], buf.data[:len(raw):len(raw)]
+	return buf.boxed[0]
 }
 
-// Keep two lengths per column. Next ends the previous borrow, so both
-// boxed headers can reuse the same backing array.
-func (s *rowStream) copyBlob(i int, raw []byte) any {
-	if len(s.values) != 2*len(s.fields) {
-		s.values = make([]any, 2*len(s.fields))
-	}
-	pair := s.values[2*i : 2*i+2]
-	buf := []byte{}
-	for j, value := range pair {
-		if prev, ok := value.([]byte); ok {
-			if len(prev) == len(raw) {
-				copy(prev, raw)
-				pair[0], pair[j] = value, pair[0]
-				return value
-			}
-			if cap(prev) > cap(buf) {
-				buf = prev
-			}
-		}
-	}
-	pair[1], pair[0] = pair[0], append(buf[:0], raw...)
-	return pair[0]
+// Each projected BLOB owns its scratch until Next. Cache two boxed lengths
+// for ordinary driver reads. Direct RawBytes scans only need the bytes.
+type blobBuffer struct {
+	data  []byte
+	boxed [2]any
 }
 
-// Short projections use the individual SIMD field readers. Wide projections
-// with distinct column names can dispatch all cells in one pass.
-type widePlan struct {
-	blobs   []int
-	columns map[string]int
-	id      int
-}
-
-func planWide(fields []record.Expression) *widePlan {
-	if len(fields) < 8 {
-		return nil
+func (s *rowStream) copyBlob(i int, raw []byte) *blobBuffer {
+	if len(s.blobs) != len(s.fields) {
+		s.blobs = make([]blobBuffer, len(s.fields))
 	}
-	p := &widePlan{columns: make(map[string]int, len(fields)), id: -1}
-	for i, f := range fields {
-		if f.Name == "_id" {
-			if p.id >= 0 {
-				return nil
-			}
-			p.id = i
-			continue
-		}
-		if _, dup := p.columns[f.Name]; dup || !directField(f) {
-			return nil
-		}
-		if f.Kind == "blob" {
-			p.blobs = append(p.blobs, i)
-			p.columns[f.Name] = -1 // Skip owned conversion in RowReader.Project.
-		} else {
-			p.columns[f.Name] = i
-		}
+	buf := &s.blobs[i]
+	if buf.data == nil || len(buf.data) < len(raw) {
+		// A new backing array invalidates both boxed slice headers.
+		*buf = blobBuffer{data: append([]byte{}, raw...)}
+		buf.data = buf.data[:cap(buf.data)]
+	} else {
+		copy(buf.data, raw)
 	}
-	return p
+	return buf
 }

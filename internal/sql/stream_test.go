@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/kelindar/table"
+	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/sql/record"
 	"github.com/stretchr/testify/require"
 )
@@ -34,11 +35,12 @@ func TestWideProjection(t *testing.T) {
 	for i, name := range []string{"a", "b", "c", "_id", "e", "f", "g", "h"} {
 		fields[i].Name = name
 	}
-	wide := planWide(fields)
-	require.NotNil(t, wide)
-	require.Equal(t, 3, wide.id)
+	require.Zero(t, planScan(fields, "a"), "wide ordered reads use the index projection")
+	scan := planScan(fields, "")
+	require.NotNil(t, scan.wide)
+	require.Equal(t, -1, scan.wide["_id"])
 	next := func() bool { return true }
-	stream := rowStream{binder: &binder{reader: new(table.RowReader)}, next: next, fields: fields, limit: 1, wide: wide}
+	stream := rowStream{binder: &binder{reader: new(table.RowReader)}, next: next, fields: fields, limit: 1, scan: scan}
 	read := stream.rows(t.Context())
 	dest := make([]driver.Value, len(fields))
 	require.NoError(t, read(dest))
@@ -46,7 +48,7 @@ func TestWideProjection(t *testing.T) {
 	require.ErrorIs(t, read(dest), io.EOF)
 	for _, field := range []record.Expression{{Name: "_id"}, {Name: "e"}, {Name: "x", Kind: "json"}, {Name: "cosine_distance"}, {}} {
 		fields[0] = field
-		require.Nil(t, planWide(fields))
+		require.Zero(t, planScan(fields, ""))
 	}
 }
 
@@ -132,28 +134,43 @@ func TestStreamBlob(t *testing.T) {
 	require.ErrorIs(t, result.Next(dest), io.EOF)
 }
 
+func TestBlobGrowth(t *testing.T) {
+	s := rowStream{fields: make([]record.Expression, 2)}
+	left := s.boxBlob(0, codec.Blob{Bytes: []byte("ab")})
+	right := s.boxBlob(1, codec.Blob{Bytes: []byte("cd")})
+	require.Equal(t, []byte("ab"), left)
+	// A direct scan can grow the same column before the next driver read.
+	s.copyBlob(0, make([]byte, 4096))
+	got, ok := s.boxBlob(0, codec.Blob{Bytes: []byte("ef")}).([]byte)
+	require.True(t, ok)
+	require.Equal(t, []byte("ef"), got)
+	require.Equal(t, len(got), cap(got))
+	require.Equal(t, []byte("cd"), right)
+	require.Equal(t, []byte{}, s.boxBlob(0, codec.Blob{}))
+}
+
 func TestStreamScratch(t *testing.T) {
 	var e execution
 	b := binder{execution: &e}
 	plan := &selection{projection: projection{limit: 1}}
 	s := b.streamFor(plan)
-	s.values = []any{[]byte("small"), make([]byte, 65537)}
+	s.blobs = []blobBuffer{{data: []byte("small")}, {data: make([]byte, 65537)}}
 	s.request.TextValue = "previous"
 	s.rows(t.Context())
 	e.reset()
 	require.Nil(t, s.ctx)
 	require.Empty(t, s.request.TextValue)
-	require.Equal(t, []byte("small"), s.values[0])
-	require.Nil(t, s.values[1])
+	require.Equal(t, []byte("small"), s.blobs[0].data)
+	require.Nil(t, s.blobs[1].data)
 	require.NotNil(t, s.read)
-	s.wide = new(widePlan)
-	s.values[0] = "borrowed"
+	s.scan.wide = make(map[string]int)
+	s.borrowed = []byte("borrowed")
 	e.reset()
-	require.Nil(t, s.values[0])
+	require.Nil(t, s.borrowed)
 	s.projected = make([]any, 129)
-	s.values = make([]any, 129)
+	s.blobs = make([]blobBuffer, 65)
 	e.reset()
-	require.Nil(t, s.values)
+	require.Nil(t, s.blobs)
 	require.Nil(t, s.projected)
 	require.Zero(t, testing.AllocsPerRun(50, func() {
 		b.streamFor(plan).rows(t.Context())

@@ -125,7 +125,6 @@ type projection struct {
 	fields                  []record.Expression
 	groups                  *aggregate.Plan
 	counting, stream, broad bool
-	wide                    *widePlan
 	direct                  scanPlan
 	seek                    *column.Order
 	limit, offset, keep     int
@@ -445,7 +444,6 @@ func (s *selection) project(ctx context.Context, b *binder, n *ast.SelectStateme
 		s.stream = b.schema != nil && b.mode == directSelect && len(n.OrderingTerms) == 0 && stmt.Access.IDs == nil
 		if s.stream {
 			s.direct = planScan(s.fields, "")
-			s.wide = planWide(s.fields)
 		}
 	}
 	return err
