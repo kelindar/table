@@ -84,6 +84,7 @@ func NewFrame(ctx context.Context, b Binder, c ast.Call) (*Plan, string, error) 
 	}
 	p.fields = []groupField{f}
 	p.bindInputs()
+	p.block = nil // Window frames consume each result before the scan finishes.
 	return p, f.Kind, nil
 }
 
@@ -94,14 +95,14 @@ func (p *Plan) bindInputs() {
 	}
 	p.scratch = make([]record.Value, len(p.keys))
 	p.integerFields = p.integerColumns()
-	for i := range p.filters {
-		p.filters[i].bind(p)
-	}
-	// Only paired extrema and counts can share the scan without changing
-	// summation order. Integer distinct counts use a separate set.
+	// Only extrema and counts can share the block scan. Keep numeric
+	// sums in input order and respect non-binary text collations.
 	var low, high, scalar bool
 	for i := range p.aggregates {
 		a := &p.aggregates[i]
+		if a.filter != nil && a.filter.first == i {
+			a.filter.bind(p)
+		}
 		if a.distinct && a.op == countOp && a.source == kindInteger {
 			a.direct = distinctInput
 		} else if !a.distinct && slices.Contains([]inputKind{orderedInput, countInput, sumInput, countIfInput}, a.reducer.input) {
@@ -111,8 +112,11 @@ func (p *Plan) bindInputs() {
 		high = high || a.op == "max"
 		scalar = scalar || a.nocase || a.direct != orderedInput && a.direct != countInput
 	}
-	if low && high && !scalar && len(p.keys) == 0 && len(p.filters) == 0 && len(p.inputs) == 1 && p.inputs[0].Name != "" && (p.inputs[0].Number != nil || p.inputs[0].DirectText()) {
-		p.block = &extremaBlock{read: p.inputs[0].Number}
+	if !scalar && len(p.keys) == 0 && !p.filtered && len(p.inputs) == 1 {
+		in := &p.inputs[0]
+		if (low || high) && in.DirectText() || low && high && in.Number != nil && in.Name != "" {
+			p.block = &extremaBlock{read: in.Number}
+		}
 	}
 }
 
@@ -250,23 +254,27 @@ func (p *Plan) aggregate(ctx context.Context, b Binder, c *ast.Call) (groupField
 
 // Each positional placeholder has its own argument, even if the printed
 // predicates look identical. The first reducer evaluates the shared test.
-func (p *Plan) filter(ctx context.Context, b Binder, x ast.Expr) (int, error) {
+func (p *Plan) filter(ctx context.Context, b Binder, x ast.Expr) (*inputFilter, error) {
 	name := x.String()
-	i := slices.IndexFunc(p.filters, func(f inputFilter) bool { return f.name == name })
-	if i >= 0 && record.Reusable(name) {
-		return i + 1, nil
+	for i := range p.aggregates {
+		if f := p.aggregates[i].filter; f != nil && f.name == name && record.Reusable(name) {
+			return f, nil
+		}
 	}
 	match, err := b.Where(ctx, x)
-	if err != nil {
-		return 0, err
-	}
-	p.filters = append(p.filters, inputFilter{x: x, name: name, match: match, first: len(p.aggregates)})
-	return len(p.filters), nil
+	p.filtered = true
+	return &inputFilter{x: x, name: name, match: match, first: len(p.aggregates)}, err
 }
 
-func (f *inputFilter) accepts(row *table.RowReader, i int) bool {
-	if i == f.first {
+func (f *inputFilter) accepts(p *Plan, row *table.RowReader, i int) bool {
+	if i != f.first {
+		return f.keep
+	}
+	if f.op == 0 {
 		f.keep = f.match(row)
+	} else {
+		v := p.value(row, f.slot)
+		f.keep = v.Valid && expr.Compare(f.op, v.Int, f.target)
 	}
 	return f.keep
 }
@@ -275,7 +283,9 @@ func (f *inputFilter) accepts(row *table.RowReader, i int) bool {
 // a column decoded for a later SUM or AVG. Only convert the literal if the
 // input type can represent it exactly. Otherwise keep the SQL comparator.
 type inputFilter struct {
-	cached bool
+	op     ast.Token
+	slot   int
+	target int64
 	x      ast.Expr
 	name   string
 	match  record.Predicate
@@ -303,11 +313,7 @@ func (f *inputFilter) bind(p *Plan) {
 	i, threshold, exact := p.inputs[slot].NumericTarget(value)
 	switch {
 	case p.inputs[slot].Integer != nil && exact:
-		f.cached = true
-		f.match = func(row *table.RowReader) bool {
-			v := p.value(row, slot)
-			return v.Valid && expr.Compare(test.Op, v.Int, i)
-		}
+		f.op, f.slot, f.target = test.Op, slot, i
 	case p.inputs[slot].Number != nil && exact:
 		f.match = func(row *table.RowReader) bool {
 			v := p.value(row, slot)
@@ -446,7 +452,7 @@ func (a *aggregate) option(b Binder, x ast.Expr) error {
 // A filtered input must stay lazy unless another reducer always uses it.
 func (p *Plan) integerColumns() []string {
 	if len(p.keys) == 0 || len(p.keys) > 2 || len(p.inputs) != 1 || !slices.ContainsFunc(p.aggregates, func(a aggregate) bool {
-		return a.input == 0 && a.filter == 0
+		return a.input == 0 && a.filter == nil
 	}) {
 		return nil
 	}

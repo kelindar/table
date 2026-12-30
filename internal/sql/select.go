@@ -125,7 +125,6 @@ type projection struct {
 	fields                  []record.Expression
 	groups                  *aggregate.Plan
 	counting, stream, broad bool
-	wide                    *widePlan
 	direct                  scanPlan
 	seek                    *column.Order
 	limit, offset, keep     int
@@ -300,6 +299,12 @@ func (b *binder) sharedColumn(n *ast.SelectStatement, where ast.Expr) string {
 	if !ok {
 		return ""
 	}
+	// Each candidate in a row IN list starts with the same field.
+	if row, ok := test.X.(*ast.ExprList); ok && len(row.Exprs) > 0 && (test.Op == ast.IN || test.Op == ast.NOTIN) {
+		if id, ok := row.Exprs[0].(*ast.Ident); ok {
+			return id.Name
+		}
+	}
 	id, ok := test.X.(*ast.Ident)
 	if !ok || (b.schema[id.Name] != plainInteger && b.schema[id.Name] != plainReal) {
 		return ""
@@ -445,7 +450,6 @@ func (s *selection) project(ctx context.Context, b *binder, n *ast.SelectStateme
 		s.stream = b.schema != nil && b.mode == directSelect && len(n.OrderingTerms) == 0 && stmt.Access.IDs == nil
 		if s.stream {
 			s.direct = planScan(s.fields, "")
-			s.wide = planWide(s.fields)
 		}
 	}
 	return err

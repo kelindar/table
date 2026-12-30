@@ -14,6 +14,7 @@ import (
 
 // A full scan can retain at most 32 MiB of decoded integers per view.
 const maxColumns = 4
+const integerUnits = 8_000_000 // Four-byte slots across all cached fields.
 
 // ColumnTest is one exact comparison on a stored column.
 type ColumnTest struct {
@@ -26,7 +27,7 @@ type ColumnTest struct {
 // Count handles COUNT(*) and counts grouped by the tested column.
 // NULLs never match a comparison, so both consume the compact value slice.
 func (f ColumnTest) Count(ctx context.Context, cache *column.ScanCache, row *table.RowReader, next func() bool, p *Plan) (int64, bool, error) {
-	if p != nil && (p.counts == nil || len(p.keys) != 1 || p.keys[0].Name != f.Name) {
+	if p != nil && (!p.countAll() || len(p.keys) != 1 || p.keys[0].Name != f.Name) {
 		return 0, false, nil
 	}
 	var cols intScan
@@ -86,7 +87,7 @@ func (p *Plan) canReduceIntegers(fields []string) bool {
 	}
 	for i := range p.aggregates {
 		a := &p.aggregates[i]
-		if a.filter != 0 && (len(p.keys) == 0 || !p.filters[a.filter-1].cached) {
+		if a.filter != nil && (len(p.keys) == 0 || a.filter.op == 0) {
 			return false
 		}
 		if a.direct != sumInput && a.op != countOp {
@@ -178,7 +179,7 @@ func (p *Plan) reduceIntegers(ctx context.Context, rows int, cols []column.Ints)
 		case a.kind != kindInteger:
 			s.Real = c.Total
 		case c.Small != nil && int64(int32(a.shift)) == a.shift:
-			// At most one million pairs of int32s, including every prefix.
+			// At most four million pairs of int32s, including every prefix.
 			s.Int = c.Sum + a.shift*s.count
 		default:
 			for j := range c.Len() {
@@ -207,7 +208,7 @@ func (p *Plan) distinctColumn(ctx context.Context, slot int, data *column.Ints) 
 type intScan [maxColumns]column.Ints
 
 func (cols *intScan) load(ctx context.Context, cache *column.ScanCache, row *table.RowReader, next func() bool, fields []string) bool {
-	if cache == nil || cache.Rows < 512 || cache.Rows > 1_000_000 || !cache.Mu.TryLock() {
+	if cache == nil || cache.Rows < 512 || cache.Rows > integerUnits/2 || !cache.Mu.TryLock() {
 		return false
 	}
 	defer cache.Mu.Unlock()
@@ -240,7 +241,7 @@ func (cols *intScan) decode(ctx context.Context, cache *column.ScanCache, row *t
 			units--
 		}
 	}
-	if len(cache.Fields)+len(missing) > 8 || units*cache.Rows > 8_000_000 {
+	if len(cache.Fields)+len(missing) > 8 || units*cache.Rows > integerUnits {
 		return false
 	}
 	for j := 0; next(); j++ {

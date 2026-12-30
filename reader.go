@@ -106,17 +106,15 @@ func (r *RowReader) readVector[T any](field string, d definition) (zero T, ok bo
 	}
 	v := d.Kind.VectorWidth().Packed(packed, d.Dims)
 	if _, ok := any(zero).(simd.Packed); ok {
-		out, ok := any(v).(T)
-		return out, ok
+		return native[T](v, true)
 	}
 	r.vector = v.Decode(r.vector)
-	out, ok := any(r.vector).(T)
-	return out, ok
+	return native[T](r.vector, true)
 }
 
 // Only the reader's decompression buffer can be lent to a mutable
 // destination. Blocks and uncompressed delta rows belong to the snapshot.
-func (r *RowReader) blob(field string) (codec.Blob, bool) {
+func (r *RowReader) blob(field string, bound bool) (codec.Blob, bool) {
 	row := &r.row
 	if block := row.base.Block; block != nil && !row.hasEdits() {
 		// Only BLOB columns have variable-width offsets in a sealed block.
@@ -127,7 +125,7 @@ func (r *RowReader) blob(field string) (codec.Blob, bool) {
 		data, ok := c.At(row.base.Slot)
 		return codec.Blob{Bytes: data}, ok
 	}
-	if row.schema[field].Kind != column.Blob {
+	if !bound && row.schema[field].Kind != column.Blob {
 		return codec.Blob{}, false
 	}
 	if row.hasEdits() {
@@ -166,10 +164,11 @@ func (r *RowReader) Get[T any](field string) (T, bool) {
 	case codec.BoundReal:
 		n, ok := row.read[float64](field, &r.buf, true)
 		return native[T](codec.BoundReal(n), ok)
+	case codec.BoundBlob:
+		data, ok := r.blob(field, true)
+		return native[T](codec.BoundBlob(data), ok)
 	case codec.Blob:
-		data, ok := r.blob(field)
-		result, valid := any(data).(T)
-		return result, ok && valid
+		return native[T](r.blob(field, false))
 	case []float32, simd.Packed:
 		d := row.schema[field]
 		if d.Dims > 0 && !row.hasEdits() {
@@ -186,8 +185,7 @@ func (r *RowReader) Get[T any](field string) (T, bool) {
 			}
 			*r.doc = jsonField{field, gjson.Parse(strings.Clone(c.Text))}
 		}
-		v, ok := any(r.doc.value).(T)
-		return v, ok
+		return native[T](r.doc.value, true)
 	}
 	return row.read[T](field, &r.buf, false)
 }

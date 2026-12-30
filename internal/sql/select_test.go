@@ -467,6 +467,8 @@ func TestFilteredCount(t *testing.T) {
 		{"COUNT(*) FROM samples WHERE n IS NULL", []any{int64(1)}},
 		{"COUNT(*) FROM samples WHERE n=0 OR n IS NULL", []any{int64(129)}},
 		{"SUM(k) FROM samples WHERE n=3", []any{int64(384)}},
+		{"SUM(n) FROM samples WHERE (n,k) IN ((3,2),(-1,2),(3,2))", []any{int64(256)}},
+		{"COUNT(*) FROM samples WHERE (n,k) NOT IN ((3,1),(0,1),(-1,2))", []any{int64(129)}},
 	} {
 		require.Equal(t, tc.want, mustRun(t, e, "SELECT "+tc.query).Values, tc.query)
 	}
@@ -496,4 +498,36 @@ func TestCachedGroups(t *testing.T) {
 			require.Equal(t, tc.want, pageValues(t, mustRun(t, e, tc.query)), tc.query)
 		}
 	}
+}
+
+func TestTextBounds(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE bounds (name TEXT)")
+	mustRun(t, e, "INSERT INTO bounds(name) VALUES "+strings.TrimSuffix(strings.Repeat("('Zoo'),('apple'),", 256), ","))
+	stmt := mustPrepare(t, "SELECT min(name),max(name),count(name) FROM bounds")
+	check := func(t *testing.T, low, high string, n int64) {
+		t.Helper()
+		out, err := stmt.Run(t.Context(), e, nil, true)
+		require.NoError(t, err)
+		require.Equal(t, []any{low, high, n}, out.Values)
+	}
+	for range 2 {
+		check(t, "Zoo", "apple", 512)
+	}
+	t.Run("readers", func(t *testing.T) {
+		for range 8 {
+			t.Run("scan", func(t *testing.T) {
+				t.Parallel()
+				check(t, "Zoo", "apple", 512)
+			})
+		}
+	})
+	out := mustRun(t, e, "SELECT min(name COLLATE NOCASE),max(name COLLATE NOCASE) FROM bounds")
+	require.Equal(t, []any{"apple", "Zoo"}, out.Values)
+	mustRun(t, e, "INSERT INTO bounds(name) VALUES (''),('z')")
+	for range 4 {
+		check(t, "", "z", 514)
+	}
+	mustRun(t, e, "DELETE FROM bounds WHERE name='' OR name='z'")
+	check(t, "Zoo", "apple", 512)
 }

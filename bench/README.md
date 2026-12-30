@@ -24,7 +24,7 @@ This opt-in profile uses the first million hits in file order. It loads the
 seven columns used by [13 queries](clickbench.py) from the
 [ClickBench SQLite suite](https://github.com/ClickHouse/ClickBench/blob/main/sqlite/queries.sql).
 Pass `--extended` for five more queries covering distinct counts, grouping,
-text ordering and 90 sums. These warm runs measure local SQL execution.
+text ordering and 90 sums. These runs measure local SQL execution.
 They aren't comparable to official ClickBench scores.
 
 Use Python 3.10+ as `python` with SQLite support. From `bench`, download the
@@ -44,10 +44,13 @@ S3, in-memory SQLite and in-memory DuckDB. IDs use signed 64-bit integers and
 dates use ISO text. The loader decodes binary search phrases as UTF-8.
 Query numbers start at Q0. Group keys break ordering ties.
 
-Each engine warms up once per query. Results must agree with DuckDB before
-timing and on every repeat. Only floating-point averages allow rounding error.
-Times are medians of three single-threaded executions including fetching all
-rows through Go's `database/sql` or the Python drivers. Loading, process
+The first three timings show each engine's first execution of the query.
+Earlier queries can already have warmed shared columns and indexes. The next
+three show medians of three repeats by default. A warm `MIN` or `MAX`, for
+example, can read cached column bounds without scanning the rows again.
+Every result must match DuckDB, allowing rounding error for floating-point
+averages. Single-threaded timings include fetching all rows through Go's
+`database/sql` or the Python drivers. Loading, process
 communication, validation and the final checkpoint are excluded. The last two
 columns report median bytes allocated and allocation count per Table query.
 They include any concurrent work in the Go process. Allow several

@@ -35,7 +35,7 @@ func (p *Plan) ScanText(ctx context.Context, q *column.Seek, row *table.RowReade
 	if field != "" && !cols.load(ctx, cache, row, next, []string{field}) {
 		return false, nil
 	}
-	return true, p.groupText(ctx, col, cache.Rows, &cols[0], f)
+	return true, p.groupText(ctx, &col.Values, cache.Rows, &cols[0], f)
 }
 
 // A text group can have a leading integer key or an integer DISTINCT input.
@@ -46,20 +46,39 @@ func (p *Plan) textGroupField(name string) (string, bool) {
 		return "", false
 	case last == 1:
 		k := p.keys[0]
-		return k.Name, p.counts != nil && k.Integer != nil && k.Name != ""
-	case p.counts != nil:
+		return k.Name, p.countAll() && k.Integer != nil && k.Name != ""
+	case p.countAll():
 		return "", true
-	case len(p.aggregates) == 1 && p.aggregates[0].direct == distinctInput && len(p.filters) == 0:
+	case len(p.aggregates) == 1 && p.aggregates[0].direct == distinctInput && !p.filtered:
 		return p.inputs[0].Name, p.inputs[0].Name != ""
 	default:
 		return "", false
 	}
 }
 
-func (p *Plan) reduceText(ctx context.Context, col *column.Values, rows int) error {
-	if p.block != nil {
-		p.block.rows = rows
+func (p *Plan) reduceText(ctx context.Context, col *column.Text, rows int) error {
+	b := p.block
+	if b != nil {
+		b.rows = rows
+		if b.bounds = col.Bounds.Load(); b.bounds != nil {
+			b.n = len(col.Ends)
+			return ctx.Err()
+		}
 	}
+	if err := p.scanStrings(ctx, col); err != nil {
+		return err
+	}
+	// Store only small bounds. A single large value could double the
+	// memory retained by the snapshot.
+	if b != nil && len(b.low)+len(b.high) <= 4096 {
+		b.bounds = &[2]string{string(b.low), string(b.high)}
+		col.Bounds.Store(b.bounds)
+	}
+	return nil
+}
+
+// Scan only present values. NULLs have no entry in the packed offsets.
+func (p *Plan) scanStrings(ctx context.Context, col *column.Text) error {
 	var start uint32
 	empty := false
 	for i, end := range col.Ends {
@@ -68,21 +87,19 @@ func (p *Plan) reduceText(ctx context.Context, col *column.Values, rows int) err
 		}
 		v := codec.Borrow(col.Data[start:end])
 		start = end
-		if p.block != nil {
+		switch {
+		case p.block != nil:
 			p.block.addText(v)
+		case v == "" && empty:
 			continue
-		}
-		if v == "" {
-			if empty {
-				continue
+		default:
+			empty = empty || v == ""
+			if err := p.countDistinct(&p.distinctText, 0, v, len(v)); err != nil {
+				return err
 			}
-			empty = true
-		}
-		if err := p.countDistinct(&p.distinctText, 0, v, len(v)); err != nil {
-			return err
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 func (p *Plan) groupText(ctx context.Context, col *column.Values, rows int, ints *column.Ints, f ColumnTest) error {
@@ -102,8 +119,13 @@ func (p *Plan) groupText(ctx context.Context, col *column.Values, rows int, ints
 		if f.Node != nil && (!ok || !expr.Compare(f.Node.Op, text, f.Text)) {
 			continue
 		}
-		key[len(key)-1] = record.Value{Text: text, Valid: ok}
 		i, fresh := p.textGroup(textPair{n, text, hasN, ok})
+		if fresh {
+			key[len(key)-1] = record.Value{Text: text, Valid: ok}
+			if len(key) == 2 {
+				key[0] = record.Value{Int: n, Valid: hasN}
+			}
+		}
 		if err := p.addGroup(nil, i, fresh); err != nil {
 			return err
 		}
@@ -115,7 +137,18 @@ func (p *Plan) textGroup(k textPair) (int, bool) {
 	m := &p.index
 	switch {
 	case len(p.scratch) == 2:
-		p.scratch[0] = record.Value{Int: k.n, Valid: k.hasN}
+		// The first group for each integer already stores the full text.
+		// Only additional spellings need a composite map entry.
+		if k.hasN && !m.fullPairs {
+			i, fresh := m.lookup(&m.numeric, uint64(k.n))
+			if fresh {
+				return i, true
+			}
+			v := &p.keyData[i*2+1]
+			if v.Valid == k.hasText && v.Text == k.text {
+				return i, false
+			}
+		}
 		return m.lookup(&m.mixed, k)
 	case len(p.inputs) > 0:
 		p.inputs[0].rowNumber = p.rowNumber

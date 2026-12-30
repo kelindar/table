@@ -217,7 +217,7 @@ func TestColumnSums(t *testing.T) {
 
 func TestPairFilter(t *testing.T) {
 	b := numbers{named: true}
-	p, err := b.plan(t, "n,x,sum(x+2) FILTER(WHERE x>0),count(*) GROUP BY n,x ORDER BY n,x")
+	p, err := b.plan(t, "n,x,sum(x+2) FILTER(WHERE x>0),count(*),count(*) FILTER(WHERE x=0),avg(x) FILTER(WHERE x>0) GROUP BY n,x ORDER BY n,x")
 	require.NoError(t, err)
 	var key, data column.Ints
 	for i := range 512 {
@@ -230,7 +230,10 @@ func TestPairFilter(t *testing.T) {
 	require.True(t, done)
 	out, err := p.Finish(t.Context(), record.Result{}, 0, 3)
 	require.NoError(t, err)
-	require.Equal(t, []any{int64(0), int64(0), nil, int64(256), int64(1), int64(1), int64(768), int64(256)}, out.Values)
+	require.Equal(t, []any{
+		int64(0), int64(0), nil, int64(256), int64(256), nil,
+		int64(1), int64(1), int64(768), int64(256), int64(0), 1.0,
+	}, out.Values)
 }
 
 func TestIntegerBudget(t *testing.T) {
@@ -242,4 +245,49 @@ func TestIntegerBudget(t *testing.T) {
 	require.True(t, cols.load(t.Context(), cache, nil, func() bool { return false }, []string{"e"}))
 	require.True(t, cols.load(t.Context(), cache, nil, nil, []string{"e"}))
 	require.False(t, cols.load(t.Context(), cache, nil, nil, []string{"f"}))
+}
+
+func TestDistinctCounts(t *testing.T) {
+	b := numbers{named: true}
+	p, err := b.plan(t, "n, count(distinct x) GROUP BY n ORDER BY n")
+	require.NoError(t, err)
+	var key, data column.Ints
+	for i := range 512 {
+		key.Append(i, 512, int64(i%2), true)
+		data.Append(i, 512, int64(i/2%4), i%8 != 1)
+	}
+	cache := &column.ScanCache{Rows: 512, Fields: map[string]column.Ints{"n": key, "x": data}}
+	require.NoError(t, p.Init(nil))
+	done, err := p.Integers(t.Context(), cache, nil, nil)
+	require.True(t, done)
+	require.NoError(t, err)
+	require.Empty(t, p.states)
+	out, err := p.Finish(t.Context(), record.Result{}, 0, 10)
+	require.NoError(t, err)
+	require.Equal(t, []any{int64(0), int64(4), int64(1), int64(3)}, out.Values)
+	p.Reset()
+	require.NoError(t, p.Init(&limit.Meter{Options: limit.Options{MaxGroups: 2}}))
+	_, err = p.Integers(t.Context(), cache, nil, nil)
+	require.ErrorContains(t, err, "exceeds 2 groups")
+}
+
+func TestScanCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rows int
+		fit  bool
+	}{
+		{"two wide columns", 2_000_000, true},
+		{"one row over", 2_000_001, false},
+		{"too large", 4_000_001, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := &column.ScanCache{Rows: tc.rows, Fields: map[string]column.Ints{"existing": {}}}
+			var cols intScan
+			scanned := false
+			ok := cols.load(t.Context(), cache, nil, func() bool { scanned = true; return false }, []string{"other"})
+			require.Equal(t, tc.fit, ok)
+			require.Equal(t, tc.fit, scanned)
+		})
+	}
 }

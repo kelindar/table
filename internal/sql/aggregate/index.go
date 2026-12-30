@@ -21,6 +21,7 @@ type textPair struct {
 }
 
 type groupIndex struct {
+	fullPairs     bool // Previous scan had more secondary keys than distinct integers.
 	mixed         map[textPair]int
 	pairs         map[integerPair]int
 	numeric       map[uint64]int

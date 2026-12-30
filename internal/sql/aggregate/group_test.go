@@ -432,6 +432,21 @@ func TestGroupCapacity(t *testing.T) {
 	require.Nil(t, p.states)
 }
 
+func TestGroupHints(t *testing.T) {
+	for _, tc := range []struct{ width, rows, want int }{
+		{1, maxHint + 1, maxHint},
+		{2, maxHint/2 + 1, maxHint/2 + 1},
+		{4, maxHint, maxHint / 2},
+	} {
+		p := Plan{keys: make([]record.Expression, tc.width), Rows: tc.rows}
+		p.Reset()
+		require.Equal(t, tc.want, p.index.hint)
+		require.NoError(t, p.Init(&limit.Meter{}))
+		require.Zero(t, p.index.hint)
+		require.Nil(t, p.keyData)
+	}
+}
+
 func TestDistinctReuse(t *testing.T) {
 	b := new(numbers)
 	p, err := b.plan(t, "count(distinct n),count(distinct tag)")
@@ -588,9 +603,9 @@ func TestFilterReuse(t *testing.T) {
 		p, err := b.plan(t, "count(*) FILTER(WHERE n+0>1),sum(n) FILTER(WHERE n+0>1),avg(n) FILTER(WHERE n+0>1)")
 		require.NoError(t, err)
 		require.Equal(t, 1, b.filters)
-		require.Len(t, p.filters, 1)
+		require.Same(t, p.aggregates[0].filter, p.aggregates[1].filter)
 		calls, reads := 0, 0
-		p.filters[0].match = func(*table.RowReader) bool { calls++; return b.n > 1 }
+		p.aggregates[0].filter.match = func(*table.RowReader) bool { calls++; return b.n > 1 }
 		p.inputs[0].Integer = func(*table.RowReader) (int64, bool) { reads++; return b.n, true }
 		for range 2 {
 			require.NoError(t, p.Init(nil))
@@ -619,7 +634,7 @@ func TestFilterParameters(t *testing.T) {
 			p, err := b.plan(t, call+","+call)
 			require.NoError(t, err)
 			require.Equal(t, want, b.filters)
-			require.Len(t, p.filters, want)
+			require.Len(t, p.aggregates, want)
 			require.Len(t, p.inputs, 1)
 		})
 	}
@@ -644,7 +659,7 @@ func TestIntegerColumns(t *testing.T) {
 	field := func(name string) record.Expression {
 		return record.Expression{Name: name, Integer: func(*table.RowReader) (int64, bool) { return 0, true }}
 	}
-	p := Plan{keys: []record.Expression{field("a"), field("b")}, inputs: []inputSlot{{Expression: field("n")}}, aggregates: []aggregate{{input: 0, filter: 1}}}
+	p := Plan{keys: []record.Expression{field("a"), field("b")}, inputs: []inputSlot{{Expression: field("n")}}, aggregates: []aggregate{{input: 0, filter: &inputFilter{}}}}
 	require.Nil(t, p.integerColumns())
 	p.aggregates = append(p.aggregates, aggregate{input: 0})
 	require.Equal(t, []string{`"a":`, `"b":`, `"n":`}, p.integerColumns())
@@ -817,5 +832,29 @@ func TestTextExtrema(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, tc.want, out.Values)
 		p.Reset()
+	}
+}
+
+func TestDistinctOverlap(t *testing.T) {
+	for _, size := range []int{32, 5000} {
+		var set distinctSet[int64]
+		for pass := range 3 {
+			for i := range size {
+				v := int64(i - size/2)
+				require.True(t, set.grouped(i%3, v))
+				require.False(t, set.grouped(i%3, v))
+			}
+			if pass != 0 {
+				for i := range size {
+					v := int64(i - size/2)
+					require.True(t, set.grouped(3, v))
+					require.False(t, set.grouped(3, v))
+					require.False(t, set.grouped(i%3, v))
+				}
+			}
+			set.reset()
+			require.Empty(t, set.first)
+			require.Empty(t, set.keys)
+		}
 	}
 }

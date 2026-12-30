@@ -13,6 +13,7 @@ type extremaBlock struct {
 	data      [128]float64
 	n, rows   int
 	low, high []byte
+	bounds    *[2]string
 }
 
 func (p *Plan) addExtrema(r *table.RowReader) {
@@ -50,6 +51,8 @@ func (p *Plan) flushExtrema() {
 	b := p.block
 	low, high := record.Value{Valid: true}, record.Value{Valid: true}
 	switch {
+	case b.bounds != nil:
+		low.Text, high.Text = b.bounds[0], b.bounds[1]
 	case b.read == nil:
 		low.Text, high.Text = string(b.low), string(b.high)
 	case b.n > 0:

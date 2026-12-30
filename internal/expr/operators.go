@@ -208,6 +208,13 @@ func comparison(op sql.Token, a, b term, reuse bool) (term, error) {
 	if err != nil {
 		return term{}, err
 	}
+	if op == rowPrefix {
+		step := fuse(op, "ordering", a, b, false)
+		if step == nil {
+			step = compareStep(op, a, b, false)
+		}
+		return term{kind: kindInteger, eval: step}, nil
+	}
 	return combine(op, kindBoolean, a, b, reuse), nil
 }
 

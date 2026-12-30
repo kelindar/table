@@ -7,6 +7,7 @@ import (
 	"math/bits"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/kelindar/bitmap"
 )
@@ -244,12 +245,19 @@ type ScanCache struct {
 	Mu     sync.Mutex
 	Rows   int
 	Fields map[string]Ints
-	Text   map[string]*Values
+	Text   map[string]*Text
+}
+
+// Text holds one immutable scan column. The binary-collation bounds are
+// populated only after a complete extrema scan.
+type Text struct {
+	Values
+	Bounds atomic.Pointer[[2]string]
 }
 
 // CachedText returns only published, immutable columns. A competing
 // builder leaves a nil entry or a placeholder without offsets.
-func (q *Seek) CachedText() *Values {
+func (q *Seek) CachedText() *Text {
 	c := q.Cache
 	if c == nil || !c.Mu.TryLock() {
 		return nil
@@ -269,7 +277,7 @@ type Ints struct {
 	Small   []int32
 	Nulls   bitmap.Bitmap
 	Total   float64
-	Sum     int64 // Exact for up to one million int32 values.
+	Sum     int64 // Exact within the scan cache budget.
 	Unique  bool  // All non-NULL values are known to be distinct.
 	skipped int
 }
