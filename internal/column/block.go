@@ -251,6 +251,7 @@ type ScanCache struct {
 // so grouped scans can advance several columns in lockstep.
 type Ints struct {
 	Values []int64
+	Unique bool // All non-NULL values are known to be distinct.
 	Nulls  bitmap.Bitmap
 }
 

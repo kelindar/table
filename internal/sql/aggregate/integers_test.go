@@ -7,6 +7,7 @@ import (
 
 	"github.com/kelindar/table"
 	"github.com/kelindar/table/internal/column"
+	"github.com/kelindar/table/internal/sql/limit"
 	"github.com/kelindar/table/internal/sql/record"
 	ast "github.com/rqlite/sql"
 	"github.com/stretchr/testify/assert"
@@ -125,4 +126,53 @@ func TestCountColumn(t *testing.T) {
 	_, done, err = f.Count(t.Context(), nil, nil, next, nil)
 	require.NoError(t, err)
 	require.False(t, done)
+}
+
+func TestDenseUnique(t *testing.T) {
+	for _, tc := range []struct {
+		values []int64
+		want   bool
+	}{
+		{nil, true},
+		{[]int64{5, 3, 4}, true},
+		{[]int64{math.MinInt64, math.MaxInt64, -1}, false},
+		{[]int64{math.MinInt64, math.MaxInt64, math.MinInt64 + 1}, true},
+		{[]int64{0, 1, -1, 0}, false},
+		{[]int64{1, 1<<32 + 1}, false},
+	} {
+		require.Equal(t, tc.want, denseUnique(tc.values), tc.values)
+	}
+}
+
+func TestUniqueCount(t *testing.T) {
+	b := numbers{named: true}
+	for _, group := range []string{"", " GROUP BY n"} {
+		p, err := b.plan(t, "count(distinct x), count(*)"+group)
+		require.NoError(t, err)
+		var key, data column.Ints
+		for i := range 512 {
+			key.Append(i, 512, 7, true)
+			data.Append(i, 512, int64(i/2), i%2 == 0)
+		}
+		run := func(m *limit.Meter) error {
+			t.Helper()
+			data.Unique = denseUnique(data.Values)
+			cache := &column.ScanCache{Rows: 512, Fields: map[string]column.Ints{"n": key, "x": data}}
+			require.NoError(t, p.Init(m))
+			done, err := p.Integers(t.Context(), cache, nil, func() bool { t.Fatal("unexpected scan"); return false })
+			require.True(t, done)
+			return err
+		}
+		require.NoError(t, run(nil))
+		require.Equal(t, int64(256), p.states[0].count)
+		require.Equal(t, int64(512), p.states[1].count)
+		require.Empty(t, p.distinctInts.keys)
+		require.Empty(t, p.distinctInts.plain)
+		p.Reset()
+		require.ErrorContains(t, run(&limit.Meter{Options: limit.Options{MaxGroups: 2}}), "exceeds 2 groups")
+		p.Reset()
+		clear(data.Values)
+		require.NoError(t, run(nil))
+		require.Equal(t, int64(1), p.states[0].count)
+	}
 }

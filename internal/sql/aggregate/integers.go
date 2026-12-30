@@ -3,6 +3,7 @@ package aggregate
 import (
 	"context"
 
+	"github.com/kelindar/bitmap"
 	"github.com/kelindar/table"
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/column"
@@ -62,6 +63,16 @@ func (p *Plan) Integers(ctx context.Context, cache *column.ScanCache, row *table
 	}
 	if err := ctx.Err(); err != nil {
 		return true, err
+	}
+	// Unique across the column implies unique in each group. Metered
+	// executions still account for every distinct key. Restore the plan
+	// even on error, since another snapshot can contain duplicates.
+	for i := range p.aggregates {
+		a := &p.aggregates[i]
+		if a.distinct && p.meter == nil && cols[len(p.keys)+a.input].Unique {
+			a.direct = countInput
+			defer func() { a.direct = anyInput }()
+		}
 	}
 	if len(p.keys) > 0 {
 		return true, p.groupIntegers(ctx, cache.Rows, cols[:])
@@ -124,7 +135,7 @@ func (p *Plan) reduceIntegers(ctx context.Context, rows int, cols []column.Ints)
 		switch {
 		case a.input < 0:
 			s.count = int64(rows)
-		case a.distinct:
+		case a.distinct && a.direct != countInput:
 			if err := p.distinctColumn(ctx, i, cols[a.input].Values); err != nil {
 				return err
 			}
@@ -198,7 +209,24 @@ func (cols *intScan) decode(ctx context.Context, cache *column.ScanCache, row *t
 		}
 	}
 	for _, i := range missing {
+		cols[i].Unique = denseUnique(cols[i].Values)
 		cache.Fields[fields[i]] = cols[i]
+	}
+	return true
+}
+
+// Prove uniqueness only in a bounded window around the first value.
+// Unsigned subtraction preserves distinct offsets even across int64 wrap.
+// Sparse or repeated values keep the ordinary DISTINCT set.
+func denseUnique(values []int64) bool {
+	n := uint64(len(values))
+	seen := make(bitmap.Bitmap, (2*n+63)/64)
+	for _, v := range values {
+		off := uint64(v) - uint64(values[0]) + n
+		if off >= 2*n || seen.Contains(uint32(off)) {
+			return false
+		}
+		seen.Set(uint32(off))
 	}
 	return true
 }
