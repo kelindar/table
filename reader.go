@@ -10,6 +10,40 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+// lookup borrows a stored cell and, for vectors, its packed bytes.
+// The zero cell denotes a missing field. A row keeps its unpacked data until reset.
+func (r *Row) lookup(field string, d definition, buf *row.Buffer) (cell, []byte, error) {
+	var raw row.Payload
+	if r.base.Block == nil {
+		doc, err := r.unpack(buf)
+		if err != nil {
+			return cell{}, nil, err
+		}
+		raw = row.Payload{JSON: doc, Data: r.data}
+	}
+	v, data, ok := row.Lookup(r.ref(), &raw, field, d)
+	if !ok {
+		return cell{}, nil, invalidField(field)
+	}
+	return v, data, nil
+}
+
+func (r *Row) unpack(buf *row.Buffer) ([]byte, error) {
+	if r.base.Block != nil {
+		doc, _ := r.base.Block.Row.At(r.base.Slot)
+		return doc, nil
+	}
+	// Delta rows are unpacked at most once per snapshot.
+	if len(r.payload) > 0 && r.payload[0] != '{' {
+		raw, err := buf.Cached(r.payload)
+		if err != nil {
+			return nil, err
+		}
+		r.payload, r.data = raw.JSON, raw.Data
+	}
+	return r.payload, nil
+}
+
 // RowReader reuses decompression and vector buffers across rows in a scan.
 // The zero value is ready for use. Do not copy a reader after first use or
 // share it between goroutines.
@@ -79,13 +113,13 @@ func (r *RowReader) BorrowTextKey(field string) (string, int64, bool) {
 		return text, 0, ok
 	}
 	v, _, err := row.lookup(field, d, &r.buf)
-	if err != nil || v.Type == 0 {
+	if err != nil {
 		return "", 0, false
 	}
 	if v.Type == column.Dictionary {
 		return d.Labels[int(v.Number)], int64(v.Number) + 1, true
 	}
-	return v.Text, 0, true
+	return v.Text, 0, v.Type != 0
 }
 
 // TextEqual compares dictionary-backed text by key. The second result
@@ -99,7 +133,21 @@ func (r *RowReader) TextEqual(field, target string) (bool, bool) {
 	return found && int64(id+1) == key, true
 }
 
-func (r *RowReader) readVector[T any](field string, d definition) (zero T, ok bool) {
+// Integer projections can borrow the whole document until the next Reset.
+// Staged edits require field-by-field reads.
+func (r *RowReader) integerRow() (codec.IntegerRow, bool) {
+	if r.row.hasEdits() {
+		return "", false
+	}
+	doc, err := r.row.unpack(&r.buf)
+	return codec.IntegerRow(codec.Borrow(doc)), err == nil && len(doc) > 0
+}
+
+func (r *RowReader) readVector[T any](field string) (zero T, ok bool) {
+	d := r.row.schema[field]
+	if d.Dims <= 0 || r.row.hasEdits() {
+		return r.row.read[T](field, &r.buf, false)
+	}
 	_, packed, err := r.row.lookup(field, d, &r.buf)
 	if err != nil || len(packed) == 0 {
 		return zero, false
@@ -153,11 +201,7 @@ func (r *RowReader) Get[T any](field string) (T, bool) {
 			return native[T](t.value, t.valid)
 		}
 	case codec.IntegerRow:
-		if row.hasEdits() {
-			return zero, false
-		}
-		doc, err := row.unpack(&r.buf)
-		return native[T](codec.IntegerRow(codec.Borrow(doc)), err == nil && len(doc) > 0)
+		return native[T](r.integerRow())
 	case codec.BoundInteger:
 		n, ok := row.read[int64](field, &r.buf, true)
 		return native[T](codec.BoundInteger(n), ok)
@@ -170,24 +214,27 @@ func (r *RowReader) Get[T any](field string) (T, bool) {
 	case codec.Blob:
 		return native[T](r.blob(field, false))
 	case []float32, simd.Packed:
-		d := row.schema[field]
-		if d.Dims > 0 && !row.hasEdits() {
-			return r.readVector[T](field, d)
-		}
+		return r.readVector[T](field)
 	case gjson.Result:
-		if r.doc == nil || r.doc.name != field || field == "" {
-			c, ok := row.field(field, &r.buf)
-			switch {
-			case !ok || c.Type != column.JSON:
-				return zero, false
-			case r.doc == nil:
-				r.doc = new(jsonField)
-			}
-			*r.doc = jsonField{field, gjson.Parse(strings.Clone(c.Text))}
-		}
-		return native[T](r.doc.value, true)
+		return native[T](r.jsonValue(field))
 	}
 	return row.read[T](field, &r.buf, false)
+}
+
+// Keep one parsed document for repeated projections from the same field.
+func (r *RowReader) jsonValue(field string) (gjson.Result, bool) {
+	if r.doc != nil && r.doc.name == field && field != "" {
+		return r.doc.value, true
+	}
+	c, ok := r.row.field(field, &r.buf)
+	switch {
+	case !ok || c.Type != column.JSON:
+		return gjson.Result{}, false
+	case r.doc == nil:
+		r.doc = new(jsonField)
+	}
+	*r.doc = jsonField{field, gjson.Parse(strings.Clone(c.Text))}
+	return r.doc.value, true
 }
 
 // Project reads a wide projection in one pass over the current row. Columns

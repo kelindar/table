@@ -3,6 +3,7 @@ package checkpoint
 import (
 	"encoding/binary"
 	"encoding/json/jsontext"
+	"errors"
 	"maps"
 	"slices"
 
@@ -180,4 +181,27 @@ func decodeColumns(data []byte, dst any) error {
 	}
 
 	return nil
+}
+
+// Pack encodes a checkpoint, preferring columns when they fit.
+// The row fallback materializes base references in c.Records in place.
+func Pack(c codec.Checkpoint, defs map[string]schema.Definition, limit int64) ([]byte, error) {
+	if n := len(c.Records); n >= 32 && n <= 1<<16 {
+		data, err := PackColumns(c, defs)
+		if !errors.Is(err, store.ErrTooLarge) && int64(len(data)) <= limit {
+			return data, err
+		}
+	}
+	for id, r := range c.Records {
+		if r.Base == nil {
+			continue
+		}
+		var raw row.Payload
+		if err := raw.LoadRecord(r, defs); err != nil {
+			return nil, err
+		}
+		r.Payload, r.Base = raw.Compress(), nil
+		c.Records[id] = r
+	}
+	return codec.Pack(ObjectRows, c)
 }

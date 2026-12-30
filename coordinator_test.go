@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,218 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func BenchmarkBatchIntervals(b *testing.B) {
+	for _, interval := range []time.Duration{time.Millisecond, 10 * time.Millisecond, 50 * time.Millisecond} {
+		b.Run(interval.String(), func(b *testing.B) {
+			server, bucket := testBucket(b)
+			store := mustStore(b, "s3://table-test/batch-interval", WithBucket(bucket), WithFlushInterval(interval))
+			ctx := context.Background()
+			table := mustOpen(ctx, b, store, "items", testSchema())
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				_, receipt := table.Write(ctx, "", func(row *Row) error { return row.Set("score", i) })
+				err := receipt.err
+				if err == nil && (i+1)%128 == 0 {
+					err = store.Flush(ctx)
+				}
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.StopTimer()
+			require.NoError(b, store.Flush(ctx))
+			b.ReportMetric(float64(len(server.ListObjects("batch-interval/tables/items/segments/")))/float64(b.N), "segments/write")
+			require.NoError(b, store.Close(ctx))
+		})
+	}
+}
+
+func TestPendingLimits(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx := context.Background()
+	opts := []Option{WithBucket(bucket), WithFlushInterval(time.Hour), WithPending(2, 0), WithStorePending(3, 0)}
+	store := mustStore(t, "s3://table-test/pending-limits", opts...)
+	first := mustOpen(ctx, t, store, "first", testSchema())
+	second := mustOpen(ctx, t, store, "second", testSchema())
+	for range 2 {
+		_, receipt := first.Write(ctx, "", func(*Row) error { return nil })
+		require.NoError(t, receipt.err)
+	}
+	_, rejected := first.Write(ctx, "", func(*Row) error { return nil })
+	assert.ErrorIs(t, rejected.Wait(), ErrBackpressure)
+	_, receipt := second.Write(ctx, "", func(*Row) error { return nil })
+	require.NoError(t, receipt.err)
+	_, rejected = second.Write(ctx, "", func(*Row) error { return nil })
+	assert.ErrorIs(t, rejected.Wait(), ErrBackpressure)
+	require.NoError(t, store.Flush(ctx))
+	require.NoError(t, store.Close(ctx))
+}
+
+func TestPendingBytes(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx := context.Background()
+	store := mustStore(t, "s3://table-test/pending-bytes", WithBucket(bucket), WithPending(0, 1), WithStorePending(0, 1))
+	table := mustOpen(ctx, t, store, "items", testSchema())
+	_, rejected := table.Write(ctx, "", func(*Row) error { return nil })
+	assert.ErrorIs(t, rejected.Wait(), ErrBackpressure)
+	assert.Empty(t, table.records)
+	assert.Zero(t, store.pending)
+	assert.Zero(t, store.pendingBytes)
+	require.NoError(t, store.Close(ctx))
+}
+
+func TestWriteNoop(t *testing.T) {
+	server, bucket := testBucket(t)
+	ctx := context.Background()
+	store := mustStore(t, "s3://table-test/noop", WithBucket(bucket), WithFlushInterval(time.Hour))
+	table := mustOpen(ctx, t, store, "items", testSchema())
+	row, receipt := writeValues(t, table, ctx, "", map[string]any{nameField: "same"})
+	require.NoError(t, store.Flush(ctx))
+	require.NoError(t, receipt.Wait())
+	baseline := len(server.ListObjects("noop/tables/items/segments/"))
+
+	unchanged, receipt := table.Write(ctx, row.ID(), func(*Row) error { return nil })
+	require.NoError(t, receipt.Wait())
+	assert.Nil(t, receipt.done)
+	assert.Equal(t, row.ID(), unchanged.ID())
+	value, ok := unchanged.Get[string](nameField)
+	assert.True(t, ok)
+	assert.Equal(t, "same", value)
+	require.NoError(t, store.Flush(ctx))
+	assert.Equal(t, baseline, len(server.ListObjects("noop/tables/items/segments/")))
+
+	var retained *Row
+	unchanged, receipt = table.Write(ctx, row.ID(), func(row *Row) error {
+		retained = row
+		return row.UnmarshalJSON([]byte(`{"name":"same"}`))
+	})
+	require.NoError(t, receipt.Wait())
+	assert.Nil(t, receipt.done)
+	require.NoError(t, retained.Set(nameField, "outside"))
+	value, ok = unchanged.Get[string](nameField)
+	assert.True(t, ok)
+	assert.Equal(t, "same", value)
+
+	for i, tc := range []struct {
+		id   string
+		edit func(*Row) error
+	}{
+		{row.ID(), func(row *Row) error { return row.Set(nameField, "same") }},
+		{row.ID(), func(row *Row) error {
+			if err := row.Set(nameField, "same"); err != nil {
+				return err
+			}
+			return row.UnmarshalJSON([]byte(`{"name":"same"}`))
+		}},
+		{"", func(*Row) error { return nil }},
+	} {
+		_, receipt = table.Write(ctx, tc.id, tc.edit)
+		require.NoError(t, receipt.err)
+		require.NotNil(t, receipt.done)
+		require.NoError(t, store.Flush(ctx))
+		assert.Equal(t, baseline+i+1, len(server.ListObjects("noop/tables/items/segments/")))
+	}
+	require.NoError(t, store.Close(ctx))
+}
+
+func TestBatchSizeFlush(t *testing.T) {
+	server, bucket := testBucket(t)
+	ctx := context.Background()
+	store := mustStore(t, "s3://table-test/batch-size", WithBucket(bucket), WithFlushInterval(time.Hour))
+	table := mustOpen(ctx, t, store, "items", testSchema())
+	_, first := table.Write(ctx, "", func(*Row) error { return nil })
+	require.NoError(t, first.err)
+	table.mu.Lock()
+	firstBytes := table.queue[0].size
+	table.store.options.MaxBatchBytes = 2*firstBytes + 128
+	table.mu.Unlock()
+	_, second := table.Write(ctx, "", func(*Row) error { return nil })
+	require.NoError(t, second.err)
+	waitCtx, cancel := context.WithTimeout(ctx, time.Second)
+	err := wait.For(waitCtx, second.done)
+	cancel()
+	if err != nil {
+		require.NoError(t, store.Close(ctx))
+		t.Fatalf("size threshold did not flush the batch: %v", err)
+	}
+	require.NoError(t, first.Wait())
+	assert.NotEmpty(t, server.ListObjects("batch-size/tables/items/segments/"))
+	require.NoError(t, store.Close(ctx))
+}
+
+func TestStorageQueue(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx := context.Background()
+	store := mustStore(t, "s3://table-test/queue", WithBucket(bucket))
+	table := mustOpen(ctx, t, store, "items", testSchema())
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	assert.ErrorIs(t, store.Flush(canceled), context.Canceled)
+
+	require.NoError(t, store.reservePending(1, 0))
+	receipt := newReceipt()
+	b := &batch{key: table.key("segments/finished.bin"), items: []queued{{done: receipt.done}}}
+	var pending int
+	require.NoError(t, table.call(ctx, func() error {
+		table.pending = 1
+		table.batches = append(table.batches, b)
+		table.finish(b, nil)
+		pending = table.pending
+		return nil
+	}))
+	assert.Zero(t, pending)
+	assert.NoError(t, receipt.Wait())
+
+	assert.NoError(t, table.loadSchema(ctx))
+	assert.NoError(t, store.Flush(ctx))
+	assert.NoError(t, store.Close(ctx))
+}
+
+func TestSplitRetry(t *testing.T) {
+	opts, err := (options{}).defaults()
+	require.NoError(t, err)
+	store := &Store{options: opts}
+	previous := &batch{running: true}
+	items := &Table{store: store, batches: make([]*batch, 1, 2)}
+	items.batches[0] = previous
+	for i := range 7 {
+		items.enqueue(queued{Mutation: mutation{ID: strconv.Itoa(i)}, size: int64(i + 1)})
+	}
+	original := items.queue
+	// Split twice, then fail after growing the slice of prepared batches.
+	fail := true
+	store.encodeSegment = func(seg segmentOf[queued]) ([]byte, error) {
+		switch {
+		case len(seg.Mutations) > 2:
+			return nil, ErrTooLarge
+		case fail && seg.Mutations[0].Mutation.ID == "2":
+			return nil, fs.ErrPermission
+		}
+		return []byte{1}, nil
+	}
+	require.ErrorIs(t, items.prepareBatches(), fs.ErrPermission)
+	assert.Equal(t, []*batch{previous}, items.batches)
+	assert.Nil(t, items.batches[:2][1])
+	assert.Equal(t, original, items.queue)
+	assert.Equal(t, int64(28), items.queueBytes)
+
+	fail = false
+	require.NoError(t, items.prepareBatches())
+	assert.Empty(t, items.queue)
+	assert.Zero(t, items.queueBytes)
+	var recovered []queued
+	var size int64
+	for i, b := range items.batches[1:] {
+		assert.Equal(t, i+1, b.index)
+		recovered = append(recovered, b.items...)
+		size += b.size
+	}
+	assert.Equal(t, original, recovered)
+	assert.Equal(t, items.pendingBytes, size)
+}
 
 type discardedUploads struct{ objectStore }
 
@@ -245,22 +458,22 @@ func TestCoordinatorOps(t *testing.T) {
 	for range 8 {
 		posted.Go(func() {
 			for range 20 {
-				table.post(func() error { count++; return nil })
+				table.post(func() { count++ })
 			}
 		})
 	}
 	posted.Wait()
-	table.post(func() error { panic("background operation") })
+	table.post(func() { panic("background operation") })
 	assert.ErrorContains(t, table.Stats().LastError, "background operation")
 	require.NoError(t, table.call(ctx, func() error { assert.Equal(t, 160, count); return nil }))
 	assert.PanicsWithValue(t, "callback", func() {
-		_ = table.call(ctx, func() error { panic("callback") })
+		require.NoError(t, table.call(ctx, func() error { panic("callback") }))
 	})
 	require.NoError(t, table.call(ctx, func() error { return nil }))
 	cancel()
 	assert.ErrorIs(t, table.run(context.Background(), func(context.Context) error { t.Fatal("storage after shutdown"); return nil }), context.Canceled)
 	assert.ErrorIs(t, table.call(context.Background(), func() error { t.Fatal("command after shutdown"); return nil }), ErrClosed)
-	table.post(func() error { t.Fatal("operation after shutdown"); return nil })
+	table.post(func() { t.Fatal("operation after shutdown") })
 }
 
 type blockedBatches struct {

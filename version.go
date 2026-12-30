@@ -94,11 +94,11 @@ func (t *Table) changeVersion(ctx context.Context, remove Version) (Version, err
 				t.noteRelease(remove, root.Released)
 			}
 			t.observeHistory(true, root.PendingRelease())
-			t.discardParts(ctx, previous)
-			t.discardParts(ctx, change.before)
+			t.parts().Discard(ctx, previous)
+			t.parts().Discard(ctx, change.before)
 			return root.Last, nil
 		}
-		t.discardParts(ctx, root.Index)
+		t.parts().Discard(ctx, root.Index)
 		t.discardProposal(ctx, change)
 	}
 }
@@ -127,7 +127,7 @@ func (t *Table) uncovered(ctx context.Context, root tableRoot) ([]string, error)
 
 func (t *Table) coverage(ctx context.Context, root tableRoot) ([]string, error) {
 	if root.Coverage.ID != "" {
-		data, err := t.readParts(ctx, root.Coverage)
+		data, err := t.parts().Read(ctx, root.Coverage)
 		if err != nil {
 			return nil, err
 		}
@@ -139,7 +139,7 @@ func (t *Table) coverage(ctx context.Context, root tableRoot) ([]string, error) 
 	}
 	head := root.Head
 	if head.Parts != 0 {
-		m, err := t.readManifest(ctx, head, keepFrames)
+		m, err := t.checkpoints().ReadManifest(ctx, head, keepFrames)
 		return m.Meta.Coverage, err
 	}
 	data, err := t.store.storage.Read(ctx, t.key("checkpoints/"+head.ID+".bin"))
@@ -364,11 +364,11 @@ func (t *Table) confirmPins(pins version.Groups, released Version) {
 }
 
 func (t *Table) openVersion(ctx context.Context, root tableRoot, v Version, cached *Table) (*Table, error) {
-	c, err := t.readCatalog(ctx, root)
+	c, err := root.ReadCatalog(ctx, t.parts())
 	if err != nil {
 		return nil, err
 	}
-	pins, err := t.readPage(ctx, c, c.Locate(uint64(v)))
+	pins, err := c.ReadPage(ctx, t.parts(), c.Locate(uint64(v)))
 	if err != nil {
 		return nil, err
 	}
@@ -389,7 +389,7 @@ func (t *Table) openVersion(ctx context.Context, root tableRoot, v Version, cach
 		return cached, nil
 	}
 	p := pins[i]
-	names, err := t.readPrefix(ctx, p.Prefix, nil)
+	names, err := version.ReadPrefix(ctx, t.parts(), p.Prefix, nil)
 	if err != nil {
 		return nil, err
 	}

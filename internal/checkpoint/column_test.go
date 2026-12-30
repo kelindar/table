@@ -2,19 +2,53 @@ package checkpoint
 
 import (
 	"encoding/hex"
+	"strconv"
 	"testing"
 
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/column"
 	"github.com/kelindar/table/internal/row"
 	"github.com/kelindar/table/internal/schema"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+const columnActor = "column-actor"
+
+func TestPackLimit(t *testing.T) {
+	_, defs, err := schema.Compile(map[string]string{"ok": "BOOLEAN"})
+	require.NoError(t, err)
+	marker := codec.Stamp{Physical: 1, Actor: columnActor}
+	c := codec.Checkpoint{MaxClock: marker, Records: make(map[string]codec.Record)}
+	for i := range 32 {
+		c.Records[strconv.Itoa(i)] = codec.Record{
+			Exists: true, Fields: testFields(map[string]codec.Stamp{"ok": marker}, marker),
+			Payload: []byte(`{"ok":true}`),
+		}
+	}
+	packed, err := Pack(c, defs, Target)
+	require.NoError(t, err)
+	loaded, err := UnpackColumns(packed, defs, 0, 0)
+	require.NoError(t, err)
+
+	// A smaller budget must materialize the sealed records for row encoding.
+	fallback, err := Pack(loaded, defs, 1)
+	require.NoError(t, err)
+	var decoded codec.Checkpoint
+	require.NoError(t, codec.Unpack(ObjectRows, fallback, &decoded))
+	require.Len(t, decoded.Records, len(c.Records))
+	for id, record := range decoded.Records {
+		assert.Nil(t, record.Base)
+		var raw row.Payload
+		require.NoError(t, raw.LoadRecord(record, defs))
+		assert.JSONEq(t, string(c.Records[id].Payload), string(raw.JSON))
+	}
+}
 
 func TestColumnCorruption(t *testing.T) {
 	_, defs, err := schema.Compile(map[string]string{"b": "BLOB", "doc": "JSON", "s": "TEXT"})
 	require.NoError(t, err)
-	marker := codec.Stamp{Physical: 1, Actor: "column-actor"}
+	marker := codec.Stamp{Physical: 1, Actor: columnActor}
 	fresh := func() columnCheckpoint {
 		r := codec.Record{Exists: true, Fields: testFields(map[string]codec.Stamp{"b": marker}, marker), Payload: make([]byte, 8)}
 		c := codec.Checkpoint{MaxClock: marker, Records: map[string]codec.Record{"id": r}}
@@ -84,7 +118,7 @@ func TestColumnWire(t *testing.T) {
 	require.NoError(t, err)
 	_, defs, err := schema.Compile(map[string]string{"ok": "BOOLEAN"})
 	require.NoError(t, err)
-	marker := codec.Stamp{Physical: 1, Actor: "column-actor"}
+	marker := codec.Stamp{Physical: 1, Actor: columnActor}
 	record := codec.Record{Exists: true, Fields: testFields(map[string]codec.Stamp{"ok": marker}, marker), Payload: []byte(`{"ok":true}`)}
 	c := codec.Checkpoint{MaxClock: marker, Records: map[string]codec.Record{"id": record}}
 	got, err := PackColumns(c, defs)

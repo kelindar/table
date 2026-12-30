@@ -38,7 +38,7 @@ func (t *Table) retain(ctx context.Context, plan *compaction, root tableRoot, pr
 	if root.Index.ID == "" {
 		return nil
 	}
-	c, err := t.readCatalog(ctx, root)
+	c, err := root.ReadCatalog(ctx, t.parts())
 	if err != nil {
 		return err
 	}
@@ -47,7 +47,7 @@ func (t *Table) retain(ctx context.Context, plan *compaction, root tableRoot, pr
 	for start := 0; start < len(c.Pages); start += maxShardReads {
 		pages := c.Pages[start:min(start+maxShardReads, len(c.Pages))]
 		blocks, err := readBatch(ctx, len(pages), func(ctx context.Context, i int) (version.Groups, error) {
-			return t.readPage(ctx, c, start+i)
+			return c.ReadPage(ctx, t.parts(), start+i)
 		})
 		if err != nil {
 			return err
@@ -65,7 +65,7 @@ func (t *Table) retain(ctx context.Context, plan *compaction, root tableRoot, pr
 func (t *Table) markVersions(ctx context.Context, plan *compaction, head checkpoint.Pointer, previous checkpoint.Manifest, pins version.Groups) error {
 	var heads []checkpoint.Pointer
 	for _, p := range pins {
-		prefix, err := t.readPrefix(ctx, p.Prefix, plan.Live)
+		prefix, err := version.ReadPrefix(ctx, t.parts(), p.Prefix, plan.Live)
 		if err != nil {
 			return err
 		}
@@ -80,7 +80,7 @@ func (t *Table) markShards(ctx context.Context, plan *compaction, head checkpoin
 			if batch[i] == head {
 				return previous, nil
 			}
-			return t.readManifest(ctx, batch[i], keepFrames)
+			return t.checkpoints().ReadManifest(ctx, batch[i], keepFrames)
 		})
 		if err != nil {
 			return err

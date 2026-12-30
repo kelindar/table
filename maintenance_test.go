@@ -5,11 +5,14 @@ import (
 	"io/fs"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/kelindar/table/internal/codec"
+	"github.com/kelindar/table/internal/storetest"
 	"github.com/kelindar/table/internal/wait"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -57,20 +60,20 @@ func TestIdlePolling(t *testing.T) {
 	_, bucket := testBucket(t)
 	store := mustStore(t, "s3://table-test/poll", WithBucket(bucket))
 	t.Cleanup(func() { assert.NoError(t, store.Close(context.Background())) })
-	calls := new(objectCalls)
-	store.storage = countedStore{store.storage, calls}
+	calls := new(storetest.Calls)
+	store.storage = calls.Count(store.storage)
 	items := mustOpen(ctx, t, store, "items", testSchema())
 	store.cancelRefresh()
 	<-store.maintenance
 	poll := func(want int64) {
 		t.Helper()
-		calls.requests.Store(0)
+		calls.Requests.Store(0)
 		ready := items.pollReady(int64(time.Since(store.started)))
 		require.Equal(t, want != 0, ready)
 		if ready {
 			items.maintain(ctx)
 		}
-		assert.Equal(t, want, calls.requests.Load())
+		assert.Equal(t, want, calls.Requests.Load())
 	}
 
 	// Keep the table locally active through successive quiet polls.
@@ -117,13 +120,13 @@ func TestCompactBacklog(t *testing.T) {
 	require.NoError(t, peer.Refresh(ctx))
 	require.NoError(t, writer.writeCheckpoint(ctx))
 
-	calls := new(objectCalls)
-	peer.store.storage = countedStore{peer.store.storage, calls}
+	calls := new(storetest.Calls)
+	peer.store.storage = calls.Count(peer.store.storage)
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
 	assert.ErrorIs(t, peer.compactBacklog(canceled), context.Canceled)
 	require.NoError(t, peer.compactBacklog(ctx))
-	assert.EqualValues(t, 1, calls.requests.Load(), "only recheck the pointer after a peer published")
+	assert.EqualValues(t, 1, calls.Requests.Load(), "only recheck the pointer after a peer published")
 	require.NoError(t, peer.Refresh(ctx))
 	require.NoError(t, peer.compactBacklog(ctx))
 	assert.Empty(t, peer.known)
@@ -170,10 +173,10 @@ func TestPinnedBacklog(t *testing.T) {
 	}
 	require.NoError(t, items.compact(ctx))
 	require.NoError(t, items.Refresh(ctx))
-	calls := new(objectCalls)
-	store.storage = countedStore{store.storage, calls}
+	calls := new(storetest.Calls)
+	store.storage = calls.Count(store.storage)
 	items.maintain(ctx)
-	assert.EqualValues(t, 2, calls.requests.Load(), "only list and pointer, even with a full backlog held by a pin")
+	assert.EqualValues(t, 2, calls.Requests.Load(), "only list and pointer, even with a full backlog held by a pin")
 	require.NoError(t, items.Unpin(ctx, v))
 	items.maintain(ctx)
 	assert.Empty(t, server.ListObjects(items.key("segments/")))
@@ -453,10 +456,10 @@ func TestCleanReopen(t *testing.T) {
 	pin(t, a)
 	poll := func() int64 {
 		b := openShards(t, server.URL())
-		calls := new(objectCalls)
-		b.store.storage = countedStore{b.store.storage, calls}
+		calls := new(storetest.Calls)
+		b.store.storage = calls.Count(b.store.storage)
 		b.maintain(ctx)
-		return calls.requests.Load()
+		return calls.Requests.Load()
 	}
 	baseline := poll()
 	require.NoError(t, a.Unpin(ctx, pin(t, a)))
@@ -472,14 +475,14 @@ func TestIdleCleanup(t *testing.T) {
 	items := openShards(t, server.URL())
 	seedShards(t, items)
 	require.NoError(t, items.Refresh(ctx))
-	calls := new(objectCalls)
-	items.store.storage = countedStore{items.store.storage, calls}
+	calls := new(storetest.Calls)
+	items.store.storage = calls.Count(items.store.storage)
 	require.NoError(t, items.compact(ctx))
-	require.Zero(t, calls.requests.Load())
+	require.Zero(t, calls.Requests.Load())
 	items.sweepAt = time.Time{}
 	require.NoError(t, items.compact(ctx))
-	require.Positive(t, calls.requests.Load())
-	require.Zero(t, calls.written.Load())
+	require.Positive(t, calls.Requests.Load())
+	require.Zero(t, calls.Written.Load())
 }
 
 type slowShards struct{ objectStore }
@@ -505,7 +508,7 @@ func TestRefreshBudget(t *testing.T) {
 	require.Equal(t, 2*storageAttemptTimeout, peer.refreshBudget)
 	peer.maintain(ctx)
 	require.NoError(t, peer.Stats().RefreshError)
-	checkScores(t, ctx, peer, scores)
+	checkScores(ctx, t, peer, scores)
 }
 
 // BenchmarkTenants measures one maintenance pass over a store with 10%
@@ -556,5 +559,190 @@ func BenchmarkTenants(b *testing.B) {
 	for i, t := range s.opened {
 		require.Equal(b, i < active, t.isActive())
 		require.NoError(b, t.Stats().RefreshError)
+	}
+}
+
+type countRefreshList struct {
+	objectStore
+	mu           sync.Mutex
+	segmentLists int
+	fail         bool
+}
+
+func (s *countRefreshList) List(ctx context.Context, key string) ([]fs.DirEntry, error) {
+	if strings.HasSuffix(key, "/segments") {
+		s.mu.Lock()
+		s.segmentLists++
+		fail := s.fail
+		s.mu.Unlock()
+		if fail {
+			return nil, errInjectedRefresh
+		}
+	}
+	return s.objectStore.List(ctx, key)
+}
+
+func (s *countRefreshList) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.segmentLists
+}
+
+func TestFlushRefresh(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	open := func() (*Store, *Table) {
+		store := mustStore(t, "s3://table-test/directions", WithBucket(bucket),
+			WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
+		t.Cleanup(func() { assert.NoError(t, store.Close(context.Background())) })
+		items := mustOpen(ctx, t, store, "items", testSchema())
+		return store, items
+	}
+	writerStore, writer := open()
+	readerStore, reader := open()
+	row, receipt := writeValues(t, writer, ctx, "", nil)
+
+	require.NoError(t, writer.Refresh(ctx))
+	require.Equal(t, 1, writer.Stats().PendingWrites)
+	require.NoError(t, writerStore.Flush(ctx))
+	require.NoError(t, receipt.Wait())
+
+	require.NoError(t, readerStore.Flush(ctx))
+	_, err := reader.Read(ctx, row.ID())
+	require.ErrorIs(t, err, ErrNotFound)
+	require.NoError(t, reader.Refresh(ctx))
+	mustRead(ctx, t, reader, row.ID())
+}
+
+func TestPeriodicRefreshStats(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx := context.Background()
+	writerStore := mustStore(t, "s3://table-test/periodic-refresh", WithBucket(bucket))
+	writer := mustOpen(ctx, t, writerStore, "items", testSchema())
+	readerStore := mustStore(t, "s3://table-test/periodic-refresh", WithBucket(bucket), WithRefreshInterval(15*time.Millisecond))
+	counting := &countRefreshList{objectStore: readerStore.storage}
+	readerStore.storage = counting
+	reader := mustOpen(ctx, t, readerStore, "items", nil)
+	row, receipt := writeValues(t, writer, ctx, "", map[string]any{nameField: "from writer"})
+	require.NoError(t, receipt.Wait())
+
+	require.EventuallyWithT(t, func(check *assert.CollectT) {
+		_, err := reader.Read(ctx, row.ID())
+		assert.NoError(check, err)
+	}, 3*time.Second, 5*time.Millisecond)
+	stats := reader.Stats()
+	assert.False(t, stats.LastRefresh.IsZero())
+	assert.NoError(t, stats.RefreshError)
+	assert.Positive(t, counting.count())
+
+	counting.mu.Lock()
+	counting.fail = true
+	counting.mu.Unlock()
+	assert.ErrorIs(t, reader.Refresh(ctx), errInjectedRefresh)
+	failed := reader.Stats()
+	assert.False(t, failed.LastRefresh.Before(stats.LastRefresh))
+	assert.ErrorIs(t, failed.RefreshError, errInjectedRefresh)
+	counting.mu.Lock()
+	counting.fail = false
+	counting.mu.Unlock()
+	require.NoError(t, reader.Refresh(ctx))
+	stats = reader.Stats()
+	assert.NoError(t, stats.RefreshError)
+
+	require.NoError(t, readerStore.Close(ctx))
+	reader.recordRefresh(context.Canceled) // Simulate the last worker exiting during shutdown.
+	assert.NoError(t, reader.Stats().RefreshError)
+	listCount := counting.count()
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, listCount, counting.count())
+	require.NoError(t, writerStore.Close(ctx))
+}
+
+func TestStorageRefreshErrors(t *testing.T) {
+	server, bucket := testBucket(t)
+	ctx := context.Background()
+	store := mustStore(t, "s3://table-test/refresh-errors", WithBucket(bucket))
+	table := mustOpen(ctx, t, store, "items", testSchema())
+	assert.NoError(t, table.Refresh(ctx))
+
+	server.PutObject("refresh-errors/tables/items/segments/ignore.txt", []byte("ignore"))
+	server.PutObject("refresh-errors/tables/items/segments/nested/file.bin", []byte("ignore"))
+	assert.NoError(t, table.Refresh(ctx))
+
+	wrong := segment{ID: "wrong", SchemaHash: table.hash}
+	data, err := codec.Pack(objectSegment, wrong)
+	require.NoError(t, err)
+	data[4]++
+	server.PutObject("refresh-errors/tables/items/segments/wrong.bin", data)
+	assert.Error(t, table.Refresh(ctx))
+	server.DeleteObject("refresh-errors/tables/items/segments/wrong.bin")
+
+	wrong = segment{ID: "wrong", SchemaHash: table.hash + 1}
+	data, err = codec.Pack(objectSegment, wrong)
+	require.NoError(t, err)
+	server.PutObject("refresh-errors/tables/items/segments/wrong.bin", data)
+	assert.Error(t, table.Refresh(ctx))
+	server.DeleteObject("refresh-errors/tables/items/segments/wrong.bin")
+
+	wrong = segment{ID: "mismatched", SchemaHash: table.hash}
+	data, err = codec.Pack(objectSegment, wrong)
+	require.NoError(t, err)
+	server.PutObject("refresh-errors/tables/items/segments/wrong.bin", data)
+	assert.Error(t, table.Refresh(ctx))
+	server.DeleteObject("refresh-errors/tables/items/segments/wrong.bin")
+
+	server.PutObject("refresh-errors/tables/items/segments/bad.bin", []byte("bad"))
+	assert.Error(t, table.Refresh(ctx))
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	assert.ErrorIs(t, table.Refresh(canceled), context.Canceled)
+	assert.NoError(t, store.Close(ctx))
+}
+
+func TestRefreshUpload(t *testing.T) {
+	for mode, publish := range map[string]bool{"segment only": false, "peer checkpoint": true} {
+		t.Run(mode, func(t *testing.T) {
+			server, bucket := testBucket(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			store := mustStore(t, "s3://table-test/overlap", WithBucket(bucket), WithRefreshInterval(time.Hour))
+			defer func() { assert.NoError(t, store.Close(context.Background())) }()
+			items := mustOpen(ctx, t, store, "items", testSchema())
+
+			// Pause after the listing is captured, then finish a local upload.
+			barrier := &checkpointListBarrier{objectStore: store.storage, entered: make(chan struct{}), release: make(chan struct{})}
+			store.storage = barrier
+			refreshed := make(chan error, 1)
+			go func() { refreshed <- items.Refresh(ctx) }()
+			select {
+			case <-barrier.entered:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			_, receipt := writeValues(t, items, ctx, "", map[string]any{nameField: "new"})
+			require.NoError(t, store.Flush(ctx))
+			require.NoError(t, receipt.Wait())
+			if publish {
+				// A peer can publish the new segment in a checkpoint before
+				// our refresh reads the head that follows the older listing.
+				peer := mustStore(t, "s3://table-test/overlap", WithBucket(bucket), WithRefreshInterval(time.Hour))
+				defer func() { assert.NoError(t, peer.Close(context.Background())) }()
+				other := mustOpen(ctx, t, peer, "items", nil)
+				require.NoError(t, other.writeCheckpoint(ctx))
+			}
+			close(barrier.release)
+			require.NoError(t, <-refreshed)
+
+			// The next refresh must not download the writer's own segment.
+			start := len(server.GetRequestLog())
+			require.NoError(t, items.Refresh(ctx))
+			for _, req := range server.GetRequestLog()[start:] {
+				if req.Method == "GET" {
+					assert.NotContains(t, req.Path, "/segments/")
+				}
+			}
+		})
 	}
 }

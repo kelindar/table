@@ -108,7 +108,7 @@ func TestCheckpointContention(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
 		_, err := items.checkpointObjects(t.Context())
-		require.ErrorIs(t, err, errCheckpointConflict)
+		require.ErrorIs(t, err, checkpoint.ErrConflict)
 		assert.Positive(t, time.Since(start))
 		// A continuously changing root must yield to cancellation between reads.
 		for _, publish := range []bool{false, true} {
@@ -225,7 +225,7 @@ func BenchmarkMergeCheckpoint(b *testing.B) {
 			Payload: payload,
 		}
 	}
-	checkpoint := diskCheckpoint{MaxClock: marker, Records: records}
+	checkpoint := codec.Checkpoint{MaxClock: marker, Records: records}
 	empty := make([]map[string]recordState, 256)
 	for i := range empty {
 		empty[i] = make(map[string]recordState)
@@ -280,8 +280,8 @@ func TestRefreshCheckpoint(t *testing.T) {
 	object, found := server.GetObject(key)
 	require.True(t, found)
 	// The in-memory shortcut must never change the durable wire format.
-	var disk diskCheckpoint
-	require.NoError(t, codec.Unpack(objectCheckpoint, object.Content, &disk))
+	var disk codec.Checkpoint
+	require.NoError(t, codec.Unpack(checkpoint.ObjectRows, object.Content, &disk))
 	raw, err := codec.Decompress(disk.Records[row.ID()].Payload, reader.maxRowBytes)
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"name":"after"}`, string(raw))
@@ -397,7 +397,7 @@ func TestCheckpointAdopt(t *testing.T) {
 		},
 	}
 	table := &Table{records: make(map[string]recordState)}
-	require.NoError(t, table.mergeCheckpoint(diskCheckpoint{MaxClock: marker, Records: records}))
+	require.NoError(t, table.mergeCheckpoint(codec.Checkpoint{MaxClock: marker, Records: records}))
 
 	table.records["local"] = recordState{}
 	assert.Contains(t, records, "local", "a cold table takes the checkpoint record map")
@@ -405,7 +405,7 @@ func TestCheckpointAdopt(t *testing.T) {
 
 	t.Run("nil records", func(t *testing.T) {
 		var empty Table
-		require.NoError(t, empty.mergeCheckpoint(diskCheckpoint{}))
+		require.NoError(t, empty.mergeCheckpoint(codec.Checkpoint{}))
 		assert.NotNil(t, empty.records)
 	})
 }
@@ -441,7 +441,7 @@ func TestCheckpointLocalState(t *testing.T) {
 		},
 	}
 	table := &Table{records: local}
-	require.NoError(t, table.mergeCheckpoint(diskCheckpoint{MaxClock: maxClock, Records: incoming}))
+	require.NoError(t, table.mergeCheckpoint(codec.Checkpoint{MaxClock: maxClock, Records: incoming}))
 
 	assert.False(t, table.records["row"].Exists, "a newer recovered delete wins")
 	assert.Equal(t, localName, table.records["row"].Existence)
@@ -492,101 +492,6 @@ func TestRowFieldNames(t *testing.T) {
 			value, ok = mergedRow.Get[string](field)
 			assert.True(t, ok)
 			assert.Equal(t, original, value)
-		})
-	}
-}
-
-func TestCheckpointFrames(t *testing.T) {
-	marker := stamp{Physical: 1, Actor: "actor"}
-	schema := testSchema()
-	reader := &Table{store: &Store{options: options{MaxValueBytes: 8192}}, fields: mustFields(schema), hash: 1, maxRowBytes: column.RowSizeLimit(schema, 8192)}
-	rows := map[string]string{"a": `{"name":"value"}`, "b": `{"name":"other"}`, "c": `{"name":"` + strings.Repeat("long", 1024) + `"}`}
-	checkpoint := diskCheckpoint{SchemaHash: 1, MaxClock: marker, Records: make(map[string]recordState)}
-	for id, row := range rows {
-		checkpoint.Records[id] = recordState{Exists: true, Fields: testFields(map[string]stamp{nameField: marker}, marker), Payload: codec.Compress([]byte(row))}
-	}
-	require.NoError(t, reader.validateCheckpoint(checkpoint, keepFrames))
-	for id, row := range rows {
-		assert.Equal(t, codec.Compress([]byte(row)), checkpoint.Records[id].Payload)
-	}
-	require.NoError(t, reader.validateCheckpoint(checkpoint, cacheRows))
-	assert.Equal(t, []byte(rows["a"]), checkpoint.Records["a"].Payload)
-	assert.Equal(t, []byte(rows["b"]), checkpoint.Records["b"].Payload)
-	assert.Equal(t, codec.Compress([]byte(rows["c"])), checkpoint.Records["c"].Payload)
-	// Raw JSON is an in-memory optimization only.
-	assert.ErrorIs(t, reader.validateCheckpoint(checkpoint, keepFrames), ErrInvalidSegment)
-	assert.ErrorIs(t, reader.validateCheckpoint(checkpoint, cacheRows), ErrInvalidSegment)
-}
-
-func TestCheckpointPayload(t *testing.T) {
-	marker := stamp{Physical: 1, Actor: "actor"}
-	table := &Table{store: &Store{options: options{MaxValueBytes: 5}}, fields: mustFields(testSchema()), hash: 1, maxRowBytes: column.RowSizeLimit(testSchema(), 5)}
-	for _, tc := range []struct {
-		name string
-		json string
-		ok   bool
-	}{
-		{"valid", `{"name":"value"}`, true},
-		{"missing field", `{}`, false},
-		{"extra field", `{"name":"value","score":1}`, false},
-		{"wrong type", `{"name":1}`, false},
-		{"value length", `{"name":"longer"}`, false},
-		{"duplicate field", `{"name":"one","name":"two"}`, false},
-		{"malformed", `{"name":}`, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			checkpoint := diskCheckpoint{SchemaHash: 1, MaxClock: marker, Records: map[string]recordState{
-				"row": {Exists: true, Fields: testFields(map[string]stamp{nameField: marker}, marker), Payload: codec.Compress([]byte(tc.json))},
-			}}
-			err := table.validateCheckpoint(checkpoint, keepFrames)
-			if tc.ok {
-				assert.NoError(t, err)
-			} else {
-				assert.ErrorIs(t, err, ErrInvalidSegment)
-			}
-		})
-	}
-
-	t.Run("empty row", func(t *testing.T) {
-		checkpoint := diskCheckpoint{SchemaHash: 1, MaxClock: marker, Records: map[string]recordState{
-			"row": {Exists: true, Fields: codec.Fields{Existence: marker}},
-		}}
-		assert.NoError(t, table.validateCheckpoint(checkpoint, keepFrames))
-	})
-
-	t.Run("failed merge", func(t *testing.T) {
-		current := recordState{Fields: testFields(map[string]stamp{nameField: marker}), Payload: codec.Compress([]byte(`{"name":"old"}`))}
-		incoming := recordState{Fields: testFields(map[string]stamp{nameField: {Physical: 2, Actor: "actor"}}), Payload: []byte{1, 0}}
-		_, err := checkpoint.MergeRecord(current, incoming, nil)
-		require.Error(t, err)
-		assert.Equal(t, marker, fieldStamp(current.Fields, nameField))
-		raw, err := codec.Decompress(current.Payload, 0)
-		require.NoError(t, err)
-		assert.JSONEq(t, `{"name":"old"}`, string(raw))
-	})
-}
-
-func TestCheckpointCoverageOrder(t *testing.T) {
-	table := &Table{hash: 1}
-	for _, tc := range []struct {
-		name     string
-		coverage []string
-		valid    bool
-	}{
-		{"unsorted", []string{"z.bin", "a.bin", "m.bin"}, true},
-		{"duplicate", []string{"z.bin", "a.bin", "z.bin"}, false},
-		{"path", []string{"nested/a.bin"}, false},
-		{"suffix", []string{"a.txt"}, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			checkpoint := diskCheckpoint{SchemaHash: table.hash, Coverage: tc.coverage}
-			err := table.validateCheckpoint(checkpoint, keepFrames)
-			if !tc.valid {
-				assert.ErrorIs(t, err, ErrInvalidSegment)
-				return
-			}
-			require.NoError(t, err)
-			assert.Equal(t, []string{"a.bin", "m.bin", "z.bin"}, checkpoint.Coverage)
 		})
 	}
 }
@@ -791,4 +696,83 @@ func testFields(values map[string]codec.Stamp, existence ...codec.Stamp) codec.F
 func fieldStamp(f codec.Fields, name string) codec.Stamp {
 	s, _ := f.Get(name)
 	return s
+}
+
+func TestColumnFallback(t *testing.T) {
+	tbl := benchmarkReadTable()
+	tbl.store.options.MaxObjectBytes = 8 << 20
+	c := codec.Checkpoint{Records: tbl.records, MaxClock: tbl.records["row-0000"].Existence}
+	legacy, err := codec.Pack(checkpoint.ObjectRows, c)
+	require.NoError(t, err)
+	packed, err := checkpoint.Pack(c, tbl.fields, tbl.store.options.MaxObjectBytes)
+	require.NoError(t, err)
+	require.Less(t, len(packed), len(legacy))
+	loaded, err := checkpoint.UnpackColumns(packed, tbl.fields, tbl.hash, tbl.maxValueBytes())
+	require.NoError(t, err)
+	require.NotNil(t, loaded.Records["row-0000"].Base)
+
+	// Splitting a column shard can leave a small row-encoded range.
+	for id := range loaded.Records {
+		if id != "row-0000" {
+			delete(loaded.Records, id)
+		}
+	}
+	data, err := checkpoint.Pack(loaded, tbl.fields, tbl.store.options.MaxObjectBytes)
+	require.NoError(t, err)
+	var restored codec.Checkpoint
+	require.NoError(t, codec.Unpack(checkpoint.ObjectRows, data, &restored))
+	require.NoError(t, tbl.checkpoints().Validate(restored, cacheRows))
+	r := tbl.row("row-0000", restored.Records["row-0000"].Payload)
+	name, ok := r.Get[string](nameField)
+	require.True(t, ok)
+	require.Equal(t, r.ID(), name)
+
+	tbl.hash++
+	_, err = checkpoint.UnpackColumns(packed, tbl.fields, tbl.hash, tbl.maxValueBytes())
+	require.ErrorIs(t, err, ErrInvalidSegment)
+}
+
+func TestColumnInput(t *testing.T) {
+	tbl := benchmarkReadTable()
+	_, err := checkpoint.PackColumns(codec.Checkpoint{}, tbl.fields)
+	require.ErrorIs(t, err, ErrInvalidSegment)
+	for _, bad := range [][]byte{{1}, []byte(`{"score":false}`), []byte(`{"name":"one","name":"two"}`)} {
+		tbl.records["bad"] = recordState{Exists: true, Payload: bad}
+		_, err := checkpoint.PackColumns(codec.Checkpoint{Records: tbl.records}, tbl.fields)
+		require.Error(t, err)
+	}
+	tbl.initColumns()
+	require.Contains(t, tbl.records, "bad")
+	require.NotEmpty(t, tbl.records["bad"].Payload)
+}
+
+func TestColumnMerge(t *testing.T) {
+	tbl := benchmarkReadTable()
+	other := benchmarkReadTable()
+	other.initColumns()
+	const id = "row-0021"
+	r := other.record(id)
+	tbl.records["extra"] = tbl.records[id]
+	delete(tbl.records, id)
+	// Start with a separate, valid index that lacks the incoming ID.
+	tbl.initColumns()
+	require.NoError(t, tbl.mergeCheckpoint(codec.Checkpoint{Records: map[string]recordState{id: r}}))
+	require.Equal(t, r.Base, tbl.record(id).Base)
+	require.Len(t, tbl.columns.Pages, 2)
+	before := tbl.record(id)
+	otherStamp := stamp{Physical: 3, Actor: "other-column-writer"}
+	r.Advance(scoreField, otherStamp)
+	r.Advance(nameField, otherStamp)
+	merged, err := checkpoint.MergeRecord(recordState{Base: before.Base}, r, tbl.fields)
+	require.NoError(t, err)
+	require.Nil(t, merged.Base)
+	row := tbl.row(id, merged.Payload)
+	value, ok := row.Get[float64](scoreField)
+	require.True(t, ok)
+	require.Equal(t, 21.0, value)
+	_, err = checkpoint.MergeRecord(recordState{Payload: []byte{1}}, r, tbl.fields)
+	require.Error(t, err)
+	r.Fields = testFields(map[string]stamp{"absent": {Physical: 4, Actor: "other-column-writer"}})
+	_, err = checkpoint.MergeRecord(recordState{}, r, tbl.fields)
+	require.ErrorIs(t, err, ErrInvalidSegment)
 }

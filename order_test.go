@@ -12,6 +12,7 @@ import (
 
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/column"
+	"github.com/kelindar/table/internal/order"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -136,31 +137,36 @@ func BenchmarkOrderIndex(b *testing.B) {
 	})
 	for _, layout := range []string{"clustered", "interleaved"} {
 		b.Run(layout, func(b *testing.B) {
-			view := &orderedIndex{}
-			for i := range 10000 {
-				group := i / 100
-				if layout == "interleaved" {
-					group = i % 100
-				}
-				view.delta = append(view.delta, viewRow{
-					id:      fmt.Sprintf("row-%05d", i),
-					payload: []byte(fmt.Sprintf(`{"name":"team-%d","n":%d}`, group, i*7919%10000)),
-				})
-			}
-			q := &column.Seek{Order: column.Order{Field: "n"}, Prefix: nameField, Equal: "team-42"}
-			b.ReportAllocs()
-			for b.Loop() {
-				entries := buildOrder[int64](ctx, pinned, view, q, len(view.delta))
-				if len(restrict(view, q, entries)) != 100 {
-					b.Fatal("wrong partition size")
-				}
-			}
+			benchmarkPartition(b, pinned, layout)
 		})
 	}
 	for _, indexed := range []bool{false, true} {
 		b.Run(fmt.Sprintf("Write/rebuild=%t", indexed), func(b *testing.B) {
 			benchmarkOrderWrite(b, items, id, indexed)
 		})
+	}
+}
+
+func benchmarkPartition(b *testing.B, pinned *Table, layout string) {
+	view := &orderedIndex{}
+	for i := range 10000 {
+		group := i / 100
+		if layout == "interleaved" {
+			group = i % 100
+		}
+		view.delta = append(view.delta, viewRow{
+			id:      fmt.Sprintf("row-%05d", i),
+			payload: []byte(fmt.Sprintf(`{"name":"team-%d","n":%d}`, group, i*7919%10000)),
+		})
+	}
+	q := &column.Seek{Order: column.Order{Field: "n"}, Prefix: nameField, Equal: "team-42"}
+	ctx := b.Context()
+	b.ReportAllocs()
+	for b.Loop() {
+		entries := buildOrder[int64](ctx, pinned, view, q, len(view.delta))
+		if len(view.Restrict(q, entries, view.id)) != 100 {
+			b.Fatal("wrong partition size")
+		}
 	}
 }
 
@@ -186,7 +192,7 @@ func benchmarkBuild(b *testing.B, pinned *Table, v *readView, q *column.Seek) {
 			b.Fatal("empty index")
 		}
 		release()
-		bytes = cap(v.order.numbers)*int(unsafe.Sizeof(entry[int64]{})) + cap(v.order.labels)*int(unsafe.Sizeof(entry[string]{}))
+		bytes = cap(v.order.numbers)*int(unsafe.Sizeof(order.Entry[int64]{})) + cap(v.order.labels)*int(unsafe.Sizeof(order.Entry[string]{}))
 	}
 	b.ReportMetric(float64(bytes), "key-array-B")
 }
@@ -278,14 +284,14 @@ func TestOrderMixedRows(t *testing.T) {
 	require.NotEmpty(t, items.columns.Pages)
 	// Move a sealed row into the middle of a different range.
 	require.NoError(t, items.apply(mutation{
-		ID: "row-0001", Field: nameField, Value: cell{Type: items.fields[nameField].Kind, Text: "row-0500x"},
-		Stamp: stamp{Physical: 2, Actor: "edit"},
+		ID: indexedRowID, Field: nameField, Value: cell{Type: items.fields[nameField].Kind, Text: "row-0500x"},
+		Stamp: stamp{Physical: 2, Actor: editActor},
 	}))
 	q := &column.Seek{Order: column.Order{Field: nameField, Text: true}, Low: column.Bound{Value: "row-0500", Inclusive: true}, High: column.Bound{Value: "row-0502"}}
 	next, release, err := items.orderedRows(t.Context(), q)
 	require.NoError(t, err)
 	defer release()
-	for _, want := range []string{"row-0500", "row-0001", "row-0501"} {
+	for _, want := range []string{"row-0500", indexedRowID, "row-0501"} {
 		row, ok := next()
 		require.True(t, ok)
 		require.Equal(t, want, row.ID())
@@ -381,7 +387,7 @@ func TestOrderEditLimit(t *testing.T) {
 	release()
 	for i := range minOrderEdits + 1 {
 		id := fmt.Sprintf("row-%04d", i)
-		require.NoError(t, items.apply(mutation{ID: id, Field: nameField, Value: cell{Type: items.fields[nameField].Kind, Text: "edited name"}, Stamp: stamp{Physical: 2, Actor: "edit"}}))
+		require.NoError(t, items.apply(mutation{ID: id, Field: nameField, Value: cell{Type: items.fields[nameField].Kind, Text: "edited name"}, Stamp: stamp{Physical: 2, Actor: editActor}}))
 	}
 	require.Nil(t, items.ordered)
 	q.Probe = true
@@ -447,7 +453,7 @@ func TestProjectionEdits(t *testing.T) {
 			keys[i] += "!"
 			require.NoError(t, items.apply(mutation{
 				ID: id, Field: nameField, Value: cell{Type: items.fields[nameField].Kind, Text: keys[i]},
-				Stamp: stamp{Physical: 2, Actor: "edit"},
+				Stamp: stamp{Physical: 2, Actor: editActor},
 			}))
 		}
 	}
@@ -544,14 +550,14 @@ func TestOrderEviction(t *testing.T) {
 	require.Same(t, first, open(a))
 	replacement := open(b)
 	require.NotSame(t, second, replacement)
-	require.NoError(t, items.apply(mutation{ID: "row-0001", Field: nameField, Value: cell{Type: items.fields[nameField].Kind, Text: "aaa"}, Stamp: stamp{Physical: 2, Actor: "edit"}}))
+	require.NoError(t, items.apply(mutation{ID: indexedRowID, Field: nameField, Value: cell{Type: items.fields[nameField].Kind, Text: "aaa"}, Stamp: stamp{Physical: 2, Actor: editActor}}))
 	for _, idx := range []*orderedIndex{first, replacement, first} {
 		next, release, err := items.orderedRows(t.Context(), &column.Seek{Order: column.Order{Field: nameField, Text: true, ReverseID: idx.reverseID}})
 		require.NoError(t, err)
 		r, ok := next()
 		release()
 		require.True(t, ok)
-		require.Equal(t, "row-0001", r.ID())
+		require.Equal(t, indexedRowID, r.ID())
 		require.Nil(t, items.view.Load())
 		require.Same(t, idx, items.ordered.view.Load().order.base)
 	}
@@ -608,10 +614,10 @@ func TestPartitionRuns(t *testing.T) {
 	for _, i := range []int{0, 2, 4, 5} {
 		rows[i].payload = codec.Compress(rows[i].payload)
 	}
-	for _, order := range []string{"abcdefg", "abecgfd", "faegdbc"} {
+	for _, sequence := range []string{"abcdefg", "abecgfd", "faegdbc"} {
 		for _, high := range []bool{false, true} {
-			v := &orderedIndex{nullsHigh: high}
-			for _, id := range order {
+			v := &orderedIndex{Index: order.Index{NullsHigh: high}}
+			for _, id := range sequence {
 				v.delta = append(v.delta, rows[id-'a'])
 			}
 			q := &column.Seek{Order: column.Order{Field: "n"}, Prefix: nameField, Equal: "one"}
@@ -619,8 +625,8 @@ func TestPartitionRuns(t *testing.T) {
 			require.Len(t, entries, 6)
 			ids := func() string {
 				var found string
-				for _, e := range restrict(v, q, entries) {
-					found += v.id(e.location)
+				for _, e := range v.Restrict(q, entries, v.id) {
+					found += v.id(e.Location)
 				}
 				return found
 			}
@@ -726,7 +732,7 @@ func TestCoveredRange(t *testing.T) {
 	items.initColumns()
 	offset := 1
 	q := &column.Seek{Order: column.Order{Field: nameField, Text: true, Desc: true}, Context: t.Context(), Offset: &offset,
-		Low: column.Bound{Value: "row-0001"}, High: column.Bound{Value: "row-0005"}}
+		Low: column.Bound{Value: indexedRowID}, High: column.Bound{Value: "row-0005"}}
 	next, release, err := items.Cursor(q)
 	require.NoError(t, err)
 	require.Nil(t, next)
@@ -739,57 +745,6 @@ func TestCoveredRange(t *testing.T) {
 		require.Equal(t, want, q.BoxedID())
 	}
 	require.False(t, q.NextDirect())
-}
-
-func TestDenseOrder(t *testing.T) {
-	for _, keys := range [][]int64{
-		nil, {9}, {-1, 0, 1}, {-10, 0, 30}, {-2, -3, -4}, {3, 1, 3, 4}, {4, 1, 1, 2}, {1<<63 - 1, -1 << 63}, {-1<<63 + 1, -1 << 63}, {1<<63 - 1, 1<<63 - 3, 1<<63 - 2},
-	} {
-		var idx orderedIndex
-		var entries []entry[int64]
-		for i, k := range keys {
-			idx.delta = append(idx.delta, viewRow{id: fmt.Sprintf("row-%d", len(keys)-i)})
-			entries = append(entries, entry[int64]{k, location{slot: uint32(i)}})
-		}
-		want := slices.Clone(entries)
-		slices.SortFunc(want, func(a, b entry[int64]) int { return compareEntry(a, &idx, b, &idx) })
-		idx.dense = sortEntries(&idx, entries, 0)
-		require.Equal(t, want, entries)
-		dense := len(entries) > 1
-		for i := 1; i < len(entries); i++ {
-			dense = dense && entries[i].key == entries[i-1].key+1
-		}
-		require.Equal(t, dense, idx.dense)
-	}
-}
-
-func TestDenseBounds(t *testing.T) {
-	// Compare both cuts with binary search, including the empty suffix
-	// when a lower bound skips the entire index.
-	for _, start := range []int64{-1 << 63, -2, 1<<63 - 4} {
-		idx := orderedIndex{dense: true}
-		var entries []entry[int64]
-		for i := range 4 {
-			idx.delta = append(idx.delta, viewRow{id: "b"})
-			entries = append(entries, entry[int64]{start + int64(i), location{slot: uint32(i)}})
-		}
-		ordinary := idx
-		ordinary.dense = false
-		check := func(q *column.Seek) {
-			t.Helper()
-			require.Equal(t, restrict(&ordinary, q, entries), restrict(&idx, q, entries))
-		}
-		for _, key := range []int64{-1 << 63, start, start + 2, start + 3, 1<<63 - 1} {
-			for _, id := range []string{"", "a", "b", "c"} {
-				for _, inclusive := range []bool{true, false} {
-					bound := column.Bound{Value: key, ID: id, Tuple: id != "", Inclusive: inclusive}
-					check(&column.Seek{Low: bound})
-					check(&column.Seek{High: bound})
-					check(&column.Seek{Low: bound, High: column.Bound{Value: start + 3}})
-				}
-			}
-		}
-	}
 }
 
 func TestDirectIntegerCursor(t *testing.T) {
