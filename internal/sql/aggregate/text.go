@@ -35,7 +35,7 @@ func (p *Plan) ScanText(ctx context.Context, q *column.Seek, row *table.RowReade
 	if field != "" && !cols.load(ctx, cache, row, next, []string{field}) {
 		return false, nil
 	}
-	return true, p.groupText(ctx, col, cache.Rows, &cols[0], f)
+	return true, p.groupText(ctx, &col.Values, cache.Rows, &cols[0], f)
 }
 
 // A text group can have a leading integer key or an integer DISTINCT input.
@@ -56,10 +56,29 @@ func (p *Plan) textGroupField(name string) (string, bool) {
 	}
 }
 
-func (p *Plan) reduceText(ctx context.Context, col *column.Values, rows int) error {
-	if p.block != nil {
-		p.block.rows = rows
+func (p *Plan) reduceText(ctx context.Context, col *column.Text, rows int) error {
+	b := p.block
+	if b != nil {
+		b.rows = rows
+		if b.bounds = col.Bounds.Load(); b.bounds != nil {
+			b.n = len(col.Ends)
+			return ctx.Err()
+		}
 	}
+	if err := p.scanStrings(ctx, col); err != nil {
+		return err
+	}
+	// Store only small bounds. A single large value could double the
+	// memory retained by the snapshot.
+	if b != nil && len(b.low)+len(b.high) <= 4096 {
+		b.bounds = &[2]string{string(b.low), string(b.high)}
+		col.Bounds.Store(b.bounds)
+	}
+	return nil
+}
+
+// Scan only present values. NULLs have no entry in the packed offsets.
+func (p *Plan) scanStrings(ctx context.Context, col *column.Text) error {
 	var start uint32
 	empty := false
 	for i, end := range col.Ends {
@@ -68,21 +87,19 @@ func (p *Plan) reduceText(ctx context.Context, col *column.Values, rows int) err
 		}
 		v := codec.Borrow(col.Data[start:end])
 		start = end
-		if p.block != nil {
+		switch {
+		case p.block != nil:
 			p.block.addText(v)
+		case v == "" && empty:
 			continue
-		}
-		if v == "" {
-			if empty {
-				continue
+		default:
+			empty = empty || v == ""
+			if err := p.countDistinct(&p.distinctText, 0, v, len(v)); err != nil {
+				return err
 			}
-			empty = true
-		}
-		if err := p.countDistinct(&p.distinctText, 0, v, len(v)); err != nil {
-			return err
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 func (p *Plan) groupText(ctx context.Context, col *column.Values, rows int, ints *column.Ints, f ColumnTest) error {

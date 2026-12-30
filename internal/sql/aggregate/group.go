@@ -401,7 +401,7 @@ func (p *Plan) reduce(row *table.RowReader, base int) error {
 func (p *Plan) Reset() {
 	if p.block != nil {
 		p.block.n, p.block.rows = 0, 0
-		p.block.low, p.block.high = nil, nil
+		p.block.low, p.block.high, p.block.bounds = nil, nil, nil
 	}
 	p.err = nil
 	p.distinctInts.reset()

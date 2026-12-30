@@ -84,6 +84,7 @@ func NewFrame(ctx context.Context, b Binder, c ast.Call) (*Plan, string, error) 
 	}
 	p.fields = []groupField{f}
 	p.bindInputs()
+	p.block = nil // Window frames consume each result before the scan finishes.
 	return p, f.Kind, nil
 }
 
@@ -94,8 +95,8 @@ func (p *Plan) bindInputs() {
 	}
 	p.scratch = make([]record.Value, len(p.keys))
 	p.integerFields = p.integerColumns()
-	// Only paired extrema and counts can share the scan without changing
-	// summation order. Integer distinct counts use a separate set.
+	// Only extrema and counts can share the block scan. Keep numeric
+	// sums in input order and respect non-binary text collations.
 	var low, high, scalar bool
 	for i := range p.aggregates {
 		a := &p.aggregates[i]
@@ -111,8 +112,11 @@ func (p *Plan) bindInputs() {
 		high = high || a.op == "max"
 		scalar = scalar || a.nocase || a.direct != orderedInput && a.direct != countInput
 	}
-	if low && high && !scalar && len(p.keys) == 0 && !p.filtered && len(p.inputs) == 1 && p.inputs[0].Name != "" && (p.inputs[0].Number != nil || p.inputs[0].DirectText()) {
-		p.block = &extremaBlock{read: p.inputs[0].Number}
+	if !scalar && len(p.keys) == 0 && !p.filtered && len(p.inputs) == 1 {
+		in := &p.inputs[0]
+		if (low || high) && in.DirectText() || low && high && in.Number != nil && in.Name != "" {
+			p.block = &extremaBlock{read: in.Number}
+		}
 	}
 }
 

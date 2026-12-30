@@ -499,3 +499,35 @@ func TestCachedGroups(t *testing.T) {
 		}
 	}
 }
+
+func TestTextBounds(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE bounds (name TEXT)")
+	mustRun(t, e, "INSERT INTO bounds(name) VALUES "+strings.TrimSuffix(strings.Repeat("('Zoo'),('apple'),", 256), ","))
+	stmt := mustPrepare(t, "SELECT min(name),max(name),count(name) FROM bounds")
+	check := func(t *testing.T, low, high string, n int64) {
+		t.Helper()
+		out, err := stmt.Run(t.Context(), e, nil, true)
+		require.NoError(t, err)
+		require.Equal(t, []any{low, high, n}, out.Values)
+	}
+	for range 2 {
+		check(t, "Zoo", "apple", 512)
+	}
+	t.Run("readers", func(t *testing.T) {
+		for range 8 {
+			t.Run("scan", func(t *testing.T) {
+				t.Parallel()
+				check(t, "Zoo", "apple", 512)
+			})
+		}
+	})
+	out := mustRun(t, e, "SELECT min(name COLLATE NOCASE),max(name COLLATE NOCASE) FROM bounds")
+	require.Equal(t, []any{"apple", "Zoo"}, out.Values)
+	mustRun(t, e, "INSERT INTO bounds(name) VALUES (''),('z')")
+	for range 4 {
+		check(t, "", "z", 514)
+	}
+	mustRun(t, e, "DELETE FROM bounds WHERE name='' OR name='z'")
+	check(t, "Zoo", "apple", 512)
+}

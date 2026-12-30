@@ -75,7 +75,7 @@ func (t *Table) directCursor(q *column.Seek, reader *RowReader) (func(), error) 
 type scanText struct {
 	name, value string
 	valid       bool
-	col         *column.Values
+	col         *column.Text
 	i           uint32
 	building    bool
 }
@@ -92,11 +92,11 @@ func (c *directCursor) textCursor(q *column.Seek, name string) func() {
 	}
 	defer cache.Mu.Unlock()
 	if cache.Text == nil {
-		cache.Text = make(map[string]*column.Values)
+		cache.Text = make(map[string]*column.Text)
 	}
 	col, seen := cache.Text[name]
 	if !seen && len(cache.Text) < 2 {
-		cache.Text[name] = new(column.Values)
+		cache.Text[name] = new(column.Text)
 	}
 	if col == nil {
 		return c.release
@@ -148,7 +148,7 @@ func (t *scanText) publish(cache *column.ScanCache) {
 	if complete {
 		cache.Text[t.name] = t.col
 	} else {
-		cache.Text[t.name] = new(column.Values)
+		cache.Text[t.name] = new(column.Text)
 	}
 }
 
