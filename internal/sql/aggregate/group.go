@@ -437,7 +437,9 @@ func (p *Plan) Reset() {
 	if p.Rows > 4096 || cap(p.states) > maxStates || cap(p.keyData) > 8192 || cap(p.index.buf) > 65536 || cap(p.sortKeys) > 4096 {
 		p.ranks = record.Top[groupRank]{}
 		p.sortKeys = nil
-		p.index = groupIndex{hint: min(p.Rows, maxHint/len(p.keys)), fullPairs: p.index.fullPairs}
+		// Reserve at most maxHint groups and twice as many key values.
+		hint := min(p.Rows, maxHint, 2*maxHint/len(p.keys))
+		p.index = groupIndex{hint: hint, fullPairs: p.index.fullPairs}
 		p.states = nil
 		p.counts = nil
 		p.keyData = nil

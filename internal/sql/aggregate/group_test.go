@@ -432,6 +432,21 @@ func TestGroupCapacity(t *testing.T) {
 	require.Nil(t, p.states)
 }
 
+func TestGroupHints(t *testing.T) {
+	for _, tc := range []struct{ width, rows, want int }{
+		{1, maxHint + 1, maxHint},
+		{2, maxHint/2 + 1, maxHint/2 + 1},
+		{4, maxHint, maxHint / 2},
+	} {
+		p := Plan{keys: make([]record.Expression, tc.width), Rows: tc.rows}
+		p.Reset()
+		require.Equal(t, tc.want, p.index.hint)
+		require.NoError(t, p.Init(&limit.Meter{}))
+		require.Zero(t, p.index.hint)
+		require.Nil(t, p.keyData)
+	}
+}
+
 func TestDistinctReuse(t *testing.T) {
 	b := new(numbers)
 	p, err := b.plan(t, "count(distinct n),count(distinct tag)")
