@@ -242,5 +242,34 @@ func (c *Values) At(slot uint32) ([]byte, bool) {
 type IntColumns struct {
 	Mu     sync.Mutex
 	Rows   int
-	Fields map[string][]int64
+	Fields map[string]Ints
+}
+
+// Ints keeps aggregate inputs compact and records the original NULL positions
+// so grouped scans can advance several columns in lockstep.
+type Ints struct {
+	Values []int64
+	Nulls  bitmap.Bitmap
+}
+
+// Append records a value or marks its row as NULL.
+func (c *Ints) Append(i, rows int, v int64, ok bool) {
+	if ok {
+		c.Values = append(c.Values, v)
+		return
+	}
+	if c.Nulls == nil {
+		c.Nulls = make(bitmap.Bitmap, (rows+63)/64)
+	}
+	c.Nulls.Set(uint32(i))
+}
+
+// Next advances a private copy of the column in row order.
+func (c *Ints) Next(i int) (int64, bool) {
+	if c.Nulls.Contains(uint32(i)) {
+		return 0, false
+	}
+	v := c.Values[0]
+	c.Values = c.Values[1:]
+	return v, true
 }

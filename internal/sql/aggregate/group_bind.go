@@ -424,10 +424,7 @@ func (p *Plan) integerColumns() []string {
 	}
 	fields := make([]string, len(p.keys)+1)
 	for i := range fields {
-		f := &p.inputs[0].Expression
-		if i < len(p.keys) {
-			f = &p.keys[i]
-		}
+		f := p.integerField(i)
 		if f.Integer == nil || f.Name == "" || strings.ContainsAny(f.Name, `"\`) {
 			return nil
 		}

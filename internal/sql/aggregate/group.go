@@ -289,6 +289,10 @@ func (p *Plan) Add(row *table.RowReader) error {
 		return p.reduce(row, 0)
 	}
 	index, fresh := p.lookup(row, p.scratch)
+	return p.addGroup(row, index, fresh)
+}
+
+func (p *Plan) addGroup(row *table.RowReader, index int, fresh bool) error {
 	if fresh {
 		if err := p.newGroup(p.scratch); err != nil {
 			return err

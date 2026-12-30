@@ -426,3 +426,17 @@ func TestIntegerScans(t *testing.T) {
 		require.ErrorContains(t, err, "integer overflow")
 	}
 }
+
+func TestGroupedColumns(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE samples(k INTEGER, n INTEGER)")
+	mustRun(t, e, "INSERT INTO samples(k,n) VALUES "+strings.TrimSuffix(strings.Repeat("(0,7),(1,9),(1,3),(0,7),", 128), ","))
+	mustRun(t, e, "INSERT INTO samples(n) VALUES (10),(10),(12)")
+	mustRun(t, e, "INSERT INTO samples(k) VALUES (0),(1),(2)")
+	const query = "SELECT k,COUNT(*),COUNT(DISTINCT n),SUM(n),AVG(n) FROM samples GROUP BY k ORDER BY k NULLS LAST"
+	want := []any{int64(0), int64(257), int64(1), int64(1792), 7.0, int64(1), int64(257), int64(2), int64(1536), 6.0, int64(2), int64(1), int64(0), nil, nil, nil, int64(3), int64(2), int64(32), float64(32) / 3}
+	for range 3 {
+		require.Equal(t, want, mustRun(t, e, query).Values)
+		require.Equal(t, []any{int64(3360)}, mustRun(t, e, "SELECT SUM(n) FROM samples").Values)
+	}
+}
