@@ -148,26 +148,14 @@ type groupRef struct {
 // Match a position or alias by identity before formatting SQL. Scan only
 // when two different nodes have identical text containing a question mark.
 func (p *Plan) keyIndex(x ast.Expr) int {
-	if len(p.keyRefs) == 0 {
-		return -1
-	}
-	if i := slices.IndexFunc(p.keyRefs, func(ref groupRef) bool { return ref.node == x }); i >= 0 {
+	i := slices.IndexFunc(p.keyRefs, func(ref groupRef) bool { return ref.node == x })
+	if i >= 0 || len(p.keyRefs) == 0 {
 		return i
 	}
 	name := x.String()
-	i := slices.IndexFunc(p.keyRefs, func(ref groupRef) bool { return ref.name == name })
-	if i < 0 {
-		return -1
-	}
-	if strings.Contains(name, "?") {
-		scanner := ast.NewScanner(strings.NewReader(name))
-		for _, tok, _ := scanner.Scan(); tok != ast.EOF && tok != ast.ILLEGAL; _, tok, _ = scanner.Scan() {
-			if tok == ast.BIND {
-				return -1
-			}
-		}
-	}
-	return i
+	return slices.IndexFunc(p.keyRefs, func(ref groupRef) bool {
+		return ref.name == name && record.Reusable(name)
+	})
 }
 
 type groupOrder struct {

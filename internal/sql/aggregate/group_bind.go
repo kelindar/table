@@ -41,7 +41,7 @@ func (p *Plan) Bind(ctx context.Context, b Binder, n *ast.SelectStatement) error
 			// DISTINCT can order a projected column by its original name.
 			idx = slices.IndexFunc(p.keys, func(f record.Expression) bool { return f.Name == id.Name })
 		} else if idx < 0 && !ok {
-			if text := x.String(); !strings.Contains(text, "?") {
+			if text := x.String(); record.Reusable(text) {
 				idx = slices.Index(p.Columns, text)
 			}
 		}
@@ -250,10 +250,9 @@ func (p *Plan) aggregate(ctx context.Context, b Binder, c *ast.Call) (groupField
 // predicates look identical. The first reducer evaluates the shared test.
 func (p *Plan) filter(ctx context.Context, b Binder, x ast.Expr) (int, error) {
 	name := x.String()
-	if !strings.Contains(name, "?") {
-		if i := slices.IndexFunc(p.filters, func(f inputFilter) bool { return f.name == name }); i >= 0 {
-			return i + 1, nil
-		}
+	i := slices.IndexFunc(p.filters, func(f inputFilter) bool { return f.name == name })
+	if i >= 0 && record.Reusable(name) {
+		return i + 1, nil
 	}
 	match, err := b.Where(ctx, x)
 	if err != nil {
@@ -330,10 +329,9 @@ func (p *Plan) accumulator(slot aggregate) int {
 
 // Bind placeholders in SQL argument order, even for identical expressions.
 func (p *Plan) slot(ctx context.Context, b Binder, x ast.Expr, name string) (int, error) {
-	if name != "" && !strings.Contains(name, "?") {
-		if i := slices.IndexFunc(p.inputs, func(in inputSlot) bool { return in.sql == name }); i >= 0 {
-			return i, nil
-		}
+	i := slices.IndexFunc(p.inputs, func(f inputSlot) bool { return f.sql == name })
+	if i >= 0 && name != "" && record.Reusable(name) {
+		return i, nil
 	}
 	f, err := b.Expr(ctx, x)
 	if err != nil {

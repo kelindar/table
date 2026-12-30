@@ -608,11 +608,21 @@ func TestFilterReuse(t *testing.T) {
 }
 
 func TestFilterParameters(t *testing.T) {
-	b := &numbers{named: true}
-	p, err := b.plan(t, "sum(n) FILTER(WHERE n>?),sum(n) FILTER(WHERE n>?)")
-	require.NoError(t, err)
-	require.Equal(t, 2, b.filters)
-	require.Len(t, p.filters, 2)
+	for predicate, want := range map[string]int{
+		"n>?":             2,
+		"tag='?'":         1,
+		"tag='?' AND n>?": 2,
+	} {
+		t.Run(predicate, func(t *testing.T) {
+			b := &numbers{named: true}
+			call := `sum("n?") FILTER(WHERE ` + predicate + ")"
+			p, err := b.plan(t, call+","+call)
+			require.NoError(t, err)
+			require.Equal(t, want, b.filters)
+			require.Len(t, p.filters, want)
+			require.Len(t, p.inputs, 1)
+		})
+	}
 }
 
 func TestRealFilter(t *testing.T) {

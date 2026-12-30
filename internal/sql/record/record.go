@@ -32,6 +32,22 @@ const (
 	blobKind    = "blob"
 )
 
+// Reusable checks formatted AST text, where identifiers and strings use
+// doubled quotes. Only unquoted question marks consume positional arguments.
+func Reusable(text string) bool {
+	if !strings.Contains(text, "?") {
+		return true
+	}
+	for {
+		i := strings.IndexAny(text, `?"'`)
+		if i < 0 || text[i] == '?' {
+			return i < 0
+		}
+		// Escaped quotes delimit adjacent quoted spans.
+		_, text, _ = strings.Cut(text[i+1:], text[i:i+1])
+	}
+}
+
 type Expression struct {
 	Name, Kind string
 	Read       func(*table.RowReader) any
