@@ -46,8 +46,8 @@ func (p *Plan) textGroupField(name string) (string, bool) {
 		return "", false
 	case last == 1:
 		k := p.keys[0]
-		return k.Name, p.counts != nil && k.Integer != nil && k.Name != ""
-	case p.counts != nil:
+		return k.Name, p.countAll() && k.Integer != nil && k.Name != ""
+	case p.countAll():
 		return "", true
 	case len(p.aggregates) == 1 && p.aggregates[0].direct == distinctInput && len(p.filters) == 0:
 		return p.inputs[0].Name, p.inputs[0].Name != ""
@@ -102,8 +102,13 @@ func (p *Plan) groupText(ctx context.Context, col *column.Values, rows int, ints
 		if f.Node != nil && (!ok || !expr.Compare(f.Node.Op, text, f.Text)) {
 			continue
 		}
-		key[len(key)-1] = record.Value{Text: text, Valid: ok}
 		i, fresh := p.textGroup(textPair{n, text, hasN, ok})
+		if fresh {
+			key[len(key)-1] = record.Value{Text: text, Valid: ok}
+			if len(key) == 2 {
+				key[0] = record.Value{Int: n, Valid: hasN}
+			}
+		}
 		if err := p.addGroup(nil, i, fresh); err != nil {
 			return err
 		}
@@ -115,7 +120,18 @@ func (p *Plan) textGroup(k textPair) (int, bool) {
 	m := &p.index
 	switch {
 	case len(p.scratch) == 2:
-		p.scratch[0] = record.Value{Int: k.n, Valid: k.hasN}
+		// The first group for each integer already stores the full text.
+		// Only additional spellings need a composite map entry.
+		if k.hasN && !m.fullPairs {
+			i, fresh := m.lookup(&m.numeric, uint64(k.n))
+			if fresh {
+				return i, true
+			}
+			v := &p.keyData[i*2+1]
+			if v.Valid == k.hasText && v.Text == k.text {
+				return i, false
+			}
+		}
 		return m.lookup(&m.mixed, k)
 	case len(p.inputs) > 0:
 		p.inputs[0].rowNumber = p.rowNumber

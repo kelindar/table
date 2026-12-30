@@ -819,3 +819,27 @@ func TestTextExtrema(t *testing.T) {
 		p.Reset()
 	}
 }
+
+func TestDistinctOverlap(t *testing.T) {
+	for _, size := range []int{32, 5000} {
+		var set distinctSet[int64]
+		for pass := range 3 {
+			for i := range size {
+				v := int64(i - size/2)
+				require.True(t, set.grouped(i%3, v))
+				require.False(t, set.grouped(i%3, v))
+			}
+			if pass != 0 {
+				for i := range size {
+					v := int64(i - size/2)
+					require.True(t, set.grouped(3, v))
+					require.False(t, set.grouped(3, v))
+					require.False(t, set.grouped(i%3, v))
+				}
+			}
+			set.reset()
+			require.Empty(t, set.first)
+			require.Empty(t, set.keys)
+		}
+	}
+}

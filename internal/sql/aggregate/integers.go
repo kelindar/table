@@ -26,7 +26,7 @@ type ColumnTest struct {
 // Count handles COUNT(*) and counts grouped by the tested column.
 // NULLs never match a comparison, so both consume the compact value slice.
 func (f ColumnTest) Count(ctx context.Context, cache *column.ScanCache, row *table.RowReader, next func() bool, p *Plan) (int64, bool, error) {
-	if p != nil && (p.counts == nil || len(p.keys) != 1 || p.keys[0].Name != f.Name) {
+	if p != nil && (!p.countAll() || len(p.keys) != 1 || p.keys[0].Name != f.Name) {
 		return 0, false, nil
 	}
 	var cols intScan

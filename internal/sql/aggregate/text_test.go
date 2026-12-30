@@ -97,3 +97,27 @@ func TestTextFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestMixedNulls(t *testing.T) {
+	var col column.Values
+	var nums column.Ints
+	for i := range 512 {
+		nums.Append(i, 512, 0, i%2 == 0)
+		if i%4 < 2 {
+			col.Append(uint32(i), 0, nil)
+		}
+	}
+	require.True(t, col.Seal(512, 0))
+	b := numbers{named: true}
+	p, err := b.plan(t, "n,tag,count(*) GROUP BY n,tag ORDER BY n,tag")
+	require.NoError(t, err)
+	for range 2 {
+		require.NoError(t, p.Init(nil))
+		ints := nums
+		require.NoError(t, p.groupText(t.Context(), &col, 512, &ints, ColumnTest{}))
+		out, err := p.Finish(t.Context(), record.Result{}, 0, 10)
+		require.NoError(t, err)
+		require.Equal(t, []any{nil, nil, int64(128), nil, "", int64(128), int64(0), nil, int64(128), int64(0), "", int64(128)}, out.Values)
+		p.Reset()
+	}
+}

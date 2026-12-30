@@ -243,3 +243,27 @@ func TestIntegerBudget(t *testing.T) {
 	require.True(t, cols.load(t.Context(), cache, nil, nil, []string{"e"}))
 	require.False(t, cols.load(t.Context(), cache, nil, nil, []string{"f"}))
 }
+
+func TestDistinctCounts(t *testing.T) {
+	b := numbers{named: true}
+	p, err := b.plan(t, "n, count(distinct x) GROUP BY n ORDER BY n")
+	require.NoError(t, err)
+	var key, data column.Ints
+	for i := range 512 {
+		key.Append(i, 512, int64(i%2), true)
+		data.Append(i, 512, int64(i/2%4), i%8 != 1)
+	}
+	cache := &column.ScanCache{Rows: 512, Fields: map[string]column.Ints{"n": key, "x": data}}
+	require.NoError(t, p.Init(nil))
+	done, err := p.Integers(t.Context(), cache, nil, nil)
+	require.True(t, done)
+	require.NoError(t, err)
+	require.Empty(t, p.states)
+	out, err := p.Finish(t.Context(), record.Result{}, 0, 10)
+	require.NoError(t, err)
+	require.Equal(t, []any{int64(0), int64(4), int64(1), int64(3)}, out.Values)
+	p.Reset()
+	require.NoError(t, p.Init(&limit.Meter{Options: limit.Options{MaxGroups: 2}}))
+	_, err = p.Integers(t.Context(), cache, nil, nil)
+	require.ErrorContains(t, err, "exceeds 2 groups")
+}
