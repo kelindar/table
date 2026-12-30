@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"github.com/kelindar/table"
-	"github.com/kelindar/table/internal/expr"
 	"github.com/kelindar/table/internal/sql/record"
 )
 
@@ -98,20 +97,27 @@ func (m *groupIndex) text(row *table.RowReader, shared *record.ScanKey, f record
 	return m.add(&m.multi, key, len(m.multi))
 }
 
-func (m *groupIndex) find(key []record.Value, fold record.Collations) (int, bool) {
-	buf := m.buf[:0]
-	for i, v := range key {
-		buf = v.AppendKey(buf, fold.At(i) == expr.NoCase)
-	}
-	return m.insert(buf)
-}
-
-func (m *groupIndex) insert(buf []byte) (int, bool) {
+// DISTINCT supplies an encoded tuple without borrowed fields.
+func (p *Plan) insert(buf []byte, key []record.Value) (int, bool) {
+	m := &p.index
 	m.buf = buf
 	if i, ok := m.multi[string(buf)]; ok {
 		return i, false
 	}
-	return m.add(&m.multi, m.save(buf), len(m.multi))
+	// AppendKey ends with the last field's bytes. Reuse that suffix
+	// unless case folding changed the spelling needed for projection.
+	stored := m.save(buf)
+	for i, v := range key {
+		switch {
+		case v.Text == "" || !p.keys[i].BorrowedKey():
+			continue
+		case i == len(key)-1 && strings.HasSuffix(stored, v.Text):
+			key[i].Text = stored[len(stored)-len(v.Text):]
+		default:
+			key[i].Text = m.save([]byte(v.Text))
+		}
+	}
+	return m.add(&m.multi, stored, len(m.multi))
 }
 
 // Store borrowed strings and encoded keys in blocks. Start a new block

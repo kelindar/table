@@ -198,18 +198,12 @@ func (p *Plan) lookupFields(row *table.RowReader, key []record.Value) (int, bool
 		k.right, k.hasRight = p.keys[1].Integer(row)
 		return p.pair(key, k)
 	}
+	buf := p.index.buf[:0]
 	for i := range p.keys {
 		key[i] = p.Shared.Borrow(&p.keys[i], row)
+		buf = key[i].AppendKey(buf, p.fold.At(i) == expr.NoCase)
 	}
-	index, fresh := p.index.find(key, p.fold)
-	if fresh {
-		for i, f := range p.keys {
-			if f.BorrowedKey() {
-				key[i].Text = p.index.save([]byte(key[i].Text))
-			}
-		}
-	}
-	return index, fresh
+	return p.insert(buf, key)
 }
 
 func (p *Plan) newGroup(key []record.Value) error {

@@ -99,7 +99,7 @@ func (p *Plan) include(i int) (bool, error) {
 	if p.err != nil {
 		return false, p.err
 	}
-	index, fresh := p.index.insert(buf)
+	index, fresh := p.insert(buf, nil)
 	if !fresh {
 		return false, nil
 	}
