@@ -80,6 +80,7 @@ func BenchmarkSQL(b *testing.B) {
 		{"strings", "SELECT length(lower(?))", 5},
 		{"keyset-or", "SELECT score FROM items WHERE (name>'row-899') OR ((name='row-899') AND (_id>'')) ORDER BY name,_id LIMIT 1", 899},
 		{"keyset", "SELECT COUNT(*) FROM items WHERE (score,_id) > (899,'')", 101},
+		{"like-escape", "SELECT COUNT(*) FROM items WHERE name LIKE 'row-9%' ESCAPE '!'", 111},
 		{"glob", "SELECT COUNT(*) FROM items WHERE name GLOB 'row-9[0-9][0-9]'", 100},
 		{"stats", "SELECT variance(score)+median(score)-499.75 FROM items", 83333},
 		{"ordered", "SELECT length(group_concat(name ORDER BY score DESC)) FROM items", 7889},

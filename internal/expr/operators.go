@@ -2,7 +2,6 @@ package expr
 
 import (
 	"fmt"
-	"regexp"
 	"time"
 
 	"github.com/kelindar/table/internal/codec"
@@ -307,11 +306,7 @@ func (t *translator) like(op sql.Token, a, b term, escape string) (term, error) 
 	case sql.GLOB, sql.NOTGLOB:
 		match, err = search.Glob(pattern)
 	case sql.REGEXP, sql.NOTREGEXP:
-		var re *regexp.Regexp
-		re, err = regexp.Compile(pattern)
-		if err == nil {
-			match = re.MatchString
-		}
+		match, err = search.Regexp(pattern)
 	default:
 		match, err = search.Pattern(pattern, escape, a.fold(&b))
 	}

@@ -49,40 +49,15 @@ func wildcard(pattern, many, one string) (func(string) bool, error) {
 	quoted := regexp.QuoteMeta(pattern)
 	quoted = strings.ReplaceAll(quoted, regexp.QuoteMeta(many), ".*")
 	quoted = strings.ReplaceAll(quoted, regexp.QuoteMeta(one), ".")
-	return matcher("(?s)^" + quoted + "$")
+	return Regexp("(?s)^" + quoted + "$")
 }
 
 // Pattern compiles LIKE with an optional escape character and case folding.
 func Pattern(pattern, escape string, fold bool) (func(string) bool, error) {
-	if !fold && escape == "" {
+	if !fold && (escape == "" || !strings.Contains(pattern, escape) && utf8.ValidString(pattern)) {
 		return Like(pattern)
 	}
-	var b strings.Builder
-	b.WriteString("(?s)^")
-	if fold {
-		b.WriteString("(?i)")
-	}
-	escaped := false
-	for _, r := range pattern {
-		switch {
-		case escaped:
-			b.WriteString(regexp.QuoteMeta(string(r)))
-			escaped = false
-		case string(r) == escape:
-			escaped = true
-		case r == '%':
-			b.WriteString(".*")
-		case r == '_':
-			b.WriteByte('.')
-		default:
-			b.WriteString(regexp.QuoteMeta(string(r)))
-		}
-	}
-	if escaped {
-		return func(string) bool { return false }, nil
-	}
-	b.WriteByte('$')
-	return matcher(b.String())
+	return compile(pattern, escape, fold, '%', '_')
 }
 
 // Glob matches an entire string with SQLite wildcards and character ranges.
@@ -90,42 +65,66 @@ func Glob(pattern string) (func(string) bool, error) {
 	if !strings.Contains(pattern, "[") {
 		return wildcard(pattern, "*", "?")
 	}
-	var buf strings.Builder
-	buf.WriteString("(?s)^")
+	return compile(pattern, "", false, '*', '?')
+}
+
+// LIKE supports escaped literals. Only GLOB recognizes character classes.
+func compile(pattern, escape string, fold bool, many, one rune) (func(string) bool, error) {
+	var b strings.Builder
+	b.Grow(len(pattern) + 10)
+	b.WriteString("(?s)^")
+	if fold {
+		b.WriteString("(?i)")
+	}
 	for len(pattern) > 0 {
 		r, n := utf8.DecodeRuneInString(pattern)
 		pattern = pattern[n:]
-		switch r {
-		case '*':
-			buf.WriteString(".*")
-		case '?':
-			buf.WriteByte('.')
-		case '[':
-			buf.WriteByte('[')
-			if strings.HasPrefix(pattern, "^") {
-				buf.WriteByte('^')
-				pattern = pattern[1:]
-			}
-			if strings.HasPrefix(pattern, "]") {
-				buf.WriteString(`\]`)
-				pattern = pattern[1:]
-			}
-			part, rest, ok := strings.Cut(pattern, "]")
-			if !ok {
+		switch {
+		case escape != "" && string(r) == escape:
+			if pattern == "" {
 				return func(string) bool { return false }, nil
 			}
-			buf.WriteString(regexp.QuoteMeta(part))
-			buf.WriteByte(']')
-			pattern = rest
-		default:
-			buf.WriteString(regexp.QuoteMeta(string(r)))
+			r, n = utf8.DecodeRuneInString(pattern)
+			pattern = pattern[n:]
+		case r == many:
+			b.WriteString(".*")
+			continue
+		case r == one:
+			b.WriteByte('.')
+			continue
+		case many == '*' && r == '[':
+			var ok bool
+			if pattern, ok = writeClass(&b, pattern); !ok {
+				return func(string) bool { return false }, nil
+			}
+			continue
 		}
+		b.WriteString(regexp.QuoteMeta(string(r)))
 	}
-	buf.WriteByte('$')
-	return matcher(buf.String())
+	b.WriteByte('$')
+	return Regexp(b.String())
 }
 
-func matcher(pattern string) (func(string) bool, error) {
+// A leading ^ negates the class. A ] immediately after it or the
+// opening bracket is a literal member, not the closing delimiter.
+func writeClass(b *strings.Builder, pattern string) (string, bool) {
+	b.WriteByte('[')
+	if strings.HasPrefix(pattern, "^") {
+		b.WriteByte('^')
+		pattern = pattern[1:]
+	}
+	if strings.HasPrefix(pattern, "]") {
+		b.WriteString(`\]`)
+		pattern = pattern[1:]
+	}
+	part, rest, ok := strings.Cut(pattern, "]")
+	b.WriteString(regexp.QuoteMeta(part))
+	b.WriteByte(']')
+	return rest, ok
+}
+
+// Regexp compiles a regular expression for repeated matching.
+func Regexp(pattern string) (func(string) bool, error) {
 	re, err := regexp.Compile(pattern)
 	if err != nil {
 		return nil, err
