@@ -95,10 +95,8 @@ func (w *Log) importAlias(path string) (err error) {
 	if err != nil || w.next == 0 {
 		return err
 	}
-	if w.staged > 0 {
-		if err := w.Commit(); err != nil {
-			return err
-		}
+	if err := w.Commit(); err != nil {
+		return err
 	}
 	return old.Trim(Position{}, 0)
 }
@@ -131,8 +129,7 @@ func open(path string) (*Log, error) {
 		return nil, fmt.Errorf("table: open WAL lock: %w", err)
 	}
 	if err := lockWAL(lock); err != nil {
-		closeErr := lock.Close()
-		return nil, errors.Join(fmt.Errorf("table: lock WAL directory: %w", err), closeErr)
+		return nil, errors.Join(fmt.Errorf("table: lock WAL directory: %w", err), lock.Close())
 	}
 	fail := func(err error) (*Log, error) {
 		return nil, errors.Join(err, releaseWALLock(lock))
@@ -295,9 +292,7 @@ func (w *Log) Close() error {
 }
 
 func releaseWALLock(file *os.File) error {
-	unlockErr := unlockWAL(file)
-	closeErr := file.Close()
-	return errors.Join(unlockErr, closeErr)
+	return errors.Join(unlockWAL(file), file.Close())
 }
 
 func recoverTail(path string) error {
