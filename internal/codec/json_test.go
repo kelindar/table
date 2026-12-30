@@ -25,6 +25,8 @@ func TestLookupJSON(t *testing.T) {
 		`{"\u0078":1,"x":2,"a":"\u0061"}`,
 		`{"a":"\"x\":2","x":-1.23e+12}`,
 		`{"x":9223372036854775807,"a":-9223372036854775808}`,
+		`{"a":9223372036854775808,"x":9999999999999999999,"b":10000000000000000000}`,
+		`{"a":1766677777777777777,"x":1766677777777777778,"b":18446744073709551615}`,
 		`{"x.y":3,"*":4,":key":5,"x":6}`,
 		`{ "x" : "a", "a" : 1 }`,
 	} {
@@ -167,6 +169,15 @@ func TestIntegerRow(t *testing.T) {
 		row := IntegerRow(`{"n":` + strconv.FormatInt(n, 10) + `,"arm":2,"a":7}`)
 		require.True(t, row.Decode(fields, &got))
 		require.Equal(t, [3]int64{2, 7, n}, got)
+	}
+	// Prefixes must not alias, regardless of the physical field order.
+	for _, row := range []IntegerRow{
+		`{"a":7,"arm":2,"n":-10}`, `{"a":7,"n":-10,"arm":2}`,
+		`{"arm":2,"a":7,"n":-10}`, `{"arm":2,"n":-10,"a":7}`,
+		`{"n":-10,"a":7,"arm":2}`, `{"n":-10,"arm":2,"a":7}`,
+	} {
+		require.True(t, row.Decode(fields, &got), row)
+		require.Equal(t, [3]int64{2, 7, -10}, got)
 	}
 	for _, raw := range []string{"1.5", "1e2", "null", "9223372036854775808", "-9223372036854775809", "01", "", " 9"} {
 		row := IntegerRow(`{"arm":1,"a":2,"n":` + raw + "}")

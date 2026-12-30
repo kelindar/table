@@ -144,7 +144,7 @@ func (a *term) listKey(v any) any {
 
 // The list was coerced to the operand type during binding. Keep probes
 // unboxed and avoid allocating a map for short lists.
-func contains[T comparable](a term, items []term) (func(T) bool, bool, error) {
+func membership[T comparable](a term, items []term, negate bool, read func(*frame) (T, bool, error)) (term, error) {
 	var small []T
 	var large map[T]struct{}
 	if len(items) < 8 {
@@ -154,37 +154,28 @@ func contains[T comparable](a term, items []term) (func(T) bool, bool, error) {
 	}
 	missing := false
 	for _, v := range items {
-		if v.value == nil {
+		switch key, ok := a.listKey(v.value).(T); {
+		case v.value == nil:
 			missing = true
-			continue
-		}
-		key, ok := a.listKey(v.value).(T)
-		if !ok {
-			return nil, false, fmt.Errorf("invalid %s IN element %T", a.kind, v.value)
-		}
-		if large == nil {
+		case !ok:
+			return term{}, fmt.Errorf("invalid %s IN element %T", a.kind, v.value)
+		case large == nil:
 			small = append(small, key)
-		} else {
+		default:
 			large[key] = struct{}{}
 		}
-	}
-	if large == nil {
-		return func(x T) bool { return slices.Contains(small, x) }, missing, nil
-	}
-	return func(x T) bool { _, ok := large[x]; return ok }, missing, nil
-}
-
-func membership[T comparable](a term, items []term, negate bool, read func(*frame) (T, bool, error)) (term, error) {
-	has, missing, err := contains[T](a, items)
-	if err != nil {
-		return term{}, err
 	}
 	return term{kind: kindBoolean, eval: func(f *frame) (scalar, error) {
 		v, ok, err := read(f)
 		if err != nil || !ok {
 			return scalar{}, err
 		}
-		found := has(v)
+		var found bool
+		if large == nil {
+			found = slices.Contains(small, v)
+		} else {
+			_, found = large[v]
+		}
 		return scalar{truth: found != negate, valid: found || !missing}, nil
 	}}, nil
 }
@@ -309,66 +300,71 @@ func (t *translator) rows(op sql.Token, left *sql.ExprList, right sql.Expr) (ter
 		return term{}, fmt.Errorf("expected equal row widths")
 	}
 	n := len(left.Exprs)
-	parts := make([]term, n*2)
+	parts := make([]term, 2*n)
+	lhs, rhs := parts[:n], parts[n:]
 	bind := func(row *sql.ExprList, dst []term) error {
 		if len(row.Exprs) != n {
 			return fmt.Errorf("expected equal row widths")
 		}
 		for i, arg := range row.Exprs {
-			v, err := t.translate(arg)
-			if err != nil {
+			var err error
+			if dst[i], err = t.translate(arg); err != nil {
 				return err
 			}
-			dst[i] = v
 		}
 		return nil
 	}
-	if err := bind(left, parts[:n]); err != nil {
+	if err := bind(left, lhs); err != nil {
 		return term{}, err
 	}
-	if op == sql.IN || op == sql.NOTIN {
-		matches := make([]term, len(r.Exprs))
-		for i, arg := range r.Exprs {
-			row, ok := arg.(*sql.ExprList)
-			if !ok {
-				return term{}, fmt.Errorf("expected row in IN list")
-			}
-			if err := bind(row, parts[n:]); err != nil {
-				return term{}, err
-			}
-			eq, err := t.rowComparison(sql.EQ, parts, n)
-			if err != nil {
-				return term{}, err
-			}
-			matches[i] = eq
+	compare := func(op sql.Token, row *sql.ExprList) (term, error) {
+		if err := bind(row, rhs); err != nil {
+			return term{}, err
 		}
-		return logic(sql.OR, op == sql.NOTIN, matches...), nil
+		return rowComparison(op, lhs, rhs)
 	}
-	if err := bind(r, parts[n:]); err != nil {
-		return term{}, err
+	if op != sql.IN && op != sql.NOTIN {
+		return compare(op, r)
 	}
-	return t.rowComparison(op, parts, n)
+	matches := make([]term, len(r.Exprs))
+	for i, arg := range r.Exprs {
+		row, ok := arg.(*sql.ExprList)
+		if !ok {
+			return term{}, fmt.Errorf("expected row in IN list")
+		}
+		if i > 0 { // The previous comparison owns its right-hand terms.
+			rhs = make([]term, n)
+		}
+		var err error
+		if matches[i], err = compare(sql.EQ, row); err != nil {
+			return term{}, err
+		}
+	}
+	return logic(sql.OR, op == sql.NOTIN, matches...), nil
 }
 
-func (t *translator) rowComparison(op sql.Token, parts []term, n int) (term, error) {
+func rowComparison(op sql.Token, lhs, rhs []term) (term, error) {
 	if op == sql.EQ || op == sql.NE {
-		matches := make([]term, n)
-		for i := range n {
-			eq, err := comparison(sql.EQ, parts[i], parts[i+n], false)
-			if err != nil {
+		for i := range rhs {
+			var err error
+			if rhs[i], err = comparison(sql.EQ, lhs[i], rhs[i], false); err != nil {
 				return term{}, err
 			}
-			matches[i] = eq
 		}
-		return logic(sql.AND, op == sql.NE, matches...), nil
+		return logic(sql.AND, op == sql.NE, rhs...), nil
 	}
 	if op != sql.LT && op != sql.GT && op != sql.LE && op != sql.GE {
 		return term{}, fmt.Errorf("invalid row comparison")
 	}
+	return rowOrder(op, lhs, rhs)
+}
+
+func rowOrder(op sql.Token, lhs, rhs []term) (term, error) {
+	n := len(lhs)
 	// Equal prefixes leave a scalar comparison, including constant folding.
 	steps := make([]evaluator, n-1)
 	for i := range steps {
-		a, b := parts[i], parts[i+n]
+		a, b := lhs[i], rhs[i]
 		right, err := comparisonOperand(a, b)
 		if err != nil {
 			return term{}, err
@@ -378,7 +374,7 @@ func (t *translator) rowComparison(op sql.Token, parts []term, n int) (term, err
 			steps[i] = compareStep(0, a, right, false)
 		}
 	}
-	last, err := comparison(op, parts[n-1], parts[2*n-1], false)
+	last, err := comparison(op, lhs[n-1], rhs[n-1], false)
 	if err != nil {
 		return term{}, err
 	}

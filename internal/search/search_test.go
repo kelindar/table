@@ -62,6 +62,12 @@ func TestPattern(t *testing.T) {
 		{"a!_%", "!", "ab", true, false},
 		{"_!%", "!", "界%", false, true},
 		{"abc!", "!", "abc", false, false},
+		{"abc%", "!", "abc界", false, true},
+		{"a%%", "%", "a%", false, true},
+		{"界_界%", "界", "_%", false, true},
+		{"[a]*?", "!", "a", false, false},
+		{"a!!%", "!", "a!z", false, true},
+		{"a\xff%", "!", "a�z", false, true},
 	} {
 		t.Run(tc.pattern, func(t *testing.T) {
 			match, err := Pattern(tc.pattern, tc.escape, tc.fold)
@@ -74,6 +80,7 @@ func TestPattern(t *testing.T) {
 func TestGlob(t *testing.T) {
 	for pattern, want := range map[string]bool{
 		"a?*": true, "a[0-9]?": true, "a[^0-9]*": false, "a[3][]]": true, "a[3": false,
+		"a3[^]]": false, "a[3][]": false, "a[3]_%": false,
 	} {
 		t.Run(pattern, func(t *testing.T) {
 			match, err := Glob(pattern)
