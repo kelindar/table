@@ -98,11 +98,13 @@ func (p *Plan) bindInputs() {
 		p.filters[i].bind(p)
 	}
 	// Only paired extrema and counts can share the scan without changing
-	// summation order. DISTINCT always needs the generic accumulator.
+	// summation order. Integer distinct counts use a separate set.
 	var low, high, scalar bool
 	for i := range p.aggregates {
 		a := &p.aggregates[i]
-		if !a.distinct && slices.Contains([]inputKind{orderedInput, countInput, sumInput, countIfInput}, a.reducer.input) {
+		if a.distinct && a.op == countOp && a.source == kindInteger {
+			a.direct = distinctInput
+		} else if !a.distinct && slices.Contains([]inputKind{orderedInput, countInput, sumInput, countIfInput}, a.reducer.input) {
 			a.direct = a.reducer.input
 		}
 		low = low || a.op == "min"
@@ -273,11 +275,12 @@ func (f *inputFilter) accepts(row *table.RowReader, i int) bool {
 // a column decoded for a later SUM or AVG. Only convert the literal if the
 // input type can represent it exactly. Otherwise keep the SQL comparator.
 type inputFilter struct {
-	x     ast.Expr
-	name  string
-	match record.Predicate
-	first int
-	keep  bool
+	cached bool
+	x      ast.Expr
+	name   string
+	match  record.Predicate
+	first  int
+	keep   bool
 }
 
 func (f *inputFilter) bind(p *Plan) {
@@ -300,6 +303,7 @@ func (f *inputFilter) bind(p *Plan) {
 	i, threshold, exact := p.inputs[slot].NumericTarget(value)
 	switch {
 	case p.inputs[slot].Integer != nil && exact:
+		f.cached = true
 		f.match = func(row *table.RowReader) bool {
 			v := p.value(row, slot)
 			return v.Valid && expr.Compare(test.Op, v.Int, i)
@@ -341,6 +345,29 @@ func (p *Plan) slot(ctx context.Context, b Binder, x ast.Expr, name string) (int
 	return len(p.inputs) - 1, nil
 }
 
+// SUM(integer_column + constant) can share its input with other sums.
+func (a *aggregate) sumColumn(ctx context.Context, b Binder, x ast.Expr) ast.Expr {
+	n, ok := x.(*ast.BinaryExpr)
+	if !ok || n.Op != ast.PLUS || a.op != "sum" || a.distinct {
+		return x
+	}
+	id, ok := expr.Unparen(n.X).(*ast.Ident)
+	if !ok {
+		return x
+	}
+	v, err := expr.Literal(expr.Unparen(n.Y))
+	d, ok := v.(int64)
+	if err != nil || !ok {
+		return x
+	}
+	f, err := b.Expr(ctx, id)
+	if err != nil || f.Integer == nil || f.Name == "" {
+		return x
+	}
+	a.shift = d
+	return id
+}
+
 func (a *aggregate) bind(ctx context.Context, b Binder, p *Plan, args []ast.Expr) error {
 	key, err := a.arguments(len(args))
 	if err != nil {
@@ -357,6 +384,7 @@ func (a *aggregate) bind(ctx context.Context, b Binder, p *Plan, args []ast.Expr
 		if err != nil {
 			return err
 		}
+		arg = a.sumColumn(ctx, b, arg)
 		var name string
 		if _, column := arg.(*ast.Ident); column || i != key {
 			name = arg.String()

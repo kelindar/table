@@ -1,0 +1,128 @@
+package aggregate
+
+import (
+	"context"
+
+	"github.com/kelindar/table"
+	"github.com/kelindar/table/internal/codec"
+	"github.com/kelindar/table/internal/column"
+	"github.com/kelindar/table/internal/expr"
+	"github.com/kelindar/table/internal/sql/record"
+)
+
+// ScanText borrows keys from a sealed snapshot for the duration of the query.
+// The normal cursor handles cold columns, expressions and complex filters.
+func (p *Plan) ScanText(ctx context.Context, q *column.Seek, row *table.RowReader, next func() bool, f ColumnTest) (bool, error) {
+	cache := q.Cache
+	col := q.CachedText()
+	if col == nil {
+		return false, nil
+	}
+	if len(p.keys) == 0 {
+		if f.Node != nil {
+			return false, nil
+		}
+		if p.block == nil && (len(p.aggregates) != 1 || !p.aggregates[0].distinct || p.aggregates[0].op != countOp || p.aggregates[0].nocase) {
+			return false, nil
+		}
+		return true, p.reduceText(ctx, col, cache.Rows)
+	}
+	field, ok := p.textGroupField(q.AggregateText)
+	if !ok {
+		return false, nil
+	}
+	var cols intScan
+	if field != "" && !cols.load(ctx, cache, row, next, []string{field}) {
+		return false, nil
+	}
+	return true, p.groupText(ctx, col, cache.Rows, &cols[0], f)
+}
+
+// A text group can have a leading integer key or an integer DISTINCT input.
+func (p *Plan) textGroupField(name string) (string, bool) {
+	last := len(p.keys) - 1
+	switch {
+	case last > 1 || p.keys[last].Name != name || p.fold.At(last) == expr.NoCase:
+		return "", false
+	case last == 1:
+		k := p.keys[0]
+		return k.Name, p.counts != nil && k.Integer != nil && k.Name != ""
+	case p.counts != nil:
+		return "", true
+	case len(p.aggregates) == 1 && p.aggregates[0].direct == distinctInput && len(p.filters) == 0:
+		return p.inputs[0].Name, p.inputs[0].Name != ""
+	default:
+		return "", false
+	}
+}
+
+func (p *Plan) reduceText(ctx context.Context, col *column.Values, rows int) error {
+	if p.block != nil {
+		p.block.rows = rows
+	}
+	var start uint32
+	empty := false
+	for i, end := range col.Ends {
+		if i%1024 == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		v := codec.Borrow(col.Data[start:end])
+		start = end
+		if p.block != nil {
+			p.block.addText(v)
+			continue
+		}
+		if v == "" {
+			if empty {
+				continue
+			}
+			empty = true
+		}
+		if err := p.countDistinct(&p.distinctText, 0, v, len(v)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *Plan) groupText(ctx context.Context, col *column.Values, rows int, ints *column.Ints, f ColumnTest) error {
+	key := p.scratch
+	hasInteger := len(key) == 2 || len(p.inputs) != 0
+	for j := range rows {
+		if j%256 == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var n int64
+		var hasN bool
+		if hasInteger {
+			n, hasN = ints.Next(j)
+		}
+		raw, ok := col.At(uint32(j))
+		text := codec.Borrow(raw)
+		if f.Node != nil && (!ok || !expr.Compare(f.Node.Op, text, f.Text)) {
+			continue
+		}
+		key[len(key)-1] = record.Value{Text: text, Valid: ok}
+		i, fresh := p.textGroup(textPair{n, text, hasN, ok})
+		if err := p.addGroup(nil, i, fresh); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *Plan) textGroup(k textPair) (int, bool) {
+	m := &p.index
+	switch {
+	case len(p.scratch) == 2:
+		p.scratch[0] = record.Value{Int: k.n, Valid: k.hasN}
+		return m.lookup(&m.mixed, k)
+	case len(p.inputs) > 0:
+		p.inputs[0].rowNumber = p.rowNumber
+		p.inputs[0].cached = record.Value{Int: k.n, Valid: k.hasN}
+	}
+	if !k.hasText {
+		return m.null()
+	}
+	return m.lookup(&m.multi, k.text)
+}

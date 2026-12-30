@@ -475,3 +475,25 @@ func TestFilteredCount(t *testing.T) {
 		require.Equal(t, []any{int64(384)}, mustRun(t, e, "SELECT COUNT(*) FROM samples WHERE n>0").Values)
 	}
 }
+
+func TestCachedGroups(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE words(n INTEGER,tag TEXT)")
+	mustRun(t, e, "INSERT INTO words(n,tag) VALUES "+strings.TrimSuffix(strings.Repeat("(1,'a'),(2,'a'),(1,'A'),(2,''),", 128), ","))
+	for _, tc := range []struct {
+		query string
+		want  []any
+	}{
+		{"SELECT min(tag),max(tag),count(*) FROM words", []any{"", "a", int64(512)}},
+		{"SELECT count(distinct tag) FROM words", []any{int64(3)}},
+		{"SELECT count(distinct tag) FROM words WHERE tag<>''", []any{int64(2)}},
+		{"SELECT tag,count(distinct n) FROM words WHERE tag<>'' GROUP BY tag ORDER BY tag", []any{"A", int64(1), "a", int64(2)}},
+		{"SELECT n,tag,count(*) FROM words GROUP BY n,tag ORDER BY n,tag", []any{int64(1), "A", int64(128), int64(1), "a", int64(128), int64(2), "", int64(128), int64(2), "a", int64(128)}},
+		{"SELECT n,tag,count(*) FROM words WHERE tag='a' GROUP BY n,tag ORDER BY n", []any{int64(1), "a", int64(128), int64(2), "a", int64(128)}},
+		{"SELECT sum(n+1),sum(n-1),sum(n+2) FROM words", []any{int64(1280), int64(256), int64(1792)}},
+	} {
+		for range 4 {
+			require.Equal(t, tc.want, pageValues(t, mustRun(t, e, tc.query)), tc.query)
+		}
+	}
+}

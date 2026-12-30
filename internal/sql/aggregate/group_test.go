@@ -760,7 +760,7 @@ func TestMixedReducers(t *testing.T) {
 	reads := 0
 	require.Equal(t, sumInput, p.aggregates[0].direct)
 	require.Equal(t, anyInput, p.aggregates[1].direct)
-	require.Equal(t, anyInput, p.aggregates[2].direct)
+	require.Equal(t, distinctInput, p.aggregates[2].direct)
 	require.Equal(t, sumInput, p.aggregates[3].direct)
 	require.Equal(t, anyInput, p.aggregates[4].direct)
 	p.inputs[0].Integer = func(*table.RowReader) (int64, bool) {

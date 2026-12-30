@@ -32,6 +32,17 @@ QUERIES = {
 }
 
 
+EXTRA = {
+    13: "SELECT SearchPhrase, COUNT(DISTINCT UserID) AS u FROM hits WHERE SearchPhrase <> '' "
+        "GROUP BY SearchPhrase ORDER BY u DESC, SearchPhrase LIMIT 10",
+    15: "SELECT UserID, COUNT(*) AS c FROM hits GROUP BY UserID ORDER BY c DESC, UserID LIMIT 10",
+    16: "SELECT UserID, SearchPhrase, COUNT(*) AS c FROM hits GROUP BY UserID, SearchPhrase "
+        "ORDER BY c DESC, UserID, SearchPhrase LIMIT 10",
+    25: "SELECT SearchPhrase FROM hits WHERE SearchPhrase <> '' ORDER BY SearchPhrase LIMIT 10",
+    29: "SELECT SUM(ResolutionWidth), " + ", ".join(f"SUM(ResolutionWidth + {i})" for i in range(1, 90)) + " FROM hits",
+}
+
+
 def execute(db, query):
     if isinstance(db, subprocess.Popen):
         db.stdin.write(json.dumps(query).encode() + b"\n")
@@ -63,7 +74,16 @@ def load(args):
     columns = ", ".join(f"{k} {v}" for k, v in schema.items())
     lite.execute(f"CREATE TABLE hits ({columns})")
     duck.execute(f"CREATE TABLE hits ({columns.replace('INTEGER', 'BIGINT')})")
-    duck.execute(f"INSERT INTO hits SELECT {', '.join(schema)} FROM read_parquet(?) LIMIT ?", [args.files, args.rows])
+    # The compatible shards store UTF-8 bytes and days since the Unix epoch.
+    # Casting BLOB to VARCHAR would turn non-ASCII bytes into escape sequences.
+    source = duck.read_parquet(args.files)
+    fields = dict(zip(source.columns, map(str, source.types)))
+    select = dict(zip(schema, schema))
+    if fields["SearchPhrase"] == "BLOB":
+        select["SearchPhrase"] = "decode(SearchPhrase)"
+    if fields["EventDate"] in ("USMALLINT", "SMALLINT", "INTEGER", "BIGINT"):
+        select["EventDate"] = "DATE '1970-01-01' + EventDate::INTEGER"
+    duck.execute(f"INSERT INTO hits SELECT {', '.join(select.values())} FROM source LIMIT ?", [args.rows])
     if duck.execute("SELECT COUNT(*) FROM hits").fetchone()[0] != args.rows:
         raise ValueError("Too few rows. Supply another shard or lower --rows.")
     cursor = duck.execute("SELECT * FROM hits")
@@ -81,7 +101,7 @@ def run(args, table, duck, lite, schema):
     engines = {"Table": table, "SQLite": lite, "DuckDB": duck}
     print(f"{args.rows:,} rows, median of {args.runs} runs in ms, SQLite {sqlite3.sqlite_version}, DuckDB {duckdb.__version__}")
     print("query       Table      SQLite      DuckDB    Table B/op    allocs/op", flush=True)
-    for number, query in QUERIES.items():
+    for number, query in sorted(QUERIES.items()):
         expected, _ = execute(duck, query)
         for name, engine in (("Table", table), ("SQLite", lite)):
             verify(number, name, execute(engine, query)[0], expected)
@@ -106,7 +126,10 @@ if __name__ == "__main__":
     parser.add_argument("files", nargs="+")
     parser.add_argument("--rows", type=int, default=1_000_000)
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--extended", action="store_true", help="include five additional ClickBench queries")
     args = parser.parse_args()
+    if args.extended:
+        QUERIES.update(EXTRA)
     if min(args.rows, args.runs) < 1:
         parser.error("--rows and --runs must be positive")
     duck, lite, schema = load(args)

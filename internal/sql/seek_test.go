@@ -48,6 +48,7 @@ func TestSeekFallback(t *testing.T) {
 	for _, q := range []string{
 		"((n>0)) OR ((n=1) AND (_id>'')) ORDER BY n",
 		"n>0 OR n<0 ORDER BY n", "n>0 OR (n=0 AND _id<'a') ORDER BY n", "n>0 OR (n=0 AND label>'a') ORDER BY n", "n>0.5 ORDER BY n", "n>0 AND n>0 ORDER BY n", "n>0 ORDER BY n,label", "n>0 ORDER BY n,label,_id DESC", "n>0 ORDER BY n,_id COLLATE NOCASE",
+		"label<>'b' ORDER BY label", "n<>0 ORDER BY n", "label<>'' ORDER BY label COLLATE NOCASE",
 		"label>='a' ORDER BY label COLLATE NOCASE", "n>0 ORDER BY n+1", "(n,label)>(0,'a') ORDER BY n", "(n,_id)>(0,'') ORDER BY n DESC", "n=1 ORDER BY n", "n>0 ORDER BY _id",
 	} {
 		r := mustRun(t, e, "SELECT n FROM positions WHERE "+q)
@@ -318,5 +319,26 @@ func TestEqualityDemand(t *testing.T) {
 		assert.Equal(t, tc.seek, s.order != nil)
 		state.binding.streamFor(&s).limit -= tc.rows
 		state.reset()
+	}
+}
+
+func TestNonemptySeek(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE words(n INTEGER,tag TEXT)")
+	mustRun(t, e, "INSERT INTO words(n,tag) VALUES (1,''),(2,'A'),(3,'a'),(4,'a'),(5,'z')")
+	mustRun(t, e, "INSERT INTO words(n) VALUES(6)")
+	stmt := mustPrepare(t, "SELECT tag FROM words WHERE tag<>? ORDER BY tag LIMIT 2")
+	for i, tc := range []struct {
+		arg  any
+		want []any
+	}{
+		{"", []any{"A", "a"}}, {"", []any{"A", "a"}}, {"a", []any{"", "A"}}, {nil, []any{}}, {"", []any{"A", "a"}},
+	} {
+		r, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: tc.arg}}, true)
+		require.NoError(t, err)
+		if i == 1 {
+			require.NotNil(t, r.Next)
+		}
+		require.Equal(t, tc.want, pageValues(t, r))
 	}
 }

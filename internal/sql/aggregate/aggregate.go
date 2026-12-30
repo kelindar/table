@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/kelindar/table"
+	"github.com/kelindar/table/internal/expr"
 	"github.com/kelindar/table/internal/sql/limit"
 	"github.com/kelindar/table/internal/sql/record"
 )
@@ -29,6 +30,7 @@ type resultSpec struct {
 
 type aggregate struct {
 	resultSpec
+	shift             int64
 	filter            int
 	source, separator string
 	input, key        int // -1 for absent inputs
@@ -171,21 +173,26 @@ func addSum(s *accumulator, a *aggregate, v input) error {
 }
 
 func (s *accumulator) sum(a *aggregate, integer int64, number float64) error {
+	s.Valid = true
 	if a.kind == kindInteger {
-		z := s.Int + integer
-		if (integer >= 0) != (z >= s.Int) {
+		term, ok := expr.AddInt(integer, a.shift)
+		if !ok {
+			return fmt.Errorf("evaluate SQL expression: integer overflow")
+		}
+		total, ok := expr.AddInt(s.Int, term)
+		if !ok {
 			return fmt.Errorf("integer overflow in SUM")
 		}
-		s.Int = z
-	} else {
-		s.Real += number + float64(integer)
-		if math.IsInf(s.Real, 0) {
-			return fmt.Errorf("non-finite %s", a.op)
-		}
+		s.Int = total
+		return nil
 	}
-	s.Valid = true
+	s.Real += number + float64(integer)
+	if math.IsInf(s.Real, 0) {
+		return fmt.Errorf("non-finite %s", a.op)
+	}
 	return nil
 }
+
 func addExtremum(s *accumulator, a *aggregate, v input) error {
 	s.extremum(a, v.Value)
 	return nil

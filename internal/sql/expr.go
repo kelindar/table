@@ -33,7 +33,7 @@ const (
 
 // Bind arguments in SQL text order, before entering any scan or write callback.
 type binder struct {
-	test    aggregate.IntegerTest
+	test    aggregate.ColumnTest
 	shared  string
 	key     record.ScanKey
 	meter   *limit.Meter
@@ -270,6 +270,9 @@ func (b *binder) compareColumn(ctx context.Context, n *ast.BinaryExpr) (record.P
 		return nil, fmt.Errorf("incompatible comparison for %q", col.Name)
 	}
 	if text, ok := value.(string); ok && b.catalog == nil {
+		if b.test.Node == n && b.schema[col.Name] == plainText {
+			b.test.Name, b.test.Text = col.Name, text
+		}
 		return b.textFilter(col.Name, n.Op, text), nil
 	}
 	return b.columnFilter(col, n, value), nil

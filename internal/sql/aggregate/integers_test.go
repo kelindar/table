@@ -58,7 +58,7 @@ func TestIntegerCache(t *testing.T) {
 
 func TestIntegerFallback(t *testing.T) {
 	b := numbers{named: true}
-	cache := &column.ScanCache{Rows: 512, Fields: map[string]column.Ints{"a": {}, "b": {}, "c": {}, "d": {}}}
+	cache := &column.ScanCache{Rows: 1_000_000, Fields: map[string]column.Ints{"a": {}, "b": {}, "c": {}, "d": {}}}
 	for _, query := range []string{"sum(n)", "sum(price)", "min(n)", "sum(n) GROUP BY n", "sum(n) FILTER(WHERE n>1)"} {
 		p, err := b.plan(t, query)
 		require.NoError(t, err)
@@ -93,8 +93,8 @@ func TestGroupedIntegers(t *testing.T) {
 	cancel()
 	cols := []column.Ints{key, data}
 	require.ErrorIs(t, p.groupIntegers(ctx, cache.Rows, cols), context.Canceled)
-	data.Values[0] = math.MaxInt64
-	require.ErrorContains(t, p.groupIntegers(t.Context(), cache.Rows, cols), "overflow")
+	cols[1] = column.Ints{Values: []int64{math.MaxInt64, 0, 1}}
+	require.ErrorContains(t, p.groupIntegers(t.Context(), 3, cols), "overflow")
 }
 
 func TestCountColumn(t *testing.T) {
@@ -102,13 +102,14 @@ func TestCountColumn(t *testing.T) {
 	p, err := b.plan(t, "n,count(*) GROUP BY n ORDER BY n")
 	require.NoError(t, err)
 	require.NoError(t, p.Init(nil))
-	f := IntegerTest{Name: "n", Value: 1, Node: &ast.BinaryExpr{Op: ast.GE}}
+	f := ColumnTest{Name: "n", Value: 1, Node: &ast.BinaryExpr{Op: ast.GE}}
 	cache := &column.ScanCache{Rows: 512, Fields: map[string]column.Ints{"n": {Values: []int64{1, 0, 1, 3, -1}}}}
 	next := func() bool { t.Fatal("unexpected scan"); return false }
 	n, done, err := f.Count(t.Context(), cache, nil, next, nil)
 	require.NoError(t, err)
 	require.True(t, done)
 	require.Equal(t, int64(3), n)
+	cache.Fields["n"] = column.Ints{Small: []int32{1, 0, 1, 3, -1}}
 	_, done, err = f.Count(t.Context(), cache, nil, next, p)
 	require.NoError(t, err)
 	require.True(t, done)
@@ -140,7 +141,7 @@ func TestDenseUnique(t *testing.T) {
 		{[]int64{0, 1, -1, 0}, false},
 		{[]int64{1, 1<<32 + 1}, false},
 	} {
-		require.Equal(t, tc.want, denseUnique(tc.values), tc.values)
+		require.Equal(t, tc.want, denseUnique(&column.Ints{Values: tc.values}), tc.values)
 	}
 }
 
@@ -156,7 +157,7 @@ func TestUniqueCount(t *testing.T) {
 		}
 		run := func(m *limit.Meter) error {
 			t.Helper()
-			data.Unique = denseUnique(data.Values)
+			data.Unique = denseUnique(&data)
 			cache := &column.ScanCache{Rows: 512, Fields: map[string]column.Ints{"n": key, "x": data}}
 			require.NoError(t, p.Init(m))
 			done, err := p.Integers(t.Context(), cache, nil, func() bool { t.Fatal("unexpected scan"); return false })
@@ -171,8 +172,74 @@ func TestUniqueCount(t *testing.T) {
 		p.Reset()
 		require.ErrorContains(t, run(&limit.Meter{Options: limit.Options{MaxGroups: 2}}), "exceeds 2 groups")
 		p.Reset()
-		clear(data.Values)
+		clear(data.Small)
 		require.NoError(t, run(nil))
 		require.Equal(t, int64(1), p.states[0].count)
 	}
+}
+
+func TestColumnSums(t *testing.T) {
+	b := numbers{named: true}
+	for _, tc := range []struct {
+		query  string
+		values []int64
+		want   []any
+		fail   string
+	}{
+		{"sum(n),sum(n+1),sum(n+1),sum(n+(-2))", []int64{2, 3}, []any{int64(5), int64(7), int64(7), int64(1)}, ""},
+		{"sum(n+1),avg(n),total(n)", nil, []any{nil, nil, 0.0}, ""},
+		{"avg(n),total(n),sum(n)", []int64{1 << 53, 1, -1 << 53}, []any{0.0, 0.0, int64(1)}, ""},
+		{"sum(n+9223372036854775807)", []int64{1}, nil, "expression: integer overflow"},
+		{"sum(n+4611686018427387904)", []int64{0, 0}, nil, "overflow in SUM"},
+	} {
+		p, err := b.plan(t, tc.query)
+		require.NoError(t, err)
+		require.Len(t, p.inputs, 1)
+		var col column.Ints
+		for i, v := range tc.values {
+			col.Append(i, len(tc.values), v, true)
+		}
+		err = p.reduceIntegers(t.Context(), len(tc.values), []column.Ints{col})
+		if tc.fail != "" {
+			require.ErrorContains(t, err, tc.fail)
+			continue
+		}
+		require.NoError(t, err)
+		out, err := p.Finish(t.Context(), record.Result{}, 0, 1)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, out.Values)
+	}
+	for _, q := range []string{"sum(n+0.5)", "sum(price+1)", "sum(1+n)", "sum(distinct n+1)", "sum(n+?)"} {
+		_, err := b.plan(t, q)
+		require.ErrorContains(t, err, "expected column")
+	}
+}
+
+func TestPairFilter(t *testing.T) {
+	b := numbers{named: true}
+	p, err := b.plan(t, "n,x,sum(x+2) FILTER(WHERE x>0),count(*) GROUP BY n,x ORDER BY n,x")
+	require.NoError(t, err)
+	var key, data column.Ints
+	for i := range 512 {
+		key.Append(i, 512, int64(i%2), true)
+		data.Append(i, 512, int64(i%2), true)
+	}
+	cache := &column.ScanCache{Rows: 512, Fields: map[string]column.Ints{"n": key, "x": data}}
+	done, err := p.Integers(t.Context(), cache, nil, nil)
+	require.NoError(t, err)
+	require.True(t, done)
+	out, err := p.Finish(t.Context(), record.Result{}, 0, 3)
+	require.NoError(t, err)
+	require.Equal(t, []any{int64(0), int64(0), nil, int64(256), int64(1), int64(1), int64(768), int64(256)}, out.Values)
+}
+
+func TestIntegerBudget(t *testing.T) {
+	compact := column.Ints{Small: []int32{1}}
+	wide := column.Ints{Values: []int64{1 << 33}}
+	cache := &column.ScanCache{Rows: 1_000_000, Fields: map[string]column.Ints{"a": compact, "b": compact, "c": wide, "d": wide}}
+	var cols intScan
+	// The fifth field can still widen. An all-NULL field remains cached.
+	require.True(t, cols.load(t.Context(), cache, nil, func() bool { return false }, []string{"e"}))
+	require.True(t, cols.load(t.Context(), cache, nil, nil, []string{"e"}))
+	require.False(t, cols.load(t.Context(), cache, nil, nil, []string{"f"}))
 }

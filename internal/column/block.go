@@ -247,32 +247,78 @@ type ScanCache struct {
 	Text   map[string]*Values
 }
 
+// CachedText returns only published, immutable columns. A competing
+// builder leaves a nil entry or a placeholder without offsets.
+func (q *Seek) CachedText() *Values {
+	c := q.Cache
+	if c == nil || !c.Mu.TryLock() {
+		return nil
+	}
+	defer c.Mu.Unlock()
+	v := c.Text[q.AggregateText]
+	if v == nil || v.Ends == nil {
+		return nil
+	}
+	return v
+}
+
 // Ints keeps aggregate inputs compact and records the original NULL positions
 // so grouped scans can advance several columns in lockstep.
 type Ints struct {
-	Values []int64
-	Unique bool // All non-NULL values are known to be distinct.
-	Nulls  bitmap.Bitmap
+	Values  []int64
+	Small   []int32
+	Nulls   bitmap.Bitmap
+	Total   float64
+	Sum     int64 // Exact for up to one million int32 values.
+	Unique  bool  // All non-NULL values are known to be distinct.
+	skipped int
 }
 
-// Append records a value or marks its row as NULL.
+// Append starts narrow and widens once if a value exceeds int32.
 func (c *Ints) Append(i, rows int, v int64, ok bool) {
-	if ok {
-		c.Values = append(c.Values, v)
+	if !ok {
+		if c.Nulls == nil {
+			c.Nulls = make(bitmap.Bitmap, (rows+63)/64)
+		}
+		c.Nulls.Set(uint32(i))
 		return
 	}
-	if c.Nulls == nil {
-		c.Nulls = make(bitmap.Bitmap, (rows+63)/64)
+	c.Total += float64(v)
+	switch {
+	case c.Values != nil:
+		c.Values = append(c.Values, v)
+	case int64(int32(v)) == v:
+		if c.Small == nil {
+			c.Small = make([]int32, 0, rows)
+		}
+		c.Small = append(c.Small, int32(v))
+		c.Sum += v
+	default:
+		c.Values = make([]int64, len(c.Small), rows)
+		for j, x := range c.Small {
+			c.Values[j] = int64(x)
+		}
+		c.Small = nil
+		c.Values = append(c.Values, v)
 	}
-	c.Nulls.Set(uint32(i))
+}
+
+// Len counts non-NULL values.
+func (c *Ints) Len() int { return len(c.Values) + len(c.Small) }
+
+// At reads a packed value by its non-NULL position.
+func (c *Ints) At(i int) int64 {
+	if c.Small != nil {
+		return int64(c.Small[i])
+	}
+	return c.Values[i]
 }
 
 // Next advances a private copy of the column in row order.
 func (c *Ints) Next(i int) (int64, bool) {
 	if c.Nulls.Contains(uint32(i)) {
+		c.skipped++
 		return 0, false
 	}
-	v := c.Values[0]
-	c.Values = c.Values[1:]
-	return v, true
+	return c.At(i - c.skipped), true
 }
