@@ -121,14 +121,14 @@ func (r *ranking) breakTie(order int, id string, other int) int {
 // A pool entry owns its bound readers until the stream closes. Cache only
 // the projection, empty result metadata and constant page bounds.
 type projection struct {
-	out                 Result
-	fields              []record.Expression
-	groups              *aggregate.Plan
-	counting, stream    bool
-	wide                *widePlan
-	direct              scanPlan
-	seek                *column.Order
-	limit, offset, keep int
+	out                     Result
+	fields                  []record.Expression
+	groups                  *aggregate.Plan
+	counting, stream, broad bool
+	wide                    *widePlan
+	direct                  scanPlan
+	seek                    *column.Order
+	limit, offset, keep     int
 }
 
 type selection struct {
@@ -167,6 +167,11 @@ func (s *selection) run(ctx context.Context, b *binder, t *table.Table, n *ast.S
 		out, err := stream.open(ctx, t, s.out, s.keep)
 		if out.Next != nil || err != nil {
 			return out, err
+		}
+		if s.stream {
+			// An equality probe missed. The bound predicate is still valid.
+			stream.order, stream.request = nil, column.Seek{}
+			return stream.open(ctx, t, s.out, s.keep)
 		}
 		// A cached seek may encounter a new mutable snapshot without an
 		// index. Bind the ordinary filter and ranking only on that miss.
@@ -355,13 +360,23 @@ func (s *selection) bind(ctx context.Context, b *binder, n *ast.SelectStatement,
 		}
 		s.distinct = !stmt.Grouped && len(n.OrderingTerms) == 0
 		err = s.groups.Init(b.meter)
+	case s.stream && optimize && cache != nil && !s.broad && n.LimitExpr == nil && (reuse || b.meter != nil):
+		// Unordered pages with LIMIT can stop early without an index.
+		if eq, ok := n.WhereExpr.(*ast.BinaryExpr); ok && eq.Op == ast.EQ {
+			input := binder{args: filterArgs, schema: b.schema}
+			q := &cache.stream.request
+			if input.equality(q, eq) {
+				q.Probe = !reuse
+				s.order = q
+			}
+		}
 	case len(n.OrderingTerms) > 0:
 		err = s.bindOrder(ctx, b, n.OrderingTerms)
 		if err == nil && b.mode == directSelect && b.schema != nil && optimize && ids == nil {
 			s.order = s.ranked.seek(n.WhereExpr, filterArgs, b)
 		}
 	}
-	if q := s.order; q != nil && s.seek == nil {
+	if q := s.order; q != nil && !s.stream && s.seek == nil {
 		s.direct = planScan(s.fields, q.Field)
 		s.direct.covered = !slices.ContainsFunc(s.fields, func(f record.Expression) bool {
 			return f.Name != q.Field && f.Name != "_id"

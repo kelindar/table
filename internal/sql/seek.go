@@ -52,7 +52,7 @@ func (b *binder) bounds(q *column.Seek, x ast.Expr) bool {
 	case n.Op == ast.OR:
 		return b.keyset(q, n)
 	case n.Op == ast.EQ:
-		return b.prefix(q, n)
+		return b.equality(q, n)
 	case n.Op == ast.AND:
 		return b.bounds(q, n.X) && b.bounds(q, n.Y)
 	case n.Op == ast.GT, n.Op == ast.GE:
@@ -129,8 +129,9 @@ func (b *binder) seekValue(left, right ast.Expr, field string, text bool) any {
 	return v
 }
 
-// One exact equality on another stored column selects a sorted partition.
-func (b *binder) prefix(q *column.Seek, n *ast.BinaryExpr) bool {
+// An equality selects a partition of an ordered index or, without ORDER BY,
+// a single key in the column's own index.
+func (b *binder) equality(q *column.Seek, n *ast.BinaryExpr) bool {
 	field, ok := n.X.(*ast.Ident)
 	if !ok || field.Name == q.Field || q.Prefix != "" {
 		return false
@@ -139,6 +140,16 @@ func (b *binder) prefix(q *column.Seek, n *ast.BinaryExpr) bool {
 	if kind != plainText && kind != plainInteger {
 		return false
 	}
-	q.Prefix, q.Equal = field.Name, b.seekValue(n.X, n.Y, field.Name, kind == plainText)
-	return q.Equal != nil
+	value := b.seekValue(n.X, n.Y, field.Name, kind == plainText)
+	if value == nil {
+		return false
+	}
+	if q.Field == "" {
+		q.Field, q.Text = field.Name, kind == plainText
+		q.Low = column.Bound{Value: value, Inclusive: true}
+		q.High = q.Low
+	} else {
+		q.Prefix, q.Equal = field.Name, value
+	}
+	return true
 }
