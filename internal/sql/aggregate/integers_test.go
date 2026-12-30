@@ -93,8 +93,8 @@ func TestGroupedIntegers(t *testing.T) {
 	cancel()
 	cols := []column.Ints{key, data}
 	require.ErrorIs(t, p.groupIntegers(ctx, cache.Rows, cols), context.Canceled)
-	data.Values[0] = math.MaxInt64
-	require.ErrorContains(t, p.groupIntegers(t.Context(), cache.Rows, cols), "overflow")
+	cols[1] = column.Ints{Values: []int64{math.MaxInt64, 0, 1}}
+	require.ErrorContains(t, p.groupIntegers(t.Context(), 3, cols), "overflow")
 }
 
 func TestCountColumn(t *testing.T) {
@@ -109,6 +109,7 @@ func TestCountColumn(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, done)
 	require.Equal(t, int64(3), n)
+	cache.Fields["n"] = column.Ints{Small: []int32{1, 0, 1, 3, -1}}
 	_, done, err = f.Count(t.Context(), cache, nil, next, p)
 	require.NoError(t, err)
 	require.True(t, done)
@@ -140,7 +141,7 @@ func TestDenseUnique(t *testing.T) {
 		{[]int64{0, 1, -1, 0}, false},
 		{[]int64{1, 1<<32 + 1}, false},
 	} {
-		require.Equal(t, tc.want, denseUnique(tc.values), tc.values)
+		require.Equal(t, tc.want, denseUnique(&column.Ints{Values: tc.values}), tc.values)
 	}
 }
 
@@ -156,7 +157,7 @@ func TestUniqueCount(t *testing.T) {
 		}
 		run := func(m *limit.Meter) error {
 			t.Helper()
-			data.Unique = denseUnique(data.Values)
+			data.Unique = denseUnique(&data)
 			cache := &column.ScanCache{Rows: 512, Fields: map[string]column.Ints{"n": key, "x": data}}
 			require.NoError(t, p.Init(m))
 			done, err := p.Integers(t.Context(), cache, nil, func() bool { t.Fatal("unexpected scan"); return false })
@@ -171,7 +172,7 @@ func TestUniqueCount(t *testing.T) {
 		p.Reset()
 		require.ErrorContains(t, run(&limit.Meter{Options: limit.Options{MaxGroups: 2}}), "exceeds 2 groups")
 		p.Reset()
-		clear(data.Values)
+		clear(data.Small)
 		require.NoError(t, run(nil))
 		require.Equal(t, int64(1), p.states[0].count)
 	}
@@ -230,4 +231,15 @@ func TestPairFilter(t *testing.T) {
 	out, err := p.Finish(t.Context(), record.Result{}, 0, 3)
 	require.NoError(t, err)
 	require.Equal(t, []any{int64(0), int64(0), nil, int64(256), int64(1), int64(1), int64(768), int64(256)}, out.Values)
+}
+
+func TestIntegerBudget(t *testing.T) {
+	compact := column.Ints{Small: []int32{1}}
+	wide := column.Ints{Values: []int64{1 << 33}}
+	cache := &column.ScanCache{Rows: 1_000_000, Fields: map[string]column.Ints{"a": compact, "b": compact, "c": wide, "d": wide}}
+	var cols intScan
+	// The fifth field can still widen. An all-NULL field remains cached.
+	require.True(t, cols.load(t.Context(), cache, nil, func() bool { return false }, []string{"e"}))
+	require.True(t, cols.load(t.Context(), cache, nil, nil, []string{"e"}))
+	require.False(t, cols.load(t.Context(), cache, nil, nil, []string{"f"}))
 }

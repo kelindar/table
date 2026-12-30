@@ -87,13 +87,14 @@ func (p *Plan) reduceText(ctx context.Context, col *column.Values, rows int) err
 
 func (p *Plan) groupText(ctx context.Context, col *column.Values, rows int, ints *column.Ints, f ColumnTest) error {
 	key := p.scratch
+	hasInteger := len(key) == 2 || len(p.inputs) != 0
 	for j := range rows {
 		if j%256 == 0 && ctx.Err() != nil {
 			return ctx.Err()
 		}
 		var n int64
 		var hasN bool
-		if ints.Values != nil {
+		if hasInteger {
 			n, hasN = ints.Next(j)
 		}
 		raw, ok := col.At(uint32(j))

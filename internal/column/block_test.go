@@ -104,7 +104,8 @@ func TestNullableInts(t *testing.T) {
 	for i := range 130 {
 		c.Append(i, 130, int64(i), i != 63 && i != 64 && i != 129)
 	}
-	require.Len(t, c.Values, 127)
+	require.Len(t, c.Small, 127)
+	require.Equal(t, 127, c.Len())
 	for range 2 {
 		scan := c
 		for i := range 130 {
@@ -114,7 +115,7 @@ func TestNullableInts(t *testing.T) {
 				require.Equal(t, int64(i), v)
 			}
 		}
-		require.Empty(t, scan.Values)
+		require.Equal(t, 3, scan.skipped)
 	}
 }
 
@@ -129,4 +130,25 @@ func TestCachedText(t *testing.T) {
 	require.Nil(t, q.CachedText())
 	q.Cache.Mu.Unlock()
 	require.Same(t, c, q.CachedText())
+}
+
+func TestIntegerWidth(t *testing.T) {
+	for _, wide := range []int64{1 << 31, -1<<31 - 1, 1<<63 - 1, -1 << 63} {
+		var c Ints
+		c.Append(0, 5, -1<<31, true)
+		c.Append(1, 5, 0, false)
+		c.Append(2, 5, 1<<31-1, true)
+		require.Equal(t, []int32{-1 << 31, 1<<31 - 1}, c.Small)
+		require.Nil(t, c.Values)
+		require.Equal(t, int64(-1), c.Sum)
+		c.Append(3, 5, wide, true)
+		c.Append(4, 5, 7, true)
+		require.Nil(t, c.Small)
+		require.Equal(t, []int64{-1 << 31, 1<<31 - 1, wide, 7}, c.Values)
+		for i, want := range []int64{-1 << 31, 0, 1<<31 - 1, wide, 7} {
+			got, ok := c.Next(i)
+			require.Equal(t, i != 1, ok)
+			require.Equal(t, want, got)
+		}
+	}
 }

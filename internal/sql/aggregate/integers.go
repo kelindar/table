@@ -33,9 +33,17 @@ func (f ColumnTest) Count(ctx context.Context, cache *column.ScanCache, row *tab
 	if !cols.load(ctx, cache, row, next, []string{f.Name}) {
 		return 0, false, nil
 	}
+	if cols[0].Small != nil {
+		return f.count(ctx, p, cols[0].Small)
+	}
+	return f.count(ctx, p, cols[0].Values)
+}
+
+func (f ColumnTest) count[T int32 | int64](ctx context.Context, p *Plan, values []T) (int64, bool, error) {
 	op := f.Node.Op
 	var count int64
-	for i, v := range cols[0].Values {
+	for i, x := range values {
+		v := int64(x)
 		if i%1024 == 0 && ctx.Err() != nil {
 			break
 		}
@@ -158,23 +166,25 @@ func (p *Plan) reduceIntegers(ctx context.Context, rows int, cols []column.Ints)
 		}
 		c := &cols[a.input]
 		if a.distinct && (p.meter != nil || !c.Unique) {
-			if err := p.distinctColumn(ctx, i, c.Values); err != nil {
+			if err := p.distinctColumn(ctx, i, c); err != nil {
 				return err
 			}
 			continue
 		}
-		s.count = int64(len(c.Values))
+		s.count = int64(c.Len())
 		switch {
 		case a.direct != sumInput:
 			continue
 		case a.kind != kindInteger:
 			s.Real = c.Total
-		case c.Narrow && int64(int32(a.shift)) == a.shift:
+		case c.Small != nil && int64(int32(a.shift)) == a.shift:
 			// At most one million pairs of int32s, including every prefix.
 			s.Int = c.Sum + a.shift*s.count
 		default:
-			if err := s.sumIntegers(a.shift, c.Values...); err != nil {
-				return err
+			for j := range c.Len() {
+				if err := s.sum(a, c.At(j), 0); err != nil {
+					return err
+				}
 			}
 		}
 		s.Valid = s.count > 0
@@ -182,12 +192,12 @@ func (p *Plan) reduceIntegers(ctx context.Context, rows int, cols []column.Ints)
 	return ctx.Err()
 }
 
-func (p *Plan) distinctColumn(ctx context.Context, slot int, data []int64) error {
-	for j, v := range data {
+func (p *Plan) distinctColumn(ctx context.Context, slot int, data *column.Ints) error {
+	for j := range data.Len() {
 		if j%1024 == 0 && ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err := p.countDistinct(&p.distinctInts, slot, v, 0); err != nil {
+		if err := p.countDistinct(&p.distinctInts, slot, data.At(j), 0); err != nil {
 			return err
 		}
 	}
@@ -214,19 +224,24 @@ func (cols *intScan) decode(ctx context.Context, cache *column.ScanCache, row *t
 	var slots [maxColumns]int
 	missing := slots[:0]
 	for i := range fields {
-		cols[i] = cache.Fields[fields[i]]
-		if cols[i].Values == nil {
+		var ok bool
+		cols[i], ok = cache.Fields[fields[i]]
+		if !ok {
 			missing = append(missing, i)
 		}
 	}
 	if len(missing) == 0 {
 		return true
 	}
-	if len(cache.Fields)+len(missing) > min(8, 4_000_000/cache.Rows) {
-		return false
+	// Reserve full width for each new field before consuming the cursor.
+	units := 2 * (len(cache.Fields) + len(missing))
+	for _, c := range cache.Fields {
+		if c.Small != nil {
+			units--
+		}
 	}
-	for _, i := range missing {
-		cols[i].Values = make([]int64, 0, cache.Rows)
+	if len(cache.Fields)+len(missing) > 8 || units*cache.Rows > 8_000_000 {
+		return false
 	}
 	for j := 0; next(); j++ {
 		if ctx.Err() != nil {
@@ -238,7 +253,7 @@ func (cols *intScan) decode(ctx context.Context, cache *column.ScanCache, row *t
 		}
 	}
 	for _, i := range missing {
-		cols[i].Unique = denseUnique(cols[i].Values)
+		cols[i].Unique = denseUnique(&cols[i])
 		cache.Fields[fields[i]] = cols[i]
 	}
 	return true
@@ -247,11 +262,11 @@ func (cols *intScan) decode(ctx context.Context, cache *column.ScanCache, row *t
 // Prove uniqueness only in a bounded window around the first value.
 // Unsigned subtraction preserves distinct offsets even across int64 wrap.
 // Sparse or repeated values keep the ordinary DISTINCT set.
-func denseUnique(values []int64) bool {
-	n := uint64(len(values))
+func denseUnique(values *column.Ints) bool {
+	n := uint64(values.Len())
 	seen := make(bitmap.Bitmap, (2*n+63)/64)
-	for _, v := range values {
-		off := uint64(v) - uint64(values[0]) + n
+	for i := range values.Len() {
+		off := uint64(values.At(i)) - uint64(values.At(0)) + n
 		if off >= 2*n || seen.Contains(uint32(off)) {
 			return false
 		}

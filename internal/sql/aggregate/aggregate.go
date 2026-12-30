@@ -175,28 +175,21 @@ func addSum(s *accumulator, a *aggregate, v input) error {
 func (s *accumulator) sum(a *aggregate, integer int64, number float64) error {
 	s.Valid = true
 	if a.kind == kindInteger {
-		return s.sumIntegers(a.shift, integer)
+		term, ok := expr.AddInt(integer, a.shift)
+		if !ok {
+			return fmt.Errorf("evaluate SQL expression: integer overflow")
+		}
+		total, ok := expr.AddInt(s.Int, term)
+		if !ok {
+			return fmt.Errorf("integer overflow in SUM")
+		}
+		s.Int = total
+		return nil
 	}
 	s.Real += number + float64(integer)
 	if math.IsInf(s.Real, 0) {
 		return fmt.Errorf("non-finite %s", a.op)
 	}
-	return nil
-}
-
-func (s *accumulator) sumIntegers(shift int64, values ...int64) error {
-	total := s.Int
-	for _, v := range values {
-		term, ok := expr.AddInt(v, shift)
-		if !ok {
-			return fmt.Errorf("evaluate SQL expression: integer overflow")
-		}
-		total, ok = expr.AddInt(total, term)
-		if !ok {
-			return fmt.Errorf("integer overflow in SUM")
-		}
-	}
-	s.Int = total
 	return nil
 }
 
