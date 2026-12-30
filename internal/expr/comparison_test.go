@@ -181,3 +181,13 @@ func FuzzNoCase(f *testing.F) {
 		assert.Equal(t, -want, CompareNoCase(b, a))
 	})
 }
+
+func TestListType(t *testing.T) {
+	_, err := Compile(sql.MustParseExprString("n IN (1, ?)"), func(x sql.Expr) (Input, error) {
+		if _, ok := x.(*sql.BindExpr); ok {
+			return Input{Kind: kindInteger, Value: "2"}, nil
+		}
+		return Input{Kind: kindInteger, Integer: func() (int64, bool) { return 2, true }}, nil
+	})
+	require.ErrorContains(t, err, "invalid integer IN element string")
+}

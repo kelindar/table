@@ -73,6 +73,7 @@ func BenchmarkSQL(b *testing.B) {
 		{"top-name", "SELECT score FROM items ORDER BY name DESC LIMIT 1", 999},
 		{"moments", "SELECT round(var_pop(score)+stddev_pop(score)+var_samp(score)+covar_pop(score,score)+covar_samp(score,score)+corr(score,score)) FROM items", 333790},
 		{"analytics", "SELECT round(weighted_avg(score,score)+corr(score,score)) FROM items", 667},
+		{"in-pairs", "SELECT count(*) FROM items WHERE (score,name) IN ((1,'row-1'),(42,'row-42'),(999,'row-998'))", 2},
 		{"in256", "SELECT COUNT(*) FROM items WHERE score IN (" + strings.Join(list, ",") + ")", 256},
 		{"id-intersect", "SELECT COUNT(*) FROM items WHERE _id=? AND _id IN ('" + strings.Join(list, "','") + "',?)", 1},
 		{"fold", "SELECT SUM(score+(2+3)*(7-4)) FROM items", 514500},
