@@ -2,140 +2,132 @@ package table
 
 import (
 	"context"
-	"fmt"
-	"io/fs"
-	"math"
-	"slices"
 
 	"github.com/kelindar/table/internal/checkpoint"
+	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/version"
 )
 
-// Pin can seal one page. Unpin can replace or empty one.
-type pageChange struct{ before, after, chunk checkpoint.Pointer }
-
-func (t *Table) discardProposal(ctx context.Context, change pageChange) {
-	t.parts().Discard(ctx, change.after)
-	t.parts().Discard(ctx, change.chunk)
-}
-
-func (t *Table) updateIndex(ctx context.Context, root *tableRoot, remove Version, change *pageChange) error {
-	c, err := root.ReadCatalog(ctx, t.parts())
-	if err != nil {
-		return err
-	}
+// Pin flushes this table's pending writes and retains the durable snapshot
+// until Unpin. Concurrent uploads may be included. IDs start at one.
+func (t *Table) Pin(ctx context.Context) (Version, error) {
 	switch {
-	case remove != 0:
-		err = t.releasePin(ctx, &c, remove, change)
-		root.Released++
-	case root.Last == math.MaxUint64:
-		return ErrTooLarge
-	default:
-		err = t.appendPin(ctx, &c, root, change)
+	case t.historical:
+		return 0, ErrReadOnly
+	case t.store.state.Load() != storeOpen:
+		return 0, ErrClosed
 	}
-	if err != nil {
-		return err
+	if err := flushTables(ctx, []*Table{t}); err != nil {
+		return 0, err
 	}
-	root.Index = checkpoint.Pointer{}
-	if len(c.Pages)+len(c.Tail) > 0 {
-		root.Index, err = t.parts().Write(ctx, version.HistoryTag, c)
-	}
-	return err
-}
-
-func (t *Table) appendPin(ctx context.Context, c *version.Catalog, root *tableRoot, change *pageChange) error {
-	names, err := t.uncovered(ctx, *root)
-	if err != nil {
-		return err
-	}
-	last := c.Latest(root.Head)
-	seal := c.Full()
-	if seal {
-		change.after, err = t.parts().Write(ctx, version.PageTag, c.Tail)
-		if err != nil {
-			return err
-		}
-		c.Seal(uint64(root.Last), change.after)
-	}
-	prefix := last.Prefix
-	// Freeze long prefixes once. Subsequent pages store only deltas.
-	if seal && len(last.Segments) > version.PageSize/8 {
-		change.chunk, err = t.parts().Write(ctx, version.ChunkTag, version.Chunk{Previous: last.Prefix, Segments: last.Segments})
-		if err != nil {
-			return err
-		}
-		prefix = change.chunk
-	}
-	if prefix.ID != "" {
-		names, err = t.withoutPrefix(ctx, last, prefix, names)
-		if err != nil {
-			return err
-		}
-	}
-	root.Last++
-	c.Tail = c.Tail.Add(uint64(root.Last), root.Head, prefix, names)
-	return nil
-}
-
-// Keep a bounded metadata cache even when Pin runs without resident rows.
-const idlePrefixLimit = 4096
-
-// A checkpoint cannot lose an uncovered segment without advancing the
-// root. Refuse to publish a snapshot missing part of its common prefix.
-func (t *Table) withoutPrefix(ctx context.Context, last version.Generation, p checkpoint.Pointer, names []string) ([]string, error) {
-	covered, err := t.prefixSegments(ctx, last, p)
-	if err != nil {
-		return nil, err
-	}
-	rest := version.ExcludeNames(names, covered)
-	if len(names)-len(rest) != len(covered) {
-		return nil, fmt.Errorf("table: missing segment from version prefix: %w", fs.ErrNotExist)
-	}
-	return rest, nil
-}
-
-func (t *Table) prefixSegments(ctx context.Context, last version.Generation, p checkpoint.Pointer) ([]string, error) {
-	if t.prefix.Head == p {
-		return t.prefix.Segments, nil
-	}
-	// A local seal already has the delta. Only a foreign prefix needs I/O.
-	segments := t.prefix.Segments
-	if t.prefix.Head != last.Prefix {
+	var v Version
+	err := t.run(ctx, func(ctx context.Context) error {
 		var err error
-		segments, err = version.ReadPrefix(ctx, t.parts(), last.Prefix, nil)
+		v, err = t.changeVersion(ctx, 0)
+		return err
+	})
+	return v, err
+}
+
+// Unpin releases v for garbage collection. Already opened views stay usable.
+func (t *Table) Unpin(ctx context.Context, v Version) error {
+	switch {
+	case t.historical:
+		return ErrReadOnly
+	case t.store.state.Load() != storeOpen:
+		return ErrClosed
+	case v == 0:
+		return ErrNotFound
+	}
+	return t.run(ctx, func(ctx context.Context) error {
+		_, err := t.changeVersion(ctx, v)
+		return err
+	})
+}
+
+// Each attempt lists segments after reading the root. If a checkpoint
+// advances and prunes any of them, our conditional write must fail.
+func (t *Table) changeVersion(ctx context.Context, remove Version) (Version, error) {
+	for attempt := 0; ; attempt++ {
+		if err := publicationAttempt(ctx, attempt); err != nil {
+			return 0, err
+		}
+		if t.store.state.Load() != storeOpen {
+			return 0, ErrClosed
+		}
+		root, etag, err := t.readRoot(ctx)
+		if err != nil {
+			return 0, err
+		}
+		t.observeHistory(root.Last != 0, root.PendingRelease())
+		change := version.Change{Parts: t.parts(), Prefix: &t.prefix}
+		err = root.Update(ctx, &change, remove, t.uncovered, t.isActive)
+		retry, err := t.retryCheckpoint(ctx, etag, err)
+		switch {
+		case retry:
+			continue
+		case err != nil:
+			return 0, err
+		}
+		ok, err := t.publishRoot(ctx, etag, root)
+		switch {
+		case err != nil:
+			t.requestSweep() // Publication may have left an unreachable proposal.
+			return 0, err
+		case ok:
+			if remove != 0 {
+				t.noteRelease(remove, root.Released)
+			}
+			t.observeHistory(true, root.PendingRelease())
+			change.Commit(ctx)
+			return root.Last, nil
+		}
+		change.Discard(ctx)
+	}
+}
+
+// Only the coverage prefix of an inline checkpoint is needed. Never
+// decode its rows or read a shard to pin a version.
+func (t *Table) uncovered(ctx context.Context, root tableRoot) ([]string, error) {
+	names, err := t.segmentNames(ctx)
+	if err != nil || root.Head.ID == "" || len(names) == 0 {
+		return names, err
+	}
+	// Only reuse standalone coverage. An inline checkpoint or manifest
+	// is part of the snapshot, so its read must still detect damage.
+	covered := t.covered.Segments
+	if root.Coverage.ID == "" || t.covered.Head != root.Coverage {
+		covered, err = t.coverage(ctx, root)
 		if err != nil {
 			return nil, err
 		}
+		if root.Coverage.ID != "" && t.isActive() {
+			t.covered = version.Snapshot{Head: root.Coverage, Segments: covered}
+		}
 	}
-	if p != last.Prefix {
-		segments = append(segments, last.Segments...)
-	}
-	slices.Sort(segments)
-
-	if len(segments) <= idlePrefixLimit || t.isActive() {
-		t.prefix = snapshot{p, segments}
-	} else {
-		t.prefix = snapshot{}
-	}
-	return segments, nil
+	return version.ExcludeNames(names, covered), nil
 }
 
-func (t *Table) releasePin(ctx context.Context, c *version.Catalog, v Version, change *pageChange) error {
-	i := c.Locate(uint64(v))
-	pins, err := c.ReadPage(ctx, t.parts(), i)
+func (t *Table) coverage(ctx context.Context, root tableRoot) ([]string, error) {
+	if root.Coverage.ID != "" {
+		data, err := t.parts().Read(ctx, root.Coverage)
+		if err != nil {
+			return nil, err
+		}
+		var names []string
+		if err := codec.Unpack(version.CoverageTag, data, &names); err != nil {
+			return nil, err
+		}
+		return names, checkpoint.ValidateCoverage(names)
+	}
+	head := root.Head
+	if head.Parts != 0 {
+		m, err := t.checkpoints().ReadManifest(ctx, head, keepFrames)
+		return m.Meta.Coverage, err
+	}
+	data, err := t.store.storage.Read(ctx, t.key("checkpoints/"+head.ID+".bin"))
 	if err != nil {
-		return err
+		return nil, err
 	}
-	pins, ok := pins.Remove(uint64(v))
-	if !ok {
-		return ErrNotFound
-	}
-	var rewrite bool
-	change.before, rewrite = c.Release(i, pins)
-	if !rewrite {
-		return nil
-	}
-	change.after, err = t.parts().Write(ctx, version.PageTag, pins)
-	c.Pages[i].Data = change.after
-	return err
+	return checkpoint.InlineCoverage(data)
 }

@@ -1,9 +1,15 @@
 package version
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+
 	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/identity"
+	"github.com/kelindar/table/internal/store"
 )
 
 // Object tags identify the on-disk checkpoint root and live coverage.
@@ -50,4 +56,35 @@ func DecodeRoot[V ~uint64](data []byte) (Root[V], bool) {
 		return root, identity.Valid(root.Head.ID) && root == (Root[V]{Head: root.Head})
 	}
 	return root, root.validIndex() && (root.Head == (checkpoint.Pointer{}) || identity.Valid(root.Head.ID))
+}
+
+// ReadRoot loads the current generation and its conditional write token.
+func ReadRoot[V ~uint64](ctx context.Context, objects store.Objects, key string) (Root[V], string, error) {
+	if err := ctx.Err(); err != nil {
+		return Root[V]{}, "", err
+	}
+	data, etag, err := objects.ReadVersion(ctx, key)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return Root[V]{}, "", nil
+	case err != nil:
+		return Root[V]{}, "", fmt.Errorf("table: read checkpoint: %w", err)
+	}
+	root, ok := DecodeRoot[V](data)
+	if !ok {
+		return Root[V]{}, "", codec.StorageError(data, checkpoint.ErrInvalidSegment, 4, 6, 8, 11)
+	}
+	return root, etag, nil
+}
+
+// Publish conditionally creates or replaces the durable root.
+func (root Root[V]) Publish(ctx context.Context, objects store.Objects, key, etag string) (string, bool, error) {
+	data, err := root.Encode()
+	if err != nil {
+		return "", false, err
+	}
+	if etag == "" {
+		return objects.Create(ctx, key, data)
+	}
+	return objects.Replace(ctx, key, etag, data)
 }

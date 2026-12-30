@@ -17,6 +17,7 @@ import (
 
 	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/codec"
+	"github.com/kelindar/table/internal/store"
 	"github.com/kelindar/table/internal/storetest"
 	"github.com/kelindar/table/internal/version"
 	"github.com/stretchr/testify/assert"
@@ -384,11 +385,11 @@ func TestShardParallelism(t *testing.T) {
 	server.SetRequestLogging(false)
 	reader := openShards(t, server.URL())
 	scores := seedShards(t, openShards(t, server.URL()))
-	gate := &blockedShards{objectStore: reader.store.storage, started: make(chan struct{}, maxShardReads), release: make(chan struct{})}
+	gate := &blockedShards{objectStore: reader.store.storage, started: make(chan struct{}, store.MaxShardReads), release: make(chan struct{})}
 	reader.store.storage = gate
 	done := make(chan error, 1)
 	go func() { done <- reader.Refresh(ctx) }()
-	for range maxShardReads {
+	for range store.MaxShardReads {
 		select {
 		case <-gate.started:
 		case err := <-done:
@@ -399,7 +400,7 @@ func TestShardParallelism(t *testing.T) {
 	}
 	close(gate.release)
 	require.NoError(t, <-done)
-	assert.EqualValues(t, maxShardReads, gate.peak.Load())
+	assert.EqualValues(t, store.MaxShardReads, gate.peak.Load())
 	checkScores(ctx, t, reader, scores)
 }
 

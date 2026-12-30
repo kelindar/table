@@ -57,7 +57,7 @@ func (t *Table) readCheckpointVersion(ctx context.Context) (checkpoint.Manifest,
 		return checkpoint.Manifest{}, false, err
 	}
 	plan := compaction{Names: m.Meta.Coverage}
-	err = t.retain(ctx, &plan, root, m)
+	err = plan.Retain(ctx, t.checkpoints(), root, m)
 	m.Meta.Coverage = plan.Prunable()
 	return m, true, err
 }
@@ -149,18 +149,6 @@ type checkpointListing struct {
 
 func (s checkpointListing) List(context.Context, string) ([]fs.DirEntry, error) {
 	return s.entries, s.err
-}
-
-func TestBuildCoverage(t *testing.T) {
-	files := fstest.MapFS{"a.bin": {}, "z.bin": {}, "ignored.txt": {}, "directory/file": {}}
-	entries, err := files.ReadDir(".")
-	require.NoError(t, err)
-	entries = append(entries, entries[0])
-	slices.Reverse(entries)
-	table := &Table{hash: 1, store: &Store{storage: checkpointListing{entries: entries}}}
-	checkpoint, err := table.segmentNames(context.Background())
-	require.NoError(t, err)
-	assert.Equal(t, []string{"a.bin", "z.bin"}, checkpoint)
 }
 
 func BenchmarkSegmentNames(b *testing.B) {

@@ -480,7 +480,7 @@ func TestVersionIndex(t *testing.T) {
 	server.SetRequestLogging(false)
 	items := openShards(t, server.URL())
 	root := tableRoot{Last: math.MaxUint64}
-	err := items.updateIndex(ctx, &root, 0, &pageChange{})
+	err := root.Update(ctx, &version.Change{Parts: items.parts(), Prefix: &items.prefix}, 0, items.uncovered, items.isActive)
 	require.ErrorIs(t, err, ErrTooLarge)
 	for _, pins := range []map[Version]snapshot{
 		{0: {}}, {2: {}}, {1: {Head: checkpoint.Pointer{ID: ".."}}}, {1: {Segments: []string{"../escape.bin"}}},

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 
 	kbinary "github.com/kelindar/binary"
 	"github.com/zeebo/xxh3"
@@ -97,4 +98,14 @@ func Incomplete(kind byte, data []byte, frameSize uint64) bool {
 		return false
 	}
 	return len(data) < 10 || uint64(headerSize)+uint64(binary.BigEndian.Uint32(data[6:10])) == frameSize
+}
+
+// StorageError suggests upgrading only for a recognized, checksum-valid older object.
+func StorageError(data []byte, err error, previous ...byte) error {
+	for _, tag := range previous {
+		if Validate(tag, data) == nil {
+			return fmt.Errorf("table: open this table with v0.7.1 to upgrade its storage before using v0.8.0 or later: %w", err)
+		}
+	}
+	return err
 }

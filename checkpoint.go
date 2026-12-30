@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
-	"slices"
-	"strings"
 
 	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/codec"
@@ -33,78 +31,6 @@ func publicationAttempt(ctx context.Context, attempt int) error {
 	}
 }
 
-// Build from durable objects and return the matching cleanup plan.
-// A pin racing publication either wins the CAS (and we retry), or sees
-// the new checkpoint and excludes its covered segments.
-func (t *Table) checkpointObjects(ctx context.Context) (*compaction, error) {
-	if err := t.loadSchema(ctx); err != nil {
-		return nil, err
-	}
-	for attempt := 0; ; attempt++ {
-		if err := publicationAttempt(ctx, attempt); err != nil {
-			return nil, err
-		}
-		// The listing must precede the root read so we never collect objects
-		// belonging to a newer publication.
-		candidates, err := t.list(ctx, "checkpoints")
-		if err != nil {
-			return nil, err
-		}
-		root, etag, err := t.readRoot(ctx)
-		if err != nil {
-			return nil, err
-		}
-		plan := compaction{Released: root.PendingRelease()}
-		next, err := t.buildCheckpoint(ctx, root, len(candidates), &plan)
-		retry, err := t.retryCheckpoint(ctx, etag, err)
-		switch {
-		case retry:
-			continue
-		case err != nil:
-			return nil, err
-		case next == nil:
-			return &plan, nil
-		}
-		if err := t.writeCurrent(ctx, &root, *next, plan.Names); err != nil {
-			return nil, err
-		}
-		advanced, err := t.advance(ctx, etag, &root, *next, &plan)
-		switch {
-		case err != nil:
-			return nil, fmt.Errorf("table: advance checkpoint pointer: %w", err)
-		case advanced:
-			return &plan, t.parts().Collect(ctx, candidates, plan.Live, root.Head, next.Shards)
-		}
-	}
-}
-
-// Pins can advance the root much faster than a compactor can replay the
-// log. If only the version index changed, the immutable checkpoint is
-// still valid. Retry the CAS once without replaying or uploading again.
-func (t *Table) advance(ctx context.Context, etag string, root *tableRoot, next checkpoint.Manifest, plan *compaction) (bool, error) {
-	if ok, err := t.publishRoot(ctx, etag, *root); ok || err != nil {
-		return ok, err
-	}
-	current, etag, err := t.readRoot(ctx)
-	if err != nil || current.Head.ID != next.ParentID {
-		return false, err
-	}
-	root.Last, root.Index = current.Last, current.Index
-	root.Released, root.Swept = current.Released, current.Swept
-	if ok, err := t.publishRoot(ctx, etag, *root); !ok || err != nil {
-		return false, err
-	}
-
-	// The winning index can retain different segments, pages and shards.
-	// Refresh the entire mark set before deleting anything. If an index
-	// disappears during this read, restart with a fresh listing.
-	err = t.retain(ctx, plan, *root, next)
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
-	}
-	return true, err
-}
-
 // Coverage includes segments held by older pins. Keeping it in every
 // historical manifest would repeat those names once per generation.
 // Only the current root needs the list for replay and pruning.
@@ -128,7 +54,8 @@ func (t *Table) buildCheckpoint(ctx context.Context, root tableRoot, objects int
 	if err != nil {
 		return nil, err
 	}
-	if err := t.retain(ctx, plan, root, previous); err != nil {
+	storage := t.checkpoints()
+	if err := plan.Retain(ctx, storage, root, previous); err != nil {
 		return nil, err
 	}
 	plan.Names, err = t.segmentNames(ctx)
@@ -151,90 +78,10 @@ func (t *Table) buildCheckpoint(ctx context.Context, root tableRoot, objects int
 	if root.Index.ID == "" || len(plan.Names) < checkpointSegmentLimit {
 		next.Meta.Coverage = plan.Names
 	}
-	return t.applySegments(ctx, previous, next, plan.Names)
+	return storage.Build(ctx, previous, next, plan.Names, t.segments())
 }
 
-func (t *Table) applySegments(ctx context.Context, previous checkpoint.Manifest, next checkpoint.Manifest, names []string) (*checkpoint.Manifest, error) {
-	// Load only ranges touched by new durable mutations. An empty table
-	// and a legacy checkpoint both start with one full-range partition.
-	inline := len(previous.Shards) == 0
-	if inline {
-		previous.Shards = []checkpoint.Shard{{End: ^uint64(0)}}
-	}
-	dirty := make([]map[string]recordState, len(previous.Shards))
-	dirty[0] = previous.Meta.Records
-	var pending []string
-	for _, name := range names {
-		if _, covered := slices.BinarySearch(previous.Meta.Coverage, name); !covered {
-			pending = append(pending, name)
-		}
-	}
-	for batch := range slices.Chunk(pending, maxShardReads) {
-		segments, err := readBatch(ctx, len(batch), func(ctx context.Context, i int) (segment, error) {
-			return t.readSegment(ctx, batch[i])
-		})
-		if err != nil {
-			return nil, err
-		}
-		for _, seg := range segments {
-			if err := t.replaySegment(ctx, previous, &next, dirty, seg); err != nil {
-				return nil, err
-			}
-		}
-	}
-	for i, part := range previous.Shards {
-		if dirty[i] == nil {
-			next.Shards = append(next.Shards, part)
-			continue
-		}
-		checkpoint.Frame(dirty[i])
-		if err := t.checkpoints().WriteShard(ctx, &next, part.End, dirty[i], inline); err != nil {
-			return nil, err
-		}
-	}
-	return &next, nil
-}
-
-// Load each affected shard once, leaving untouched ranges for reuse.
-func (t *Table) replaySegment(ctx context.Context, previous checkpoint.Manifest, next *checkpoint.Manifest, dirty []map[string]recordState, seg segment) error {
-	var err error
-	var layouts codec.Layouts
-	for _, m := range seg.Mutations {
-		i := checkpoint.Index(previous.Shards, m.ID)
-		if dirty[i] == nil {
-			dirty[i], err = t.checkpoints().ReadShard(ctx, previous, i, keepFrames)
-			if err != nil {
-				return err
-			}
-		}
-		if err := m.Apply(dirty[i], t.fields, &layouts); err != nil {
-			return fmt.Errorf("table: apply segment %q for checkpoint: %w", seg.ID+".bin", err)
-		}
-		if m.Stamp.Newer(next.Meta.MaxClock) {
-			next.Meta.MaxClock = m.Stamp
-		}
-	}
-	return nil
-}
-
-func (t *Table) segmentNames(ctx context.Context) ([]string, error) {
-	entries, err := t.list(ctx, "segments")
-	if err != nil {
-		return nil, err
-	}
-	names := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		switch err := ctx.Err(); {
-		case err != nil:
-			return nil, err
-		case entry.IsDir() || !strings.HasSuffix(entry.Name(), ".bin"):
-			continue
-		}
-		names = append(names, entry.Name())
-	}
-	slices.Sort(names)
-	return slices.Compact(names), nil
-}
+func (t *Table) segmentNames(ctx context.Context) ([]string, error) { return t.segments().Names(ctx) }
 
 // Only a newer pointer can explain a checkpoint object disappearing.
 func (t *Table) retryCheckpoint(ctx context.Context, etag string, err error) (bool, error) {

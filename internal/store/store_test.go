@@ -140,3 +140,18 @@ func TestMatches(t *testing.T) {
 	require.False(t, s.Matches(canceled, "root", tag))
 	require.Zero(t, s.Gets.Load())
 }
+
+func TestList(t *testing.T) {
+	ctx := t.Context()
+	objects := testStore(t, 128)
+	key := Key("data/", "items", "segments/one.bin")
+	require.Equal(t, "data/tables/items/segments/one.bin", key)
+	require.NoError(t, objects.Write(ctx, key, []byte("one")))
+	entries, err := List(ctx, objects, "data", "items", "segments")
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	require.Equal(t, "one.bin", entries[0].Name())
+	entries, err = List(ctx, objects, "data", "other", "segments")
+	require.NoError(t, err)
+	require.Empty(t, entries)
+}

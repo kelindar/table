@@ -3,6 +3,9 @@ package version
 import (
 	"testing"
 
+	"github.com/kelindar/table/internal/store"
+	"github.com/kelindar/table/internal/storetest"
+
 	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/codec"
 	"github.com/stretchr/testify/require"
@@ -74,4 +77,39 @@ func TestRootInvalid(t *testing.T) {
 	}
 	_, ok := DecodeRoot[uint64](nil)
 	require.False(t, ok)
+}
+
+func TestPublish(t *testing.T) {
+	ctx := t.Context()
+	_, bucket := storetest.Bucket(t, nil)
+	objects := store.New(bucket, 8192)
+	const key = "checkpoint.bin"
+	root, tag, err := ReadRoot[uint64](ctx, objects, key)
+	require.NoError(t, err)
+	require.Empty(t, tag)
+	root.Last = 1
+	first, ok, err := root.Publish(ctx, objects, key, tag)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NotEmpty(t, first)
+	root.Last++
+	_, ok, err = root.Publish(ctx, objects, key, tag)
+	require.NoError(t, err)
+	require.False(t, ok)
+	second, ok, err := root.Publish(ctx, objects, key, first)
+	require.NoError(t, err)
+	require.True(t, ok)
+	root.Last++
+	_, ok, err = root.Publish(ctx, objects, key, first)
+	require.NoError(t, err)
+	require.False(t, ok)
+	got, tag, err := ReadRoot[uint64](ctx, objects, key)
+	require.NoError(t, err)
+	require.Equal(t, second, tag)
+	require.Equal(t, uint64(2), got.Last)
+	old, err := codec.Pack(4, "head")
+	require.NoError(t, err)
+	require.NoError(t, objects.Write(ctx, key, old))
+	_, _, err = ReadRoot[uint64](ctx, objects, key)
+	require.ErrorContains(t, err, "upgrade")
 }

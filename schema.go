@@ -109,7 +109,7 @@ func (s *Store) readSchema(ctx context.Context, id string) (Schema, layout, erro
 func decodeSchemaObject(data []byte) (Schema, layout, error) {
 	var disk diskSchema
 	if err := codec.Unpack(schemaTag, data, &disk); err != nil {
-		return nil, layout{}, storageError(data, err, 1, 6, 17)
+		return nil, layout{}, codec.StorageError(data, err, 1, 6, 17)
 	}
 	schema, defs, err := disk.Columns.compile()
 	return schema, layout{fields: defs, hash: disk.Hash}, err

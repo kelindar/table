@@ -9,6 +9,7 @@ import (
 
 	"github.com/kelindar/table/internal/identity"
 	segments "github.com/kelindar/table/internal/segment"
+	"github.com/kelindar/table/internal/store"
 	"github.com/kelindar/table/internal/upload"
 	"github.com/kelindar/table/internal/wait"
 	"github.com/kelindar/table/internal/wal"
@@ -227,7 +228,7 @@ func (t *Table) submit(b *batch) {
 
 // Treat a storage panic like a failed attempt so the batch can retry.
 func (t *Table) upload(ctx context.Context, b *batch) (err error) {
-	defer recoverStorage(&err)
+	defer store.Recover(&err)
 	return backgroundAttempt(ctx, &b.budget, storageAttemptTimeout, func(attempt context.Context) error {
 		return t.store.storage.Write(attempt, b.key, b.data)
 	})

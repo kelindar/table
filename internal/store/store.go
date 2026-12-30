@@ -4,9 +4,11 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"math"
+	"path"
 	"sync/atomic"
 
 	"github.com/kelindar/s3"
@@ -160,4 +162,18 @@ func (s Store) Delete(ctx context.Context, key string) error {
 		return nil
 	}
 	return err
+}
+
+// Key returns a table object key relative to the bucket.
+func Key(prefix, id, suffix string) string {
+	return path.Join(prefix, "tables", id, suffix)
+}
+
+// List treats a missing table directory as empty.
+func List(ctx context.Context, objects Objects, prefix, id, dir string) ([]fs.DirEntry, error) {
+	entries, err := objects.List(ctx, Key(prefix, id, dir))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("table: list %s: %w", dir, err)
+	}
+	return entries, nil
 }

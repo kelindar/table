@@ -19,6 +19,7 @@ import (
 	column "github.com/kelindar/table/internal/schema"
 	"github.com/kelindar/table/internal/store"
 	"github.com/kelindar/table/internal/upload"
+	"github.com/kelindar/table/internal/version"
 	"github.com/kelindar/table/internal/wait"
 )
 
@@ -492,7 +493,7 @@ var (
 	// ErrReadOnly reports an attempt to modify a historical table.
 	ErrReadOnly = errors.New("table: read-only version")
 	// ErrNotFound reports a missing table, version or row.
-	ErrNotFound = errors.New("table: record not found")
+	ErrNotFound = version.ErrNotFound
 	// ErrExists reports an attempt to restore a visible row.
 	ErrExists = errors.New("table: record already exists")
 	// ErrClosed reports an operation requiring an open store after closing starts.

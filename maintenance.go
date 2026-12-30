@@ -12,7 +12,9 @@ import (
 	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/row"
+	"github.com/kelindar/table/internal/store"
 	"github.com/kelindar/table/internal/upload"
+	"github.com/kelindar/table/internal/version"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -177,9 +179,9 @@ func (t *Table) hibernate(ctx context.Context) {
 	t.known = nil
 	t.checkpoint, t.clock, t.shards = "", stamp{}, nil
 	t.held = 0
-	t.covered = snapshot{}
-	if len(t.prefix.Segments) > idlePrefixLimit {
-		t.prefix = snapshot{}
+	t.covered = version.Snapshot{}
+	if len(t.prefix.Segments) > version.IdlePrefixLimit {
+		t.prefix = version.Snapshot{}
 	}
 }
 
@@ -331,7 +333,7 @@ func (t *Table) refreshOnce(ctx context.Context) (bool, error) {
 
 	// List before reading the pointer: a segment already pruned from this
 	// listing must be represented by the snapshot we are about to read.
-	entries, err := t.list(ctx, "segments")
+	entries, err := store.List(ctx, t.store.storage, t.store.prefix, t.id, "segments")
 	if err != nil {
 		return false, err
 	}
@@ -341,12 +343,12 @@ func (t *Table) refreshOnce(ctx context.Context) (bool, error) {
 	}
 	t.observeHistory(root.Last != 0, root.PendingRelease())
 	if root.Coverage != t.covered.Head {
-		t.covered = snapshot{}
+		t.covered = version.Snapshot{}
 	}
 	head := root.Head
 	changed := head.ID != "" && head.ID != t.checkpoint
 	if changed {
-		t.prefix = snapshot{}
+		t.prefix = version.Snapshot{}
 		t.pollDelay = 0
 		retry, err := t.retryCheckpoint(ctx, etag, t.refreshCheckpoint(ctx, root))
 		if retry || err != nil {
@@ -437,8 +439,6 @@ func (t *Table) coversCheckpoint(m checkpoint.Manifest) bool {
 	return true
 }
 
-const maxShardReads = 4
-
 func (t *Table) mergeShards(ctx context.Context, m checkpoint.Manifest) error {
 	changed := checkpoint.Changed(t.shards, m.Shards)
 	switch len(changed) {
@@ -448,7 +448,7 @@ func (t *Table) mergeShards(ctx context.Context, m checkpoint.Manifest) error {
 		return t.mergeShard(ctx, m, changed[0])
 	}
 	group, ctx := errgroup.WithContext(ctx)
-	group.SetLimit(maxShardReads)
+	group.SetLimit(store.MaxShardReads)
 	for _, i := range changed {
 		if ctx.Err() != nil {
 			break
@@ -459,7 +459,7 @@ func (t *Table) mergeShards(ctx context.Context, m checkpoint.Manifest) error {
 }
 
 func (t *Table) mergeShard(ctx context.Context, m checkpoint.Manifest, i int) (err error) {
-	defer recoverStorage(&err)
+	defer store.Recover(&err)
 	if err := ctx.Err(); err != nil {
 		return err
 	}

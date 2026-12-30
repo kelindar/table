@@ -15,6 +15,7 @@ import (
 	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/column"
 	"github.com/kelindar/table/internal/row"
+	"github.com/kelindar/table/internal/version"
 	"github.com/kelindar/table/internal/wait"
 	"github.com/kelindar/table/internal/wal"
 )
@@ -57,8 +58,8 @@ type Table struct {
 
 	// Serialized by storageGate.
 	maintenance
-	prefix     snapshot // Cached segment prefix of the current version page.
-	covered    snapshot // Immutable segment coverage used by repeated pins.
+	prefix     version.Snapshot // Cached segment prefix of the current version page.
+	covered    version.Snapshot // Immutable segment coverage used by repeated pins.
 	checkpoint string
 	shards     []checkpoint.Shard
 
