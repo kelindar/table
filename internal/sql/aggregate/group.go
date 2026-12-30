@@ -322,7 +322,7 @@ func (p *Plan) reduce(row *table.RowReader, base int) error {
 		case !v.Valid:
 			continue
 		case a.direct == sumInput:
-			if err := state.sum(a, v); err != nil {
+			if err := state.sum(a, v.Int, v.Real); err != nil {
 				return err
 			}
 		case a.direct == orderedInput:

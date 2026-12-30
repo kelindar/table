@@ -188,6 +188,7 @@ func (t *Table) replaceRows(records map[string]recordState, index row.Index) {
 // Blocks own immutable slot identities. Only visibility and the unsealed
 // tail need copying. Readers share this view until the next mutation.
 type readView struct {
+	integers column.IntColumns
 	snapshotRows
 	base      orderPair
 	changed   map[string]struct{}
@@ -226,6 +227,7 @@ func (t *Table) capture(ctx context.Context, limit int) *readView {
 		return v
 	}
 	v := &readView{requested: t.orderHint}
+	v.integers.Rows = t.columns.Visible
 	if len(t.columns.Pages) > 0 && v.capturePages(&t.columns, limit) {
 		return v
 	}
@@ -300,6 +302,7 @@ func (t *Table) Cursor(ctx context.Context) (next func() (Row, bool), close func
 
 type scan struct {
 	snapshotRows
+	integers             *column.IntColumns
 	table                *Table
 	page, pos, remaining int // pos indexes visibility words, then delta rows.
 	mask                 uint64
@@ -317,7 +320,7 @@ func (t *Table) scan(ctx context.Context, limit int) (scan, error) {
 	}
 	v := t.capture(ctx, limit)
 	t.mu.RUnlock()
-	s := scan{table: t, snapshotRows: v.snapshotRows, remaining: limit}
+	s := scan{table: t, snapshotRows: v.snapshotRows, integers: &v.integers, remaining: limit}
 	if filters, ok := ctx.Value(column.Filters{}).([]column.Filter); ok {
 		s.filters = filters
 	}

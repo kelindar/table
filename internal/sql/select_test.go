@@ -400,3 +400,29 @@ func TestReduceOverflow(t *testing.T) {
 		}
 	}
 }
+
+func TestIntegerScans(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE samples(a INTEGER,b INTEGER,c INTEGER,d INTEGER,e INTEGER)")
+	mustRun(t, e, "INSERT INTO samples(a,b,c,d,e) VALUES "+strings.TrimSuffix(strings.Repeat("(1,2,3,4,5),(3,4,3,4,5),", 256), ","))
+	mustRun(t, e, "INSERT INTO samples(a) VALUES(0)")
+	check := func(query string, want ...any) {
+		t.Helper()
+		for range 3 {
+			require.Equal(t, want, mustRun(t, e, "SELECT "+query+" FROM samples").Values)
+		}
+	}
+	check("SUM(a),COUNT(*),AVG(b),COUNT(b)", int64(1024), int64(513), 3.0, int64(512))
+	check("COUNT(DISTINCT a),SUM(c)", int64(3), int64(1536))
+	check("SUM(d)", int64(2048))
+	check("SUM(e)", int64(2560))
+	check("SUM(a) FILTER(WHERE b=2)", int64(256))
+	require.Equal(t, []any{int64(768)}, mustRun(t, e, "SELECT SUM(a) FROM samples WHERE b=4").Values)
+	mustRun(t, e, "UPDATE samples SET a=5 WHERE a=0")
+	check("SUM(a)", int64(1029))
+	mustRun(t, e, "INSERT INTO samples(a) VALUES(9223372036854775807)")
+	for range 3 {
+		_, err := runSQL(t, e, "SELECT SUM(a) FROM samples")
+		require.ErrorContains(t, err, "integer overflow")
+	}
+}

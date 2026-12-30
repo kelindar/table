@@ -167,18 +167,18 @@ func addMode(s *accumulator, a *aggregate, v input) error {
 	return nil
 }
 func addSum(s *accumulator, a *aggregate, v input) error {
-	return s.sum(a, &v.Value)
+	return s.sum(a, v.Int, v.Real)
 }
 
-func (s *accumulator) sum(a *aggregate, v *record.Value) error {
+func (s *accumulator) sum(a *aggregate, integer int64, number float64) error {
 	if a.kind == kindInteger {
-		z := s.Int + v.Int
-		if (v.Int >= 0) != (z >= s.Int) {
+		z := s.Int + integer
+		if (integer >= 0) != (z >= s.Int) {
 			return fmt.Errorf("integer overflow in SUM")
 		}
 		s.Int = z
 	} else {
-		s.Real += v.Real + float64(v.Int)
+		s.Real += number + float64(integer)
 		if math.IsInf(s.Real, 0) {
 			return fmt.Errorf("non-finite %s", a.op)
 		}

@@ -60,5 +60,8 @@ func (t *Table) directCursor(q *column.Seek, reader *RowReader) (func(), error) 
 	c.scan, c.reader = s, reader
 	c.reader.Reset(t.row("", nil))
 	q.NextDirect = c.next
+	if q.Limit == 0 && len(s.filters) == 0 {
+		q.Integers = s.integers
+	}
 	return c.release, nil
 }

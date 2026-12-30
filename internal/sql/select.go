@@ -252,6 +252,11 @@ func (s *selection) reduce(ctx context.Context, b *binder, t *table.Table) error
 		return err
 	}
 	defer release()
+	if s.groups != nil && b.match == nil {
+		if done, err := s.groups.Integers(ctx, stream.request.Integers, b.reader, stream.next); done {
+			return err
+		}
+	}
 	for i := 0; stream.next(); i++ {
 		if i%64 == 0 && ctx.Err() != nil {
 			break
