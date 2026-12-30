@@ -16,16 +16,16 @@ import (
 	"github.com/kelindar/table/internal/version"
 )
 
-const objectCheckpoint = checkpoint.ObjectRows
-
-type diskCheckpoint = codec.Checkpoint
+func (t *Table) checkpoints() checkpoint.Store {
+	return checkpoint.Store{Parts: t.parts(), Fields: t.fields, Hash: t.hash, MaxRowBytes: t.maxRowBytes, MaxValueBytes: t.maxValueBytes()}
+}
 
 // A stale read and a rejected conditional write both mean another writer
 // advanced the root. Back off before rebuilding either kind of publication.
 func publicationAttempt(ctx context.Context, attempt int) error {
 	switch {
 	case attempt >= 40:
-		return errCheckpointConflict
+		return checkpoint.ErrConflict
 	case attempt == 0 || upload.Wait(ctx, upload.Delay(attempt-1)):
 		return nil
 	default:
@@ -73,7 +73,7 @@ func (t *Table) checkpointObjects(ctx context.Context) (*compaction, error) {
 		case err != nil:
 			return nil, fmt.Errorf("table: advance checkpoint pointer: %w", err)
 		case advanced:
-			return &plan, t.collect(ctx, candidates, plan.Live, root.Head, next.Shards)
+			return &plan, t.parts().Collect(ctx, candidates, plan.Live, root.Head, next.Shards)
 		}
 	}
 }
@@ -111,13 +111,13 @@ func (t *Table) advance(ctx context.Context, etag string, root *tableRoot, next 
 func (t *Table) writeCurrent(ctx context.Context, root *tableRoot, next checkpoint.Manifest, names []string) error {
 	root.Coverage = checkpoint.Pointer{}
 	if len(next.Meta.Coverage) == 0 && len(names) > 0 {
-		p, err := t.writeParts(ctx, version.CoverageTag, names)
+		p, err := t.parts().Write(ctx, version.CoverageTag, names)
 		if err != nil {
 			return err
 		}
 		root.Coverage = p
 	}
-	head, err := t.writeManifest(ctx, next)
+	head, err := t.checkpoints().WriteManifest(ctx, next)
 	root.Head = head
 	return err
 }
@@ -146,7 +146,7 @@ func (t *Table) buildCheckpoint(ctx context.Context, root tableRoot, objects int
 	if !drained && head.Unchanged(previous, plan.Names, objects) {
 		return nil, nil
 	}
-	next := checkpoint.Manifest{ParentID: head.ID, Meta: diskCheckpoint{SchemaHash: t.hash, MaxClock: previous.Meta.MaxClock}}
+	next := checkpoint.Manifest{ParentID: head.ID, Meta: codec.Checkpoint{SchemaHash: t.hash, MaxClock: previous.Meta.MaxClock}}
 	// Keep small lists inline to avoid another round trip on small tables.
 	if root.Index.ID == "" || len(plan.Names) < checkpointSegmentLimit {
 		next.Meta.Coverage = plan.Names
@@ -188,7 +188,7 @@ func (t *Table) applySegments(ctx context.Context, previous checkpoint.Manifest,
 			continue
 		}
 		checkpoint.Frame(dirty[i])
-		if err := t.writeShard(ctx, &next, part.End, dirty[i], inline); err != nil {
+		if err := t.checkpoints().WriteShard(ctx, &next, part.End, dirty[i], inline); err != nil {
 			return nil, err
 		}
 	}
@@ -202,7 +202,7 @@ func (t *Table) replaySegment(ctx context.Context, previous checkpoint.Manifest,
 	for _, m := range seg.Mutations {
 		i := checkpoint.Index(previous.Shards, m.ID)
 		if dirty[i] == nil {
-			dirty[i], err = t.readShard(ctx, previous, i, keepFrames)
+			dirty[i], err = t.checkpoints().ReadShard(ctx, previous, i, keepFrames)
 			if err != nil {
 				return err
 			}
@@ -252,25 +252,7 @@ func (t *Table) retryCheckpoint(ctx context.Context, etag string, err error) (bo
 	}
 }
 
-func (t *Table) readCheckpointObject(ctx context.Context, id string, mode row.Mode) (diskCheckpoint, error) {
-	data, err := t.store.storage.Read(ctx, t.key(path.Join("checkpoints", id+".bin")))
-	if err != nil {
-		return diskCheckpoint{}, fmt.Errorf("table: read checkpoint object: %w", err)
-	}
-	if len(data) > 5 && data[5] == checkpoint.ObjectColumns {
-		return checkpoint.UnpackColumns(data, t.fields, t.hash, t.maxValueBytes())
-	}
-	var checkpoint diskCheckpoint
-	if err := codec.Unpack(objectCheckpoint, data, &checkpoint); err != nil {
-		return diskCheckpoint{}, fmt.Errorf("table: decode checkpoint object: %w", err)
-	}
-	if err := t.validateCheckpoint(checkpoint, mode); err != nil {
-		return diskCheckpoint{}, err
-	}
-	return checkpoint, nil
-}
-
-func (t *Table) mergeCheckpoint(snapshot diskCheckpoint) error {
+func (t *Table) mergeCheckpoint(snapshot codec.Checkpoint) error {
 	t.mu.Lock()
 	defer t.unlockRows()
 
@@ -326,9 +308,10 @@ func (t *Table) pruneObjects(ctx context.Context, names []string) error {
 	})
 }
 
-func (t *Table) validateCheckpoint(c diskCheckpoint, mode row.Mode) error {
-	if err := checkpoint.ValidateHeader(c, t.hash); err != nil {
-		return err
+func (t *Table) readCurrent(ctx context.Context, root tableRoot, mode row.Mode) (checkpoint.Manifest, error) {
+	m, err := t.checkpoints().ReadManifest(ctx, root.Head, mode)
+	if err == nil && root.Coverage.ID != "" {
+		m.Meta.Coverage, err = t.coverage(ctx, root)
 	}
-	return checkpoint.ValidateRows(c, t.fields, t.maxRowBytes, t.maxValueBytes(), mode)
+	return m, err
 }

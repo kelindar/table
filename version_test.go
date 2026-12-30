@@ -14,6 +14,7 @@ import (
 
 	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/codec"
+	"github.com/kelindar/table/internal/storetest"
 	"github.com/kelindar/table/internal/version"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -57,9 +58,9 @@ func TestVersion(t *testing.T) {
 	require.NoError(t, items.store.Close(ctx))
 	items = open()
 	first := historical(t, items, 1)
-	checkScores(t, ctx, first, map[string]int64{id: 1})
-	checkScores(t, ctx, historical(t, items, 2), map[string]int64{other.ID(): 3})
-	checkScores(t, ctx, historical(t, items, 3), map[string]int64{id: 2, other.ID(): 3})
+	checkScores(ctx, t, first, map[string]int64{id: 1})
+	checkScores(ctx, t, historical(t, items, 2), map[string]int64{other.ID(): 3})
+	checkScores(ctx, t, historical(t, items, 3), map[string]int64{id: 2, other.ID(): 3})
 	for field, query := range map[string]any{scoreField: 1, "vec": []float32{1, 0}} {
 		var ids []string
 		for m, err := range first.Find(ctx, field, query) {
@@ -115,12 +116,12 @@ func TestVersionShards(t *testing.T) {
 	last := pin(t, items)
 	require.NoError(t, items.compact(ctx))
 	peer := openShards(t, server.URL())
-	checkScores(t, ctx, historical(t, peer, v), before)
+	checkScores(ctx, t, historical(t, peer, v), before)
 	view := historical(t, peer, delta)
-	checkScores(t, ctx, view, after)
+	checkScores(ctx, t, view, after)
 	require.NoError(t, peer.Unpin(ctx, v))
 	require.NoError(t, peer.compact(ctx))
-	checkScores(t, ctx, historical(t, peer, delta), after)
+	checkScores(ctx, t, historical(t, peer, delta), after)
 	_, held := server.GetObject(oldKey)
 	require.True(t, held)
 	require.NoError(t, peer.Unpin(ctx, delta))
@@ -128,9 +129,9 @@ func TestVersionShards(t *testing.T) {
 	_, ok := server.GetObject(oldKey)
 	assert.False(t, ok)
 	assert.Empty(t, server.ListObjects(items.key("segments/")))
-	checkScores(t, ctx, view, after)
-	checkScores(t, ctx, historical(t, peer, last), after)
-	checkScores(t, ctx, peer, after)
+	checkScores(ctx, t, view, after)
+	checkScores(ctx, t, historical(t, peer, last), after)
+	checkScores(ctx, t, peer, after)
 }
 
 func pinShardEdit(t *testing.T, items *Table, after map[string]int64) (Version, Version, string) {
@@ -138,7 +139,7 @@ func pinShardEdit(t *testing.T, items *Table, after map[string]int64) (Version, 
 	ctx := t.Context()
 	head, _, err := items.readCheckpointPointer(ctx)
 	require.NoError(t, err)
-	m, err := items.readManifest(ctx, head, keepFrames)
+	m, err := items.checkpoints().ReadManifest(ctx, head, keepFrames)
 	require.NoError(t, err)
 	v := pin(t, items)
 
@@ -164,7 +165,7 @@ func pinShardEdit(t *testing.T, items *Table, after map[string]int64) (Version, 
 	require.NoError(t, items.compact(ctx))
 	next, _, err := items.readCheckpointPointer(ctx)
 	require.NoError(t, err)
-	n, err := items.readManifest(ctx, next, keepFrames)
+	n, err := items.checkpoints().ReadManifest(ctx, next, keepFrames)
 	require.NoError(t, err)
 	for _, s := range m.Shards {
 		if s.ID != old {
@@ -261,7 +262,7 @@ func TestVersionRebase(t *testing.T) {
 	}
 	_, err := b.Version(ctx, first)
 	require.ErrorIs(t, err, ErrNotFound)
-	checkScores(t, ctx, historical(t, b, second), nil)
+	checkScores(ctx, t, historical(t, b, second), nil)
 	n, err := historical(t, b, 3).Count(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, 1, n)
@@ -438,7 +439,7 @@ func TestVersionDamage(t *testing.T) {
 	v := pin(t, items)
 	root, _, err := items.readRoot(ctx)
 	require.NoError(t, err)
-	c, err := items.readCatalog(ctx, root)
+	c, err := root.ReadCatalog(ctx, items.parts())
 	require.NoError(t, err)
 	require.Len(t, c.Tail[0].Segments, 1)
 	for stage, key := range map[string]string{
@@ -492,7 +493,7 @@ func TestVersionIndex(t *testing.T) {
 		require.NoError(t, err)
 		head := checkpoint.Pointer{ID: "bad", Parts: 1}
 		server.PutObject(items.key("checkpoints/"+head.Part(0)), data)
-		_, err = items.readCatalog(ctx, tableRoot{Index: head, Last: 1})
+		_, err = (tableRoot{Index: head, Last: 1}).ReadCatalog(ctx, items.parts())
 		assert.ErrorIs(t, err, ErrInvalidSegment)
 	}
 }
@@ -566,7 +567,7 @@ func checkVersionCrash(t *testing.T, stage string, after bool) {
 	}
 	if stage == "collect" {
 		// Simulate an abandoned index part from a failed publication.
-		_, err := items.writeParts(ctx, version.HistoryTag, version.Groups{})
+		_, err := items.parts().Write(ctx, version.HistoryTag, version.Groups{})
 		require.NoError(t, err)
 	}
 	runVersionCrash(t, server.URL(), stage, after)
@@ -582,12 +583,12 @@ func checkVersionCrash(t *testing.T, stage string, after bool) {
 		want++
 	}
 	assert.Equal(t, want, peer.Stats().Rows)
-	checkScores(t, ctx, historical(t, peer, 1), before)
+	checkScores(ctx, t, historical(t, peer, 1), before)
 	if stage == crashUnpin && after {
 		_, err := peer.Version(ctx, 2)
 		assert.ErrorIs(t, err, ErrNotFound)
 	} else {
-		checkScores(t, ctx, historical(t, peer, 2), before)
+		checkScores(ctx, t, historical(t, peer, 2), before)
 	}
 	next := Version(3)
 	if stage == "pin" && after {
@@ -597,7 +598,7 @@ func checkVersionCrash(t *testing.T, stage string, after bool) {
 	require.Equal(t, next, pin(t, peer))
 	require.NoError(t, peer.compact(ctx))
 	again := openShards(t, server.URL())
-	checkScores(t, ctx, historical(t, again, 1), before)
+	checkScores(ctx, t, historical(t, again, 1), before)
 	mustRead(ctx, t, historical(t, again, next), row.ID())
 }
 
@@ -632,13 +633,13 @@ func BenchmarkPinHistory(b *testing.B) {
 	ctx := b.Context()
 	store := mustStore(b, "s3://table-test/history", WithBucket(bucket), WithRefreshInterval(time.Hour))
 	defer func() { assert.NoError(b, store.Close(ctx)) }()
-	calls := new(objectCalls)
-	store.storage = countedStore{store.storage, calls}
+	calls := new(storetest.Calls)
+	store.storage = calls.Count(store.storage)
 	items := mustOpen(ctx, b, store, "items", Schema{scoreField: realType})
 	row, r := items.Insert(ctx, func(row *Row) error { return row.Set(scoreField, 1) })
 	require.NoError(b, r.Wait())
 	base := storedBytes(server)
-	read, written := calls.read.Load(), calls.written.Load()
+	read, written := calls.Read.Load(), calls.Written.Load()
 	before := store.Stats()
 	var last Version
 	for b.Loop() {
@@ -650,8 +651,8 @@ func BenchmarkPinHistory(b *testing.B) {
 	}
 	after := store.Stats()
 	n := float64(b.N)
-	b.ReportMetric(float64(calls.read.Load()-read)/n, "read-B/pin")
-	b.ReportMetric(float64(calls.written.Load()-written)/n, "upload-B/pin")
+	b.ReportMetric(float64(calls.Read.Load()-read)/n, "read-B/pin")
+	b.ReportMetric(float64(calls.Written.Load()-written)/n, "upload-B/pin")
 	b.ReportMetric(float64(storedBytes(server)-base)/n, "retained-B/pin")
 	b.ReportMetric(float64(after.Puts-before.Puts)/n, "puts/pin")
 	b.ReportMetric(float64(after.Lists-before.Lists)/n, "lists/pin")

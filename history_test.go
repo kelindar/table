@@ -10,6 +10,7 @@ import (
 	"github.com/kelindar/s3/mock"
 	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/codec"
+	"github.com/kelindar/table/internal/storetest"
 	"github.com/kelindar/table/internal/version"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -24,8 +25,8 @@ func TestVersionGrowth(t *testing.T) {
 	store := mustStore(t, "s3://table-test/growth", WithBucket(bucket), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
 	t.Cleanup(func() { assert.NoError(t, store.Close(context.Background())) })
 	items := mustOpen(ctx, t, store, "items", testSchema())
-	calls := new(objectCalls)
-	store.storage = countedStore{store.storage, calls}
+	calls := new(storetest.Calls)
+	store.storage = calls.Count(store.storage)
 	const count = 128
 	var id string
 	for i := 1; i <= count; i++ {
@@ -42,12 +43,12 @@ func TestVersionGrowth(t *testing.T) {
 			}
 			assert.LessOrEqual(t, total, 80*i)
 			assert.Len(t, objects, 1)
-			t.Logf("%d pins, %d metadata objects, %d bytes retained, %d bytes uploaded", i, len(objects), total, calls.written.Load())
+			t.Logf("%d pins, %d metadata objects, %d bytes retained, %d bytes uploaded", i, len(objects), total, calls.Written.Load())
 		}
 	}
 	require.NoError(t, items.compact(ctx))
 	for _, v := range []Version{1, count / 2, count} {
-		checkScores(t, ctx, historical(t, items, v), map[string]int64{id: int64(v)})
+		checkScores(ctx, t, historical(t, items, v), map[string]int64{id: int64(v)})
 	}
 }
 
@@ -73,10 +74,10 @@ func TestVersionSuffix(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, names, int(step.want))
 		if step.want != 0 {
-			checkScores(t, ctx, historical(t, items, step.want), map[string]int64{id: int64(step.want)})
+			checkScores(ctx, t, historical(t, items, step.want), map[string]int64{id: int64(step.want)})
 		}
 	}
-	checkScores(t, ctx, historical(t, items, 11), map[string]int64{id: 10})
+	checkScores(ctx, t, historical(t, items, 11), map[string]int64{id: 10})
 }
 
 func TestVersionCleanup(t *testing.T) {
@@ -95,8 +96,8 @@ func TestVersionCleanup(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, server.ListObjects(items.key("checkpoints/")), int(root.Index.Parts)+1)
 	peer := openShards(t, server.URL())
-	checkScores(t, ctx, historical(t, peer, first), nil)
-	checkScores(t, ctx, historical(t, peer, second), nil)
+	checkScores(ctx, t, historical(t, peer, first), nil)
+	checkScores(ctx, t, historical(t, peer, second), nil)
 }
 
 type staleIndex struct {
@@ -144,7 +145,7 @@ func TestVersionIndexRace(t *testing.T) {
 	_, err := b.Version(ctx, first)
 	require.ErrorIs(t, err, ErrNotFound)
 	for v := Version(2); v <= 6; v++ {
-		checkScores(t, ctx, historical(t, b, v), nil)
+		checkScores(ctx, t, historical(t, b, v), nil)
 	}
 }
 
@@ -172,8 +173,8 @@ func TestVersionAmbiguity(t *testing.T) {
 	peer := openShards(t, server.URL())
 	require.EqualValues(t, 3, pin(t, peer))
 	require.NoError(t, peer.compact(ctx))
-	checkScores(t, ctx, historical(t, peer, first), nil)
-	checkScores(t, ctx, historical(t, peer, 2), nil)
+	checkScores(ctx, t, historical(t, peer, first), nil)
+	checkScores(ctx, t, historical(t, peer, 2), nil)
 }
 
 // Coverage is live bookkeeping. Sharing an old checkpoint must never
@@ -195,13 +196,13 @@ func TestVersionCoverage(t *testing.T) {
 	err := items.compact(ctx)
 	items.store.storage = original
 	require.ErrorIs(t, err, errInjectedCheckpointCrash)
-	checkScores(t, ctx, historical(t, items, v), map[string]int64{id: checkpointSegmentLimit - 1})
+	checkScores(ctx, t, historical(t, items, v), map[string]int64{id: checkpointSegmentLimit - 1})
 	require.NoError(t, items.compact(ctx))
 	root, _, err := items.readRoot(ctx)
 	require.NoError(t, err)
 	checkCoverageDamage(t, items, server, root, v)
 	peer := openShards(t, server.URL())
-	checkScores(t, ctx, peer, map[string]int64{id: checkpointSegmentLimit - 1})
+	checkScores(ctx, t, peer, map[string]int64{id: checkpointSegmentLimit - 1})
 	writeValues(t, peer, ctx, id, map[string]any{scoreField: 123})
 	delta := pin(t, peer)
 	require.NoError(t, peer.compact(ctx))
@@ -210,14 +211,14 @@ func TestVersionCoverage(t *testing.T) {
 		require.False(t, ok)
 	}
 	require.NoError(t, items.Refresh(ctx))
-	checkScores(t, ctx, historical(t, items, v), map[string]int64{id: checkpointSegmentLimit - 1})
-	checkScores(t, ctx, historical(t, items, delta), map[string]int64{id: 123})
+	checkScores(ctx, t, historical(t, items, v), map[string]int64{id: checkpointSegmentLimit - 1})
+	checkScores(ctx, t, historical(t, items, delta), map[string]int64{id: 123})
 	require.NoError(t, items.Unpin(ctx, v))
 	require.NoError(t, items.compact(ctx))
 	names, err := items.segmentNames(ctx)
 	require.NoError(t, err)
 	assert.Len(t, names, 1)
-	checkScores(t, ctx, historical(t, peer, delta), map[string]int64{id: 123})
+	checkScores(ctx, t, historical(t, peer, delta), map[string]int64{id: 123})
 }
 
 // Pin enough snapshots to seal the first checkpoint generation, then
@@ -247,7 +248,7 @@ func TestVersionPages(t *testing.T) {
 	a.store.storage = staleIndex{storage, key, func() { require.NoError(t, b.Unpin(ctx, 1)) }}
 	view := historical(t, a, version.PageSize)
 	a.store.storage = storage
-	checkScores(t, ctx, view, map[string]int64{row.ID(): 1})
+	checkScores(ctx, t, view, map[string]int64{row.ID(): 1})
 	_, err := a.Version(ctx, 1)
 	require.ErrorIs(t, err, ErrNotFound)
 	_, ok := server.GetObject(key)
@@ -258,16 +259,16 @@ func TestVersionPages(t *testing.T) {
 	require.NoError(t, b.compact(ctx))
 	assert.Len(t, server.ListObjects(a.key("checkpoints/")), 1)
 	again := open()
-	checkScores(t, ctx, again, map[string]int64{row.ID(): 2})
+	checkScores(ctx, t, again, map[string]int64{row.ID(): 2})
 	require.Equal(t, v+1, pin(t, again))
-	checkScores(t, ctx, view, map[string]int64{row.ID(): 1})
+	checkScores(ctx, t, view, map[string]int64{row.ID(): 1})
 }
 
 func checkCoverageDamage(t *testing.T, items *Table, server *mock.Server, root tableRoot, v Version) {
 	t.Helper()
 	ctx := t.Context()
 	require.Greater(t, root.Coverage.Parts, uint32(1))
-	m, err := items.readManifest(ctx, root.Head, keepFrames)
+	m, err := items.checkpoints().ReadManifest(ctx, root.Head, keepFrames)
 	require.NoError(t, err)
 	assert.Empty(t, m.Meta.Coverage)
 	key := items.key("checkpoints/" + root.Coverage.Part(1))
@@ -289,7 +290,7 @@ func checkPageDamage(t *testing.T, a *Table, server *mock.Server) string {
 	ctx := t.Context()
 	root, _, err := a.readRoot(ctx)
 	require.NoError(t, err)
-	c, err := a.readCatalog(ctx, root)
+	c, err := root.ReadCatalog(ctx, a.parts())
 	require.NoError(t, err)
 	require.Len(t, c.Pages, 1)
 	p := c.Pages[0]
@@ -325,7 +326,7 @@ func TestVersionPageRecovery(t *testing.T) {
 		runVersionCrash(t, server.URL(), crashPage, after)
 		peer := openShards(t, server.URL())
 		for _, v := range []Version{1, version.PageSize, version.PageSize + 1, 2 * version.PageSize} {
-			checkScores(t, ctx, historical(t, peer, v), nil)
+			checkScores(ctx, t, historical(t, peer, v), nil)
 		}
 		_, err := peer.Version(ctx, 2*version.PageSize+1)
 		require.ErrorIs(t, err, ErrNotFound)
@@ -344,7 +345,7 @@ func TestVersionPageRecovery(t *testing.T) {
 	peer := openShards(t, server.URL())
 	root, _, err := peer.readRoot(ctx)
 	require.NoError(t, err)
-	c, err := peer.readCatalog(ctx, root)
+	c, err := root.ReadCatalog(ctx, peer.parts())
 	require.NoError(t, err)
 	require.Len(t, c.Pages, 2)
 	// Only the published checkpoint, directory and two pages may remain.
@@ -353,7 +354,7 @@ func TestVersionPageRecovery(t *testing.T) {
 	require.NoError(t, peer.Unpin(ctx, version.PageSize+1))
 	assert.ErrorIs(t, items.Unpin(ctx, version.PageSize+1), ErrNotFound)
 	for _, v := range []Version{version.PageSize, version.PageSize + 2, 2*version.PageSize + 1} {
-		checkScores(t, ctx, historical(t, items, v), nil)
+		checkScores(ctx, t, historical(t, items, v), nil)
 	}
 }
 
@@ -398,7 +399,24 @@ func TestVersionMissingManifest(t *testing.T) {
 	mustRead(ctx, t, historical(t, peer, last), row.ID())
 	server.PutObject(key, part)
 	require.NoError(t, peer.compact(ctx))
-	checkScores(t, ctx, historical(t, peer, 1), before)
+	checkScores(ctx, t, historical(t, peer, 1), before)
+}
+
+func checkSleepingPins(t *testing.T, b *Table, count Version) {
+	t.Helper()
+	ctx := t.Context()
+	// A sleeping writer loads the prefix once and reuses it without loading rows.
+	remote := &chunkReads{objectStore: b.store.storage}
+	b.store.storage = remote
+	for i := range 3 {
+		require.EqualValues(t, count+Version(i)+1, pin(t, b))
+	}
+	require.False(t, b.isActive())
+	require.Equal(t, 2, remote.reads)
+	for v := count + 3; v > count; v-- {
+		require.NoError(t, b.Unpin(ctx, v))
+	}
+	b.store.storage = remote.objectStore
 }
 
 // Each edit creates a fresh segment, without any intervening checkpoint.
@@ -414,8 +432,8 @@ func TestVersionChunks(t *testing.T) {
 	}
 	a, b := open(), open()
 	hibernateTable(ctx, t, b)
-	calls := new(objectCalls)
-	monitor := &chunkReads{objectStore: countedStore{a.store.storage, calls}}
+	calls := new(storetest.Calls)
+	monitor := &chunkReads{objectStore: calls.Count(a.store.storage)}
 	a.store.storage = monitor
 	const count = 3 * version.PageSize / 2
 	var id string
@@ -430,18 +448,7 @@ func TestVersionChunks(t *testing.T) {
 	require.Zero(t, monitor.reads, "local seals should not fetch the prefix chain")
 	a.store.storage = monitor.objectStore
 	checkChunkLayout(t, a, server, calls)
-	// A sleeping writer loads the prefix once and reuses it without loading rows.
-	remote := &chunkReads{objectStore: b.store.storage}
-	b.store.storage = remote
-	for i := range 3 {
-		require.EqualValues(t, count+i+1, pin(t, b))
-	}
-	require.False(t, b.isActive())
-	require.Equal(t, 2, remote.reads)
-	for v := Version(count + 3); v > count; v-- {
-		require.NoError(t, b.Unpin(ctx, v))
-	}
-	b.store.storage = remote.objectStore
+	checkSleepingPins(t, b, count)
 	require.NoError(t, a.compact(ctx))
 	for v := Version(version.PageSize / 2); v > 0; v-- {
 		require.NoError(t, a.Unpin(ctx, v))
@@ -449,7 +456,7 @@ func TestVersionChunks(t *testing.T) {
 	require.NoError(t, a.compact(ctx))
 	peer := open()
 	for _, v := range []Version{129, 256, 257, count} {
-		checkScores(t, ctx, historical(t, peer, v), map[string]int64{id: int64(v)})
+		checkScores(ctx, t, historical(t, peer, v), map[string]int64{id: int64(v)})
 	}
 	for v := Version(count); v > version.PageSize/2; v-- {
 		require.NoError(t, peer.Unpin(ctx, v))
@@ -458,7 +465,7 @@ func TestVersionChunks(t *testing.T) {
 	peer.maintain(ctx)
 	require.Empty(t, server.ListObjects(a.key("segments/")))
 	require.Len(t, server.ListObjects(a.key("checkpoints/")), 1)
-	checkScores(t, ctx, open(), map[string]int64{id: count})
+	checkScores(ctx, t, open(), map[string]int64{id: count})
 }
 
 type chunkReads struct {
@@ -486,16 +493,16 @@ func (s interruptChunk) Create(ctx context.Context, key string, data []byte) (st
 	return s.objectStore.Create(ctx, key, data)
 }
 
-func checkChunkLayout(t *testing.T, a *Table, server *mock.Server, calls *objectCalls) {
+func checkChunkLayout(t *testing.T, a *Table, server *mock.Server, calls *storetest.Calls) {
 	t.Helper()
 	ctx := t.Context()
 	root, _, err := a.readRoot(ctx)
 	require.NoError(t, err)
 	require.Empty(t, root.Head.ID)
-	c, err := a.readCatalog(ctx, root)
+	c, err := root.ReadCatalog(ctx, a.parts())
 	require.NoError(t, err)
 	require.Len(t, c.Pages, 2)
-	require.Less(t, calls.written.Load(), int64(3*version.PageSize/2*3000))
+	require.Less(t, calls.Written.Load(), int64(3*version.PageSize/2*3000))
 	tip := c.Tail[0].Prefix
 	require.NotEmpty(t, tip.ID)
 	checkChunkDamage(t, a, server, tip)

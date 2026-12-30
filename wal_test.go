@@ -1,13 +1,11 @@
 package table
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -26,6 +24,7 @@ import (
 	column "github.com/kelindar/table/internal/schema"
 	"github.com/kelindar/table/internal/upload"
 	"github.com/kelindar/table/internal/wal"
+	"github.com/kelindar/table/internal/waltest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -33,38 +32,40 @@ import (
 // BenchmarkWALCommit measures local durable admission, excluding S3 uploads.
 func BenchmarkWALCommit(b *testing.B) {
 	for _, writers := range []int{1, 4, 16} {
-		b.Run(fmt.Sprintf("writers%d", writers), func(b *testing.B) {
-			_, bucket := testBucket(b)
-			ctx := b.Context()
-			store, err := New("s3://table-test/commit", WithBucket(bucket), WithWAL(b.TempDir()),
-				WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
-			require.NoError(b, err)
-			defer func() { assert.NoError(b, store.Close(ctx)) }()
-			items, err := store.Open(ctx, "items", testSchema())
-			require.NoError(b, err)
-			name := strings.Repeat("x", 256)
-			edit := func(row *Row) error { return row.Set("name", name) }
-			const count = 512
-			for b.Loop() {
-				var wg sync.WaitGroup
-				for range writers {
-					wg.Go(func() {
-						for range count / writers {
-							if _, r := items.Insert(ctx, edit); r.err != nil {
-								b.Error(r.err)
-								return
-							}
-						}
-					})
-				}
-				wg.Wait()
-				b.StopTimer()
-				require.NoError(b, store.Flush(ctx))
-				b.StartTimer()
-			}
-			b.ReportMetric(float64(b.N*count)/b.Elapsed().Seconds(), "writes/s")
-		})
+		b.Run(fmt.Sprintf("writers%d", writers), func(b *testing.B) { benchmarkWALCommit(b, writers) })
 	}
+}
+
+func benchmarkWALCommit(b *testing.B, writers int) {
+	_, bucket := testBucket(b)
+	ctx := b.Context()
+	store, err := New("s3://table-test/commit", WithBucket(bucket), WithWAL(b.TempDir()),
+		WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
+	require.NoError(b, err)
+	defer func() { assert.NoError(b, store.Close(ctx)) }()
+	items, err := store.Open(ctx, "items", testSchema())
+	require.NoError(b, err)
+	name := strings.Repeat("x", 256)
+	edit := func(row *Row) error { return row.Set("name", name) }
+	const count = 512
+	for b.Loop() {
+		var wg sync.WaitGroup
+		for range writers {
+			wg.Go(func() {
+				for range count / writers {
+					if _, r := items.Insert(ctx, edit); r.err != nil {
+						b.Error(r.err)
+						return
+					}
+				}
+			})
+		}
+		wg.Wait()
+		b.StopTimer()
+		require.NoError(b, store.Flush(ctx))
+		b.StartTimer()
+	}
+	b.ReportMetric(float64(b.N*count)/b.Elapsed().Seconds(), "writes/s")
 }
 
 // Use a real WAL and a local upload sink. Both tests control the order
@@ -86,77 +87,90 @@ func groupTable(t *testing.T) *Table {
 }
 
 func TestGroupCommit(t *testing.T) {
-	const score = "score"
-	for _, scenario := range []string{"success", "closed log", "same row"} {
+	for _, scenario := range []string{"success", closedLog, sameRow} {
 		t.Run(scenario, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				ctx := t.Context()
-				items := groupTable(t)
-				store := items.store
-				var id string
-				if scenario == "same row" {
-					row, _ := writeValues(t, items, ctx, "", map[string]any{score: 0})
-					id = row.ID()
-				}
-
-				// Queue all callers before the first edit, without relying on disk speed.
-				items.commandMu.Lock()
-				var wg sync.WaitGroup
-				var calls int
-				for range 3 {
-					wg.Go(func() {
-						row, receipt := items.Write(ctx, id, func(row *Row) error {
-							calls++
-							if id != "" {
-								value, ok := row.Get[int](score)
-								assert.True(t, ok)
-								return row.Set(score, value+1)
-							}
-							assert.Empty(t, items.records, "a staged row became visible before sync")
-							assert.Empty(t, items.queue, "a staged row entered the upload queue before sync")
-							assert.Zero(t, items.pending)
-							if scenario == "closed log" && calls == 3 {
-								assert.NoError(t, items.wal.Close())
-							}
-							return row.Set("name", "group")
-						})
-						if scenario == "closed log" {
-							assert.Error(t, receipt.err)
-							assert.Empty(t, row.ID())
-							assert.Nil(t, receipt.done)
-							return
-						}
-						assert.NoError(t, receipt.err)
-						assert.NotEmpty(t, row.ID())
-					})
-				}
-				synctest.Wait()
-				assert.Equal(t, int32(3), items.waiting.Load())
-				items.commandMu.Unlock()
-				wg.Wait()
-				require.Equal(t, 3, calls)
-				switch scenario {
-				case "closed log":
-					assert.Empty(t, items.records)
-					assert.Empty(t, items.queue)
-					assert.Zero(t, items.pending)
-					assert.Zero(t, items.pendingBytes)
-					assert.Zero(t, store.pending)
-					assert.Zero(t, store.pendingBytes)
-				case "same row":
-					row, err := items.Read(ctx, id)
-					require.NoError(t, err)
-					value, ok := row.Get[int](score)
-					assert.True(t, ok)
-					assert.Equal(t, 3, value)
-				default:
-					assert.Len(t, items.records, 3)
-					require.NoError(t, store.Flush(ctx))
-					assert.Zero(t, items.wal.Bytes())
-				}
-			})
+			synctest.Test(t, func(t *testing.T) { checkGroupCommit(t, scenario) })
 		})
 	}
+}
+
+const (
+	closedLog = "closed log"
+	sameRow   = "same row"
+)
+
+func checkGroupCommit(t *testing.T, scenario string) {
+	ctx := t.Context()
+	items := groupTable(t)
+	store := items.store
+	var id string
+	if scenario == sameRow {
+		row, _ := writeValues(t, items, ctx, "", map[string]any{scoreField: 0})
+		id = row.ID()
+	}
+
+	queueGroup(t, items, id, scenario)
+	switch scenario {
+	case closedLog:
+		assert.Empty(t, items.records)
+		assert.Empty(t, items.queue)
+		assert.Zero(t, items.pending)
+		assert.Zero(t, items.pendingBytes)
+		assert.Zero(t, store.pending)
+		assert.Zero(t, store.pendingBytes)
+	case sameRow:
+		row, err := items.Read(ctx, id)
+		require.NoError(t, err)
+		value, ok := row.Get[int](scoreField)
+		assert.True(t, ok)
+		assert.Equal(t, 3, value)
+	default:
+		assert.Len(t, items.records, 3)
+		require.NoError(t, store.Flush(ctx))
+		assert.Zero(t, items.wal.Bytes())
+	}
+}
+
+func queueGroup(t *testing.T, items *Table, id, scenario string) {
+	t.Helper()
+	ctx := t.Context()
+	// Queue all callers before the first edit, without relying on disk speed.
+	items.commandMu.Lock()
+	var wg sync.WaitGroup
+	var calls int
+	edit := func(row *Row) error {
+		calls++
+		if id != "" {
+			value, ok := row.Get[int](scoreField)
+			assert.True(t, ok)
+			return row.Set(scoreField, value+1)
+		}
+		assert.Empty(t, items.records, "a staged row became visible before sync")
+		assert.Empty(t, items.queue, "a staged row entered the upload queue before sync")
+		assert.Zero(t, items.pending)
+		if scenario == closedLog && calls == 3 {
+			assert.NoError(t, items.wal.Close())
+		}
+		return row.Set("name", "group")
+	}
+	for range 3 {
+		wg.Go(func() {
+			row, receipt := items.Write(ctx, id, edit)
+			if scenario == closedLog {
+				assert.Error(t, receipt.err)
+				assert.Empty(t, row.ID())
+				assert.Nil(t, receipt.done)
+				return
+			}
+			assert.NoError(t, receipt.err)
+			assert.NotEmpty(t, row.ID())
+		})
+	}
+	synctest.Wait()
+	assert.Equal(t, int32(3), items.waiting.Load())
+	items.commandMu.Unlock()
+	wg.Wait()
+	require.Equal(t, 3, calls)
 }
 
 func TestGroupAbort(t *testing.T) {
@@ -208,24 +222,6 @@ func TestGroupAbort(t *testing.T) {
 			})
 		})
 	}
-}
-
-func TestRowJSON(t *testing.T) {
-	row := Row{schema: mustFields(Schema{
-		"name":  "TEXT",
-		"score": "REAL",
-	})}
-	require.NoError(t, json.Unmarshal([]byte(`{"name":"agent","score":3.5}`), &row))
-	data, err := json.Marshal(row)
-	require.NoError(t, err)
-	assert.JSONEq(t, `{"name":"agent","score":3.5}`, string(data))
-
-	var name string
-	name, _ = row.Get[string]("name")
-	assert.Equal(t, "agent", name)
-	assert.ErrorIs(t, json.Unmarshal([]byte(`{"score":"bad"}`), &row), ErrInvalidValue)
-	name, _ = row.Get[string]("name")
-	assert.Equal(t, "agent", name)
 }
 
 func TestTableWALRecovery(t *testing.T) {
@@ -452,48 +448,50 @@ func BenchmarkRecovery(b *testing.B) {
 // Latency samples cover Insert through local WAL sync.
 func BenchmarkSustained(b *testing.B) {
 	for _, writers := range []int{1, 8, 32, 128} {
-		b.Run(fmt.Sprintf("writers%d", writers), func(b *testing.B) {
-			server, bucket := testBucket(b)
-			server.SetRequestLogging(false)
-			ctx := b.Context()
-			store, err := New("s3://table-test/sustained", WithBucket(bucket), WithWAL(b.TempDir()), WithRefreshInterval(time.Hour))
-			require.NoError(b, err)
-			defer func() { assert.NoError(b, store.Close(ctx)) }()
-			items, err := store.Open(ctx, "items", testSchema())
-			require.NoError(b, err)
-			name := strings.Repeat("x", 256)
-			edit := func(row *Row) error { return row.Set("name", name) }
-			const count = 2048
-			b.ReportAllocs()
-			var samples []time.Duration
-			for b.Loop() {
-				offset := len(samples)
-				samples = append(samples, make([]time.Duration, count)...)
-				var wg sync.WaitGroup
-				for worker := range writers {
-					wg.Go(func() {
-						for i := worker; i < count; i += writers {
-							start := time.Now()
-							_, r := items.Insert(ctx, edit)
-							samples[offset+i] = time.Since(start)
-							if r.err != nil {
-								b.Error(r.err)
-								return
-							}
-						}
-					})
-				}
-				wg.Wait()
-				require.NoError(b, store.Flush(ctx))
-			}
-			slices.Sort(samples)
-			for _, p := range []int{50, 95, 99} {
-				b.ReportMetric(float64(samples[(len(samples)-1)*p/100])/1e3, fmt.Sprintf("p%d-us", p))
-			}
-			b.ReportMetric(float64(len(samples))/b.Elapsed().Seconds(), "writes/s")
-			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(len(samples)), "ns/write")
-		})
+		b.Run(fmt.Sprintf("writers%d", writers), func(b *testing.B) { benchmarkSustained(b, writers) })
 	}
+}
+
+func benchmarkSustained(b *testing.B, writers int) {
+	server, bucket := testBucket(b)
+	server.SetRequestLogging(false)
+	ctx := b.Context()
+	store, err := New("s3://table-test/sustained", WithBucket(bucket), WithWAL(b.TempDir()), WithRefreshInterval(time.Hour))
+	require.NoError(b, err)
+	defer func() { assert.NoError(b, store.Close(ctx)) }()
+	items, err := store.Open(ctx, "items", testSchema())
+	require.NoError(b, err)
+	name := strings.Repeat("x", 256)
+	edit := func(row *Row) error { return row.Set("name", name) }
+	const count = 2048
+	b.ReportAllocs()
+	var samples []time.Duration
+	for b.Loop() {
+		offset := len(samples)
+		samples = append(samples, make([]time.Duration, count)...)
+		var wg sync.WaitGroup
+		for worker := range writers {
+			wg.Go(func() {
+				for i := worker; i < count; i += writers {
+					start := time.Now()
+					_, r := items.Insert(ctx, edit)
+					samples[offset+i] = time.Since(start)
+					if r.err != nil {
+						b.Error(r.err)
+						return
+					}
+				}
+			})
+		}
+		wg.Wait()
+		require.NoError(b, store.Flush(ctx))
+	}
+	slices.Sort(samples)
+	for _, p := range []int{50, 95, 99} {
+		b.ReportMetric(float64(samples[(len(samples)-1)*p/100])/1e3, fmt.Sprintf("p%d-us", p))
+	}
+	b.ReportMetric(float64(len(samples))/b.Elapsed().Seconds(), "writes/s")
+	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(len(samples)), "ns/write")
 }
 
 // BenchmarkOutage keeps the backlog full while failed uploads retry.
@@ -528,7 +526,7 @@ func BenchmarkOutage(b *testing.B) {
 	}
 	full := heap()
 	for b.Loop() {
-		if _, r := items.Insert(ctx, edit); r.err != ErrBackpressure {
+		if _, r := items.Insert(ctx, edit); !errors.Is(r.err, ErrBackpressure) {
 			b.Fatalf("expected backpressure, got %v", r.err)
 		}
 	}
@@ -567,19 +565,6 @@ const (
 	crashExit     = 77
 	simulationURI = "s3://table-test/simulation"
 )
-
-// Each addition has its own bit in a row's score. The sum is independent
-// of writer scheduling, and lost updates cannot hide behind a later Set.
-type scoreEdit struct {
-	ID    string
-	Delta int64
-}
-
-type simulationRound struct {
-	Before            map[string]int64
-	Blocked, Uploaded []scoreEdit
-	Compact           bool
-}
 
 func TestSimulation(t *testing.T) {
 	if dir := os.Getenv("TABLE_SIM_DIR"); dir != "" {
@@ -620,68 +605,38 @@ func TestSimulation(t *testing.T) {
 
 	// Six rounds of eight bits fit exactly in the numeric field.
 	for round := range 6 {
-		plan := planRound(rng, round, ids, model)
+		plan := waltest.Plan(rng, round, ids, model)
 		t.Logf("round %d: %d blocked, %d uploaded, checkpoint/prune=%t", round, len(plan.Blocked), len(plan.Uploaded), plan.Compact)
-		input, err := json.Marshal(plan)
-		require.NoError(t, err)
-		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSimulation$")
-		cmd.Env = append(os.Environ(), "TABLE_SIM_DIR="+dir, "TABLE_SIM_URL="+server.URL())
-		cmd.Stdin = bytes.NewReader(input)
-		output, err := cmd.CombinedOutput()
-		require.Error(t, err)
-		require.NotNil(t, cmd.ProcessState, "start writer: %v", err)
-		require.Equal(t, crashExit, cmd.ProcessState.ExitCode(), "round %d: %v\n%s", round, err, output)
-		require.NotContains(t, string(output), "DATA RACE")
-
-		// A later uploaded score includes all earlier edits to that row.
-		remote := maps.Clone(model)
-		for _, a := range plan.Blocked {
-			model[a.ID] += a.Delta
-		}
-		for _, a := range plan.Uploaded {
-			model[a.ID] += a.Delta
-			remote[a.ID] = model[a.ID]
-		}
+		crashRound(ctx, t, dir, server.URL(), plan)
+		remote := plan.Advance()
 		store, items = open("")
-		checkScores(t, ctx, items, remote)
+		checkScores(ctx, t, items, remote)
 		require.NoError(t, store.Close(ctx))
 	}
 
 	// Recover the final WAL, drain it, then verify without access to it.
 	for _, root := range []string{dir, ""} {
 		store, items = open(root)
-		checkScores(t, ctx, items, model)
+		checkScores(ctx, t, items, model)
 		require.NoError(t, store.Close(ctx))
 	}
 }
 
-func planRound(rng *rand.Rand, round int, ids []string, model map[string]int64) simulationRound {
-	// Exercise both checkpoint paths before randomizing the remaining rounds.
-	plan := simulationRound{Before: model, Compact: round == 0 || (round > 1 && rng.Intn(2) == 0)}
-	for i, id := range ids {
-		// Always leave at least one WAL-only row and one overlapping row.
-		count := 2 + rng.Intn(7)
-		split := rng.Intn(count + 1)
-		switch i {
-		case 0:
-			split = count
-		case 1:
-			split = 1
-		}
-		for j, bit := range rng.Perm(8)[:count] {
-			add := scoreEdit{id, 1 << (round*8 + bit)}
-			if j < split {
-				plan.Blocked = append(plan.Blocked, add)
-			} else {
-				plan.Uploaded = append(plan.Uploaded, add)
-			}
-		}
-	}
-
-	return plan
+func crashRound(ctx context.Context, t *testing.T, dir, url string, plan waltest.Round) {
+	t.Helper()
+	input, err := json.Marshal(plan)
+	require.NoError(t, err)
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSimulation$")
+	cmd.Env = append(os.Environ(), "TABLE_SIM_DIR="+dir, "TABLE_SIM_URL="+url)
+	cmd.Stdin = bytes.NewReader(input)
+	output, err := cmd.CombinedOutput()
+	require.Error(t, err)
+	require.NotNil(t, cmd.ProcessState, "start writer: %v", err)
+	require.Equal(t, crashExit, cmd.ProcessState.ExitCode(), "%v\n%s", err, output)
+	require.NotContains(t, string(output), "DATA RACE")
 }
 
-func checkScores(t *testing.T, ctx context.Context, items *Table, want map[string]int64) {
+func checkScores(ctx context.Context, t *testing.T, items *Table, want map[string]int64) {
 	t.Helper()
 	seen := 0
 	for row, err := range items.Each(ctx) {
@@ -697,25 +652,25 @@ func checkScores(t *testing.T, ctx context.Context, items *Table, want map[strin
 }
 
 func runSimulationRound(t *testing.T, dir string) {
-	var plan simulationRound
+	var plan waltest.Round
 	require.NoError(t, json.NewDecoder(os.Stdin).Decode(&plan))
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 	bucket := testBucketAt(os.Getenv("TABLE_SIM_URL"))
 	store := mustStore(t, simulationURI, WithBucket(bucket), WithWAL(dir), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
 	items := mustOpen(ctx, t, store, "items", nil)
-	checkScores(t, ctx, items, plan.Before)
+	checkScores(ctx, t, items, plan.Before)
 	require.NoError(t, store.Flush(ctx))
 
 	faults := &simulationStorage{objectStore: store.storage, started: make(chan struct{})}
 	store.storage = faults
-	pending := writeScores(t, ctx, items, plan.Blocked)
+	pending := writeScores(ctx, t, items, plan.Blocked)
 	select {
 	case <-faults.started:
 	case <-ctx.Done():
 		t.Fatal("first upload never started")
 	}
-	for _, r := range writeScores(t, ctx, items, plan.Uploaded) {
+	for _, r := range writeScores(ctx, t, items, plan.Uploaded) {
 		require.NoError(t, r.Wait())
 	}
 	require.GreaterOrEqual(t, faults.attempts.Load(), int32(3))
@@ -735,7 +690,7 @@ func runSimulationRound(t *testing.T, dir string) {
 	os.Exit(crashExit) // All local writes returned. Skip Close and every deferred cleanup.
 }
 
-func writeScores(t *testing.T, ctx context.Context, items *Table, edits []scoreEdit) []Receipt {
+func writeScores(ctx context.Context, t *testing.T, items *Table, edits []waltest.Edit) []Receipt {
 	t.Helper()
 	receipts := make([]Receipt, len(edits))
 	var wg sync.WaitGroup
@@ -790,7 +745,11 @@ func (s *simulationStorage) Write(ctx context.Context, key string, data []byte) 
 	return nil
 }
 
-const crashURI = "s3://table-test/group-crash"
+const (
+	crashURI       = "s3://table-test/group-crash"
+	crashLocal     = "local"
+	crashUploading = "uploading"
+)
 
 // Keep the acknowledgment ledger and the mock bucket outside the doomed process.
 func TestGroupCrash(t *testing.T) {
@@ -798,7 +757,7 @@ func TestGroupCrash(t *testing.T) {
 		runCrashWriter(t, dir)
 		return
 	}
-	for _, mode := range []string{"local", "uploading"} {
+	for _, mode := range []string{crashLocal, crashUploading} {
 		t.Run(mode, func(t *testing.T) {
 			server, bucket := testBucket(t)
 			// The mock's streaming handler rejects interrupted PUTs. Its logging
@@ -807,42 +766,7 @@ func TestGroupCrash(t *testing.T) {
 			dir := t.TempDir()
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestGroupCrash$")
-			cmd.Env = append(os.Environ(), "TABLE_CRASH_DIR="+dir, "TABLE_CRASH_URL="+server.URL(), "TABLE_CRASH_MODE="+mode)
-			var stderr bytes.Buffer
-			cmd.Stderr = &stderr
-			out, err := cmd.StdoutPipe()
-			require.NoError(t, err)
-			require.NoError(t, cmd.Start())
-			acks := make(map[string]string)
-			remote := make(map[string]string)
-			reader := bufio.NewReader(out)
-			killed := false
-			for {
-				line, err := reader.ReadString('\n')
-				if err != nil {
-					break // Ignore a partial line at the instant of the kill.
-				}
-				if strings.HasPrefix(line, "S3 ") {
-					id := strings.TrimSpace(line[3:])
-					remote[id] = acks[id]
-					continue
-				}
-				if !strings.HasPrefix(line, "ACK ") {
-					t.Log(line)
-					continue
-				}
-				id, value, _ := strings.Cut(strings.TrimSpace(line[4:]), " ")
-				acks[id] = value
-				if !killed && len(acks) >= 512 {
-					killed = cmd.Process.Kill() == nil
-				}
-			}
-			err = cmd.Wait()
-			require.True(t, killed, "writer exited before kill: %v %s", err, stderr.String())
-			require.Error(t, err)
-			require.NoError(t, ctx.Err())
-			require.NotContains(t, stderr.String(), "DATA RACE")
+			acks, remote := crashLedger(ctx, t, dir, server.URL(), mode)
 
 			// Check remote receipts before replay can repair a missing upload.
 			// Extra rows may have synced before the kill.
@@ -859,7 +783,7 @@ func TestGroupCrash(t *testing.T) {
 				}
 				require.NoError(t, store.Close(ctx))
 			}
-			if mode == "uploading" {
+			if mode == crashUploading {
 				require.NotEmpty(t, remote)
 				check("", remote)
 			}
@@ -870,10 +794,29 @@ func TestGroupCrash(t *testing.T) {
 	}
 }
 
+func crashLedger(ctx context.Context, t *testing.T, dir, url, mode string) (map[string]string, map[string]string) {
+	t.Helper()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestGroupCrash$")
+	cmd.Env = append(os.Environ(), "TABLE_CRASH_DIR="+dir, "TABLE_CRASH_URL="+url, "TABLE_CRASH_MODE="+mode)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, cmd.Start())
+	ledger := waltest.ReadLedger(out, 512, cmd.Process.Kill, t.Log)
+	err = cmd.Wait()
+	require.True(t, ledger.Killed, "writer exited before kill: %v %s", err, stderr.String())
+	require.Error(t, err)
+	require.NoError(t, ctx.Err())
+	require.NotContains(t, stderr.String(), "DATA RACE")
+	return ledger.Local, ledger.Remote
+}
+
 func runCrashWriter(t *testing.T, dir string) {
 	bucket := testBucketAt(os.Getenv("TABLE_CRASH_URL"))
+	uploading := os.Getenv("TABLE_CRASH_MODE") == crashUploading
 	interval := time.Hour
-	if os.Getenv("TABLE_CRASH_MODE") == "uploading" {
+	if uploading {
 		interval = time.Millisecond
 	}
 	store := mustStore(t, crashURI, WithBucket(bucket), WithWAL(dir), WithFlushInterval(interval))
@@ -881,30 +824,34 @@ func runCrashWriter(t *testing.T, dir string) {
 	items := mustOpen(ctx, t, store, "items", testSchema())
 	var wg sync.WaitGroup
 	for worker := range 32 {
-		wg.Go(func() {
-			for seq := range 100 {
-				value := fmt.Sprintf("%d-%d", worker, seq)
-				id := ""
-				if seq%2 == 0 {
-					id = "custom-" + value
-				}
-				row, receipt := items.Write(ctx, id, func(row *Row) error { return row.Set("name", value) })
-				if receipt.err != nil {
-					t.Error(receipt.err)
-					return
-				}
-				fmt.Println("ACK", row.ID(), value)
-				if interval == time.Millisecond && seq%32 == 0 {
-					if err := receipt.Wait(); err != nil {
-						t.Error(err)
-						return
-					}
-					fmt.Println("S3", row.ID())
-				}
-			}
-		})
+		wg.Go(func() { writeCrashRows(t, items, worker, uploading) })
 	}
 	wg.Wait()
+}
+
+func writeCrashRows(t *testing.T, items *Table, worker int, uploading bool) {
+	ctx := t.Context()
+
+	for seq := range 100 {
+		value := fmt.Sprintf("%d-%d", worker, seq)
+		id := ""
+		if seq%2 == 0 {
+			id = "custom-" + value
+		}
+		row, receipt := items.Write(ctx, id, func(row *Row) error { return row.Set("name", value) })
+		if receipt.err != nil {
+			t.Error(receipt.err)
+			return
+		}
+		fmt.Println("ACK", row.ID(), value)
+		if uploading && seq%32 == 0 {
+			if err := receipt.Wait(); err != nil {
+				t.Error(err)
+				return
+			}
+			fmt.Println("S3", row.ID())
+		}
+	}
 }
 
 func TestWALDestination(t *testing.T) {

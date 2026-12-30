@@ -8,57 +8,19 @@ import (
 	"slices"
 
 	"github.com/kelindar/table/internal/checkpoint"
-	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/version"
 )
-
-func (t *Table) readCatalog(ctx context.Context, root tableRoot) (version.Catalog, error) {
-	if root.Index.ID == "" {
-		return version.Catalog{}, nil
-	}
-	data, err := t.readParts(ctx, root.Index)
-	if err != nil {
-		return version.Catalog{}, err
-	}
-	var c version.Catalog
-	if err := codec.Unpack(version.HistoryTag, data, &c); err != nil {
-		return version.Catalog{}, err
-	}
-	if !c.Valid(uint64(root.Last)) {
-		return version.Catalog{}, ErrInvalidSegment
-	}
-	return c, nil
-}
-
-// Page ranges remain stable even when the last pin in a page is released.
-func (t *Table) readPage(ctx context.Context, c version.Catalog, i int) (version.Groups, error) {
-	if i == len(c.Pages) {
-		return c.Tail, nil
-	}
-	data, err := t.readParts(ctx, c.Pages[i].Data)
-	if err != nil {
-		return nil, err
-	}
-	var pins version.Groups
-	if err := codec.Unpack(version.PageTag, data, &pins); err != nil {
-		return nil, err
-	}
-	if !c.ValidPage(i, pins) {
-		return nil, ErrInvalidSegment
-	}
-	return pins, nil
-}
 
 // Pin can seal one page. Unpin can replace or empty one.
 type pageChange struct{ before, after, chunk checkpoint.Pointer }
 
 func (t *Table) discardProposal(ctx context.Context, change pageChange) {
-	t.discardParts(ctx, change.after)
-	t.discardParts(ctx, change.chunk)
+	t.parts().Discard(ctx, change.after)
+	t.parts().Discard(ctx, change.chunk)
 }
 
 func (t *Table) updateIndex(ctx context.Context, root *tableRoot, remove Version, change *pageChange) error {
-	c, err := t.readCatalog(ctx, *root)
+	c, err := root.ReadCatalog(ctx, t.parts())
 	if err != nil {
 		return err
 	}
@@ -76,7 +38,7 @@ func (t *Table) updateIndex(ctx context.Context, root *tableRoot, remove Version
 	}
 	root.Index = checkpoint.Pointer{}
 	if len(c.Pages)+len(c.Tail) > 0 {
-		root.Index, err = t.writeParts(ctx, version.HistoryTag, c)
+		root.Index, err = t.parts().Write(ctx, version.HistoryTag, c)
 	}
 	return err
 }
@@ -89,7 +51,7 @@ func (t *Table) appendPin(ctx context.Context, c *version.Catalog, root *tableRo
 	last := c.Latest(root.Head)
 	seal := c.Full()
 	if seal {
-		change.after, err = t.writeParts(ctx, version.PageTag, c.Tail)
+		change.after, err = t.parts().Write(ctx, version.PageTag, c.Tail)
 		if err != nil {
 			return err
 		}
@@ -98,7 +60,7 @@ func (t *Table) appendPin(ctx context.Context, c *version.Catalog, root *tableRo
 	prefix := last.Prefix
 	// Freeze long prefixes once. Subsequent pages store only deltas.
 	if seal && len(last.Segments) > version.PageSize/8 {
-		change.chunk, err = t.writeParts(ctx, version.ChunkTag, version.Chunk{Previous: last.Prefix, Segments: last.Segments})
+		change.chunk, err = t.parts().Write(ctx, version.ChunkTag, version.Chunk{Previous: last.Prefix, Segments: last.Segments})
 		if err != nil {
 			return err
 		}
@@ -121,71 +83,46 @@ const idlePrefixLimit = 4096
 // A checkpoint cannot lose an uncovered segment without advancing the
 // root. Refuse to publish a snapshot missing part of its common prefix.
 func (t *Table) withoutPrefix(ctx context.Context, last version.Generation, p checkpoint.Pointer, names []string) ([]string, error) {
-	cached := t.prefix
-	if cached.Head != p {
-		// A local seal already has the delta. Only a foreign prefix needs I/O.
-		segments := cached.Segments
-		if cached.Head != last.Prefix {
-			var err error
-			segments, err = t.readPrefix(ctx, last.Prefix, nil)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if p != last.Prefix {
-			segments = append(segments, last.Segments...)
-		}
-		slices.Sort(segments)
-		cached = snapshot{p, segments}
-		if len(segments) <= idlePrefixLimit || t.isActive() {
-			t.prefix = cached
-		} else {
-			t.prefix = snapshot{}
-		}
+	covered, err := t.prefixSegments(ctx, last, p)
+	if err != nil {
+		return nil, err
 	}
-	rest := version.ExcludeNames(names, cached.Segments)
-	if len(names)-len(rest) != len(cached.Segments) {
+	rest := version.ExcludeNames(names, covered)
+	if len(names)-len(rest) != len(covered) {
 		return nil, fmt.Errorf("table: missing segment from version prefix: %w", fs.ErrNotExist)
 	}
 	return rest, nil
 }
 
-// Mark each shared prefix once per collection. A historical open always
-// reads the chain from storage and never touches the live writer's cache.
-func (t *Table) readPrefix(ctx context.Context, p checkpoint.Pointer, live map[string]int) ([]string, error) {
-	var names []string
-	seen := make(map[string]bool)
-	for p.ID != "" {
-		if seen[p.ID] {
-			return nil, ErrInvalidSegment
-		}
-		if live[p.ID] != 0 {
-			break
-		}
-		seen[p.ID] = true
-		data, err := t.readParts(ctx, p)
+func (t *Table) prefixSegments(ctx context.Context, last version.Generation, p checkpoint.Pointer) ([]string, error) {
+	if t.prefix.Head == p {
+		return t.prefix.Segments, nil
+	}
+	// A local seal already has the delta. Only a foreign prefix needs I/O.
+	segments := t.prefix.Segments
+	if t.prefix.Head != last.Prefix {
+		var err error
+		segments, err = version.ReadPrefix(ctx, t.parts(), last.Prefix, nil)
 		if err != nil {
 			return nil, err
 		}
-		var chunk version.Chunk
-		if err := codec.Unpack(version.ChunkTag, data, &chunk); err != nil {
-			return nil, err
-		}
-		if !version.ValidParts(chunk.Previous) || len(chunk.Segments) == 0 || !version.ValidNames(chunk.Segments) {
-			return nil, ErrInvalidSegment
-		}
-		if live != nil {
-			live[p.ID] = int(p.Parts)
-		}
-		names = append(names, chunk.Segments...)
-		p = chunk.Previous
 	}
-	return names, nil
+	if p != last.Prefix {
+		segments = append(segments, last.Segments...)
+	}
+	slices.Sort(segments)
+
+	if len(segments) <= idlePrefixLimit || t.isActive() {
+		t.prefix = snapshot{p, segments}
+	} else {
+		t.prefix = snapshot{}
+	}
+	return segments, nil
 }
 
 func (t *Table) releasePin(ctx context.Context, c *version.Catalog, v Version, change *pageChange) error {
 	i := c.Locate(uint64(v))
-	pins, err := t.readPage(ctx, *c, i)
+	pins, err := c.ReadPage(ctx, t.parts(), i)
 	if err != nil {
 		return err
 	}
@@ -198,7 +135,7 @@ func (t *Table) releasePin(ctx context.Context, c *version.Catalog, v Version, c
 	if !rewrite {
 		return nil
 	}
-	change.after, err = t.writeParts(ctx, version.PageTag, pins)
+	change.after, err = t.parts().Write(ctx, version.PageTag, pins)
 	c.Pages[i].Data = change.after
 	return err
 }

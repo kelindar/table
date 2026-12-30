@@ -143,9 +143,5 @@ func (t *Table) trimWAL(minBytes int64) error {
 			keep = pos
 		}
 	}
-	err := t.wal.Trim(keep, minBytes)
-	if err != nil {
-		t.lastError = err
-	}
-	return err
+	return t.wal.Trim(keep, minBytes)
 }

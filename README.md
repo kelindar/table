@@ -299,7 +299,7 @@ To migrate older `VECTOR8`, `VECTOR32` or `VECTOR` columns, export the
 decoded vectors with the previous release. After upgrading, insert them
 into a new table using the format you want.
 
-If your model implements [`Embedder`](options.go), pass
+If your model implements [`Embedder`](store.go), pass
 `table.WithEmbedder(model)` when opening the store. You can then search
 with text, for example `descriptions.Find(ctx, "embedding", "time travel")`.
 Use the same model that produced the stored vectors.
@@ -498,7 +498,7 @@ traffic and `go run . cost` for storage and request counts.
 Use `go run . list` to find benchmarks or `go run . all` to include
 the Go benchmarks and SQLite comparisons.
 
-[Go reference](https://pkg.go.dev/github.com/kelindar/table) · [Store options](options.go)
+[Go reference](https://pkg.go.dev/github.com/kelindar/table) · [Store options](store.go)
 
 ## License
 

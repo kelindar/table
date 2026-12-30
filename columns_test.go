@@ -112,7 +112,7 @@ func TestColumnChurn(t *testing.T) {
 	require.Len(t, tbl.columns.Pages, 1)
 	for i := range blockRows + 20 {
 		id := fmt.Sprintf("row-%04d", i%blockRows)
-		require.NoError(t, tbl.apply(mutation{ID: id, Field: scoreField, Value: cell{Type: tbl.fields[scoreField].Kind, Number: float64(i + 1)}, Stamp: stamp{Physical: int64(i + 2), Actor: "edit"}}))
+		require.NoError(t, tbl.apply(mutation{ID: id, Field: scoreField, Value: cell{Type: tbl.fields[scoreField].Kind, Number: float64(i + 1)}, Stamp: stamp{Physical: int64(i + 2), Actor: editActor}}))
 	}
 	seen := map[string]bool{}
 	for r, err := range tbl.Each(ctx) {
@@ -124,27 +124,33 @@ func TestColumnChurn(t *testing.T) {
 	require.Len(t, tbl.columns.Pages, 1)
 }
 
+func vectorFixture(b *testing.B, w codec.Vector, decl string, dims, n int) (*Table, []float32) {
+	b.Helper()
+	if n < 10 {
+		b.Fatal("vector search needs at least 10 rows")
+	}
+	tbl := &Table{store: &Store{started: time.Now()}, fields: mustFields(Schema{"v": decl}), records: make(map[string]recordState, n)}
+	stamps := testFields(map[string]stamp{"v": {Physical: 1, Actor: "vector-bench"}})
+	v := make([]float32, dims)
+	for i := range n {
+		for j := range v {
+			v[j] = float32((i*137+j*37)%997) / 997
+		}
+		packed, ok := w.Encode(v, dims)
+		require.True(b, ok)
+		data := []byte(packed)
+		tbl.records[strconv.Itoa(i)] = recordState{Exists: true, Fields: stamps, Payload: codec.Compress(codec.JoinRow([]byte(`{"v":0}`), data))}
+	}
+	return tbl, v
+}
+
 func BenchmarkColumnFind(b *testing.B) {
 	const dims = 768
 	for _, w := range []codec.Vector{4, 8, 16} {
 		decl := fmt.Sprintf("VECTOR%d(%d)", w, dims)
 		b.Run(decl, func(b *testing.B) {
 			for _, n := range []int{1024, benchmarkSize(b, "TABLE_BENCH_VECTORS", 16384)} {
-				if n < 10 {
-					b.Fatal("vector search needs at least 10 rows")
-				}
-				tbl := &Table{store: &Store{started: time.Now()}, fields: mustFields(Schema{"v": decl}), records: make(map[string]recordState, n)}
-				stamps := testFields(map[string]stamp{"v": {Physical: 1, Actor: "vector-bench"}})
-				v := make([]float32, dims)
-				for i := range n {
-					for j := range v {
-						v[j] = float32((i*137+j*37)%997) / 997
-					}
-					packed, ok := w.Encode(v, dims)
-					require.True(b, ok)
-					data := []byte(packed)
-					tbl.records[strconv.Itoa(i)] = recordState{Exists: true, Fields: stamps, Payload: codec.Compress(codec.JoinRow([]byte(`{"v":0}`), data))}
-				}
+				tbl, v := vectorFixture(b, w, decl, dims, n)
 				for _, mode := range []string{"rows", "columns"} {
 					if mode == "columns" {
 						tbl.initColumns()
@@ -155,6 +161,29 @@ func BenchmarkColumnFind(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func checkColumnVectors(t *testing.T, tbl *Table, id string, rr *RowReader) {
+	t.Helper()
+	ctx := t.Context()
+	for _, field := range []string{"v", "v8", "v16"} {
+		p, ok := rr.Get[simd.Packed](field)
+		require.True(t, ok)
+		require.NotEmpty(t, p.Data)
+		xs, ok := rr.Get[[]float32](field)
+		require.True(t, ok)
+		require.InDelta(t, 1, xs[0], 0.01)
+		found := false
+		for m, err := range tbl.Find(ctx, field, []float32{1, 0}) {
+			require.NoError(t, err)
+			require.Equal(t, id, m.ID())
+			title, _ := m.Get[string](residualName)
+			require.Equal(t, "雪", title)
+			found = true
+			break
+		}
+		require.True(t, found)
 	}
 }
 
@@ -181,24 +210,7 @@ func checkColumnRow(t *testing.T, tbl *Table, id string, want []byte) {
 	dst := make([]any, 2)
 	rr.Project(map[string]int{"n": 0, residualName: 1}, dst)
 	require.Equal(t, []any{n, "雪"}, dst)
-	for _, field := range []string{"v", "v8", "v16"} {
-		p, ok := rr.Get[simd.Packed](field)
-		require.True(t, ok)
-		require.NotEmpty(t, p.Data)
-		xs, ok := rr.Get[[]float32](field)
-		require.True(t, ok)
-		require.InDelta(t, 1, xs[0], 0.01)
-		found := false
-		for m, err := range tbl.Find(ctx, field, []float32{1, 0}) {
-			require.NoError(t, err)
-			require.Equal(t, id, m.ID())
-			title, _ := m.Get[string](residualName)
-			require.Equal(t, "雪", title)
-			found = true
-			break
-		}
-		require.True(t, found)
-	}
+	checkColumnVectors(t, tbl, id, &rr)
 	count := 0
 	for m, err := range tbl.Find(ctx, residualName, "雪") {
 		require.NoError(t, err)

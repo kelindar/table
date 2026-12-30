@@ -15,6 +15,23 @@ import (
 // ErrTooLarge reports an object exceeding the configured byte limit.
 var ErrTooLarge = errors.New("table: value too large")
 
+// Bucket provides the operations needed to publish immutable objects.
+type Bucket interface {
+	Read(context.Context, string) ([]byte, error)
+	Create(context.Context, string, []byte) (string, bool, error)
+	Delete(context.Context, string) error
+}
+
+// Objects is the table storage contract. Reads return owned bytes, and
+// writes borrow their payload only until the call returns.
+type Objects interface {
+	Bucket
+	ReadVersion(context.Context, string) ([]byte, string, error)
+	List(context.Context, string) ([]fs.DirEntry, error)
+	Write(context.Context, string, []byte) error
+	Replace(context.Context, string, string, []byte) (string, bool, error)
+}
+
 // New creates an object store with a positive encoded-object byte limit.
 func New(bucket *s3.Bucket, maxObjectBytes int64) *Store {
 	return &Store{Requests: new(Requests), bucket: bucket, maxObjectBytes: maxObjectBytes}

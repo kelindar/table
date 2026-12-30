@@ -1,4 +1,4 @@
-// Package version manages immutable table history metadata without storage I/O.
+// Package version manages immutable table history metadata.
 package version
 
 import (

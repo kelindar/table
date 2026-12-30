@@ -2,17 +2,27 @@ package table
 
 import (
 	"context"
+	"encoding/json"
 	"encoding/json/jsontext"
+	"errors"
 	"fmt"
+	"io/fs"
+	"maps"
 	"math"
+	"os"
+	"path"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/row"
 	column "github.com/kelindar/table/internal/schema"
+	"github.com/kelindar/table/internal/storetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -361,4 +371,509 @@ func TestSchemaCorruption(t *testing.T) {
 	invalidSchema := mustPackSchema(t, Schema{})
 	_, _, err = decodeSchemaObject(invalidSchema)
 	assert.ErrorIs(t, err, ErrInvalidSchema)
+}
+
+func TestStorageSchemaObjects(t *testing.T) {
+	server, bucket := testBucket(t)
+	ctx := context.Background()
+	schema := testSchema()
+	valid := mustPackSchema(t, schema)
+	server.PutObject("schema/tables/items/schema.bin", valid)
+	store := mustStore(t, "s3://table-test/schema", WithBucket(bucket))
+	table := mustOpen(ctx, t, store, "items", nil)
+	assert.Equal(t, "items", table.ID())
+
+	bad := mustPackSchema(t, schema)
+	bad[10]++
+	server.PutObject("bad/tables/items/schema.bin", bad)
+	badStore := mustStore(t, "s3://table-test/bad", WithBucket(bucket))
+	_, err := badStore.Open(ctx, "items", schema)
+	assert.Error(t, err)
+	data, err := badStore.storage.Read(ctx, badStore.key("items", "schema.bin"))
+	require.NoError(t, err)
+	assert.Equal(t, bad, data)
+
+	assert.NoError(t, store.Close(ctx))
+}
+
+func TestStorageSchemaPath(t *testing.T) {
+	server, bucket := testBucket(t)
+	ctx := context.Background()
+	schema := testSchema()
+	data := mustPackSchema(t, schema)
+	server.PutObject("listing/tables/items/schemas/schema.bin", data)
+	server.PutObject("listing/tables/items/schemas/nested/file.bin", data)
+	store := mustStore(t, "s3://table-test/listing", WithBucket(bucket))
+	_, err := store.Open(ctx, "items", nil)
+	assert.ErrorIs(t, err, ErrNotFound)
+	server.PutObject("listing/tables/items/schema.bin", data)
+	table := mustOpen(ctx, t, store, "items", nil)
+	assert.Equal(t, schema, table.Schema())
+
+	entries, err := fs.ReadDir(bucket, path.Join("listing", "tables", "items", "schemas"))
+	require.NoError(t, err)
+	assert.NotEmpty(t, entries)
+	assert.NoError(t, store.Close(ctx))
+}
+
+// Frozen S3 objects captured with the released writers. v0.7.0 upgraded a
+// v0.1.0 dataset, while v0.7.1 created a new table.
+func TestReleasedStorage(t *testing.T) {
+	for _, release := range []string{"v0.7.0", "v0.7.1"} {
+		t.Run(release, func(t *testing.T) {
+			checkReleasedStorage(t, release)
+		})
+	}
+}
+
+func checkReleasedStorage(t *testing.T, release string) {
+	t.Helper()
+	var fixture struct {
+		Objects map[string][]byte
+		Scores  map[string]int64
+		ID      string
+	}
+	data, err := os.ReadFile("testdata/" + release + ".json")
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(data, &fixture))
+	ctx := t.Context()
+	server, _ := testBucket(t)
+	server.SetRequestLogging(false)
+	for key, data := range fixture.Objects {
+		server.PutObject(key, data)
+	}
+	deleted := maps.Clone(fixture.Scores)
+	delete(deleted, fixture.ID)
+	live := maps.Clone(fixture.Scores)
+	live[fixture.ID] = 777
+	check := func(items *Table) {
+		t.Helper()
+		checkScores(ctx, t, items, live)
+		first := historical(t, items, 1)
+		checkScores(ctx, t, first, fixture.Scores)
+		// The migrated dataset includes a separate name edit before the first pin.
+		for _, view := range []*Table{first, items} {
+			row, err := view.Read(ctx, fixture.ID)
+			require.NoError(t, err)
+			name, ok := row.Get[string]("name")
+			require.Equal(t, release == "v0.7.0", ok)
+			if ok {
+				require.Equal(t, "original", name)
+			}
+		}
+		_, err := items.Version(ctx, 2)
+		require.ErrorIs(t, err, ErrNotFound)
+		checkScores(ctx, t, historical(t, items, 3), deleted)
+	}
+	items := openShards(t, server.URL())
+	require.Zero(t, items.store.Stats().Puts)
+	check(items)
+	require.Equal(t, Version(4), pin(t, items))
+	require.NoError(t, items.compact(ctx))
+	reopened := openShards(t, server.URL())
+	check(reopened)
+	checkScores(ctx, t, historical(t, reopened, 4), live)
+}
+
+func TestOldMetadata(t *testing.T) {
+	const schemaKey, rootKey = "schema.bin", "checkpoint.bin"
+	for _, tc := range []struct {
+		key string
+		tag byte
+	}{
+		{schemaKey, 1}, {schemaKey, 6}, {schemaKey, 17},
+		{rootKey, 4}, {rootKey, 6}, {rootKey, 8}, {rootKey, 11},
+	} {
+		t.Run(fmt.Sprintf("%s/%d", tc.key, tc.tag), func(t *testing.T) {
+			server, bucket := testBucket(t)
+			store := mustStore(t, "s3://table-test/old", WithBucket(bucket))
+			defer func() { assert.NoError(t, store.Close(t.Context())) }()
+			server.PutObject(store.key("items", schemaKey), mustPackSchema(t, testSchema()))
+			data, err := codec.Pack(tc.tag, "old")
+			require.NoError(t, err)
+			key := store.key("items", tc.key)
+			server.PutObject(key, data)
+			_, err = store.Open(t.Context(), "items", nil)
+			require.ErrorContains(t, err, "v0.7.1")
+			data[len(data)-1]++
+			server.PutObject(key, data)
+			_, err = store.Open(t.Context(), "items", nil)
+			require.Error(t, err)
+			assert.NotContains(t, err.Error(), "v0.7.1")
+			assert.Zero(t, store.Stats().Puts)
+			assert.Zero(t, store.Stats().Deletes)
+		})
+	}
+}
+
+func TestDiscovery(t *testing.T) {
+	ctx := t.Context()
+	_, bucket := testBucket(t)
+	const location = "s3://table-test/discovery"
+	writer := mustStore(t, location, WithBucket(bucket))
+	t.Cleanup(func() { assert.NoError(t, writer.Close(context.Background())) })
+	reader := mustStore(t, location, WithBucket(bucket))
+	t.Cleanup(func() { assert.NoError(t, reader.Close(context.Background())) })
+	for _, id := range []string{"z", "a"} {
+		mustOpen(ctx, t, writer, id, testSchema())
+	}
+	for _, key := range []string{"file", "partial/orphan"} {
+		require.NoError(t, writer.storage.Write(ctx, writer.key("", key), []byte("ignored")))
+	}
+	names, err := reader.Tables(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a", "z"}, names)
+	defs, err := reader.Schemas(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]Schema{"a": testSchema(), "z": testSchema()}, defs)
+	clear(defs["z"])
+	again, err := reader.Schemas(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, testSchema(), again["z"])
+
+	require.NoError(t, writer.storage.Write(ctx, writer.key("broken", "schema.bin"), []byte("bad")))
+	partial, err := reader.Schemas(ctx)
+	require.Error(t, err)
+	assert.Nil(t, partial)
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = reader.Tables(canceled)
+	assert.ErrorIs(t, err, context.Canceled)
+	require.NoError(t, reader.Close(ctx))
+	_, err = reader.Tables(ctx)
+	assert.ErrorIs(t, err, ErrClosed)
+}
+
+const otherField = "other"
+
+func TestStoreOpen(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		test func(*testing.T)
+	}{
+		{name: "existing", test: testStoreOpen},
+		{name: "branches", test: testStoreOpenBranches},
+	} {
+		t.Run(tc.name, tc.test)
+	}
+}
+
+func testStoreOpen(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx := context.Background()
+	store := mustStore(t, "s3://table-test/open", WithBucket(bucket))
+	t.Cleanup(func() { assert.NoError(t, store.Close(ctx)) })
+	_, err := store.Open(ctx, "items", nil)
+	assert.ErrorIs(t, err, ErrNotFound)
+	assert.Empty(t, store.tables)
+
+	schema := testSchema()
+	created := mustOpen(ctx, t, store, "items", schema)
+	schema[nameField] = realType
+	assert.Equal(t, testSchema(), created.Schema())
+	again := mustOpen(ctx, t, store, "items", testSchema())
+	assert.Same(t, created, again)
+	opened := mustOpen(ctx, t, store, "items", nil)
+	assert.Same(t, created, opened)
+
+	reader := mustStore(t, "s3://table-test/open", WithBucket(bucket))
+	t.Cleanup(func() { assert.NoError(t, reader.Close(ctx)) })
+	_, err = reader.Open(ctx, "items", Schema{otherField: textType})
+	assert.ErrorIs(t, err, ErrInvalidSchema)
+	_, err = reader.Open(ctx, "items", schema)
+	assert.ErrorIs(t, err, ErrInvalidSchema)
+	assert.Empty(t, reader.tables)
+	loaded := mustOpen(ctx, t, reader, "items", testSchema())
+	assert.Equal(t, created.Schema(), loaded.Schema())
+}
+
+func TestStoreValidation(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx := context.Background()
+	_, err := New("invalid")
+	assert.Error(t, err)
+	store := mustStore(t, "s3://table-test/prefix", WithBucket(bucket))
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = store.Open(canceled, "items", testSchema())
+	assert.ErrorIs(t, err, context.Canceled)
+	_, err = store.Open(canceled, "items", nil)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.ErrorIs(t, store.Flush(canceled), context.Canceled)
+
+	for _, id := range []string{"", ".", "..", "a/b"} {
+		_, err = store.Open(ctx, id, testSchema())
+		assert.ErrorIs(t, err, ErrInvalidID)
+	}
+	_, err = store.Open(ctx, "items", Schema{})
+	assert.ErrorIs(t, err, ErrInvalidSchema)
+	_, err = store.Open(ctx, "items", Schema{nameField: ""})
+	assert.ErrorIs(t, err, ErrInvalidSchema)
+	assert.Empty(t, store.tables)
+	_, err = store.Open(ctx, "items", nil)
+	assert.ErrorIs(t, err, ErrNotFound)
+	created := mustOpen(ctx, t, store, "items", testSchema())
+	opened := mustOpen(ctx, t, store, "items", nil)
+	assert.Same(t, created, opened)
+
+	store.state.Store(storeClosing)
+	_, err = store.Open(ctx, "other", testSchema())
+	assert.ErrorIs(t, err, ErrClosed)
+	_, err = store.Open(ctx, "other", nil)
+	assert.ErrorIs(t, err, ErrClosed)
+	store.state.Store(storeOpen)
+	require.NoError(t, store.Close(ctx))
+	_, err = store.Open(ctx, "items", nil)
+	assert.ErrorIs(t, err, ErrClosed)
+	assert.ErrorIs(t, store.Flush(ctx), ErrClosed)
+	assert.NoError(t, store.Close(ctx))
+}
+
+func testStoreOpenBranches(t *testing.T) {
+	server, bucket := testBucket(t)
+	ctx := context.Background()
+	store := mustStore(t, "s3://table-test/open-branches", WithBucket(bucket))
+	table := mustOpen(ctx, t, store, "items", testSchema())
+	otherSchema := Schema{otherField: textType}
+	server.PutObject(store.key("items", "schema.bin"), mustPackSchema(t, otherSchema))
+	_, err := store.Open(ctx, "items", nil)
+	assert.ErrorIs(t, err, ErrInvalidSchema)
+
+	closing := mustStore(t, "s3://table-test/closing", WithBucket(bucket))
+	closing.state.Store(storeClosing)
+	_, err = closing.Open(ctx, "items", nil)
+	assert.ErrorIs(t, err, ErrClosed)
+	assert.NoError(t, closing.Close(ctx))
+
+	assert.NoError(t, store.Close(ctx))
+	assert.NotNil(t, table)
+}
+
+func TestCloseDuringOpen(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	writer := mustStore(t, "s3://table-test/close-during-open", WithBucket(bucket))
+	mustOpen(ctx, t, writer, "items", testSchema())
+	require.NoError(t, writer.Close(ctx))
+
+	store := mustStore(t, "s3://table-test/close-during-open", WithBucket(bucket), WithRefreshInterval(time.Millisecond))
+	barrier := &checkpointListBarrier{objectStore: store.storage, entered: make(chan struct{}), release: make(chan struct{})}
+	store.storage = barrier
+	opened := make(chan error, 1)
+	go func() {
+		_, err := store.Open(ctx, "items", nil)
+		opened <- err
+	}()
+	select {
+	case <-barrier.entered:
+	case <-ctx.Done():
+		t.Fatal("Open did not reach refresh")
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- store.Close(ctx) }()
+	assert.Eventually(t, func() bool { return store.state.Load() == storeClosing }, time.Second, time.Millisecond)
+	select {
+	case err := <-closed:
+		t.Fatalf("Close returned before initialization finished: %v", err)
+	default:
+	}
+	close(barrier.release)
+	require.NoError(t, <-opened)
+	require.NoError(t, <-closed)
+	assert.Contains(t, store.tables, "items")
+	assert.Equal(t, storeClosed, store.state.Load())
+}
+
+func TestParallelOpen(t *testing.T) {
+	const shared = "items"
+	barrier := storetest.NewBarrier(2)
+	_, bucket := storetest.Bucket(t, barrier.Handle)
+	s := mustStore(t, "s3://table-test/parallel-open", WithBucket(bucket), WithWAL(t.TempDir()))
+	defer func() { assert.NoError(t, s.Close(t.Context())) }()
+	release := sync.OnceFunc(func() { close(barrier.Release) })
+	defer release()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	results := make(chan error, 2)
+	for _, id := range []string{"users", shared} {
+		go func() { _, err := s.Open(ctx, id, testSchema()); results <- err }()
+	}
+	for range 2 {
+		select {
+		case <-barrier.Arrived:
+		case err := <-results:
+			t.Fatalf("Open ended before both creates started: %v", err)
+		case <-ctx.Done():
+			t.Fatal("unrelated table opens blocked each other")
+		}
+	}
+	wait, stop := context.WithTimeout(ctx, 10*time.Millisecond)
+	defer stop()
+	_, err := s.Open(wait, shared, nil)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	release()
+	for range 2 {
+		require.NoError(t, <-results)
+	}
+	again := mustOpen(ctx, t, s, shared, nil)
+	tables, err := s.snapshot(ctx)
+	require.NoError(t, err)
+	require.Len(t, tables, 2)
+	assert.True(t, tables[0] == again || tables[1] == again)
+}
+
+type schemaReads struct {
+	objectStore
+	release chan struct{}
+	data    []byte
+	calls   atomic.Int32
+}
+
+func (r *schemaReads) ReadVersion(ctx context.Context, _ string) ([]byte, string, error) {
+	r.calls.Add(1)
+	select {
+	case <-ctx.Done():
+		return nil, "", ctx.Err()
+	case <-r.release:
+		return r.data, "", nil
+	}
+}
+
+func TestSharedOpen(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		schema Schema
+		cancel bool
+		want   error
+		reads  int32
+	}{
+		{"matching", testSchema(), false, nil, 1},
+		{"different", Schema{otherField: textType}, false, ErrInvalidSchema, 1},
+		{"retry", nil, true, nil, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const id = "cached"
+				schema := testSchema()
+				defs := mustFields(schema)
+				table := &Table{schema: schema, fields: defs, hash: schemaHash(schema)}
+				reads := &schemaReads{release: make(chan struct{}), data: mustPackSchema(t, schema)}
+				s := &Store{storage: reads, tables: map[string]*Table{id: table}, opening: make(map[string]*openWait)}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				first := make(chan error, 1)
+				go func() { _, err := s.Open(ctx, id, nil); first <- err }()
+				synctest.Wait()
+				second := make(chan error, 1)
+				go func() {
+					got, err := s.Open(t.Context(), id, tc.schema)
+					if err == nil {
+						assert.Same(t, table, got)
+					}
+					second <- err
+				}()
+				synctest.Wait()
+				if tc.cancel {
+					cancel()
+					assert.ErrorIs(t, <-first, context.Canceled)
+				}
+				close(reads.release)
+				if !tc.cancel {
+					assert.NoError(t, <-first)
+				}
+				assert.ErrorIs(t, <-second, tc.want)
+				assert.Equal(t, tc.reads, reads.calls.Load())
+				assert.Empty(t, s.opening)
+			})
+		})
+	}
+}
+
+func TestValidateID(t *testing.T) {
+	for _, id := range []string{"", ".", "..", "a/b", `a\b`} {
+		assert.ErrorIs(t, validateID(id), ErrInvalidID)
+	}
+	assert.NoError(t, validateID("row-1"))
+}
+
+type openResult struct {
+	table *Table
+	err   error
+}
+
+func raceOpen(t *testing.T, other Schema) ([]*Store, <-chan openResult) {
+	t.Helper()
+	barrier := storetest.NewBarrier(0)
+	_, bucket := storetest.Bucket(t, barrier.Handle)
+	stores := make([]*Store, 2)
+	for i := range stores {
+		var err error
+		stores[i], err = New("s3://table-test/atomic", WithBucket(bucket))
+		require.NoError(t, err)
+	}
+
+	results := make(chan openResult, 2)
+	for i, store := range stores {
+		schema := testSchema()
+		if i == 1 {
+			schema = other
+		}
+		go func(store *Store, schema Schema) {
+			table, err := store.Open(context.Background(), "items", schema)
+			results <- openResult{table: table, err: err}
+		}(store, schema)
+	}
+
+	for range 2 {
+		select {
+		case <-barrier.Arrived:
+		case <-time.After(5 * time.Second):
+			t.Fatal("both creators did not reach conditional write")
+		}
+	}
+	close(barrier.Release)
+
+	return stores, results
+}
+
+func TestOpenAtomic(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		schema Schema
+		opened int
+	}{
+		{name: "matching", schema: testSchema(), opened: 2},
+		{name: "conflicting", schema: Schema{"other": textType}, opened: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stores, results := raceOpen(t, tc.schema)
+			var opened, mismatched int
+			for range 2 {
+				got := <-results
+				switch {
+				case got.err == nil:
+					opened++
+					assert.NotNil(t, got.table)
+				case errors.Is(got.err, ErrInvalidSchema):
+					mismatched++
+					assert.Nil(t, got.table)
+				default:
+					t.Errorf("Open returned %v", got.err)
+				}
+			}
+			assert.Equal(t, tc.opened, opened)
+			assert.Equal(t, 2-tc.opened, mismatched)
+			stored, _, err := stores[0].readSchema(context.Background(), "items")
+			require.NoError(t, err)
+			for _, store := range stores {
+				for _, table := range store.tables {
+					assert.Equal(t, stored, table.Schema())
+					assert.Equal(t, schemaHash(stored), table.hash)
+				}
+				assert.NoError(t, store.Close(context.Background()))
+			}
+		})
+	}
 }

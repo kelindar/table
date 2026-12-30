@@ -2,14 +2,74 @@ package table
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"time"
 
+	"github.com/kelindar/table/internal/identity"
+	segments "github.com/kelindar/table/internal/segment"
 	"github.com/kelindar/table/internal/upload"
 	"github.com/kelindar/table/internal/wait"
 	"github.com/kelindar/table/internal/wal"
 )
+
+func (t *Table) prepare(items []queued, size int64) (*batch, error) {
+	newID := identity.New
+	if t.store.newSegmentID != nil {
+		newID = t.store.newSegmentID
+	}
+	id, err := newID()
+	if err != nil {
+		return nil, err
+	}
+	seg := segmentOf[queued]{ID: id, SchemaHash: t.hash, Mutations: items}
+	var data []byte
+	if encode := t.store.encodeSegment; encode != nil {
+		data, err = encode(seg)
+	} else {
+		data, err = seg.Encode(size)
+	}
+	switch {
+	case err != nil:
+		return nil, err
+	case int64(len(data)) > t.batchLimit():
+		return nil, ErrTooLarge
+	}
+	return &batch{key: path.Join(t.key("segments"), id+".bin"), data: data, items: items, size: size}, nil
+}
+
+// Publish the new batches together. On failure, the original queue stays
+// intact for retry and no prefix is uploaded twice.
+func (t *Table) prepareBatches() error {
+	batches := t.batches
+	limit := t.batchLimit()
+	maxItems := len(t.queue)
+	for items := t.queue; len(items) > 0; {
+		end, size := segments.Prefix(min(len(items), maxItems), limit, func(i int) int64 { return items[i].size })
+		b, err := t.prepare(items[:end:end], size)
+		if err != nil {
+			// A segment can exceed the estimate. Retry with smaller groups.
+			if end > 1 && errors.Is(err, ErrTooLarge) {
+				maxItems = end / 2
+				continue
+			}
+			clear(t.batches[len(t.batches):cap(t.batches)])
+			return err
+		}
+		b.index = len(batches)
+		batches = append(batches, b)
+		items = items[end:]
+	}
+	t.batches = batches
+	t.queue = nil
+	t.queueBytes = 0
+	return nil
+}
+
+func (t *Table) batchLimit() int64 {
+	return min(t.store.options.MaxBatchBytes, t.store.options.MaxObjectBytes)
+}
 
 // Only Mutation is exported so segment encoding skips local queue metadata.
 type queued struct {
@@ -44,7 +104,7 @@ func (t *Table) start() {
 		t.handoff = make(chan struct{})
 	}
 	if t.pending > 0 {
-		t.post(func() error { t.schedule(0); return nil })
+		t.post(func() { t.schedule(0) })
 	}
 }
 
@@ -61,18 +121,21 @@ func (t *Table) call(ctx context.Context, action func() error) error {
 }
 
 // post isolates background callback panics, including those from timer goroutines.
-func (t *Table) post(action func() error) {
-	_ = t.call(context.Background(), func() error {
-		defer func() {
-			if v := recover(); v != nil {
-				t.lastError = fmt.Errorf("table: background panic: %v", v)
-				if t.pending > 0 {
-					t.schedule(upload.Delay(0))
-				}
+func (t *Table) post(action func()) {
+	t.commandMu.Lock()
+	defer t.commandMu.Unlock()
+	if t.store.ctx.Err() != nil {
+		return
+	}
+	defer func() {
+		if v := recover(); v != nil {
+			t.lastError = fmt.Errorf("table: background panic: %v", v)
+			if t.pending > 0 {
+				t.schedule(upload.Delay(0))
 			}
-		}()
-		return action()
-	})
+		}
+	}()
+	action()
 }
 
 // run serializes storage separately from commands; waiting honors cancellation.
@@ -99,13 +162,14 @@ func (t *Table) schedule(delay time.Duration) {
 		return
 	}
 	t.timer = time.AfterFunc(delay, func() {
-		t.post(func() error {
+		t.post(func() {
 			// An earlier callback may have been waiting for the command
 			// lock while Flush consumed its deadline and a writer reset it.
 			if !t.flushAt.IsZero() && time.Until(t.flushAt) <= 0 {
-				return t.flushQueued()
+				if err := t.flushQueued(); err != nil {
+					t.lastError = fmt.Errorf("table: prepare upload: %w", err)
+				}
 			}
-			return nil
 		})
 	})
 }
@@ -123,7 +187,6 @@ func (t *Table) flushQueued() error {
 	var err error
 	if len(t.queue) > 0 {
 		if err = t.prepareBatches(); err != nil {
-			t.lastError = fmt.Errorf("table: prepare upload: %w", err)
 			t.schedule(upload.Delay(0))
 		}
 	}
@@ -152,7 +215,7 @@ func (t *Table) submit(b *batch) {
 		if long {
 			t.store.longUploads.Add(-1)
 		}
-		t.post(func() error { t.finish(b, err); return nil })
+		t.post(func() { t.finish(b, err) })
 	})
 	if !b.running {
 		if long {
@@ -192,7 +255,9 @@ func (t *Table) finish(b *batch, err error) {
 	t.batches[len(t.batches)-1] = nil
 	t.batches = t.batches[:len(t.batches)-1]
 	// Truncating rewrites the retained part of the segment. Batch small prefixes.
-	_ = t.trimWAL(4 << 20)
+	if err := t.trimWAL(4 << 20); err != nil {
+		t.lastError = err
+	}
 	for _, item := range b.items {
 		if item.done != nil {
 			close(item.done)

@@ -3,11 +3,18 @@ package table
 import (
 	"context"
 	"iter"
+	"math"
 	"slices"
 
+	"github.com/kelindar/floats"
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/column"
+	"github.com/kelindar/table/internal/heap"
+	"github.com/kelindar/table/internal/order"
+	"github.com/kelindar/table/internal/row"
 	"github.com/kelindar/table/internal/schema"
+	"github.com/kelindar/table/internal/search"
+	"github.com/kelindar/table/internal/simd"
 )
 
 // Each scans a consistent local view in unspecified order. Callbacks run
@@ -176,4 +183,226 @@ func (t *scanText) read(r *RowReader) {
 	}
 	r.text = t
 	t.i++
+}
+
+// Match embeds the matching row. Distance is 1 minus cosine similarity
+// for vectors (0 is closest, 2 is opposite), and zero for scalar matches.
+type Match struct {
+	Row
+	Distance float64
+}
+
+// Find scans visible rows that contain field. Text uses case-sensitive substring
+// matching, or a whole-string pattern when * or ? occurs. Other scalar fields match exactly, including
+// BLOB bytes and normalized JSON. Scalar matches stream from a local snapshot.
+//
+// Vector queries take a nonzero, finite []float32 of the declared dimension.
+// Find copies a vector before returning. WithEmbedder also accepts a string,
+// embedded once per iteration before capturing the view. Find scans all rows, skips zero vectors,
+// then yields by increasing cosine distance and row ID.
+// Invalid fields and queries yield ErrInvalidValue. As with Each, use Clone to
+// retain a row. Breaking the loop stops iteration.
+func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Match, error] {
+	d := t.fields[field]
+	if text, ok := query.(string); ok && d.Dims > 0 {
+		return func(yield func(Match, error) bool) {
+			v, err := embedText(ctx, t.store.options.Embedder, text)
+			if err != nil {
+				yield(Match{}, err)
+				return
+			}
+			t.Find(ctx, field, v)(yield)
+		}
+	}
+	match, vector, ok := prepareFind(d, query)
+	return func(yield func(Match, error) bool) {
+		switch err := ctx.Err(); {
+		case err != nil:
+			yield(Match{}, err)
+			return
+		case !ok:
+			yield(Match{}, invalidField(field))
+			return
+		}
+		s, err := t.scan(ctx, 0)
+		switch {
+		case err != nil:
+			yield(Match{}, err)
+			return
+		case match == nil:
+			err = s.findVector(ctx, field, d, vector, yield)
+		default:
+			err = s.findScalar(ctx, field, d, match, yield)
+		}
+		if err != nil {
+			yield(Match{}, err)
+		}
+	}
+}
+
+func (s *scan) findVector(ctx context.Context, field string, d definition, vector simd.Cosine, yield func(Match, error) bool) error {
+	hits, err := s.vectorHits(ctx, field, d, vector)
+	if err != nil {
+		return err
+	}
+	for hit := range s.nearest(hits) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		ref, payload := s.at(hit.Location)
+		if !yield(Match{Row: s.table.recordRow(ref.ID, payload, &ref), Distance: 1 - float64(hit.Key)}, nil) {
+			break
+		}
+	}
+	return nil
+}
+
+func (s *scan) findScalar(ctx context.Context, field string, d definition, match func(cell) bool, yield func(Match, error) bool) error {
+	var buf row.Buffer
+	if d.Kind == schema.Boolean {
+		f := column.Filter{Name: field}
+		if match(cell{Type: schema.Boolean, Integer: 1}) {
+			f.Bit = 1
+		}
+		s.filters = []column.Filter{f}
+	}
+	row := s.table.row("", nil)
+	for s.advance(&row) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Boolean pages already applied the filter to the visibility mask.
+		if d.Kind != schema.Boolean || s.page >= len(s.pages) {
+			view := row
+			value, _, err := view.lookup(field, d, &buf)
+			switch {
+			case err != nil:
+				return err
+			case value.Type == 0 || !match(value):
+				continue
+			}
+		}
+		if !yield(Match{Row: row}, nil) {
+			return nil
+		}
+	}
+	return ctx.Err()
+}
+
+func (s *scan) vectorHits(ctx context.Context, field string, d definition, q simd.Cosine) ([]order.Entry[float32], error) {
+	s.vector = field
+	count := len(s.delta)
+	for _, p := range s.pages {
+		if values := p.block.Fields[field]; values != nil {
+			count += min(p.visible.Count(), values.Valid.Count())
+		}
+	}
+	hits := make([]order.Entry[float32], 0, count)
+	switch d.Kind.VectorWidth() {
+	case 4:
+		return s.scanVectors(ctx, hits, d, q, floats.NewQ4)
+	case 8:
+		return s.scanVectors(ctx, hits, d, q, floats.NewQ8)
+	default:
+		return s.scanVectors(ctx, hits, d, q, floats.NewFP16)
+	}
+}
+
+func (s *scan) scanVectors[V floats.Vector](ctx context.Context, hits []order.Entry[float32], d definition, q simd.Cosine, newRow func(int, ...[]byte) V) ([]order.Entry[float32], error) {
+	const batchSize = 256
+	query := q.Query(int(d.Kind.VectorWidth()))
+	var rows [batchSize]V
+	var scores [batchSize]float32
+	var locations [batchSize]location
+	n := 0
+	flush := func() {
+		floats.CosineBatch(scores[:n], rows[:n], query)
+		hits = appendScores(hits, locations[:n], scores[:n])
+		n = 0
+	}
+	var buf row.Buffer
+	var src [1][]byte
+	row := s.table.row("", nil)
+	for s.advance(&row) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var packed []byte
+		var loc location
+		if s.packed != nil {
+			loc = location{Page: uint32(s.page + 1), Slot: row.base.Slot}
+			packed, _ = s.packed.At(row.base.Slot)
+		} else {
+			loc.Slot = uint32(s.pos - 1)
+			var err error
+			view := row
+			_, packed, err = view.lookup(s.vector, d, &buf)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if len(packed) == 0 {
+			continue
+		}
+		src[0] = packed
+		rows[n] = newRow(len(query), src[:]...)
+		locations[n] = loc
+		n++
+		// Compressed delta data borrows buf until the next lookup. Column
+		// blocks and uncompressed binary payloads are immutable.
+		if n == batchSize || row.base.Block == nil && row.payload[0] != codec.BinaryRowTag {
+			flush()
+		}
+	}
+	flush()
+	return hits, ctx.Err()
+}
+
+func appendScores(hits []order.Entry[float32], locations []location, scores []float32) []order.Entry[float32] {
+	for i, score := range scores {
+		if !math.IsNaN(float64(score)) {
+			hits = append(hits, order.Entry[float32]{Key: score, Location: locations[i]})
+		}
+	}
+	return hits
+}
+
+// Heapify in place. Only ties and yielded rows need to resolve their IDs.
+func (v *snapshotRows) nearest(hits []order.Entry[float32]) iter.Seq[order.Entry[float32]] {
+	return heap.Ordered(hits, func(i, j int) bool {
+		a, b := hits[i], hits[j]
+		// Keep batch scores at their original width. Compare the exact
+		// distances exposed to callers, including ties near zero cosine.
+		left, right := 1-float64(a.Key), 1-float64(b.Key)
+		if left == right {
+			return v.id(a.Location) < v.id(b.Location)
+		}
+		return left < right
+	})
+}
+
+func prepareFind(d definition, query any) (func(cell) bool, simd.Cosine, bool) {
+	var zero simd.Cosine
+	switch {
+	case d.Dims > 0:
+		v, ok := query.([]float32)
+		if !ok || len(v) != d.Dims {
+			return nil, zero, false
+		}
+		q, ok := simd.NewCosine(v)
+		return nil, q, ok
+	case d.Kind == schema.Text:
+		pattern, ok := query.(string)
+		if !ok {
+			return nil, zero, false
+		}
+		match, err := search.Text(pattern)
+		if err != nil {
+			return nil, zero, false
+		}
+		return func(c cell) bool { return match(c.Text) }, zero, true
+	default:
+		value, ok := schema.CellFrom(query, d)
+		return func(c cell) bool { return c == value }, zero, ok
+	}
 }
