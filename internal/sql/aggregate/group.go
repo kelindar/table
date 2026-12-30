@@ -279,6 +279,14 @@ func (p *Plan) countDistinct[T comparable](set *distinctSet[T], slot int, value 
 	return p.meter.Key(int(p.states[slot].count), int64(48+size))
 }
 
+// TextInput identifies an unfiltered scan of one stored text input.
+func (p *Plan) TextInput() string {
+	if len(p.inputs) == 1 && len(p.keys) == 0 && len(p.filters) == 0 && p.inputs[0].DirectText() {
+		return p.inputs[0].Name
+	}
+	return ""
+}
+
 func (p *Plan) Add(row *table.RowReader) error {
 	if p.block != nil {
 		p.addExtrema(row)

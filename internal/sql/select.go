@@ -247,18 +247,25 @@ func (s *selection) collect(ctx context.Context, b *binder, t *table.Table, ids 
 // reader before advancing, preserving input order and borrowed lifetimes.
 func (s *selection) reduce(ctx context.Context, b *binder, t *table.Table) error {
 	stream := b.streamFor(s)
+	if s.groups != nil {
+		if b.match == nil {
+			stream.request.AggregateText = s.groups.TextInput()
+		} else if s.groups.Shared != nil {
+			stream.request.AggregateText = b.shared
+		}
+	}
 	release, err := stream.cursor(ctx, t, 0)
 	if err != nil {
 		return err
 	}
 	defer release()
 	if b.test.Name != "" {
-		if n, done, err := b.test.Count(ctx, stream.request.Integers, b.reader, stream.next, s.groups); done {
+		if n, done, err := b.test.Count(ctx, stream.request.Cache, b.reader, stream.next, s.groups); done {
 			s.count = n
 			return err
 		}
 	} else if s.groups != nil && b.match == nil {
-		if done, err := s.groups.Integers(ctx, stream.request.Integers, b.reader, stream.next); done {
+		if done, err := s.groups.Integers(ctx, stream.request.Cache, b.reader, stream.next); done {
 			return err
 		}
 	}

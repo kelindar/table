@@ -14,7 +14,7 @@ import (
 )
 
 func TestIntegerCache(t *testing.T) {
-	cache := &column.IntColumns{Rows: 512}
+	cache := &column.ScanCache{Rows: 512}
 	b := numbers{named: true, n: 7}
 	p, err := b.plan(t, "count(n)")
 	require.NoError(t, err)
@@ -57,7 +57,7 @@ func TestIntegerCache(t *testing.T) {
 
 func TestIntegerFallback(t *testing.T) {
 	b := numbers{named: true}
-	cache := &column.IntColumns{Rows: 512, Fields: map[string]column.Ints{"a": {}, "b": {}, "c": {}, "d": {}}}
+	cache := &column.ScanCache{Rows: 512, Fields: map[string]column.Ints{"a": {}, "b": {}, "c": {}, "d": {}}}
 	for _, query := range []string{"sum(n)", "sum(price)", "min(n)", "sum(n) GROUP BY n", "sum(n) FILTER(WHERE n>1)"} {
 		p, err := b.plan(t, query)
 		require.NoError(t, err)
@@ -71,7 +71,7 @@ func TestGroupedIntegers(t *testing.T) {
 	b := numbers{named: true}
 	p, err := b.plan(t, "n,sum(x),count(distinct x) GROUP BY n ORDER BY n")
 	require.NoError(t, err)
-	cache := &column.IntColumns{Rows: 512, Fields: map[string]column.Ints{}}
+	cache := &column.ScanCache{Rows: 512, Fields: map[string]column.Ints{}}
 	var key, data column.Ints
 	for i := range cache.Rows {
 		key.Append(i, cache.Rows, int64(i%2), true)
@@ -102,7 +102,7 @@ func TestCountColumn(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, p.Init(nil))
 	f := IntegerTest{Name: "n", Value: 1, Node: &ast.BinaryExpr{Op: ast.GE}}
-	cache := &column.IntColumns{Rows: 512, Fields: map[string]column.Ints{"n": {Values: []int64{1, 0, 1, 3, -1}}}}
+	cache := &column.ScanCache{Rows: 512, Fields: map[string]column.Ints{"n": {Values: []int64{1, 0, 1, 3, -1}}}}
 	next := func() bool { t.Fatal("unexpected scan"); return false }
 	n, done, err := f.Count(t.Context(), cache, nil, next, nil)
 	require.NoError(t, err)

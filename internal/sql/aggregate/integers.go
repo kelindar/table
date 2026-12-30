@@ -23,7 +23,7 @@ type IntegerTest struct {
 
 // Count handles COUNT(*) and counts grouped by the tested column.
 // NULLs never match a comparison, so both consume the compact value slice.
-func (f IntegerTest) Count(ctx context.Context, cache *column.IntColumns, row *table.RowReader, next func() bool, p *Plan) (int64, bool, error) {
+func (f IntegerTest) Count(ctx context.Context, cache *column.ScanCache, row *table.RowReader, next func() bool, p *Plan) (int64, bool, error) {
 	if p != nil && (p.counts == nil || len(p.keys) != 1 || p.keys[0].Name != f.Name) {
 		return 0, false, nil
 	}
@@ -54,7 +54,7 @@ func (f IntegerTest) Count(ctx context.Context, cache *column.IntColumns, row *t
 }
 
 // Integers reduces plain stored columns without retaining query results.
-func (p *Plan) Integers(ctx context.Context, cache *column.IntColumns, row *table.RowReader, next func() bool) (bool, error) {
+func (p *Plan) Integers(ctx context.Context, cache *column.ScanCache, row *table.RowReader, next func() bool) (bool, error) {
 	var cols intScan
 	var fields [maxColumns]string
 	if !p.canReduceIntegers(fields[:]) || !cols.load(ctx, cache, row, next, fields[:len(p.keys)+len(p.inputs)]) {
@@ -156,7 +156,7 @@ func (p *Plan) distinctColumn(ctx context.Context, slot int, data []int64) error
 
 type intScan [maxColumns]column.Ints
 
-func (cols *intScan) load(ctx context.Context, cache *column.IntColumns, row *table.RowReader, next func() bool, fields []string) bool {
+func (cols *intScan) load(ctx context.Context, cache *column.ScanCache, row *table.RowReader, next func() bool, fields []string) bool {
 	if cache == nil || cache.Rows < 512 || cache.Rows > 1_000_000 || !cache.Mu.TryLock() {
 		return false
 	}
@@ -170,7 +170,7 @@ func (cols *intScan) load(ctx context.Context, cache *column.IntColumns, row *ta
 
 // A new snapshot scans normally on first use. While another reader builds
 // the columns, competing queries can continue through the ordinary scan.
-func (cols *intScan) decode(ctx context.Context, cache *column.IntColumns, row *table.RowReader, next func() bool, fields []string) bool {
+func (cols *intScan) decode(ctx context.Context, cache *column.ScanCache, row *table.RowReader, next func() bool, fields []string) bool {
 	var slots [maxColumns]int
 	missing := slots[:0]
 	for i := range fields {

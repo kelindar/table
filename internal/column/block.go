@@ -31,7 +31,8 @@ type Order struct {
 // Seek carries an exact SQL range or a full scan (empty Field) to a cursor. Missing values
 // never match a range. A bound may include the row ID for keyset pages.
 type Seek struct {
-	Integers *IntColumns
+	Cache         *ScanCache
+	AggregateText string
 	context.Context
 	Order
 	Scratch any // Cursor storage owned by one pooled SQL execution.
@@ -237,12 +238,13 @@ func (c *Values) At(slot uint32) ([]byte, bool) {
 	return c.Data[start:c.Ends[i]:c.Ends[i]], true
 }
 
-// IntColumns holds unfiltered aggregate inputs for one immutable snapshot.
+// ScanCache holds unfiltered aggregate inputs for one immutable snapshot.
 // Values omit NULLs and preserve scan order for floating-point accumulation.
-type IntColumns struct {
+type ScanCache struct {
 	Mu     sync.Mutex
 	Rows   int
 	Fields map[string]Ints
+	Text   map[string]*Values
 }
 
 // Ints keeps aggregate inputs compact and records the original NULL positions

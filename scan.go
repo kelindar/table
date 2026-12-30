@@ -4,7 +4,9 @@ import (
 	"context"
 	"iter"
 
+	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/column"
+	"github.com/kelindar/table/internal/schema"
 )
 
 // Each scans a consistent local view in unspecified order. Callbacks run
@@ -61,7 +63,99 @@ func (t *Table) directCursor(q *column.Seek, reader *RowReader) (func(), error) 
 	c.reader.Reset(t.row("", nil))
 	q.NextDirect = c.next
 	if q.Limit == 0 && len(s.filters) == 0 {
-		q.Integers = s.integers
+		q.Cache = s.scanCache
+		if name := q.AggregateText; name != "" && reader.row.schema[name].Kind == schema.Text {
+			return c.textCursor(q, name), nil
+		}
 	}
 	return c.release, nil
+}
+
+type scanText struct {
+	name, value string
+	valid       bool
+	col         *column.Values
+	i           uint32
+	building    bool
+}
+
+// Only build on a repeated scan of the same field. Reserve at most two
+// slots per snapshot. A nil entry means busy or over budget, so competing
+// scans never wait for a build.
+func (c *directCursor) textCursor(q *column.Seek, name string) func() {
+	cache := c.scanCache
+	if cache.Rows < 512 || cache.Rows > 1_000_000 || !cache.Mu.TryLock() {
+		return c.release
+	}
+	defer cache.Mu.Unlock()
+	if cache.Text == nil {
+		cache.Text = make(map[string]*column.Values)
+	}
+	col, seen := cache.Text[name]
+	if !seen && len(cache.Text) < 2 {
+		cache.Text[name] = new(column.Values)
+	}
+	if col == nil {
+		return c.release
+	}
+	t := scanText{name: name, col: col, building: col.Ends == nil}
+	if t.building {
+		cache.Text[name] = nil
+		col.Ends = make([]uint32, 0, cache.Rows)
+		col.Data = make([]byte, 0, min(32*cache.Rows, 8<<20))
+	}
+	q.NextDirect = func() bool {
+		if !c.next() {
+			return false
+		}
+		t.read(c.reader)
+		return true
+	}
+	return func() {
+		t.publish(cache)
+		q.NextDirect = nil
+		c.reader.text = nil
+		c.release()
+	}
+}
+
+// Validate the complete column before taking the publication lock.
+func (t *scanText) publish(cache *column.ScanCache) {
+	if !t.building || t.col == nil {
+		return
+	}
+	complete := int(t.i) == cache.Rows && t.col.Seal(cache.Rows, 0)
+	cache.Mu.Lock()
+	defer cache.Mu.Unlock()
+	if complete {
+		cache.Text[t.name] = t.col
+	} else {
+		cache.Text[t.name] = new(column.Values)
+	}
+}
+
+// Borrow the cached value, or copy it once from the row before advancing.
+func (t *scanText) read(r *RowReader) {
+	col := t.col
+	switch {
+	case col == nil:
+		return
+	case !t.building:
+		v, ok := col.At(t.i)
+		t.value, t.valid = codec.Borrow(v), ok
+	default:
+		r.text = nil
+		t.value, t.valid = r.BorrowText(t.name)
+		start := len(col.Data)
+		if start+len(t.value) > cap(col.Data) {
+			t.col = nil
+			return
+		}
+		if t.valid {
+			col.Append(t.i, 0, []byte(t.value))
+			t.value = codec.Borrow(col.Data[start:])
+		}
+	}
+	r.text = t
+	t.i++
 }

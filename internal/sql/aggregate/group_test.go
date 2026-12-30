@@ -789,7 +789,9 @@ func TestTextExtrema(t *testing.T) {
 	b := new(numbers)
 	p, err := b.plan(t, "min(tag),max(tag),count(tag),count(*)")
 	require.NoError(t, err)
+	require.Empty(t, p.TextInput())
 	p.inputs[0].Name = "tag"
+	require.Equal(t, "tag", p.TextInput())
 	p.bindInputs()
 	require.NotNil(t, p.block)
 	var reader table.RowReader
