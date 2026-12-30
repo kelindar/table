@@ -99,13 +99,16 @@ def run(args, table, duck, lite, schema):
     while batch := cursor.fetchmany(8192):
         table.stdin.writelines(line.encode() + b"\n" for line, in batch)
     engines = {"Table": table, "SQLite": lite, "DuckDB": duck}
-    print(f"{args.rows:,} rows, median of {args.runs} runs in ms, SQLite {sqlite3.sqlite_version}, DuckDB {duckdb.__version__}")
-    print("query       Table      SQLite      DuckDB    Table B/op    allocs/op", flush=True)
+    print(f"{args.rows:,} rows, first run and median of {args.runs} warm runs in ms, SQLite {sqlite3.sqlite_version}, DuckDB {duckdb.__version__}")
+    labels = "".join(f"{name + suffix:>12}" for suffix in (" 1st", " warm") for name in engines)
+    print(f"query{labels}    Table B/op    allocs/op", flush=True)
     for number, query in sorted(QUERIES.items()):
-        expected, _ = execute(duck, query)
-        for name, engine in (("Table", table), ("SQLite", lite)):
-            verify(number, name, execute(engine, query)[0], expected)
-        times, memory = [], []
+        first = {name: execute(engine, query) for name, engine in engines.items()}
+        expected = first["DuckDB"][0]
+        for name, result in first.items():
+            verify(number, name, result[0], expected)
+        times = [result[1] for result in first.values()]
+        memory = []
         for name, engine in engines.items():
             samples = []
             for _ in range(args.runs):
