@@ -299,6 +299,12 @@ func (b *binder) sharedColumn(n *ast.SelectStatement, where ast.Expr) string {
 	if !ok {
 		return ""
 	}
+	// Each candidate in a row IN list starts with the same field.
+	if row, ok := test.X.(*ast.ExprList); ok && len(row.Exprs) > 0 && (test.Op == ast.IN || test.Op == ast.NOTIN) {
+		if id, ok := row.Exprs[0].(*ast.Ident); ok {
+			return id.Name
+		}
+	}
 	id, ok := test.X.(*ast.Ident)
 	if !ok || (b.schema[id.Name] != plainInteger && b.schema[id.Name] != plainReal) {
 		return ""

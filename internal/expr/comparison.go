@@ -292,6 +292,9 @@ func ordered(x, y any, fold, equality bool) (int, error) {
 	}
 }
 
+// A prefix returns the ordering itself. The final column applies the SQL operator.
+const rowPrefix sql.Token = 0
+
 // Rows compare lexicographically. A NULL before the first difference
 // makes an ordering unknown. Equality can still be disproved by a later pair.
 func (t *translator) rows(op sql.Token, left *sql.ExprList, right sql.Expr) (term, error) {
@@ -299,32 +302,16 @@ func (t *translator) rows(op sql.Token, left *sql.ExprList, right sql.Expr) (ter
 	if !ok || len(left.Exprs) < 2 {
 		return term{}, fmt.Errorf("expected equal row widths")
 	}
-	n := len(left.Exprs)
-	parts := make([]term, 2*n)
-	lhs, rhs := parts[:n], parts[n:]
-	bind := func(row *sql.ExprList, dst []term) error {
-		if len(row.Exprs) != n {
-			return fmt.Errorf("expected equal row widths")
-		}
-		for i, arg := range row.Exprs {
-			var err error
-			if dst[i], err = t.translate(arg); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	if err := bind(left, lhs); err != nil {
-		return term{}, err
-	}
-	compare := func(op sql.Token, row *sql.ExprList) (term, error) {
-		if err := bind(row, rhs); err != nil {
+	lhs := make([]term, len(left.Exprs))
+	for i, x := range left.Exprs {
+		v, err := t.translate(x)
+		if err != nil {
 			return term{}, err
 		}
-		return rowComparison(op, lhs, rhs)
+		lhs[i] = v
 	}
 	if op != sql.IN && op != sql.NOTIN {
-		return compare(op, r)
+		return t.rowComparison(op, lhs, r)
 	}
 	matches := make([]term, len(r.Exprs))
 	for i, arg := range r.Exprs {
@@ -332,55 +319,50 @@ func (t *translator) rows(op sql.Token, left *sql.ExprList, right sql.Expr) (ter
 		if !ok {
 			return term{}, fmt.Errorf("expected row in IN list")
 		}
-		if i > 0 { // The previous comparison owns its right-hand terms.
-			rhs = make([]term, n)
-		}
 		var err error
-		if matches[i], err = compare(sql.EQ, row); err != nil {
+		if matches[i], err = t.rowComparison(sql.EQ, lhs, row); err != nil {
 			return term{}, err
 		}
 	}
 	return logic(sql.OR, op == sql.NOTIN, matches...), nil
 }
 
-func rowComparison(op sql.Token, lhs, rhs []term) (term, error) {
-	if op == sql.EQ || op == sql.NE {
-		for i := range rhs {
-			var err error
-			if rhs[i], err = comparison(sql.EQ, lhs[i], rhs[i], false); err != nil {
-				return term{}, err
-			}
-		}
-		return logic(sql.AND, op == sql.NE, rhs...), nil
+func (t *translator) rowComparison(op sql.Token, lhs []term, rhs *sql.ExprList) (term, error) {
+	if len(rhs.Exprs) != len(lhs) {
+		return term{}, fmt.Errorf("expected equal row widths")
 	}
-	if op != sql.LT && op != sql.GT && op != sql.LE && op != sql.GE {
+	prefix, final := rowPrefix, op
+	if op == sql.EQ || op == sql.NE {
+		prefix, final = sql.EQ, sql.EQ
+	} else if !slices.Contains([]sql.Token{sql.LT, sql.GT, sql.LE, sql.GE}, op) {
 		return term{}, fmt.Errorf("invalid row comparison")
 	}
-	return rowOrder(op, lhs, rhs)
-}
-
-func rowOrder(op sql.Token, lhs, rhs []term) (term, error) {
-	n := len(lhs)
-	// Equal prefixes leave a scalar comparison, including constant folding.
-	steps := make([]evaluator, n-1)
-	for i := range steps {
-		a, b := lhs[i], rhs[i]
-		right, err := comparisonOperand(a, b)
+	steps := make([]term, len(lhs))
+	for i, x := range rhs.Exprs {
+		v, err := t.translate(x)
 		if err != nil {
 			return term{}, err
 		}
-		steps[i] = fuse(0, "ordering", a, right, false)
-		if steps[i] == nil {
-			steps[i] = compareStep(0, a, right, false)
+		test := prefix
+		if i == len(lhs)-1 {
+			test = final
+		}
+		steps[i], err = comparison(test, lhs[i], v, false)
+		if err != nil {
+			return term{}, err
 		}
 	}
-	last, err := comparison(op, lhs[n-1], rhs[n-1], false)
-	if err != nil {
-		return term{}, err
+	if prefix == sql.EQ {
+		return logic(sql.AND, op == sql.NE, steps...), nil
 	}
+	return rowOrder(op, steps), nil
+}
+
+func rowOrder(op sql.Token, steps []term) term {
+	last := len(steps) - 1
 	return term{kind: kindBoolean, eval: func(f *frame) (scalar, error) {
-		for _, step := range steps {
-			v, err := step(f)
+		for i := range last {
+			v, err := steps[i].eval(f)
 			if err != nil || !v.valid {
 				return scalar{}, err
 			}
@@ -388,8 +370,8 @@ func rowOrder(op sql.Token, lhs, rhs []term) (term, error) {
 				return scalar{truth: Compare(op, v.i, 0), valid: true}, nil
 			}
 		}
-		return last.readScalar(f)
-	}}, nil
+		return steps[last].readScalar(f)
+	}}
 }
 
 // Row ordering needs a three-way result. Scalar comparisons use the same
@@ -401,7 +383,7 @@ func compareStep(op sql.Token, a, b term, identity bool) evaluator {
 	}
 	return func(f *frame) (scalar, error) {
 		x, err := a.read(f)
-		if err != nil || op != 0 && !identity && x == nil {
+		if err != nil || op != rowPrefix && !identity && x == nil {
 			return scalar{}, err
 		}
 		y, err := b.read(f)
@@ -432,7 +414,7 @@ func textStep(op sql.Token, left, right func() (string, bool), fold, identity bo
 }
 
 func comparisonResult(op sql.Token, c int) scalar {
-	if op == 0 {
+	if op == rowPrefix {
 		return scalar{i: int64(c), valid: true}
 	}
 	return scalar{truth: Compare(op, c, 0), valid: true}

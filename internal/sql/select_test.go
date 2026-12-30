@@ -467,6 +467,8 @@ func TestFilteredCount(t *testing.T) {
 		{"COUNT(*) FROM samples WHERE n IS NULL", []any{int64(1)}},
 		{"COUNT(*) FROM samples WHERE n=0 OR n IS NULL", []any{int64(129)}},
 		{"SUM(k) FROM samples WHERE n=3", []any{int64(384)}},
+		{"SUM(n) FROM samples WHERE (n,k) IN ((3,2),(-1,2),(3,2))", []any{int64(256)}},
+		{"COUNT(*) FROM samples WHERE (n,k) NOT IN ((3,1),(0,1),(-1,2))", []any{int64(129)}},
 	} {
 		require.Equal(t, tc.want, mustRun(t, e, "SELECT "+tc.query).Values, tc.query)
 	}
