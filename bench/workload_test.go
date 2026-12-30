@@ -163,6 +163,22 @@ func BenchmarkCachedPage(b *testing.B) {
 	measure(b, cachedPage(db, ids))
 }
 
+func BenchmarkEqualitySeek(b *testing.B) {
+	events, ids := seedEvents(b.Context(), storeFor(b, serverFor(b)), 10000)
+	db := pinnedDB(b.Context(), events)
+	defer db.Close()
+	var id string
+	lookup := func(i int) {
+		n := i % len(ids)
+		drain(must(db.Query("SELECT _id FROM events WHERE n=?", n)), 1, &id)
+		if id != ids[n] {
+			panic(id)
+		}
+	}
+	lookup(0) // First execution scans. The warmup in measure builds the index.
+	measure(b, lookup)
+}
+
 func BenchmarkPageAfterWrite(b *testing.B) {
 	ctx := b.Context()
 	store := storeFor(b, serverFor(b), table.WithoutWAL(), table.WithFlushInterval(time.Hour))

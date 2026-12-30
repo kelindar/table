@@ -80,6 +80,10 @@ func TestReaderText(t *testing.T) {
 	}{
 		{"dictionary", `{"s":1}`, "s", "closed", 2, true},
 		{"first label", `{"s":0}`, "s", "open", 1, true},
+		{"empty", `{"name":""}`, nameField, "", 0, true},
+		{"escaped", `{"name":"a\"b\n"}`, nameField, "a\"b\n", 0, true},
+		{"surrogates", `{"name":"\uD83D\uDE80"}`, nameField, "🚀", 0, true},
+		{"missing text", `{}`, nameField, "", 0, false},
 		{"plain text", `{"name":"me"}`, nameField, "me", 0, true},
 		{"missing label", `{}`, "s", "", 0, false},
 		{"bad index", `{"s":2}`, "s", "", 0, false},

@@ -198,18 +198,12 @@ func (p *Plan) lookupFields(row *table.RowReader, key []record.Value) (int, bool
 		k.right, k.hasRight = p.keys[1].Integer(row)
 		return p.pair(key, k)
 	}
+	buf := p.index.buf[:0]
 	for i := range p.keys {
 		key[i] = p.Shared.Borrow(&p.keys[i], row)
+		buf = key[i].AppendKey(buf, p.fold.At(i) == expr.NoCase)
 	}
-	index, fresh := p.index.find(key, p.fold)
-	if fresh {
-		for i, f := range p.keys {
-			if f.BorrowedKey() {
-				key[i].Text = p.index.save([]byte(key[i].Text))
-			}
-		}
-	}
-	return index, fresh
+	return p.insert(buf, key)
 }
 
 func (p *Plan) newGroup(key []record.Value) error {
@@ -285,9 +279,17 @@ func (p *Plan) countDistinct[T comparable](set *distinctSet[T], slot int, value 
 	return p.meter.Key(int(p.states[slot].count), int64(48+size))
 }
 
+// TextInput identifies an unfiltered scan of one stored text input.
+func (p *Plan) TextInput() string {
+	if len(p.inputs) == 1 && len(p.keys) == 0 && len(p.filters) == 0 && p.inputs[0].DirectText() {
+		return p.inputs[0].Name
+	}
+	return ""
+}
+
 func (p *Plan) Add(row *table.RowReader) error {
 	if p.block != nil {
-		p.addReal(row)
+		p.addExtrema(row)
 		return nil
 	}
 	p.rowNumber++
@@ -295,6 +297,10 @@ func (p *Plan) Add(row *table.RowReader) error {
 		return p.reduce(row, 0)
 	}
 	index, fresh := p.lookup(row, p.scratch)
+	return p.addGroup(row, index, fresh)
+}
+
+func (p *Plan) addGroup(row *table.RowReader, index int, fresh bool) error {
 	if fresh {
 		if err := p.newGroup(p.scratch); err != nil {
 			return err
@@ -328,7 +334,7 @@ func (p *Plan) reduce(row *table.RowReader, base int) error {
 		case !v.Valid:
 			continue
 		case a.direct == sumInput:
-			if err := state.sum(a, v); err != nil {
+			if err := state.sum(a, v.Int, v.Real); err != nil {
 				return err
 			}
 		case a.direct == orderedInput:
@@ -347,6 +353,7 @@ func (p *Plan) reduce(row *table.RowReader, base int) error {
 func (p *Plan) Reset() {
 	if p.block != nil {
 		p.block.n, p.block.rows = 0, 0
+		p.block.low, p.block.high = nil, nil
 	}
 	p.err = nil
 	p.distinctInts.reset()

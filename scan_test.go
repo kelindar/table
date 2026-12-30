@@ -3,9 +3,11 @@ package table
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/column"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -194,4 +196,74 @@ func TestDirectScan(t *testing.T) {
 	q.Context = canceled
 	_, _, err := items.Cursor(q)
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+const emptyNameID = "row-0001"
+
+func TestTextCursor(t *testing.T) {
+	items := benchmarkReadTable()
+	set := func(id, doc string) {
+		r := items.records[id]
+		r.Payload = codec.Compress([]byte(doc))
+		items.records[id] = r
+	}
+	set("row-0000", `{"score":0}`)
+	set(emptyNameID, `{"name":""}`)
+	items.initColumns()
+	open := func() (*column.Seek, *RowReader, func()) {
+		t.Helper()
+		r := new(RowReader)
+		q := &column.Seek{Context: t.Context(), Reader: r, AggregateText: nameField}
+		_, finish, err := items.Cursor(q)
+		require.NoError(t, err)
+		return q, r, finish
+	}
+	_, _, cold := open()
+	cold()
+	first, _, stop := open()
+	require.True(t, first.NextDirect())
+	other, rr, release := open()
+	require.True(t, other.NextDirect())
+	require.Nil(t, rr.text)
+	release()
+	stop()
+	require.Nil(t, first.Cache.Text[nameField].Ends)
+	for range 2 {
+		q, r, finish := open()
+		checkTextScan(t, q, r)
+		finish()
+		require.NotNil(t, q.Cache.Text[nameField])
+		require.Nil(t, r.text)
+	}
+	items.view.Store(nil)
+	set("row-0000", `{"name":"`+strings.Repeat("x", 33000)+`"}`)
+	_, _, cold = open()
+	cold()
+	q, _, finish := open()
+	for q.NextDirect() {
+	}
+	finish()
+	require.Contains(t, q.Cache.Text, nameField)
+	require.Nil(t, q.Cache.Text[nameField])
+}
+
+func checkTextScan(t *testing.T, q *column.Seek, r *RowReader) {
+	t.Helper()
+	n := 0
+	for q.NextDirect() {
+		n++
+		want := r.ID()
+		valid := want != "row-0000"
+		if !valid || want == emptyNameID {
+			want = ""
+		}
+		v, ok := r.BorrowText(nameField)
+		require.Equal(t, want, v)
+		require.Equal(t, valid, ok)
+		v, ok = r.Get[string](nameField)
+		require.Equal(t, want, v)
+		require.Equal(t, valid, ok)
+	}
+
+	require.Equal(t, 1024, n)
 }

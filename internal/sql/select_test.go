@@ -400,3 +400,78 @@ func TestReduceOverflow(t *testing.T) {
 		}
 	}
 }
+
+func TestIntegerScans(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE samples(a INTEGER,b INTEGER,c INTEGER,d INTEGER,e INTEGER)")
+	mustRun(t, e, "INSERT INTO samples(a,b,c,d,e) VALUES "+strings.TrimSuffix(strings.Repeat("(1,2,3,4,5),(3,4,3,4,5),", 256), ","))
+	mustRun(t, e, "INSERT INTO samples(a) VALUES(0)")
+	check := func(query string, want ...any) {
+		t.Helper()
+		for range 3 {
+			require.Equal(t, want, mustRun(t, e, "SELECT "+query+" FROM samples").Values)
+		}
+	}
+	check("SUM(a),COUNT(*),AVG(b),COUNT(b)", int64(1024), int64(513), 3.0, int64(512))
+	check("COUNT(DISTINCT a),SUM(c)", int64(3), int64(1536))
+	check("SUM(d)", int64(2048))
+	check("SUM(e)", int64(2560))
+	check("SUM(a) FILTER(WHERE b=2)", int64(256))
+	require.Equal(t, []any{int64(768)}, mustRun(t, e, "SELECT SUM(a) FROM samples WHERE b=4").Values)
+	mustRun(t, e, "UPDATE samples SET a=5 WHERE a=0")
+	check("SUM(a)", int64(1029))
+	mustRun(t, e, "INSERT INTO samples(a) VALUES(9223372036854775807)")
+	for range 3 {
+		_, err := runSQL(t, e, "SELECT SUM(a) FROM samples")
+		require.ErrorContains(t, err, "integer overflow")
+	}
+}
+
+func TestGroupedColumns(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE samples(k INTEGER, n INTEGER)")
+	mustRun(t, e, "INSERT INTO samples(k,n) VALUES "+strings.TrimSuffix(strings.Repeat("(0,7),(1,9),(1,3),(0,7),", 128), ","))
+	mustRun(t, e, "INSERT INTO samples(n) VALUES (10),(10),(12)")
+	mustRun(t, e, "INSERT INTO samples(k) VALUES (0),(1),(2)")
+	const query = "SELECT k,COUNT(*),COUNT(DISTINCT n),SUM(n),AVG(n) FROM samples GROUP BY k ORDER BY k NULLS LAST"
+	want := []any{int64(0), int64(257), int64(1), int64(1792), 7.0, int64(1), int64(257), int64(2), int64(1536), 6.0, int64(2), int64(1), int64(0), nil, nil, nil, int64(3), int64(2), int64(32), float64(32) / 3}
+	for range 3 {
+		require.Equal(t, want, mustRun(t, e, query).Values)
+		require.Equal(t, []any{int64(3360)}, mustRun(t, e, "SELECT SUM(n) FROM samples").Values)
+	}
+}
+
+func TestFilteredCount(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE samples(k INTEGER, n INTEGER)")
+	mustRun(t, e, "INSERT INTO samples(k,n) VALUES "+strings.TrimSuffix(strings.Repeat("(1,0),(2,3),(2,-1),(1,3),", 128), ","))
+	mustRun(t, e, "INSERT INTO samples(k) VALUES(0)")
+	stmt := mustPrepare(t, "SELECT COUNT(*) FROM samples WHERE n > ?")
+	for _, tc := range []struct {
+		v    any
+		want int64
+	}{
+		{int64(0), 256}, {int64(-1), 384}, {2.5, 256}, {nil, 0}, {3.0, 0}, {int64(math.MinInt64), 512},
+	} {
+		out, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: tc.v}}, true)
+		require.NoError(t, err)
+		require.Equal(t, []any{tc.want}, out.Values)
+	}
+	for _, tc := range []struct {
+		query string
+		want  []any
+	}{
+		{"n,COUNT(*) FROM samples WHERE n<>0 GROUP BY n ORDER BY n", []any{int64(-1), int64(128), int64(3), int64(256)}},
+		{"k,COUNT(*) FROM samples WHERE n=3 GROUP BY k ORDER BY k", []any{int64(1), int64(128), int64(2), int64(128)}},
+		{"COUNT(*) FROM samples WHERE n>0 AND k=2", []any{int64(128)}},
+		{"COUNT(*) FROM samples WHERE n IS NULL", []any{int64(1)}},
+		{"COUNT(*) FROM samples WHERE n=0 OR n IS NULL", []any{int64(129)}},
+		{"SUM(k) FROM samples WHERE n=3", []any{int64(384)}},
+	} {
+		require.Equal(t, tc.want, mustRun(t, e, "SELECT "+tc.query).Values, tc.query)
+	}
+	mustRun(t, e, "UPDATE samples SET n=7 WHERE n=0")
+	for range 3 {
+		require.Equal(t, []any{int64(384)}, mustRun(t, e, "SELECT COUNT(*) FROM samples WHERE n>0").Values)
+	}
+}

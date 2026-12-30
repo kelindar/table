@@ -34,6 +34,9 @@ func TestLookupJSON(t *testing.T) {
 	} {
 		for _, key := range []string{"a", "x", "b", "x.y", "*", ":key", "missing"} {
 			want := gjson.Get(doc, Path(key))
+			text, ok := LookupText([]byte(doc), key)
+			assert.Equal(t, want.Type == gjson.String, ok, key)
+			assert.Equal(t, want.Str, text, key)
 			got := Lookup([]byte(doc), key)
 			assert.Equal(t, want, got, key)
 			assert.Equal(t, math.Signbit(want.Num), math.Signbit(got.Num))

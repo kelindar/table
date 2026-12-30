@@ -152,7 +152,7 @@ var escapes = [256]byte{'n': '\n', 'r': '\r', 't': '\t', 'b': '\b', 'f': '\f', '
 
 // readString scans a quoted value in a validated row. Unescaped text borrows
 // the row. Unicode escapes use GJSON's surrogate-pair handling.
-func readString(tail string, off int) (gjson.Result, bool) {
+func readString(tail string) (string, int) {
 	var out strings.Builder
 	quote := 0
 	for pos := 1; pos < len(tail); {
@@ -170,12 +170,12 @@ func readString(tail string, off int) (gjson.Result, bool) {
 				out.WriteString(s)
 				s = out.String()
 			}
-			return gjson.Result{Type: gjson.String, Str: s, Raw: tail[:quote+1], Index: off}, true
+			return s, quote + 1
 		}
 		i += pos
 		ch := escapes[tail[i+1]]
 		if ch == 0 {
-			return gjson.Result{}, false
+			return "", 0
 		}
 		if pos == 1 {
 			out.Grow(quote - 1)
@@ -184,7 +184,20 @@ func readString(tail string, off int) (gjson.Result, bool) {
 		out.WriteByte(ch)
 		pos = i + 2
 	}
-	return gjson.Result{}, false
+	return "", 0
+}
+
+// LookupText borrows the string in a validated row. Fall back for escaped
+// keys, Unicode escapes and noncompact objects.
+func LookupText(data []byte, field string) (string, bool) {
+	raw := Borrow(data)
+	if off := simd.FieldOffset(raw, field); off != 0 && raw[off] == '"' {
+		if s, n := readString(raw[off:]); n != 0 {
+			return s, true
+		}
+	}
+	v := gjson.Get(raw, Path(field))
+	return v.Str, v.Type == gjson.String
 }
 
 // BoundInteger marks an INTEGER column checked by the SQL binder.
@@ -326,8 +339,8 @@ func parseScalar(tail string, off int) gjson.Result {
 			return gjson.Result{Type: gjson.Number, Raw: tail[:i], Num: float64(n), Index: off}
 		}
 	case tail[0] == '"':
-		if v, ok := readString(tail, off); ok {
-			return v
+		if s, n := readString(tail); n != 0 {
+			return gjson.Result{Type: gjson.String, Str: s, Raw: tail[:n], Index: off}
 		}
 	}
 	value := gjson.Parse(tail)

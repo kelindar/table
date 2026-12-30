@@ -11,7 +11,7 @@ import (
 
 func (p *Plan) Finish(ctx context.Context, out record.Result, offset, limit int) (record.Result, error) {
 	if p.block != nil {
-		p.flushReal()
+		p.flushExtrema()
 	}
 	if limit == 0 {
 		return out, ctx.Err()
@@ -99,7 +99,7 @@ func (p *Plan) include(i int) (bool, error) {
 	if p.err != nil {
 		return false, p.err
 	}
-	index, fresh := p.index.insert(buf)
+	index, fresh := p.insert(buf, nil)
 	if !fresh {
 		return false, nil
 	}

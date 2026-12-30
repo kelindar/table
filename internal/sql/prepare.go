@@ -156,6 +156,9 @@ func (e *execution) reset() {
 		e.release()
 		e.release = nil
 	}
+	// An unlimited scan that returned many matches is a poor candidate
+	// for building an index. Reconsider after each execution.
+	e.projection.broad = e.projection.stream && e.projection.limit-e.stream.limit > 256
 	e.stream.reset()
 	e.binding = binder{}
 	e.reader.Reset(table.Row{})

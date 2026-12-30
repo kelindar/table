@@ -255,3 +255,68 @@ func TestPageRebind(t *testing.T) {
 		})
 	}
 }
+
+func TestEqualitySeek(t *testing.T) {
+	e, _ := testEngine(t)
+	mustRun(t, e, "CREATE TABLE hits(n INTEGER, tag TEXT)")
+	mustRun(t, e, "INSERT INTO hits(n,tag) VALUES(1,'a'),(2,'b'),(2,'c'),(3,'b')")
+	mustRun(t, e, "INSERT INTO hits(tag) VALUES('')")
+	for _, tc := range []struct {
+		field string
+		value any
+	}{
+		{"n", int64(2)}, {"tag", "b"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			stmt := mustPrepare(t, "EXPLAIN ANALYZE SELECT n,tag FROM hits WHERE "+tc.field+"=?")
+			run := func(value any) []any {
+				r, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: value}}, true)
+				require.NoError(t, err)
+				return r.Values
+			}
+			first := run(tc.value)
+			assert.Equal(t, int64(5), first[1])
+			cached := run(tc.value)
+			assert.Contains(t, cached[0], "ORDERED INDEX ("+tc.field+")")
+			assert.Equal(t, []any{int64(2), int64(2), int64(2)}, cached[1:4])
+			assert.Equal(t, int64(0), run(nil)[2])
+		})
+	}
+	stmt := mustPrepare(t, "SELECT tag FROM hits WHERE n=?")
+	check := func(value any, want ...any) {
+		t.Helper()
+		r, err := stmt.Run(t.Context(), e, []driver.NamedValue{{Value: value}}, true)
+		require.NoError(t, err)
+		require.ElementsMatch(t, want, pageValues(t, r))
+	}
+	check(int64(2), "b", "c")
+	check(int64(1), "a")
+	check(2.0, "b", "c")
+	check(int64(5))
+	mustRun(t, e, "UPDATE hits SET n=1 WHERE tag='c'")
+	check(int64(1), "a", "c")
+	check(int64(2), "b")
+}
+
+// Exercise the same execution across rebinds, independent of sync.Pool eviction.
+func TestEqualityDemand(t *testing.T) {
+	stmt := mustPrepare(t, "SELECT n FROM hits WHERE n=?")
+	node, ok := stmt.Node.(*ast.SelectStatement)
+	require.True(t, ok)
+	state, ok := newExecution().(*execution)
+	require.True(t, ok)
+	for _, tc := range []struct {
+		rows int
+		seek bool
+	}{
+		{10000, false}, {1, false}, {0, true}, {10000, true}, {1, false},
+	} {
+		state.binding = binder{execution: state, schema: map[string]string{"n": plainInteger}, args: []driver.NamedValue{{Value: int64(2)}}}
+		var s selection
+		_, err := s.bind(t.Context(), &state.binding, node, &stmt, new([1]string))
+		require.NoError(t, err)
+		assert.Equal(t, tc.seek, s.order != nil)
+		state.binding.streamFor(&s).limit -= tc.rows
+		state.reset()
+	}
+}

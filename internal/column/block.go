@@ -6,6 +6,7 @@ import (
 	"context"
 	"math/bits"
 	"strings"
+	"sync"
 
 	"github.com/kelindar/bitmap"
 )
@@ -30,6 +31,8 @@ type Order struct {
 // Seek carries an exact SQL range or a full scan (empty Field) to a cursor. Missing values
 // never match a range. A bound may include the row ID for keyset pages.
 type Seek struct {
+	Cache         *ScanCache
+	AggregateText string
 	context.Context
 	Order
 	Scratch any // Cursor storage owned by one pooled SQL execution.
@@ -233,4 +236,43 @@ func (c *Values) At(slot uint32) ([]byte, bool) {
 		start = c.Ends[i-1]
 	}
 	return c.Data[start:c.Ends[i]:c.Ends[i]], true
+}
+
+// ScanCache holds unfiltered aggregate inputs for one immutable snapshot.
+// Values omit NULLs and preserve scan order for floating-point accumulation.
+type ScanCache struct {
+	Mu     sync.Mutex
+	Rows   int
+	Fields map[string]Ints
+	Text   map[string]*Values
+}
+
+// Ints keeps aggregate inputs compact and records the original NULL positions
+// so grouped scans can advance several columns in lockstep.
+type Ints struct {
+	Values []int64
+	Unique bool // All non-NULL values are known to be distinct.
+	Nulls  bitmap.Bitmap
+}
+
+// Append records a value or marks its row as NULL.
+func (c *Ints) Append(i, rows int, v int64, ok bool) {
+	if ok {
+		c.Values = append(c.Values, v)
+		return
+	}
+	if c.Nulls == nil {
+		c.Nulls = make(bitmap.Bitmap, (rows+63)/64)
+	}
+	c.Nulls.Set(uint32(i))
+}
+
+// Next advances a private copy of the column in row order.
+func (c *Ints) Next(i int) (int64, bool) {
+	if c.Nulls.Contains(uint32(i)) {
+		return 0, false
+	}
+	v := c.Values[0]
+	c.Values = c.Values[1:]
+	return v, true
 }

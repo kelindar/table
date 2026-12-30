@@ -18,6 +18,7 @@ type RowReader struct {
 	buf    row.Buffer
 	vector []float32
 	doc    *jsonField
+	text   *scanText
 }
 
 type jsonField struct {
@@ -60,11 +61,22 @@ func (r *RowReader) BorrowText(field string) (string, bool) {
 // BorrowTextKey also returns a one-based dictionary key, or zero for
 // plain text. Keys are local to a column. Text is borrowed until Reset.
 func (r *RowReader) BorrowTextKey(field string) (string, int64, bool) {
+	if t := r.text; t != nil && t.name == field {
+		return t.value, 0, t.valid
+	}
 	row := &r.row
 	d := row.schema[field]
 	if row.hasEdits() || d.Kind != column.Text && d.Kind != column.Dictionary {
 		s, ok := row.Get[string](field)
 		return s, 0, ok
+	}
+	if d.Kind == column.Text && (row.base.Block == nil || row.base.Block.Scalars == nil) {
+		doc, err := row.unpack(&r.buf)
+		if err != nil {
+			return "", 0, false
+		}
+		text, ok := codec.LookupText(doc, field)
+		return text, 0, ok
 	}
 	v, _, err := row.lookup(field, d, &r.buf)
 	if err != nil || v.Type == 0 {
@@ -138,6 +150,10 @@ func (r *RowReader) Get[T any](field string) (T, bool) {
 	var zero T
 	row := &r.row
 	switch any(zero).(type) {
+	case string:
+		if t := r.text; t != nil && t.name == field {
+			return native[T](t.value, t.valid)
+		}
 	case codec.IntegerRow:
 		if row.hasEdits() {
 			return zero, false

@@ -98,3 +98,22 @@ func TestIndexName(t *testing.T) {
 	q.Prefix = "team"
 	require.Equal(t, "team, n", q.IndexName())
 }
+
+func TestNullableInts(t *testing.T) {
+	var c Ints
+	for i := range 130 {
+		c.Append(i, 130, int64(i), i != 63 && i != 64 && i != 129)
+	}
+	require.Len(t, c.Values, 127)
+	for range 2 {
+		scan := c
+		for i := range 130 {
+			v, ok := scan.Next(i)
+			require.Equal(t, i != 63 && i != 64 && i != 129, ok)
+			if ok {
+				require.Equal(t, int64(i), v)
+			}
+		}
+		require.Empty(t, scan.Values)
+	}
+}

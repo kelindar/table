@@ -97,7 +97,7 @@ func (p *Plan) bindInputs() {
 	for i := range p.filters {
 		p.filters[i].bind(p)
 	}
-	// Only paired extrema and counts can run in blocks without changing
+	// Only paired extrema and counts can share the scan without changing
 	// summation order. DISTINCT always needs the generic accumulator.
 	var low, high, scalar bool
 	for i := range p.aggregates {
@@ -107,9 +107,9 @@ func (p *Plan) bindInputs() {
 		}
 		low = low || a.op == "min"
 		high = high || a.op == "max"
-		scalar = scalar || a.direct != orderedInput && a.direct != countInput
+		scalar = scalar || a.nocase || a.direct != orderedInput && a.direct != countInput
 	}
-	if low && high && !scalar && len(p.keys) == 0 && len(p.filters) == 0 && len(p.inputs) == 1 && p.inputs[0].Number != nil && p.inputs[0].Name != "" {
+	if low && high && !scalar && len(p.keys) == 0 && len(p.filters) == 0 && len(p.inputs) == 1 && p.inputs[0].Name != "" && (p.inputs[0].Number != nil || p.inputs[0].DirectText()) {
 		p.block = &extremaBlock{read: p.inputs[0].Number}
 	}
 }
@@ -424,10 +424,7 @@ func (p *Plan) integerColumns() []string {
 	}
 	fields := make([]string, len(p.keys)+1)
 	for i := range fields {
-		f := &p.inputs[0].Expression
-		if i < len(p.keys) {
-			f = &p.keys[i]
-		}
+		f := p.integerField(i)
 		if f.Integer == nil || f.Name == "" || strings.ContainsAny(f.Name, `"\`) {
 			return nil
 		}

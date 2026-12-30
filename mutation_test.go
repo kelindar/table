@@ -126,13 +126,19 @@ func testMergeReplay(t *testing.T) {
 
 func TestMutationModel(t *testing.T) {
 	_, bucket := testBucket(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
+	// Use the test runner's deadline. WAL sync latency varies across filesystems.
+	ctx := t.Context()
 	dir := t.TempDir()
 	open := func(root string) (*Store, *Table) {
 		t.Helper()
 		store := mustStore(t, "s3://table-test/model", WithBucket(bucket), WithWAL(root),
 			WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
+		t.Cleanup(func() {
+			// Both normal close and simulated crashes cancel the store.
+			if store.ctx.Err() == nil {
+				assert.NoError(t, store.Close(context.Background()))
+			}
+		})
 		items := mustOpen(ctx, t, store, "items", testSchema())
 		return store, items
 	}
