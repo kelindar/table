@@ -247,10 +247,28 @@ type ScanCache struct {
 	Text   map[string]*Values
 }
 
+// CachedText returns only published, immutable columns. A competing
+// builder leaves a nil entry or a placeholder without offsets.
+func (q *Seek) CachedText() *Values {
+	c := q.Cache
+	if c == nil || !c.Mu.TryLock() {
+		return nil
+	}
+	defer c.Mu.Unlock()
+	v := c.Text[q.AggregateText]
+	if v == nil || v.Ends == nil {
+		return nil
+	}
+	return v
+}
+
 // Ints keeps aggregate inputs compact and records the original NULL positions
 // so grouped scans can advance several columns in lockstep.
 type Ints struct {
 	Values []int64
+	Total  float64
+	Sum    int64
+	Narrow bool // All values fit int32, so bounded scans can sum without overflow.
 	Unique bool // All non-NULL values are known to be distinct.
 	Nulls  bitmap.Bitmap
 }
@@ -258,6 +276,11 @@ type Ints struct {
 // Append records a value or marks its row as NULL.
 func (c *Ints) Append(i, rows int, v int64, ok bool) {
 	if ok {
+		c.Narrow = (len(c.Values) == 0 || c.Narrow) && int64(int32(v)) == v
+		c.Total += float64(v)
+		if c.Narrow {
+			c.Sum += v
+		}
 		c.Values = append(c.Values, v)
 		return
 	}

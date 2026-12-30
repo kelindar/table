@@ -23,8 +23,9 @@ Run these commands from `table/bench` on Windows, macOS or Linux.
 This opt-in profile uses the first million hits in file order. It loads the
 seven columns used by [13 queries](clickbench.py) from the
 [ClickBench SQLite suite](https://github.com/ClickHouse/ClickBench/blob/main/sqlite/queries.sql).
-It measures local SQL execution. The subset and warm runs aren't comparable
-to official ClickBench scores.
+Pass `--extended` for five more queries covering distinct counts, grouping,
+text ordering and 90 sums. These warm runs measure local SQL execution.
+They aren't comparable to official ClickBench scores.
 
 Use Python 3.10+ as `python` with SQLite support. From `bench`, download the
 first two [Parquet shards](https://github.com/ClickHouse/ClickBench#data-loading)
@@ -40,7 +41,8 @@ go run . clickbench hits_0.parquet hits_1.parquet
 For a smoke test, run `go run . clickbench --rows 1000 --runs 1 hits_0.parquet`.
 The runner rejects short inputs. It loads identical rows into Table with mock
 S3, in-memory SQLite and in-memory DuckDB. IDs use signed 64-bit integers and
-dates use text. Query numbers start at Q0. Group keys break ordering ties.
+dates use ISO text. The loader decodes binary search phrases as UTF-8.
+Query numbers start at Q0. Group keys break ordering ties.
 
 Each engine warms up once per query. Results must agree with DuckDB before
 timing and on every repeat. Only floating-point averages allow rounding error.

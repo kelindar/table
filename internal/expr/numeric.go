@@ -247,7 +247,7 @@ func integer(op sql.Token, x, y int64) (scalar, error) {
 		}
 		return scalar{i: x >> y, valid: true}, nil
 	case sql.PLUS:
-		if z := x + y; (y >= 0) == (z >= x) {
+		if z, ok := AddInt(x, y); ok {
 			return scalar{i: z, valid: true}, nil
 		}
 	case sql.MINUS:
@@ -299,3 +299,6 @@ func sameNumeric(x, y sql.Expr) bool {
 	}
 	return false
 }
+
+// AddInt reports whether the signed sum is representable.
+func AddInt(x, y int64) (int64, bool) { z := x + y; return z, (y >= 0) == (z >= x) }

@@ -3,6 +3,7 @@ package table
 import (
 	"context"
 	"iter"
+	"slices"
 
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/column"
@@ -102,7 +103,7 @@ func (c *directCursor) textCursor(q *column.Seek, name string) func() {
 	if t.building {
 		cache.Text[name] = nil
 		col.Ends = make([]uint32, 0, cache.Rows)
-		col.Data = make([]byte, 0, min(32*cache.Rows, 8<<20))
+		col.Data = make([]byte, 0, textCapacity(cache))
 	}
 	q.NextDirect = func() bool {
 		if !c.next() {
@@ -119,12 +120,27 @@ func (c *directCursor) textCursor(q *column.Seek, name string) func() {
 	}
 }
 
+// The two text slots share 16 MiB. Borrow spare capacity only after
+// the other column has been sealed, so concurrent builders stay bounded.
+func textCapacity(cache *column.ScanCache) int {
+	budget := 8 << 20
+	for _, other := range cache.Text {
+		if other != nil && other.Ends != nil {
+			budget = (16 << 20) - cap(other.Data)
+		}
+	}
+	return min(32*cache.Rows, budget)
+}
+
 // Validate the complete column before taking the publication lock.
 func (t *scanText) publish(cache *column.ScanCache) {
 	if !t.building || t.col == nil {
 		return
 	}
 	complete := int(t.i) == cache.Rows && t.col.Seal(cache.Rows, 0)
+	if complete && len(t.col.Data) < cap(t.col.Data)/2 {
+		t.col.Data = slices.Clone(t.col.Data)
+	}
 	cache.Mu.Lock()
 	defer cache.Mu.Unlock()
 	if complete {

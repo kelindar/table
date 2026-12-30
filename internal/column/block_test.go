@@ -117,3 +117,16 @@ func TestNullableInts(t *testing.T) {
 		require.Empty(t, scan.Values)
 	}
 }
+
+func TestCachedText(t *testing.T) {
+	q := Seek{AggregateText: "tag"}
+	require.Nil(t, q.CachedText())
+	c := &Values{}
+	q.Cache = &ScanCache{Text: map[string]*Values{"tag": c}}
+	require.Nil(t, q.CachedText())
+	c.Ends = []uint32{}
+	q.Cache.Mu.Lock()
+	require.Nil(t, q.CachedText())
+	q.Cache.Mu.Unlock()
+	require.Same(t, c, q.CachedText())
+}

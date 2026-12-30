@@ -267,3 +267,11 @@ func checkTextScan(t *testing.T, q *column.Seek, r *RowReader) {
 
 	require.Equal(t, 1024, n)
 }
+
+func TestTextCapacity(t *testing.T) {
+	cache := &column.ScanCache{Rows: 1_000_000, Text: map[string]*column.Values{"first": nil, "nextColumn": nil}}
+	require.Equal(t, 8<<20, textCapacity(cache))
+	first := &column.Values{Ends: []uint32{}, Data: make([]byte, 0, 4<<20)}
+	cache.Text["first"] = first
+	require.Equal(t, 12<<20, textCapacity(cache))
+}

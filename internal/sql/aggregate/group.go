@@ -281,6 +281,9 @@ func (p *Plan) countDistinct[T comparable](set *distinctSet[T], slot int, value 
 
 // TextInput identifies an unfiltered scan of one stored text input.
 func (p *Plan) TextInput() string {
+	if len(p.keys) == 2 && p.counts != nil && p.keys[0].Integer != nil && p.keys[0].Name != "" && p.keys[1].DirectText() {
+		return p.keys[1].Name
+	}
 	if len(p.inputs) == 1 && len(p.keys) == 0 && len(p.filters) == 0 && p.inputs[0].DirectText() {
 		return p.inputs[0].Name
 	}
@@ -333,6 +336,11 @@ func (p *Plan) reduce(row *table.RowReader, base int) error {
 			continue
 		case !v.Valid:
 			continue
+		case a.direct == distinctInput && !p.inputs[a.input].unique:
+			if err := p.countDistinct(&p.distinctInts, base+i, v.Int, 0); err != nil {
+				return err
+			}
+			continue
 		case a.direct == sumInput:
 			if err := state.sum(a, v.Int, v.Real); err != nil {
 				return err
@@ -365,6 +373,7 @@ func (p *Plan) Reset() {
 	clear(p.scratch)
 	for i := range p.inputs {
 		p.inputs[i].cached = record.Value{}
+		p.inputs[i].unique = false
 	}
 	if len(p.keys) == 0 {
 		for i := range p.states {
@@ -392,6 +401,7 @@ func (p *Plan) Reset() {
 		p.counts = nil
 		p.keyData = nil
 	} else {
+		clear(p.index.mixed)
 		clear(p.index.pairs)
 		clear(p.index.numeric)
 		clear(p.index.multi)
@@ -443,6 +453,7 @@ func (p *Plan) FrameValue() any { return p.fields[0].Read() }
 // A row number invalidates all cached inputs in one step, even for wide
 // projections where most FILTER predicates reject the row.
 type inputSlot struct {
+	unique bool
 	record.Expression
 	sql       string
 	rowNumber uint64
@@ -475,14 +486,9 @@ func (p *Plan) load(row *table.RowReader, in *inputSlot) {
 
 func (p *Plan) addValue(row *table.RowReader, slot int, a *aggregate, value *record.Value) error {
 	state := &p.states[slot]
-	if a.distinct && a.op == countOp && value.Valid {
-		switch a.source {
-		case kindInteger:
-			return p.countDistinct(&p.distinctInts, slot, value.Int, 0)
-		case textKind:
-			text := value.Key(a.nocase).Text
-			return p.countDistinct(&p.distinctText, slot, text, len(text))
-		}
+	if a.distinct && a.op == countOp && value.Valid && a.source == textKind {
+		text := value.Key(a.nocase).Text
+		return p.countDistinct(&p.distinctText, slot, text, len(text))
 	}
 	v := input{Value: *value, key: a.separator}
 	if a.op == objectOp {
@@ -537,7 +543,7 @@ func (p *Plan) pair(key []record.Value, k integerPair) (int, bool) {
 func (p *Plan) indexPair(k integerPair) (int, bool) {
 	x, y := k.left-p.keyData[0].Int, k.right-p.keyData[1].Int
 	if k.hasLeft && k.hasRight && int64(int32(x)) == x && int64(int32(y)) == y {
-		return p.index.integer(&p.index.numeric, uint64(x)<<32|uint64(uint32(y)))
+		return p.index.lookup(&p.index.numeric, uint64(x)<<32|uint64(uint32(y)))
 	}
-	return p.index.integer(&p.index.pairs, k)
+	return p.index.lookup(&p.index.pairs, k)
 }

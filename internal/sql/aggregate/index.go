@@ -14,7 +14,14 @@ type integerPair struct {
 	hasLeft, hasRight bool
 }
 
+type textPair struct {
+	n             int64
+	text          string
+	hasN, hasText bool
+}
+
 type groupIndex struct {
+	mixed         map[textPair]int
 	pairs         map[integerPair]int
 	numeric       map[uint64]int
 	missing, hint int
@@ -24,7 +31,7 @@ type groupIndex struct {
 }
 
 // NULL belongs to the same sequence of groups but lives outside the map.
-func (m *groupIndex) add[K string | uint64 | integerPair](index *map[K]int, key K, i int) (int, bool) {
+func (m *groupIndex) add[K comparable](index *map[K]int, key K, i int) (int, bool) {
 	if *index == nil {
 		*index = make(map[K]int, m.hint)
 	}
@@ -53,15 +60,15 @@ func (m *groupIndex) number(v record.Value) (int, bool) {
 	if v.Real != 0 {
 		k = math.Float64bits(v.Real)
 	}
-	return m.integer(&m.numeric, k)
+	return m.lookup(&m.numeric, k)
 }
 
 // Packed and full-width pairs share a group sequence.
-func (m *groupIndex) integer[K uint64 | integerPair](index *map[K]int, k K) (int, bool) {
+func (m *groupIndex) lookup[K comparable](index *map[K]int, k K) (int, bool) {
 	if i, ok := (*index)[k]; ok {
 		return i, false
 	}
-	i, fresh := m.add(index, k, len(m.numeric)+len(m.pairs))
+	i, fresh := m.add(index, k, len(m.numeric)+len(m.pairs)+len(m.mixed)+len(m.multi))
 	m.hint = 0
 	return i, fresh
 }

@@ -55,6 +55,9 @@ func (b *binder) bounds(q *column.Seek, x ast.Expr) bool {
 		return b.equality(q, n)
 	case n.Op == ast.AND:
 		return b.bounds(q, n.X) && b.bounds(q, n.Y)
+	case n.Op == ast.NE && q.Text:
+		// The empty string is the least non-NULL key in binary order.
+		return b.boundKey(q, n, &q.Low) && !q.Low.Tuple && q.Low.Value == ""
 	case n.Op == ast.GT, n.Op == ast.GE:
 		return b.boundKey(q, n, &q.Low)
 	case n.Op == ast.LT, n.Op == ast.LE:

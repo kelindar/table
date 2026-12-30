@@ -31,9 +31,12 @@ func (p *Plan) addExtrema(r *table.RowReader) {
 	// Text is borrowed only until the next row. Keep the two winning
 	// values in reusable buffers and materialize each result once.
 	v, ok := r.BorrowText(p.inputs[0].Name)
-	if !ok {
-		return
+	if ok {
+		b.addText(v)
 	}
+}
+
+func (b *extremaBlock) addText(v string) {
 	if b.n == 0 || v < string(b.low) {
 		b.low = append(b.low[:0], v...)
 	}

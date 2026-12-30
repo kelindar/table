@@ -15,6 +15,7 @@ const (
 	countInput
 	orderedInput
 	sumInput
+	distinctInput
 	countIfInput
 	pairInput
 	quantileInput

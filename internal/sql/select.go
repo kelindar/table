@@ -259,7 +259,12 @@ func (s *selection) reduce(ctx context.Context, b *binder, t *table.Table) error
 		return err
 	}
 	defer release()
-	if b.test.Name != "" {
+	if name := stream.request.AggregateText; name != "" && (b.match == nil || b.test.Name == name) {
+		if done, err := s.groups.ScanText(ctx, &stream.request, b.reader, stream.next, b.test); done {
+			return err
+		}
+	}
+	if b.test.Name != "" && b.schema[b.test.Name] != plainText {
 		if n, done, err := b.test.Count(ctx, stream.request.Cache, b.reader, stream.next, s.groups); done {
 			s.count = n
 			return err
