@@ -281,7 +281,7 @@ func (p *Plan) countDistinct[T comparable](set *distinctSet[T], slot int, value 
 
 func (p *Plan) Add(row *table.RowReader) error {
 	if p.block != nil {
-		p.addReal(row)
+		p.addExtrema(row)
 		return nil
 	}
 	p.rowNumber++
@@ -345,6 +345,7 @@ func (p *Plan) reduce(row *table.RowReader, base int) error {
 func (p *Plan) Reset() {
 	if p.block != nil {
 		p.block.n, p.block.rows = 0, 0
+		p.block.low, p.block.high = nil, nil
 	}
 	p.err = nil
 	p.distinctInts.reset()

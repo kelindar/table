@@ -9,7 +9,6 @@ import (
 	blocks "github.com/kelindar/table/internal/column"
 	"github.com/kelindar/table/internal/row"
 	column "github.com/kelindar/table/internal/schema"
-	"github.com/tidwall/gjson"
 )
 
 // Row is a table row. Rows returned by Read, Insert, and Write own their values.
@@ -163,12 +162,12 @@ func (r *Row) readJSON[T any](field string, buf *row.Buffer, doc []byte, bound b
 		if r.schema[field].Kind != column.Text {
 			break
 		}
-		input := codec.Lookup(doc, field)
+		text, ok := codec.LookupText(doc, field)
 		// An index owns its snapshot, but never the decompression buffer.
 		if !bound || len(*buf) != 0 {
-			input.Str = r.ownedText(input.Str)
+			text = r.ownedText(text)
 		}
-		return native[T](input.Str, input.Type == gjson.String)
+		return native[T](text, ok)
 	case float64:
 		if bound || r.schema[field].Kind == column.Real {
 			return native[T](column.ReadReal(codec.Lookup(doc, field)))

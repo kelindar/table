@@ -66,6 +66,14 @@ func (r *RowReader) BorrowTextKey(field string) (string, int64, bool) {
 		s, ok := row.Get[string](field)
 		return s, 0, ok
 	}
+	if d.Kind == column.Text && (row.base.Block == nil || row.base.Block.Scalars == nil) {
+		doc, err := row.unpack(&r.buf)
+		if err != nil {
+			return "", 0, false
+		}
+		text, ok := codec.LookupText(doc, field)
+		return text, 0, ok
+	}
 	v, _, err := row.lookup(field, d, &r.buf)
 	if err != nil || v.Type == 0 {
 		return "", 0, false

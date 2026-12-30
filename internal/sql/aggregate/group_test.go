@@ -783,3 +783,37 @@ func TestMixedReducers(t *testing.T) {
 	}
 	require.Equal(t, 8, reads)
 }
+
+func TestTextExtrema(t *testing.T) {
+	items := projectionTable(t, table.Schema{"tag": "TEXT", "n": "INTEGER"})
+	b := new(numbers)
+	p, err := b.plan(t, "min(tag),max(tag),count(tag),count(*)")
+	require.NoError(t, err)
+	p.inputs[0].Name = "tag"
+	p.bindInputs()
+	require.NotNil(t, p.block)
+	var reader table.RowReader
+	for _, tc := range []struct {
+		tags []string
+		want []any
+	}{
+		{[]string{"delta", "alpha", "zulu", ""}, []any{"", "zulu", int64(4), int64(5)}},
+		{nil, []any{nil, nil, int64(0), int64(1)}},
+		{[]string{"tea"}, []any{"tea", "tea", int64(1), int64(2)}},
+	} {
+		for i := range len(tc.tags) + 1 {
+			r, _ := items.Insert(t.Context(), func(r *table.Row) error {
+				if i == len(tc.tags) {
+					return r.Set("n", int64(1))
+				}
+				return r.Set("tag", tc.tags[i])
+			})
+			reader.Reset(r)
+			require.NoError(t, p.Add(&reader))
+		}
+		out, err := p.Finish(t.Context(), record.Result{}, 0, 1)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, out.Values)
+		p.Reset()
+	}
+}

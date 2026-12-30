@@ -11,7 +11,7 @@ import (
 
 func (p *Plan) Finish(ctx context.Context, out record.Result, offset, limit int) (record.Result, error) {
 	if p.block != nil {
-		p.flushReal()
+		p.flushExtrema()
 	}
 	if limit == 0 {
 		return out, ctx.Err()
