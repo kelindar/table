@@ -41,7 +41,7 @@ type Store struct {
 	actor         string
 	started       time.Time // immutable monotonic origin for table activity.
 	closeGate     wait.Gate // serializes Close attempts
-	versions      [8]versionEntry
+	versions      version.Cache[Table, Version]
 	opening       map[string]*openWait
 	tables        map[string]*Table
 	options       options
@@ -344,7 +344,6 @@ const (
 	defaultMaxObjectBytes  = 64 << 20
 	storageAttemptTimeout  = 5 * time.Second
 	defaultRefreshInterval = 5 * time.Second
-	checkpointSegmentLimit = 64
 	idleIntervals          = 12
 )
 

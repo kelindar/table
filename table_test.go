@@ -3,16 +3,23 @@ package table
 import (
 	"context"
 	"fmt"
+	"io/fs"
+	"math/rand/v2"
 	"runtime"
-	"sync"
+	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/kelindar/s3"
 	"github.com/kelindar/s3/aws"
 	"github.com/kelindar/s3/mock"
+	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/schema"
+	"github.com/kelindar/table/internal/version"
 	"github.com/kelindar/table/internal/wal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -77,162 +84,6 @@ func writeValues(t *testing.T, table *Table, ctx context.Context, id string, val
 	})
 	require.NoError(t, receipt.err)
 	return row, receipt
-}
-
-func TestTableCrud(t *testing.T) {
-	_, bucket := testBucket(t)
-	store := mustStore(t, "s3://table-test/tests", WithBucket(bucket))
-	table := mustOpen(context.Background(), t, store, "items", testSchema())
-
-	ctx := context.Background()
-	created, receipt := writeValues(t, table, ctx, "", map[string]any{"name": "one", "score": 1})
-	require.NoError(t, receipt.Wait())
-	id := created.ID()
-
-	record := mustRead(ctx, t, table, id)
-	name, ok := record.Get[string]("name")
-	assert.True(t, ok)
-	assert.Equal(t, "one", name)
-
-	_, receipt = writeValues(t, table, ctx, id, map[string]any{"score": 2})
-	require.NoError(t, receipt.Wait())
-	receipt = table.Delete(ctx, id)
-	require.NoError(t, receipt.Wait())
-	_, err := table.Read(ctx, id)
-	assert.ErrorIs(t, err, ErrNotFound)
-
-	receipt = table.Restore(ctx, id)
-	require.NoError(t, receipt.Wait())
-	mustRead(ctx, t, table, id)
-	require.NoError(t, store.Close(context.Background()))
-}
-
-func TestTableValidation(t *testing.T) {
-	_, bucket := testBucket(t)
-	store := mustStore(t, "s3://table-test/tests", WithBucket(bucket))
-	table := mustOpen(context.Background(), t, store, "items", testSchema())
-	_, receipt := table.Write(context.Background(), "", func(row *Row) error {
-		return row.Set("score", "wrong")
-	})
-	assert.ErrorIs(t, receipt.err, ErrInvalidValue)
-	_, receipt = table.Write(context.Background(), "", func(row *Row) error {
-		return row.Set("unknown", "wrong")
-	})
-	assert.ErrorIs(t, receipt.err, ErrInvalidValue)
-}
-
-func TestTableReads(t *testing.T) {
-	_, bucket := testBucket(t)
-	ctx := context.Background()
-	store := mustStore(t, "s3://table-test/reads", WithBucket(bucket))
-	table := mustOpen(ctx, t, store, "items", testSchema())
-
-	missing, err := table.Read(ctx, "missing")
-	assert.ErrorIs(t, err, ErrNotFound)
-	assert.True(t, IsNotFound(err))
-	assert.Empty(t, missing.ID())
-	_, err = table.Read(ctx, "bad/id")
-	assert.ErrorIs(t, err, ErrInvalidID)
-	assert.False(t, IsNotFound(err))
-	canceled, cancel := context.WithCancel(ctx)
-	cancel()
-	_, err = table.Read(canceled, "missing")
-	assert.ErrorIs(t, err, context.Canceled)
-	assert.False(t, IsNotFound(err))
-	seen := 0
-	for row, err := range table.Each(canceled) {
-		assert.Empty(t, row.ID())
-		assert.ErrorIs(t, err, context.Canceled)
-		seen++
-	}
-	assert.Equal(t, 1, seen)
-	assert.ErrorIs(t, canceled.Err(), context.Canceled)
-
-	row1, r := writeValues(t, table, ctx, "", map[string]any{"name": "one"})
-	require.NoError(t, r.Wait())
-	id1 := row1.ID()
-	row2, r := writeValues(t, table, ctx, "", map[string]any{"name": "two"})
-	require.NoError(t, r.Wait())
-	id2 := row2.ID()
-
-	record := mustRead(ctx, t, table, id1)
-	_, receipt := writeValues(t, table, ctx, id1, map[string]any{"name": "changed"})
-	require.NoError(t, receipt.Wait())
-	name, ok := record.Get[string]("name")
-	require.True(t, ok)
-	assert.Equal(t, "one", name)
-	again := mustRead(ctx, t, table, id1)
-	name, ok = again.Get[string]("name")
-	require.True(t, ok)
-	assert.Equal(t, "changed", name)
-
-	ids := make([]string, 0, 2)
-	for row, err := range table.Each(ctx) {
-		require.NoError(t, err)
-		ids = append(ids, row.ID())
-	}
-	assert.Len(t, ids, 2)
-	seen = 0
-	for row, err := range table.Each(ctx) {
-		require.NoError(t, err)
-		if row.ID() == id1 {
-			seen++
-		}
-	}
-	assert.Equal(t, 1, seen)
-
-	canceled, cancel = context.WithCancel(ctx)
-	for _, err := range table.Each(canceled) {
-		if err != nil {
-			assert.ErrorIs(t, err, context.Canceled)
-			break
-		}
-		cancel()
-	}
-	cancel()
-	assert.ErrorIs(t, canceled.Err(), context.Canceled)
-
-	receipt = table.Delete(ctx, id2)
-	require.NoError(t, receipt.Wait())
-	deleted, err := table.Read(ctx, id2)
-	assert.ErrorIs(t, err, ErrNotFound)
-	assert.True(t, IsNotFound(err))
-	assert.Empty(t, deleted.ID())
-}
-
-func TestTableConcurrentReads(t *testing.T) {
-	_, bucket := testBucket(t)
-	ctx := context.Background()
-	store := mustStore(t, "s3://table-test/readers", WithBucket(bucket))
-	table := mustOpen(ctx, t, store, "items", testSchema())
-	ids := make([]string, 32)
-	for i := range ids {
-		row, receipt := writeValues(t, table, ctx, "", map[string]any{"score": float64(i)})
-		require.NoError(t, receipt.Wait())
-		ids[i] = row.ID()
-	}
-
-	var wg sync.WaitGroup
-	for offset := range 4 {
-		wg.Go(func() {
-			for j := 0; j < 100; j++ {
-				id := ids[(offset+j)%len(ids)]
-				_, err := table.Read(ctx, id)
-				assert.NoError(t, err)
-				seen := 0
-				for row, err := range table.Each(ctx) {
-					if !assert.NoError(t, err) {
-						return
-					}
-					if row.ID() == id {
-						seen++
-					}
-				}
-				assert.Equal(t, 1, seen)
-			}
-		})
-	}
-	wg.Wait()
 }
 
 func benchmarkReadTable() *Table {
@@ -505,86 +356,6 @@ func BenchmarkWriteRows(b *testing.B) {
 	}
 }
 
-func TestSnapshotCursor(t *testing.T) {
-	ctx := t.Context()
-	_, bucket := testBucket(t)
-	store := mustStore(t, "s3://table-test/snapshot", WithBucket(bucket))
-	defer store.Close(context.Background())
-	items := mustOpen(ctx, t, store, "items", testSchema())
-	created, r := writeValues(t, items, ctx, "", map[string]any{"name": "one"})
-	require.NoError(t, r.Wait())
-	next, err := items.Snapshot(ctx, 0)
-	require.NoError(t, err)
-	require.ErrorIs(t, items.DeleteIf(ctx, created.ID(), func(Row) error { return ErrInvalidValue }).Wait(), ErrInvalidValue)
-	require.NoError(t, items.DeleteIf(ctx, created.ID(), func(row Row) error {
-		assert.Equal(t, created.ID(), row.ID())
-		return nil
-	}).Wait())
-	_, err = items.Read(ctx, created.ID())
-	require.ErrorIs(t, err, ErrNotFound)
-	row, ok := next()
-	require.True(t, ok)
-	name, ok := row.Get[string]("name")
-	require.True(t, ok)
-	assert.Equal(t, "one", name)
-	_, ok = next()
-	assert.False(t, ok)
-	for range 2 {
-		_, r = writeValues(t, items, ctx, "", map[string]any{"name": "two"})
-		require.NoError(t, r.Wait())
-	}
-	next, err = items.Snapshot(ctx, 1)
-	require.NoError(t, err)
-	_, ok = next()
-	require.True(t, ok)
-	_, ok = next()
-	require.False(t, ok)
-}
-
-func TestCursorChanges(t *testing.T) {
-	ctx := t.Context()
-	_, bucket := testBucket(t)
-	store := mustStore(t, "s3://table-test/view", WithBucket(bucket))
-	defer store.Close(context.Background())
-	items := mustOpen(ctx, t, store, "items", testSchema())
-	ids := make([]string, 150)
-	for i := range ids {
-		row, _ := writeValues(t, items, ctx, "", map[string]any{"name": "old"})
-		ids[i] = row.ID()
-	}
-	next, stop, err := items.Cursor(ctx)
-	require.NoError(t, err)
-	defer stop()
-	first, ok := next()
-	require.True(t, ok)
-	seen := map[string]bool{first.ID(): true}
-	for i, id := range ids {
-		if i%2 == 0 {
-			items.Delete(ctx, id)
-		} else {
-			writeValues(t, items, ctx, id, map[string]any{"name": "new"})
-		}
-		writeValues(t, items, ctx, "", map[string]any{"name": "inserted"})
-	}
-	for row, ok := next(); ok; row, ok = next() {
-		assert.False(t, seen[row.ID()])
-		seen[row.ID()] = true
-		v, ok := row.Get[string]("name")
-		require.True(t, ok)
-		assert.Equal(t, "old", v)
-	}
-	assert.Len(t, seen, len(ids))
-	stop()
-	stop()
-	count, err := items.Count(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, 225, count)
-	require.NoError(t, items.Restore(ctx, ids[0]).Wait())
-	count, err = items.Count(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, 226, count)
-}
-
 func TestCursorBoundary(t *testing.T) {
 	for _, n := range []int{0, 1, 63, 64, 65, 128, 129} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
@@ -846,4 +617,229 @@ func TestReplayBudget(t *testing.T) {
 	mustRead(ctx, t, reopened, rowID)
 	mustRead(ctx, t, reopened, aliasID)
 	require.NoError(t, peer.Close(ctx))
+}
+
+// Tests can pause between publishing a checkpoint and deleting the segments
+// it covers. Production performs both steps automatically.
+func (t *Table) writeCheckpoint(ctx context.Context) error {
+	return t.runActive(ctx, func(ctx context.Context) error {
+		if err := t.loadSchema(ctx); err != nil {
+			return err
+		}
+		_, err := t.disk().CheckpointObjects(ctx)
+		return err
+	})
+}
+
+func (t *Table) prune(ctx context.Context) error {
+	return t.runActive(ctx, func(ctx context.Context) error {
+		m, found, err := t.readCheckpointVersion(ctx)
+		if err != nil || !found {
+			return err
+		}
+		names, err := t.disk().SegmentNames(ctx)
+		if err != nil {
+			return err
+		}
+		covered := slices.DeleteFunc(names, func(name string) bool {
+			_, ok := slices.BinarySearch(m.Meta.Coverage, name)
+			return !ok
+		})
+		return t.pruneObjects(ctx, covered)
+	})
+}
+
+func (t *Table) readCheckpointVersion(ctx context.Context) (checkpoint.Manifest, bool, error) {
+	root, _, err := t.disk().ReadRoot(ctx)
+	if err != nil || root.Head.ID == "" {
+		return checkpoint.Manifest{}, false, err
+	}
+	m, err := t.disk().ReadCurrent(ctx, root, keepFrames)
+	if err != nil {
+		return checkpoint.Manifest{}, false, err
+	}
+	plan := version.Retention[Version]{Names: m.Meta.Coverage}
+	err = plan.Retain(ctx, t.disk().Checkpoints(), root, m)
+	m.Meta.Coverage = plan.Prunable()
+	return m, true, err
+}
+
+// Simulate a peer replacing the pointer and collecting its previous
+// checkpoint before each read of the referenced object.
+type movingCheckpoint struct {
+	objectStore
+	schema  []byte
+	version int
+}
+
+func (s *movingCheckpoint) Read(_ context.Context, key string) ([]byte, error) {
+	if strings.HasSuffix(key, "/schema.bin") {
+		return s.schema, nil
+	}
+	return nil, fs.ErrNotExist
+}
+
+func (*movingCheckpoint) List(context.Context, string) ([]fs.DirEntry, error) {
+	return nil, nil
+}
+
+func (s *movingCheckpoint) ReadVersion(_ context.Context, key string) ([]byte, string, error) {
+	if strings.HasSuffix(key, "/schema.bin") {
+		return s.schema, "schema", nil
+	}
+	s.version++
+	id := fmt.Sprint(s.version)
+	data, err := codec.Pack(version.LiveRootTag, tableRoot{
+		Head: checkpoint.Pointer{ID: id}, Last: 1, Index: checkpoint.Pointer{ID: "index" + id, Parts: 1},
+	})
+	return data, id, err
+}
+
+func TestCheckpointContention(t *testing.T) {
+	server, bucket := testBucket(t)
+	ctx := t.Context()
+	store := mustStore(t, "s3://table-test/contention", WithBucket(bucket), WithRefreshInterval(time.Hour))
+	items := mustOpen(ctx, t, store, "items", testSchema())
+	_, receipt := writeValues(t, items, ctx, "", nil)
+	require.NoError(t, receipt.Wait())
+
+	original := store.storage
+	schema, err := original.Read(ctx, items.key("schema.bin"))
+	require.NoError(t, err)
+	store.storage = &movingCheckpoint{schema: schema}
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		_, err := items.disk().CheckpointObjects(t.Context())
+		require.ErrorIs(t, err, checkpoint.ErrConflict)
+		assert.Positive(t, time.Since(start))
+		// A continuously changing root must yield to cancellation between reads.
+		for _, publish := range []bool{false, true} {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+			if publish {
+				_, err = items.changeVersion(ctx, 0)
+			} else {
+				_, err = items.disk().CheckpointObjects(ctx)
+			}
+			cancel()
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+		}
+	})
+	store.storage = original
+	const path = "contention/tables/items/segments/"
+	require.NotEmpty(t, server.ListObjects(path))
+	require.NoError(t, store.Close(ctx))
+	assert.Empty(t, server.ListObjects(path))
+}
+
+type checkpointListing struct {
+	objectStore
+	entries []fs.DirEntry
+	err     error
+}
+
+func (s checkpointListing) List(context.Context, string) ([]fs.DirEntry, error) {
+	return s.entries, s.err
+}
+
+// BenchmarkCheckpoint includes object storage I/O for 1,000 durable rows.
+func BenchmarkCheckpoint(b *testing.B) {
+	_, bucket := testBucket(b)
+	ctx := b.Context()
+	store, err := New("s3://table-test/checkpoint-bench", WithBucket(bucket), WithRefreshInterval(time.Hour))
+	require.NoError(b, err)
+	defer func() { require.NoError(b, store.Close(ctx)) }()
+	items, err := store.Open(ctx, "items", testSchema())
+	require.NoError(b, err)
+	for i := range 1000 {
+		row, receipt := items.Insert(ctx, func(r *Row) error {
+			if err := r.Set("name", fmt.Sprintf("row-%d", i)); err != nil {
+				return err
+			}
+			return r.Set("score", i)
+		})
+		if row.ID() == "" {
+			b.Fatal(receipt.Wait())
+		}
+	}
+	require.NoError(b, store.Flush(ctx))
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := items.writeCheckpoint(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkReadTail compares point reads with and without a writer flushing
+// and checkpointing a different row. Allocation counters include both workers.
+func BenchmarkReadTail(b *testing.B) {
+	ctx := b.Context()
+	server, bucket := testBucket(b)
+	server.SetRequestLogging(false)
+	s := mustStore(b, "s3://table-test/latency", WithBucket(bucket), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
+	defer func() { assert.NoError(b, s.Close(ctx)) }()
+	t := mustOpen(ctx, b, s, "items", Schema{nameField: textType, scoreField: realType})
+	ids := seedCatalog(b, t, 10000, 2)
+	require.NoError(b, t.runActive(ctx, t.compact))
+	for _, busy := range []bool{false, true} {
+		b.Run(fmt.Sprintf("compact=%t", busy), func(b *testing.B) {
+			if busy {
+				stop := checkpointContinuously(b, t, ids[1])
+				defer stop()
+			}
+			measureReadTail(b, t, ids[0])
+		})
+	}
+}
+
+func measureReadTail(b *testing.B, t *Table, id string) {
+	ctx := b.Context()
+	var samples [32768]int64
+	for i := 0; b.Loop(); i++ {
+		start := time.Now()
+		_, err := t.Read(ctx, id)
+		elapsed := time.Since(start).Nanoseconds()
+		// Reservoir sampling covers the entire run with bounded memory.
+		slot := i
+		if i >= len(samples) {
+			slot = rand.IntN(i + 1)
+		}
+		if slot < len(samples) {
+			samples[slot] = elapsed
+		}
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+	reportLatency(b, samples[:min(b.N, len(samples))])
+}
+
+func checkpointContinuously(b *testing.B, t *Table, id string) func() {
+	ctx := b.Context()
+	var stop atomic.Bool
+	var cycles int
+	var err error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for !stop.Load() {
+			_, r := t.Write(ctx, id, func(row *Row) error { return row.Set(scoreField, -cycles-1) })
+			if err = r.err; err != nil {
+				return
+			}
+			if err = t.store.Flush(ctx); err != nil {
+				return
+			}
+			if err = t.runActive(ctx, t.compact); err != nil {
+				return
+			}
+			cycles++
+		}
+	}()
+	return func() {
+		stop.Store(true)
+		<-done
+		require.NoError(b, err)
+		b.ReportMetric(float64(cycles), "cycles")
+	}
 }

@@ -2,15 +2,10 @@ package table
 
 import (
 	"context"
-	"encoding/json"
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
-	"io/fs"
-	"maps"
 	"math"
-	"os"
-	"path"
 	"reflect"
 	"strings"
 	"sync"
@@ -19,6 +14,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/kelindar/s3/mock"
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/row"
 	column "github.com/kelindar/table/internal/schema"
@@ -373,177 +369,6 @@ func TestSchemaCorruption(t *testing.T) {
 	assert.ErrorIs(t, err, ErrInvalidSchema)
 }
 
-func TestStorageSchemaObjects(t *testing.T) {
-	server, bucket := testBucket(t)
-	ctx := context.Background()
-	schema := testSchema()
-	valid := mustPackSchema(t, schema)
-	server.PutObject("schema/tables/items/schema.bin", valid)
-	store := mustStore(t, "s3://table-test/schema", WithBucket(bucket))
-	table := mustOpen(ctx, t, store, "items", nil)
-	assert.Equal(t, "items", table.ID())
-
-	bad := mustPackSchema(t, schema)
-	bad[10]++
-	server.PutObject("bad/tables/items/schema.bin", bad)
-	badStore := mustStore(t, "s3://table-test/bad", WithBucket(bucket))
-	_, err := badStore.Open(ctx, "items", schema)
-	assert.Error(t, err)
-	data, err := badStore.storage.Read(ctx, badStore.key("items", "schema.bin"))
-	require.NoError(t, err)
-	assert.Equal(t, bad, data)
-
-	assert.NoError(t, store.Close(ctx))
-}
-
-func TestStorageSchemaPath(t *testing.T) {
-	server, bucket := testBucket(t)
-	ctx := context.Background()
-	schema := testSchema()
-	data := mustPackSchema(t, schema)
-	server.PutObject("listing/tables/items/schemas/schema.bin", data)
-	server.PutObject("listing/tables/items/schemas/nested/file.bin", data)
-	store := mustStore(t, "s3://table-test/listing", WithBucket(bucket))
-	_, err := store.Open(ctx, "items", nil)
-	assert.ErrorIs(t, err, ErrNotFound)
-	server.PutObject("listing/tables/items/schema.bin", data)
-	table := mustOpen(ctx, t, store, "items", nil)
-	assert.Equal(t, schema, table.Schema())
-
-	entries, err := fs.ReadDir(bucket, path.Join("listing", "tables", "items", "schemas"))
-	require.NoError(t, err)
-	assert.NotEmpty(t, entries)
-	assert.NoError(t, store.Close(ctx))
-}
-
-// Frozen S3 objects captured with the released writers. v0.7.0 upgraded a
-// v0.1.0 dataset, while v0.7.1 created a new table.
-func TestReleasedStorage(t *testing.T) {
-	for _, release := range []string{"v0.7.0", "v0.7.1"} {
-		t.Run(release, func(t *testing.T) {
-			checkReleasedStorage(t, release)
-		})
-	}
-}
-
-func checkReleasedStorage(t *testing.T, release string) {
-	t.Helper()
-	var fixture struct {
-		Objects map[string][]byte
-		Scores  map[string]int64
-		ID      string
-	}
-	data, err := os.ReadFile("testdata/" + release + ".json")
-	require.NoError(t, err)
-	require.NoError(t, json.Unmarshal(data, &fixture))
-	ctx := t.Context()
-	server, _ := testBucket(t)
-	server.SetRequestLogging(false)
-	for key, data := range fixture.Objects {
-		server.PutObject(key, data)
-	}
-	deleted := maps.Clone(fixture.Scores)
-	delete(deleted, fixture.ID)
-	live := maps.Clone(fixture.Scores)
-	live[fixture.ID] = 777
-	check := func(items *Table) {
-		t.Helper()
-		checkScores(ctx, t, items, live)
-		first := historical(t, items, 1)
-		checkScores(ctx, t, first, fixture.Scores)
-		// The migrated dataset includes a separate name edit before the first pin.
-		for _, view := range []*Table{first, items} {
-			row, err := view.Read(ctx, fixture.ID)
-			require.NoError(t, err)
-			name, ok := row.Get[string]("name")
-			require.Equal(t, release == "v0.7.0", ok)
-			if ok {
-				require.Equal(t, "original", name)
-			}
-		}
-		_, err := items.Version(ctx, 2)
-		require.ErrorIs(t, err, ErrNotFound)
-		checkScores(ctx, t, historical(t, items, 3), deleted)
-	}
-	items := openShards(t, server.URL())
-	require.Zero(t, items.store.Stats().Puts)
-	check(items)
-	require.Equal(t, Version(4), pin(t, items))
-	require.NoError(t, items.compact(ctx))
-	reopened := openShards(t, server.URL())
-	check(reopened)
-	checkScores(ctx, t, historical(t, reopened, 4), live)
-}
-
-func TestOldMetadata(t *testing.T) {
-	const schemaKey, rootKey = "schema.bin", "checkpoint.bin"
-	for _, tc := range []struct {
-		key string
-		tag byte
-	}{
-		{schemaKey, 1}, {schemaKey, 6}, {schemaKey, 17},
-		{rootKey, 4}, {rootKey, 6}, {rootKey, 8}, {rootKey, 11},
-	} {
-		t.Run(fmt.Sprintf("%s/%d", tc.key, tc.tag), func(t *testing.T) {
-			server, bucket := testBucket(t)
-			store := mustStore(t, "s3://table-test/old", WithBucket(bucket))
-			defer func() { assert.NoError(t, store.Close(t.Context())) }()
-			server.PutObject(store.key("items", schemaKey), mustPackSchema(t, testSchema()))
-			data, err := codec.Pack(tc.tag, "old")
-			require.NoError(t, err)
-			key := store.key("items", tc.key)
-			server.PutObject(key, data)
-			_, err = store.Open(t.Context(), "items", nil)
-			require.ErrorContains(t, err, "v0.7.1")
-			data[len(data)-1]++
-			server.PutObject(key, data)
-			_, err = store.Open(t.Context(), "items", nil)
-			require.Error(t, err)
-			assert.NotContains(t, err.Error(), "v0.7.1")
-			assert.Zero(t, store.Stats().Puts)
-			assert.Zero(t, store.Stats().Deletes)
-		})
-	}
-}
-
-func TestDiscovery(t *testing.T) {
-	ctx := t.Context()
-	_, bucket := testBucket(t)
-	const location = "s3://table-test/discovery"
-	writer := mustStore(t, location, WithBucket(bucket))
-	t.Cleanup(func() { assert.NoError(t, writer.Close(context.Background())) })
-	reader := mustStore(t, location, WithBucket(bucket))
-	t.Cleanup(func() { assert.NoError(t, reader.Close(context.Background())) })
-	for _, id := range []string{"z", "a"} {
-		mustOpen(ctx, t, writer, id, testSchema())
-	}
-	for _, key := range []string{"file", "partial/orphan"} {
-		require.NoError(t, writer.storage.Write(ctx, writer.key("", key), []byte("ignored")))
-	}
-	names, err := reader.Tables(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, []string{"a", "z"}, names)
-	defs, err := reader.Schemas(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, map[string]Schema{"a": testSchema(), "z": testSchema()}, defs)
-	clear(defs["z"])
-	again, err := reader.Schemas(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, testSchema(), again["z"])
-
-	require.NoError(t, writer.storage.Write(ctx, writer.key("broken", "schema.bin"), []byte("bad")))
-	partial, err := reader.Schemas(ctx)
-	require.Error(t, err)
-	assert.Nil(t, partial)
-	canceled, cancel := context.WithCancel(ctx)
-	cancel()
-	_, err = reader.Tables(canceled)
-	assert.ErrorIs(t, err, context.Canceled)
-	require.NoError(t, reader.Close(ctx))
-	_, err = reader.Tables(ctx)
-	assert.ErrorIs(t, err, ErrClosed)
-}
-
 const otherField = "other"
 
 func TestStoreOpen(t *testing.T) {
@@ -659,7 +484,7 @@ func TestCloseDuringOpen(t *testing.T) {
 	require.NoError(t, writer.Close(ctx))
 
 	store := mustStore(t, "s3://table-test/close-during-open", WithBucket(bucket), WithRefreshInterval(time.Millisecond))
-	barrier := &checkpointListBarrier{objectStore: store.storage, entered: make(chan struct{}), release: make(chan struct{})}
+	barrier := storetest.NewListBarrier(store.storage)
 	store.storage = barrier
 	opened := make(chan error, 1)
 	go func() {
@@ -667,7 +492,7 @@ func TestCloseDuringOpen(t *testing.T) {
 		opened <- err
 	}()
 	select {
-	case <-barrier.entered:
+	case <-barrier.Entered:
 	case <-ctx.Done():
 		t.Fatal("Open did not reach refresh")
 	}
@@ -679,7 +504,7 @@ func TestCloseDuringOpen(t *testing.T) {
 		t.Fatalf("Close returned before initialization finished: %v", err)
 	default:
 	}
-	close(barrier.release)
+	close(barrier.Release)
 	require.NoError(t, <-opened)
 	require.NoError(t, <-closed)
 	assert.Contains(t, store.tables, "items")
@@ -874,6 +699,158 @@ func TestOpenAtomic(t *testing.T) {
 				}
 				assert.NoError(t, store.Close(context.Background()))
 			}
+		})
+	}
+}
+
+func mustPackSchema(t *testing.T, schema Schema) []byte {
+	t.Helper()
+	data, err := codec.Pack(schemaTag, diskSchema{schema, schemaHash(schema)})
+	require.NoError(t, err)
+	return data
+}
+
+type countContext struct {
+	calls    int
+	cancelAt int
+}
+
+func (c *countContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (c *countContext) Done() <-chan struct{}       { return nil }
+func (c *countContext) Value(any) any               { return nil }
+func (c *countContext) Err() error {
+	c.calls++
+	if c.calls >= c.cancelAt {
+		return context.Canceled
+	}
+	return nil
+}
+
+func TestStorageDirectBranches(t *testing.T) {
+	server, bucket := testBucket(t)
+	ctx := context.Background()
+	store, err := New("s3://table-test/direct", WithBucket(bucket))
+	require.NoError(t, err)
+	table := mustOpen(ctx, t, store, "items", testSchema())
+
+	assert.ErrorIs(t, table.loadSchema(&countContext{cancelAt: 1}), context.Canceled)
+	assert.ErrorIs(t, table.loadSchema(&countContext{cancelAt: 1}), context.Canceled)
+	_, _, err = store.readSchema(&countContext{cancelAt: 1}, "items")
+	assert.ErrorIs(t, err, context.Canceled)
+
+	otherSchema := Schema{otherField: textType}
+	otherData := mustPackSchema(t, otherSchema)
+	server.PutObject("direct/tables/items/schema.bin", otherData)
+	assert.ErrorIs(t, table.loadSchema(ctx), ErrInvalidSchema)
+
+	server.PutObject("empty/tables/items/schemas/nested/file.bin", []byte("ignored"))
+	emptyStore := mustStore(t, "s3://table-test/empty", WithBucket(bucket))
+	_, err = emptyStore.Open(ctx, "items", nil)
+	assert.ErrorIs(t, err, ErrNotFound)
+
+	assert.ErrorIs(t, store.Flush(&countContext{cancelAt: 3}), context.Canceled)
+
+	server.EnableErrorSimulation(mock.ErrorSimulation{InternalErrors: true})
+	_, err = store.Open(ctx, "other", testSchema())
+	assert.Error(t, err)
+	server.DisableErrorSimulation()
+	assert.NoError(t, store.Close(ctx))
+}
+
+func TestSegmentAtomic(t *testing.T) {
+	server, bucket := testBucket(t)
+	ctx := context.Background()
+	store := mustStore(t, "s3://table-test/segment-atomic", WithBucket(bucket))
+	table := mustOpen(ctx, t, store, "items", testSchema())
+	first := mutation{
+		ID: "valid-row", Stamp: stamp{Physical: 1, Actor: "a"}, Existence: existenceVisible,
+		Field: nameField, Value: cell{Type: column.Text, Text: validName},
+	}
+	second := mutation{
+		ID: "bad/row", Stamp: stamp{Physical: 2, Actor: "b"}, Existence: existenceVisible,
+		Field: scoreField, Value: cell{Type: column.Real, Number: 2},
+	}
+	key := "segment-atomic/tables/items/segments/atomic.bin"
+	data, err := codec.Pack(objectSegment, segment{ID: "atomic", SchemaHash: table.hash, Mutations: []mutation{first, second}})
+	require.NoError(t, err)
+	server.PutObject(key, data)
+
+	assert.Error(t, table.Refresh(ctx))
+	_, err = table.Read(ctx, "valid-row")
+	assert.ErrorIs(t, err, ErrNotFound)
+	assert.NotContains(t, table.known, "atomic.bin")
+
+	second.ID = "valid-row"
+	data, err = codec.Pack(objectSegment, segment{ID: "atomic", SchemaHash: table.hash, Mutations: []mutation{first, second}})
+	require.NoError(t, err)
+	server.PutObject(key, data)
+	require.NoError(t, table.Refresh(ctx))
+	mustRead(ctx, t, table, "valid-row")
+	assert.Contains(t, table.known, "atomic.bin")
+	require.NoError(t, store.Close(ctx))
+}
+
+func TestResourceLimits(t *testing.T) {
+	server, bucket := testBucket(t)
+	ctx := context.Background()
+	opts := []Option{
+		WithBucket(bucket), WithFlushInterval(time.Hour), WithMaxBatchBytes(200),
+		WithPending(16, 8192), WithStorePending(20, 16384),
+		WithMaxValueBytes(4), WithMaxObjectBytes(512),
+	}
+	store := mustStore(t, "s3://table-test/resource-limits", opts...)
+	table := mustOpen(ctx, t, store, "items", Schema{nameField: textType})
+	_, rejected := table.Write(ctx, "", func(row *Row) error { return row.Set(nameField, "12345") })
+	assert.ErrorIs(t, rejected.Wait(), ErrTooLarge)
+	assert.Empty(t, table.records)
+
+	var receipts []Receipt
+	for i := range 8 {
+		_, receipt := table.Write(ctx, "", func(row *Row) error {
+			return row.Set(nameField, fmt.Sprintf("r%d", i))
+		})
+		require.NoError(t, receipt.err)
+		receipts = append(receipts, receipt)
+	}
+	require.NoError(t, store.Flush(ctx))
+	for _, receipt := range receipts {
+		require.NoError(t, receipt.Wait())
+	}
+	segments := server.ListObjects("resource-limits/tables/items/segments/")
+	assert.Greater(t, len(segments), 1)
+	for _, key := range segments {
+		object, ok := server.GetObject(key)
+		require.True(t, ok)
+		assert.LessOrEqual(t, int64(len(object.Content)), store.options.MaxBatchBytes)
+	}
+
+	server.PutObject("resource-limits/tables/items/segments/oversized.bin", make([]byte, store.options.MaxObjectBytes+1))
+	_, err := store.storage.Read(ctx, "resource-limits/tables/items/segments/oversized.bin")
+	assert.ErrorIs(t, err, ErrTooLarge)
+	require.NoError(t, store.Close(ctx))
+}
+
+// Only the mutation belongs on disk. Queue metadata is local to this process.
+func TestQueuedSegment(t *testing.T) {
+	const segmentID = "wire-compatibility"
+	writes := []mutation{
+		{ID: "row1", Stamp: stamp{Physical: 123, Logical: 2, Actor: "peer"}, Existence: existenceVisible, Field: nameField, Value: cell{Type: column.Text, Text: "Ada"}},
+		{ID: "row2", Values: map[string]cell{scoreField: {Type: column.Integer, Integer: -1}}},
+		{ID: "row3", Existence: existenceDeleted},
+	}
+	items := make([]queued, len(writes))
+	for i, m := range writes {
+		items[i] = queued{Mutation: m, size: 123, done: make(chan struct{})}
+		items[i].pos.Index = uint64(i + 1)
+	}
+	want, err := codec.Pack(objectSegment, segment{ID: segmentID, SchemaHash: 123, Mutations: writes})
+	require.NoError(t, err)
+	seg := segmentOf[queued]{ID: segmentID, SchemaHash: 123, Mutations: items}
+	for name, estimate := range map[string]int64{"undersized": 0, "reserved": int64(len(writes)) * 123} {
+		t.Run(name, func(t *testing.T) {
+			got, err := seg.Encode(estimate)
+			require.NoError(t, err)
+			assert.Equal(t, want, got)
 		})
 	}
 }

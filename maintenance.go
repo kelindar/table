@@ -5,17 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/codec"
+	"github.com/kelindar/table/internal/persistence"
 	"github.com/kelindar/table/internal/row"
+	segments "github.com/kelindar/table/internal/segment"
 	"github.com/kelindar/table/internal/store"
 	"github.com/kelindar/table/internal/upload"
 	"github.com/kelindar/table/internal/version"
-	"golang.org/x/sync/errgroup"
 )
 
 // Serialized by storageGate. History releases and periodic sweeps are
@@ -132,8 +131,8 @@ func (t *Table) compactBacklog(ctx context.Context) error {
 	if !upload.Wait(ctx, upload.Delay(5)) {
 		return ctx.Err()
 	}
-	head, _, err := t.readCheckpointPointer(ctx)
-	if err != nil || head.ID != t.checkpoint {
+	root, _, err := t.disk().ReadRoot(ctx)
+	if err != nil || root.Head.ID != t.checkpoint {
 		return err
 	}
 	return t.compact(ctx)
@@ -185,36 +184,14 @@ func (t *Table) hibernate(ctx context.Context) {
 	}
 }
 
-// Bound each background operation separately. Sharded reads can need
-// many round trips. Retain the learned budget across successful polls.
-func backgroundAttempt(ctx context.Context, budget *time.Duration, initial time.Duration, run func(context.Context) error) error {
-	*budget = max(initial, *budget)
-	attempt, cancel := context.WithTimeout(ctx, *budget)
-	defer cancel()
-	err := run(attempt)
-	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-		*budget = min(*budget*2, 24*time.Hour)
-	}
-	return err
-}
-
-// Reserve one worker in each pool for short attempts.
-func tryLong(busy *atomic.Int32, workers int32) bool {
-	if busy.Add(1) < workers {
-		return true
-	}
-	busy.Add(-1)
-	return false
-}
-
 func (t *Table) backgroundRefresh(ctx context.Context) bool {
 	if t.refreshBudget > storageAttemptTimeout {
-		if !tryLong(&t.store.longRunning, maintenanceWorkers) {
+		if !upload.TryLong(&t.store.longRunning, maintenanceWorkers) {
 			return false
 		}
 		defer t.store.longRunning.Add(-1)
 	}
-	err := backgroundAttempt(ctx, &t.refreshBudget, storageAttemptTimeout, t.refresh)
+	err := upload.Attempt(ctx, &t.refreshBudget, storageAttemptTimeout, t.refresh)
 	t.recordRefresh(err)
 	if err != nil {
 		t.pollDelay = 1
@@ -223,7 +200,7 @@ func (t *Table) backgroundRefresh(ctx context.Context) bool {
 }
 
 func (t *Table) backgroundCompact(ctx context.Context, run func(context.Context) error) (ok bool) {
-	if !tryLong(&t.store.longRunning, maintenanceWorkers) {
+	if !upload.TryLong(&t.store.longRunning, maintenanceWorkers) {
 		return false
 	}
 	defer t.store.longRunning.Add(-1)
@@ -237,7 +214,7 @@ func (t *Table) backgroundCompact(ctx context.Context, run func(context.Context)
 			t.recordCompaction(err)
 		}
 	}()
-	err = backgroundAttempt(ctx, &t.compactBudget, 30*time.Second, run)
+	err = upload.Attempt(ctx, &t.compactBudget, 30*time.Second, run)
 	return err == nil
 }
 
@@ -254,7 +231,10 @@ func (t *Table) compact(ctx context.Context) error {
 	if (sleeping || !hasSegments && !t.versioned) && !t.sweepDue(sleeping) {
 		return nil
 	}
-	plan, err := t.checkpointObjects(ctx)
+	if err := t.loadSchema(ctx); err != nil {
+		return err
+	}
+	plan, err := t.disk().CheckpointObjects(ctx)
 	if err != nil {
 		return err
 	}
@@ -283,21 +263,19 @@ func (t *Table) compact(ctx context.Context) error {
 // Acknowledge only releases included in the mark set, after all deletions.
 // A racing publication leaves cleanup pending for another poll.
 func (t *Table) finishSweep(ctx context.Context, released Version) error {
-	root, etag, err := t.readRoot(ctx)
+	root, etag, err := t.disk().ReadRoot(ctx)
 	if err != nil || root.PendingRelease() != released {
 		return err
 	}
 	// Observe the pending release again if a concurrent pin wins the CAS.
 	t.released = 0
 	root.Swept = released
-	_, err = t.publishRoot(ctx, etag, root)
+	_, err = t.disk().PublishRoot(ctx, etag, root)
 	return err
 }
 
-type segmentState struct {
-	generation uint64
-	covered    bool
-}
+type segmentState = segments.State
+type segmentListing = segments.Listing
 
 // Refresh pulls changes from S3 into this table without waiting for uploads.
 // This bypasses the automatic polling delay and resets its backoff.
@@ -337,7 +315,7 @@ func (t *Table) refreshOnce(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	root, etag, err := t.readRoot(ctx)
+	root, etag, err := t.disk().ReadRoot(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -350,16 +328,21 @@ func (t *Table) refreshOnce(ctx context.Context) (bool, error) {
 	if changed {
 		t.prefix = version.Snapshot{}
 		t.pollDelay = 0
-		retry, err := t.retryCheckpoint(ctx, etag, t.refreshCheckpoint(ctx, root))
+		retry, err := t.disk().RetryCheckpoint(ctx, etag, t.refreshCheckpoint(ctx, root))
 		if retry || err != nil {
 			return retry, err
 		}
 	}
-	retry, err := t.refreshSegments(ctx, t.unseen(entries), etag, changed)
+	t.mu.Lock()
+	names := t.known.Unseen(entries, t.generation)
+	t.mu.Unlock()
+	retry, err := t.refreshSegments(ctx, names, etag, changed)
 	if retry || err != nil {
 		return retry, err
 	}
-	t.sweepSegments()
+	t.mu.Lock()
+	t.held = t.known.Sweep(t.generation, t.versioned)
+	t.mu.Unlock()
 	return false, ctx.Err()
 }
 
@@ -369,14 +352,14 @@ func (t *Table) refreshSegments(ctx context.Context, names []string, etag string
 			return false, err
 		}
 		t.pollDelay = 0
-		seg, err := t.readSegment(ctx, name)
+		seg, err := t.disk().Reader.Read(ctx, name)
 
 		// The listing may predate more than one round of pruning.
 		if changed && errors.Is(err, fs.ErrNotExist) {
 			return true, nil
 		}
 		if err != nil {
-			return t.retryCheckpoint(ctx, etag, err)
+			return t.disk().RetryCheckpoint(ctx, etag, err)
 		}
 		if err := t.call(ctx, func() error {
 			t.mu.Lock()
@@ -390,32 +373,17 @@ func (t *Table) refreshSegments(ctx context.Context, names []string, etag string
 	return false, nil
 }
 
-// Only forget missing segments after a full scan succeeds.
-func (t *Table) sweepSegments() {
-	t.mu.Lock()
-	t.held = 0
-	for name, state := range t.known {
-		switch {
-		case state.generation != t.generation:
-			delete(t.known, name)
-		case state.covered && t.versioned:
-			t.held++
-		}
-	}
-	t.mu.Unlock()
-}
-
 func (t *Table) refreshCheckpoint(ctx context.Context, root tableRoot) error {
-	m, err := t.readCurrent(ctx, root, cacheRows)
+	m, err := t.disk().ReadCurrent(ctx, root, cacheRows)
 	if err != nil {
 		return err
 	}
 	if len(m.Shards) > 0 && !t.coversCheckpoint(m) {
-		if err := t.mergeShards(ctx, m); err != nil {
+		if err := t.disk().MergeShards(ctx, t.shards, m, t.installCheckpoint); err != nil {
 			return err
 		}
 	}
-	if err := t.call(ctx, func() error { return t.mergeCheckpoint(m.Meta) }); err != nil {
+	if err := t.installCheckpoint(ctx, m.Meta); err != nil {
 		return err
 	}
 	// Serialized by the storage gate. Only cache a fully merged generation.
@@ -431,45 +399,11 @@ func (t *Table) coversCheckpoint(m checkpoint.Manifest) bool {
 	}
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	for _, name := range m.Meta.Coverage {
-		if _, ok := t.known[name]; !ok {
-			return false
-		}
-	}
-	return true
+	return t.known.Covers(m.Meta.Coverage)
 }
 
-func (t *Table) mergeShards(ctx context.Context, m checkpoint.Manifest) error {
-	changed := checkpoint.Changed(t.shards, m.Shards)
-	switch len(changed) {
-	case 0:
-		return nil
-	case 1:
-		return t.mergeShard(ctx, m, changed[0])
-	}
-	group, ctx := errgroup.WithContext(ctx)
-	group.SetLimit(store.MaxShardReads)
-	for _, i := range changed {
-		if ctx.Err() != nil {
-			break
-		}
-		group.Go(func() error { return t.mergeShard(ctx, m, i) })
-	}
-	return group.Wait()
-}
-
-func (t *Table) mergeShard(ctx context.Context, m checkpoint.Manifest, i int) (err error) {
-	defer store.Recover(&err)
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	records, err := t.checkpoints().ReadShard(ctx, m, i, cacheRows)
-	if err != nil {
-		return err
-	}
-	return t.call(ctx, func() error {
-		return t.mergeCheckpoint(codec.Checkpoint{Records: records, MaxClock: m.Meta.MaxClock})
-	})
+func (t *Table) installCheckpoint(ctx context.Context, snapshot codec.Checkpoint) error {
+	return t.call(ctx, func() error { return t.mergeCheckpoint(snapshot) })
 }
 
 func (t *Table) recordRefresh(err error) {
@@ -484,23 +418,76 @@ func (t *Table) recordRefresh(err error) {
 	t.mu.Unlock()
 }
 
-// Mark known segments together, then release the lock before any reads.
-// Unseen segments are recorded only after their mutations have been applied.
-func (t *Table) unseen(entries []fs.DirEntry) []string {
+func (t *Table) mergeCheckpoint(snapshot codec.Checkpoint) error {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	var names []string
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".bin") {
-			continue
+	defer t.unlockRows()
+
+	switch t.rowCount() {
+	case 0:
+		t.records = snapshot.Records
+		if t.records == nil {
+			t.records = make(map[string]recordState)
 		}
-		if state, ok := t.known[name]; ok {
-			state.generation = t.generation
-			t.known[name] = state
-		} else {
-			names = append(names, name)
+		t.initColumns()
+	default:
+		for id, record := range snapshot.Records {
+			current, found := t.columns.Lookup(t.records, id)
+			if found {
+				var err error
+				record, err = checkpoint.MergeRecord(current, record, t.fields)
+				if err != nil {
+					return err
+				}
+			}
+			t.putRow(id, current, record)
 		}
 	}
-	return names
+	t.known.Cover(snapshot.Coverage)
+	t.observe(snapshot.MaxClock)
+	return nil
 }
+
+func (t *Table) mergeSegment(name string, seg segment) error {
+	for _, m := range seg.Mutations {
+		if err := t.apply(m); err != nil {
+			return fmt.Errorf("table: apply segment %q: %w", name, err)
+		}
+		t.observe(m.Stamp)
+	}
+	t.known[name] = segmentState{Generation: t.generation}
+	return nil
+}
+
+func (t *Table) pruneObjects(ctx context.Context, names []string) error {
+	if err := t.disk().Prune(ctx, names); err != nil {
+		return err
+	}
+	return t.call(ctx, func() error {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		for _, name := range names {
+			delete(t.known, name)
+		}
+		return nil
+	})
+}
+
+const checkpointSegmentLimit = persistence.SegmentLimit
+
+type objectStore = store.Objects
+
+func (s *Store) key(id, suffix string) string {
+	return store.Key(s.prefix, id, suffix)
+}
+
+func (t *Table) key(suffix string) string {
+	return t.store.key(t.id, suffix)
+}
+
+const objectSegment = segments.Kind
+const batchOverhead = segments.Overhead
+
+type segment = segments.Segment[mutation]
+
+// Encode directly from the queue. Decoding only needs the mutations.
+type segmentOf[T mutation | queued] = segments.Segment[T]

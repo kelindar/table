@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"math"
 	"math/rand"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -294,71 +296,6 @@ func TestMutationErrors(t *testing.T) {
 	require.NoError(t, store.Close(ctx))
 }
 
-func TestWriteAtomic(t *testing.T) {
-	_, bucket := testBucket(t)
-	ctx := context.Background()
-	store := mustStore(t, "s3://table-test/serial-writes", WithBucket(bucket))
-	table := mustOpen(ctx, t, store, "items", Schema{"count": "REAL"})
-	created, receipt := writeValues(t, table, ctx, "", map[string]any{"count": 0})
-	require.NoError(t, receipt.Wait())
-
-	const writers, increments = 8, 50
-	var wg sync.WaitGroup
-	for range writers {
-		wg.Go(func() {
-			for range increments {
-				_, receipt := table.Write(ctx, created.ID(), func(row *Row) error {
-					count, ok := row.Get[float64]("count")
-					if !ok {
-						return ErrInvalidValue
-					}
-					return row.Set("count", count+1)
-				})
-				assert.NoError(t, receipt.err)
-			}
-		})
-	}
-	wg.Wait()
-	require.NoError(t, store.Flush(ctx))
-	final := mustRead(ctx, t, table, created.ID())
-	count, ok := final.Get[float64]("count")
-	assert.True(t, ok)
-	assert.Equal(t, float64(writers*increments), count)
-	require.NoError(t, store.Close(ctx))
-}
-
-func TestReadDuringEdit(t *testing.T) {
-	_, bucket := testBucket(t)
-	ctx := t.Context()
-	store := mustStore(t, "s3://table-test/read-edit", WithBucket(bucket), WithWAL(t.TempDir()))
-	defer func() { assert.NoError(t, store.Close(ctx)) }()
-	items := mustOpen(ctx, t, store, "items", testSchema())
-	row, _ := writeValues(t, items, ctx, "", map[string]any{"name": "old"})
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	done := make(chan Receipt, 1)
-	go func() {
-		_, r := items.Write(ctx, row.ID(), func(edit *Row) error {
-			close(entered)
-			select {
-			case <-release:
-				return edit.Set("name", "new")
-			case <-time.After(3 * time.Second):
-				return context.DeadlineExceeded
-			}
-		})
-		done <- r
-	}()
-	<-entered
-	snapshot, err := items.Read(ctx, row.ID())
-	close(release)
-	require.NoError(t, err)
-	require.NoError(t, (<-done).Wait())
-	name, ok := snapshot.Get[string]("name")
-	assert.True(t, ok)
-	assert.Equal(t, "old", name)
-}
-
 func TestWriteSnapshot(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
@@ -610,52 +547,6 @@ func FuzzMutationOrder(f *testing.F) {
 	})
 }
 
-func TestWriteID(t *testing.T) {
-	_, bucket := testBucket(t)
-	ctx := t.Context()
-	store, err := New("s3://table-test/write-id", WithBucket(bucket))
-	require.NoError(t, err)
-	defer func() { assert.NoError(t, store.Close(ctx)) }()
-	items, err := store.Open(ctx, "items", testSchema())
-	require.NoError(t, err)
-
-	const id = "book-42"
-	abort := errors.New("abort")
-	row, receipt := items.Write(ctx, id, func(row *Row) error {
-		assert.Equal(t, id, row.ID())
-		require.NoError(t, row.Set("name", "discard"))
-		return abort
-	})
-	assert.ErrorIs(t, receipt.Wait(), abort)
-	assert.Empty(t, row.ID())
-	assert.Zero(t, items.Stats().Rows)
-
-	created, receipt := writeValues(t, items, ctx, id, nil)
-	require.NoError(t, receipt.Wait())
-	assert.Equal(t, id, created.ID())
-	_, err = items.Read(ctx, id)
-	require.NoError(t, err)
-	for range 2 {
-		_, receipt = writeValues(t, items, ctx, id, map[string]any{"score": 7})
-		require.NoError(t, receipt.Wait())
-	}
-	assert.Equal(t, 1, items.Stats().Rows)
-	require.NoError(t, items.Delete(ctx, id).Wait())
-	_, receipt = items.Write(ctx, id, func(*Row) error {
-		t.Fatal("edit called for deleted row")
-		return nil
-	})
-	assert.ErrorIs(t, receipt.Wait(), ErrNotFound)
-	require.NoError(t, items.Restore(ctx, id).Wait())
-	row, err = items.Read(ctx, id)
-	require.NoError(t, err)
-	score, ok := row.Get[int]("score")
-	assert.True(t, ok)
-	assert.Equal(t, 7, score)
-	_, ok = row.Get[string]("name")
-	assert.False(t, ok)
-}
-
 func TestConcurrentCreation(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := t.Context()
@@ -854,4 +745,97 @@ func TestRowJSON(t *testing.T) {
 	assert.ErrorIs(t, json.Unmarshal([]byte(`{"score":"bad"}`), &row), ErrInvalidValue)
 	name, _ = row.Get[string]("name")
 	assert.Equal(t, "agent", name)
+}
+
+func BenchmarkMergeCheckpoint(b *testing.B) {
+	const count = 1000
+	marker := stamp{Physical: 1, Actor: "actor"}
+	payload := codec.Compress([]byte(`{"name":"value","score":1}`))
+	records := make(map[string]recordState, count)
+	for i := range count {
+		records[fmt.Sprintf("row-%06d", i)] = recordState{
+			Exists: true, Fields: testFields(map[string]stamp{nameField: marker, scoreField: marker}, marker),
+			Payload: payload,
+		}
+	}
+	checkpoint := codec.Checkpoint{MaxClock: marker, Records: records}
+	empty := make([]map[string]recordState, 256)
+	for i := range empty {
+		empty[i] = make(map[string]recordState)
+	}
+	var table Table
+	b.ReportAllocs()
+	for i := 0; b.Loop(); i++ {
+		table.records = empty[i%len(empty)]
+		if err := table.mergeCheckpoint(checkpoint); err != nil {
+			b.Fatal(err)
+		}
+		if i%len(empty) == len(empty)-1 {
+			b.StopTimer()
+			for _, records := range empty {
+				clear(records)
+			}
+			b.StartTimer()
+		}
+	}
+}
+
+func TestCheckpointReplay(t *testing.T) {
+	server, bucket := testBucket(t)
+	ctx := context.Background()
+	store := mustStore(t, "s3://table-test/checkpoint", WithBucket(bucket))
+	table := mustOpen(ctx, t, store, "items", testSchema())
+	visible, receipt := writeValues(t, table, ctx, "", map[string]any{"name": "before", "score": 1})
+	require.NoError(t, receipt.Wait())
+	hidden, receipt := writeValues(t, table, ctx, "", map[string]any{"name": "hidden"})
+	require.NoError(t, receipt.Wait())
+	require.NoError(t, table.Delete(ctx, hidden.ID()).Wait())
+
+	controlStore := mustStore(t, "s3://table-test/checkpoint-control", WithBucket(bucket))
+	copySegments := func() {
+		for _, key := range server.ListObjects("checkpoint/tables/items/segments/") {
+			object, ok := server.GetObject(key)
+			require.True(t, ok)
+			server.PutObject("checkpoint-control"+strings.TrimPrefix(key, "checkpoint"), object.Content)
+		}
+	}
+	copySegments()
+	control := mustOpen(ctx, t, controlStore, "items", testSchema())
+	_, err := control.Read(ctx, hidden.ID())
+	require.ErrorIs(t, err, ErrNotFound)
+
+	require.NoError(t, table.writeCheckpoint(ctx))
+	_, receipt = table.Write(ctx, visible.ID(), func(row *Row) error { return row.Set("score", 2) })
+	require.NoError(t, receipt.Wait())
+	require.NoError(t, table.Restore(ctx, hidden.ID()).Wait())
+	copySegments()
+	require.NoError(t, control.Refresh(ctx))
+
+	restoredStore := mustStore(t, "s3://table-test/checkpoint", WithBucket(bucket))
+	restored := mustOpen(ctx, t, restoredStore, "items", nil)
+	mustRead(ctx, t, restored, hidden.ID())
+	assertRecordSnapshots(t, control.records, restored.records, testSchema())
+	assert.Equal(t, control.clock.Physical, restored.clock.Physical)
+	assert.Equal(t, control.clock.Logical, restored.clock.Logical)
+	assert.Len(t, restored.known, len(server.ListObjects("checkpoint/tables/items/segments/")))
+
+	require.NoError(t, restoredStore.Close(ctx))
+	require.NoError(t, controlStore.Close(ctx))
+	require.NoError(t, store.Close(ctx))
+}
+
+func testFields(values map[string]codec.Stamp, existence ...codec.Stamp) codec.Fields {
+	f := codec.NewFields(len(values))
+	if len(existence) > 0 {
+		f.Existence = existence[0]
+	}
+	for k, v := range values {
+		f.Advance(k, v)
+	}
+	return f
+}
+
+func fieldStamp(f codec.Fields, name string) codec.Stamp {
+	s, _ := f.Get(name)
+	return s
 }

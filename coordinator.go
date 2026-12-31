@@ -206,7 +206,7 @@ func (t *Table) flushQueued() error {
 
 func (t *Table) submit(b *batch) {
 	long := b.budget > storageAttemptTimeout
-	if long && !tryLong(&t.store.longUploads, maxUploads) {
+	if long && !upload.TryLong(&t.store.longUploads, maxUploads) {
 		b.retryAt = time.Now().Add(upload.Delay(b.attempt))
 		t.schedule(time.Until(b.retryAt))
 		return
@@ -226,10 +226,10 @@ func (t *Table) submit(b *batch) {
 	}
 }
 
-// Treat a storage panic like a failed attempt so the batch can retry.
+// Retry a storage panic like any failed upload.
 func (t *Table) upload(ctx context.Context, b *batch) (err error) {
 	defer store.Recover(&err)
-	return backgroundAttempt(ctx, &b.budget, storageAttemptTimeout, func(attempt context.Context) error {
+	return upload.Attempt(ctx, &b.budget, storageAttemptTimeout, func(attempt context.Context) error {
 		return t.store.storage.Write(attempt, b.key, b.data)
 	})
 }
@@ -245,7 +245,7 @@ func (t *Table) finish(b *batch, err error) {
 		return
 	}
 	t.mu.Lock()
-	t.known[path.Base(b.key)] = segmentState{generation: t.generation}
+	t.known[path.Base(b.key)] = segmentState{Generation: t.generation}
 	t.mu.Unlock()
 	t.pending -= len(b.items)
 	t.pendingBytes -= b.size

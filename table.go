@@ -25,15 +25,15 @@ import (
 // fields merge. For the same field, the latest timestamp wins, with writer
 // ID breaking ties. A Table is safe for concurrent use. A [Row] is not.
 type Table struct {
-	store                 *Store
-	historical            bool
-	id                    string
-	hash                  uint64
-	schema                Schema
-	fields                fields
-	maxRowBytes           int64
-	validation, validated *versionCheck // protected by store.mu
-	lastReleased          atomic.Uint64 // known absent, version numbers are never reused
+	store        *Store
+	historical   bool
+	id           string
+	hash         uint64
+	schema       Schema
+	fields       fields
+	maxRowBytes  int64
+	versions     version.Validation[Version] // protected by store.mu
+	lastReleased atomic.Uint64               // known absent, version numbers are never reused
 
 	mu            sync.RWMutex           // protects the row view and refresh status
 	records       map[string]recordState // Unsealed and evacuated rows. Nil while asleep.
@@ -42,7 +42,7 @@ type Table struct {
 	view          atomic.Pointer[readView]
 	ordered       *orderDelta
 	orderHint     string
-	known         map[string]segmentState // last listing or local upload generation
+	known         segmentListing // last listing or local upload generation
 	generation    uint64
 	clock         stamp
 	sleepUntil    atomic.Int64 // Sleeping sweep relative to store.started, zero while active.

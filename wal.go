@@ -86,7 +86,7 @@ func (t *Table) replayWAL(ctx context.Context) error {
 			if err := t.store.storage.Write(ctx, b.key, b.data); err != nil {
 				return fmt.Errorf("table: drain WAL: %w", err)
 			}
-			t.known[path.Base(b.key)] = segmentState{generation: t.generation}
+			t.known[path.Base(b.key)] = segmentState{Generation: t.generation}
 		}
 		t.store.releasePending(t.pending, t.pendingBytes)
 		t.batches, t.pending, t.pendingBytes = nil, 0, 0

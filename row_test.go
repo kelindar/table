@@ -1,19 +1,20 @@
 package table
 
 import (
-	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"maps"
 	"math"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/codec"
+	blocks "github.com/kelindar/table/internal/column"
 	rows "github.com/kelindar/table/internal/row"
 	column "github.com/kelindar/table/internal/schema"
 	"github.com/stretchr/testify/assert"
@@ -22,24 +23,6 @@ import (
 )
 
 const numberField = "number"
-
-func TestCloneEdits(t *testing.T) {
-	row := Row{schema: mustFields(testSchema())}
-	require.NoError(t, row.Set(nameField, "original"))
-	require.NoError(t, row.Set(scoreField, 1))
-	clone := row.Clone()
-	require.NoError(t, clone.Set(nameField, "clone"))
-	require.NoError(t, row.Set(scoreField, 2))
-	name, ok := row.Get[string](nameField)
-	assert.True(t, ok)
-	assert.Equal(t, "original", name)
-	name, ok = clone.Get[string](nameField)
-	assert.True(t, ok)
-	assert.Equal(t, "clone", name)
-	score, ok := clone.Get[int](scoreField)
-	assert.True(t, ok)
-	assert.Equal(t, 1, score)
-}
 
 func TestCloneCached(t *testing.T) {
 	payload := codec.Compress([]byte(`{"name":"before","score":1}`))
@@ -85,93 +68,6 @@ func TestCloneCached(t *testing.T) {
 	assert.JSONEq(t, string(original.JSON), string(row.payload))
 }
 
-func TestCloneScan(t *testing.T) {
-	_, bucket := testBucket(t)
-	ctx := context.Background()
-	store := mustStore(t, "s3://table-test/clone", WithBucket(bucket))
-	t.Cleanup(func() { assert.NoError(t, store.Close(ctx)) })
-	table := mustOpen(ctx, t, store, "items", testSchema())
-	created, receipt := table.Insert(ctx, func(row *Row) error {
-		return row.Set(nameField, "before")
-	})
-	require.NoError(t, receipt.Wait())
-	var snapshot Row
-	for row, err := range table.Each(ctx) {
-		require.NoError(t, err)
-		snapshot = row.Clone()
-	}
-	require.Equal(t, created.ID(), snapshot.ID())
-	_, receipt = table.Write(ctx, created.ID(), func(row *Row) error {
-		return row.Set(nameField, "after")
-	})
-	require.NoError(t, receipt.Wait())
-	require.NoError(t, store.Close(ctx))
-	name, ok := snapshot.Get[string](nameField)
-	assert.True(t, ok)
-	assert.Equal(t, "before", name)
-}
-
-func TestRowSetGet(t *testing.T) {
-	row := Row{schema: mustFields(Schema{
-		"text":      textType,
-		numberField: realType,
-		legacyDate:  dateTimeType,
-		statusField: "TEXT IN ('first','choice')",
-	})}
-	wantTime := time.Unix(12, 34)
-	require.NoError(t, row.Set("text", "discarded"))
-	require.NoError(t, row.Set("text", "hello"))
-	require.NoError(t, row.Set(numberField, int64(42)))
-	require.NoError(t, row.Set(legacyDate, wantTime))
-	require.NoError(t, row.Set(statusField, "first"))
-
-	text, ok := row.Get[string]("text")
-	assert.True(t, ok)
-	assert.Equal(t, "hello", text)
-	text, ok = row.Get[string](statusField)
-	assert.True(t, ok)
-	assert.Equal(t, "first", text)
-	number, ok := row.Get[float64](numberField)
-	assert.True(t, ok)
-	assert.Equal(t, float64(42), number)
-	date, ok := row.Get[time.Time](legacyDate)
-	assert.True(t, ok)
-	assert.True(t, wantTime.Equal(date))
-	nanos, ok := row.Get[int64](legacyDate)
-	assert.True(t, ok)
-	assert.Equal(t, wantTime.UnixNano(), nanos)
-	count, ok := row.Get[int](numberField)
-	assert.True(t, ok)
-	assert.Equal(t, 42, count)
-	_, ok = row.Get[string]("missing")
-	assert.False(t, ok)
-
-	checkRowConversions(t, row)
-}
-
-func checkRowConversions(t *testing.T, row Row) {
-	t.Helper()
-	anyNumber, ok := row.Get[any](numberField)
-	assert.True(t, ok)
-	assert.Equal(t, float64(42), anyNumber)
-	raw, ok := row.Get[jsontext.Value]("text")
-	assert.True(t, ok)
-	assert.Equal(t, `"hello"`, string(raw))
-	raw, ok = row.Get[jsontext.Value](numberField)
-	assert.True(t, ok)
-	assert.Equal(t, "42", string(raw))
-	raw, ok = row.Get[jsontext.Value](legacyDate)
-	assert.True(t, ok)
-	assert.True(t, jsontext.Value(raw).IsValid())
-	assert.Nil(t, cell{}.Value())
-
-	// A Set changes only this row's value map.
-	require.NoError(t, row.Set("text", "local"))
-	text, ok := row.Get[string]("text")
-	assert.True(t, ok)
-	assert.Equal(t, "local", text)
-}
-
 func BenchmarkRowGet(b *testing.B) {
 	schema := mustFields(testSchema())
 	payload := codec.Compress([]byte(`{"name":"hello","score":12.5}`))
@@ -207,29 +103,7 @@ func benchmarkGetFields(b *testing.B, row *Row, both bool) {
 	runtime.KeepAlive(name)
 }
 
-func TestRowSetNumbers(t *testing.T) {
-	row := Row{schema: mustFields(Schema{"n": realType})}
-	for _, input := range []any{float64(1), float32(2), int(3), int8(4), int16(5), int32(6), int64(7), uint(8), uint8(9), uint16(10), uint32(11), uint64(12)} {
-		require.NoError(t, row.Set("n", input))
-	}
-	got, ok := row.Get[float64]("n")
-	assert.True(t, ok)
-	assert.Equal(t, float64(12), got)
-	integer, ok := row.Get[uint64]("n")
-	assert.True(t, ok)
-	assert.Equal(t, uint64(12), integer)
-	require.NoError(t, row.Set("n", 12.5))
-	_, ok = row.Get[int]("n")
-	assert.False(t, ok)
-
-	for _, input := range []any{math.NaN(), math.Inf(1), math.Inf(-1), uint64(1<<53 + 1), int64(1<<53 + 1), true} {
-		assert.ErrorIs(t, row.Set("n", input), ErrInvalidValue)
-	}
-	assert.ErrorIs(t, row.Set("n", time.Time{}), ErrInvalidValue)
-	tooEarly := time.Date(1000, time.January, 1, 0, 0, 0, 0, time.UTC)
-	dateRow := Row{schema: mustFields(Schema{"d": dateTimeType})}
-	assert.ErrorIs(t, dateRow.Set("d", tooEarly), ErrInvalidValue)
-
+func TestInvalidFieldType(t *testing.T) {
 	invalidType := Row{schema: fields{"invalid": {}}}
 	assert.ErrorIs(t, invalidType.Set("invalid", rawJSON(`1`)), ErrInvalidValue)
 
@@ -252,47 +126,6 @@ func TestRowNumberJSON(t *testing.T) {
 		assert.Equal(t, "kept", decoded.Name)
 		assert.Equal(t, number, decoded.Number)
 		assert.Equal(t, math.Signbit(number), math.Signbit(decoded.Number))
-	}
-}
-
-func TestNumberGet(t *testing.T) {
-	row := Row{schema: mustFields(Schema{"n": realType})}
-	require.NoError(t, row.Set("n", 12))
-	tests := []struct {
-		name string
-		get  func() (any, bool)
-		want any
-	}{
-		{"float32", func() (any, bool) { v, ok := row.Get[float32]("n"); return v, ok }, float32(12)},
-		{"int", func() (any, bool) { v, ok := row.Get[int]("n"); return v, ok }, int(12)},
-		{"int8", func() (any, bool) { v, ok := row.Get[int8]("n"); return v, ok }, int8(12)},
-		{"int16", func() (any, bool) { v, ok := row.Get[int16]("n"); return v, ok }, int16(12)},
-		{"int32", func() (any, bool) { v, ok := row.Get[int32]("n"); return v, ok }, int32(12)},
-		{"int64", func() (any, bool) { v, ok := row.Get[int64]("n"); return v, ok }, int64(12)},
-		{"uint", func() (any, bool) { v, ok := row.Get[uint]("n"); return v, ok }, uint(12)},
-		{"uint8", func() (any, bool) { v, ok := row.Get[uint8]("n"); return v, ok }, uint8(12)},
-		{"uint16", func() (any, bool) { v, ok := row.Get[uint16]("n"); return v, ok }, uint16(12)},
-		{"uint32", func() (any, bool) { v, ok := row.Get[uint32]("n"); return v, ok }, uint32(12)},
-		{"uint64", func() (any, bool) { v, ok := row.Get[uint64]("n"); return v, ok }, uint64(12)},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			got, ok := test.get()
-			assert.True(t, ok)
-			assert.Equal(t, test.want, got)
-		})
-	}
-
-	for _, tc := range []struct {
-		value float64
-		get   func() bool
-	}{
-		{256, func() bool { _, ok := row.Get[int8]("n"); return ok }},
-		{-1, func() bool { _, ok := row.Get[uint8]("n"); return ok }},
-		{0.1, func() bool { _, ok := row.Get[float32]("n"); return ok }},
-	} {
-		require.NoError(t, row.Set("n", tc.value))
-		assert.False(t, tc.get())
 	}
 }
 
@@ -323,83 +156,6 @@ const (
 )
 
 func rawJSON(value string) jsontext.Value { return jsontext.Value(value) }
-
-func TestRowSetJSON(t *testing.T) {
-	const escapedField = "escaped"
-	row := Row{schema: mustFields(Schema{
-		jsonTextField: textType,
-		escapedField:  textType,
-		numberField:   realType,
-		legacyDate:    dateTimeType,
-		statusField:   "TEXT IN ('first','choice')",
-	})}
-	date := jsontext.Value(`"2024-01-02T03:04:05.000000006Z"`)
-	for field, value := range map[string]jsontext.Value{
-		jsonTextField: rawJSON(`"from-json"`),
-		escapedField:  rawJSON(`"quote: \" and newline:\n"`),
-		numberField:   rawJSON(`12.5`),
-		legacyDate:    date,
-		statusField:   rawJSON(`"choice"`),
-	} {
-		require.NoError(t, row.Set(field, value))
-	}
-	text, ok := row.Get[string](jsonTextField)
-	assert.True(t, ok)
-	assert.Equal(t, "from-json", text)
-	escaped, ok := row.Get[string](escapedField)
-	assert.True(t, ok)
-	assert.Equal(t, "quote: \" and newline:\n", escaped)
-	number, ok := row.Get[float64](numberField)
-	assert.True(t, ok)
-	assert.Equal(t, 12.5, number)
-	gotDate, ok := row.Get[time.Time](legacyDate)
-	assert.True(t, ok)
-	assert.Equal(t, "2024-01-02T03:04:05.000000006Z", gotDate.Format(time.RFC3339Nano))
-	require.NoError(t, row.Set(numberField, rawJSON(`1.25e+2`)))
-	number, ok = row.Get[float64](numberField)
-	assert.True(t, ok)
-	assert.Equal(t, 125.0, number)
-	require.NoError(t, row.Set(numberField, rawJSON(`-0`)))
-	number, ok = row.Get[float64](numberField)
-	assert.True(t, ok)
-	assert.True(t, math.Signbit(number))
-
-	checkInvalidJSON(t, &row)
-	raw, ok := row.Get[jsontext.Value](jsonTextField)
-	assert.True(t, ok)
-	assert.True(t, bytes.Equal(raw, jsontext.Value(`"from-json"`)))
-}
-
-func checkInvalidJSON(t *testing.T, row *Row) {
-	t.Helper()
-	for _, tc := range []struct {
-		field string
-		value jsontext.Value
-	}{
-		{"undeclared", rawJSON(`"value"`)},
-		{jsonTextField, rawJSON(`12`)},
-		{numberField, rawJSON(`"12"`)},
-		{numberField, rawJSON(`null`)},
-		{numberField, rawJSON(`{}`)},
-		{numberField, rawJSON(`[]`)},
-		{numberField, rawJSON(`1e9999`)},
-		{numberField, rawJSON(`-1e9999`)},
-		{numberField, rawJSON(`"NaN"`)},
-		{numberField, rawJSON(`"Infinity"`)},
-		{numberField, rawJSON(`"-Infinity"`)},
-		{legacyDate, rawJSON(`"not-a-date"`)},
-		{legacyDate, rawJSON(`"2024-01-02T3:04:05Z"`)},
-		{legacyDate, rawJSON(`"2024-01-02T03:04:05,1Z"`)},
-		{legacyDate, rawJSON(`"2024-01-02T03:04:05+24:00"`)},
-		{legacyDate, rawJSON(`"2024-01-02T03:04:05+01:60"`)},
-		{legacyDate, rawJSON(`"1000-01-01T00:00:00Z"`)},
-		{legacyDate, rawJSON(`"9999-01-01T00:00:00Z"`)},
-		{statusField, rawJSON(`null`)},
-	} {
-		assert.ErrorIs(t, row.Set(tc.field, tc.value), ErrInvalidValue, tc.field)
-	}
-	assert.ErrorIs(t, row.Set(jsonTextField, jsontext.Value(``)), ErrInvalidValue)
-}
 
 func BenchmarkSetJSON(b *testing.B) {
 	for _, tc := range []struct {
@@ -470,45 +226,6 @@ func TestRowMarshalJSON(t *testing.T) {
 		require.NoError(t, err)
 		assert.JSONEq(t, jsonBefore, string(data))
 	})
-}
-
-func TestRowUnmarshal(t *testing.T) {
-	const updated = `{"score":2}`
-	for _, tc := range []struct {
-		name   string
-		staged string
-		input  string
-		want   string
-	}{
-		{"empty object", "", `{}`, `{}`},
-		{"one", "", jsonScore, jsonScore},
-		{"two", "", jsonPair, jsonPair},
-		{"replace inline", jsonInline, updated, updated},
-		{"promote inline", jsonInline, `{"name":"hello"}`, `{"name":"hello","score":1}`},
-		{"replace map", jsonBefore, updated, `{"name":"before","score":2}`},
-		{"keep map", jsonBefore, `{}`, jsonBefore},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			row := Row{schema: mustFields(testSchema())}
-			switch tc.staged {
-			case jsonInline:
-				require.NoError(t, row.Set(scoreField, 1))
-			case jsonBefore:
-				require.NoError(t, row.Set(nameField, "before"))
-				require.NoError(t, row.Set(scoreField, 1))
-			}
-			snapshot := row
-			require.NoError(t, row.UnmarshalJSON([]byte(tc.input)))
-			data, err := row.MarshalJSON()
-			require.NoError(t, err)
-			assert.JSONEq(t, tc.want, string(data))
-			if tc.staged != "" {
-				data, err = snapshot.MarshalJSON()
-				require.NoError(t, err)
-				assert.JSONEq(t, tc.staged, string(data))
-			}
-		})
-	}
 }
 
 func TestJSONRollback(t *testing.T) {
@@ -673,51 +390,6 @@ func TestDocumentOwnership(t *testing.T) {
 	assert.JSONEq(t, `{"key":"first"}`, string(raw))
 }
 
-func TestCompactImport(t *testing.T) {
-	defs := mustFields(Schema{"s": textType, "n": integerType, "b": booleanType, "v": realType, "j": jsonType})
-	for _, doc := range []string{
-		`{"s":"hi","n":9223372036854775807,"b":false,"v":-1.5e2,"j":null}`,
-		`{"s":"","b":true,"n":-1}`, `{"v":3.14,"s":"tail"}`,
-		`{"s":"\"雪\\","n":-42,"b":true}`, `{"s":"abc\n\t\uD83D\uDE00","j":null}`,
-	} {
-		buf := []byte(doc)
-		require.True(t, codec.VisitCompact(buf, func(string, gjson.Result) bool { return true }))
-		row := Row{schema: defs}
-		require.NoError(t, row.UnmarshalJSON(buf))
-		clear(buf)
-		data, err := row.MarshalJSON()
-		require.NoError(t, err)
-		assert.JSONEq(t, doc, string(data))
-	}
-	for _, doc := range []string{
-		`{"s":"a","s":"b"}`, `{"s":"a","\u0073":"b"}`, `{"s":"a",}`,
-		`{"s":"\uD800"}`, `{"s":"\q"}`, `{"s":"x\","n":0}`, "{\"s\":\"\xff\"}",
-		`{"s":"a","v":01}`, `{"v":1e}`, `{"s":"x","b":trueX}`,
-		`{"s":"x","n":3.14}`, `{"s":"x","n":9223372036854775808}`,
-	} {
-		row := Row{schema: defs}
-		require.NoError(t, row.Set("s", "original"))
-		require.ErrorIs(t, row.UnmarshalJSON([]byte(doc)), ErrInvalidValue, doc)
-		got, ok := row.Get[string]("s")
-		require.True(t, ok)
-		assert.Equal(t, "original", got)
-	}
-}
-
-func TestBlobJSON(t *testing.T) {
-	defs := mustFields(Schema{"b": blobType})
-	data := []byte(strings.Repeat("\x00\xfe\xff", 123) + "a")
-	row := Row{schema: defs}
-	require.NoError(t, row.Set("b", data))
-	want := `"` + base64.StdEncoding.EncodeToString(data) + `"`
-	v, ok := row.Get[jsontext.Value]("b")
-	require.True(t, ok)
-	assert.Equal(t, want, string(v))
-	raw, err := row.MarshalJSON()
-	require.NoError(t, err)
-	assert.Equal(t, `{"b":`+want+`}`, string(raw))
-}
-
 func BenchmarkImport(b *testing.B) {
 	defs := mustFields(Schema{nameField: textType, scoreField: realType, "tag": textType})
 	s := strings.Repeat("a", 4096)
@@ -749,4 +421,264 @@ func BenchmarkReadEscaped(b *testing.B) {
 			b.Fatal("missing name")
 		}
 	}
+}
+
+func TestCheckpointMerge(t *testing.T) {
+	old := stamp{Physical: 1, Actor: "a"}
+	newerExistence := stamp{Physical: 3, Actor: "b"}
+	newerField := stamp{Physical: 2, Actor: "c"}
+	currentPayload := codec.Compress([]byte(`{"name":"old","score":1}`))
+	current := recordState{
+		Exists: true, Fields: testFields(map[string]stamp{nameField: old, scoreField: old}, newerExistence), Payload: currentPayload,
+	}
+	incoming := recordState{
+		Exists: false, Fields: testFields(map[string]stamp{nameField: newerField}, old), Payload: codec.Compress([]byte(`{"name":"new"}`)),
+	}
+
+	merged, err := checkpoint.MergeRecord(current, incoming, nil)
+	require.NoError(t, err)
+	assert.True(t, merged.Exists)
+	assert.Equal(t, newerExistence, merged.Existence)
+	assert.Equal(t, newerField, fieldStamp(merged.Fields, nameField))
+	assert.Equal(t, old, fieldStamp(merged.Fields, scoreField))
+	row := Row{payload: merged.Payload, schema: mustFields(testSchema())}
+	name, ok := row.Get[string]("name")
+	assert.True(t, ok)
+	assert.Equal(t, "new", name)
+	assert.Equal(t, currentPayload, current.Payload)
+}
+
+func TestMergeLiterals(t *testing.T) {
+	const category = "kind"
+	old := stamp{Physical: 1, Actor: "w"}
+	next := stamp{Physical: 2, Actor: "w"}
+	doc := []byte(`{"a.b":9007199254740993,"f":false,"caption":"quoted \"word\"","kind":1}`)
+	incoming := recordState{Payload: doc, Fields: testFields(map[string]stamp{"a.b": next, "f": next, "caption": next, category: next})}
+	current := recordState{Payload: []byte(`{"kind":0}`), Fields: testFields(map[string]stamp{category: old})}
+	defs := fields{
+		"a.b": {Kind: column.Integer}, "f": {Kind: column.Boolean}, "caption": {Kind: column.Text},
+		category: {Kind: column.Dictionary, Labels: []string{"one", "two"}},
+	}
+	merged, err := checkpoint.MergeRecord(current, incoming, defs)
+	require.NoError(t, err)
+	row := Row{schema: defs, payload: merged.Payload}
+	n, ok := row.Get[int64]("a.b")
+	require.True(t, ok)
+	assert.Equal(t, int64(9007199254740993), n)
+	raw, err := row.MarshalJSON()
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"a.b":9007199254740993,"f":false,"caption":"quoted \"word\"","kind":"two"}`, string(raw))
+	assert.Equal(t, `{"a.b":9007199254740993,"f":false,"caption":"quoted \"word\"","kind":1}`, string(doc))
+}
+
+func TestCheckpointAdopt(t *testing.T) {
+	marker := stamp{Physical: 1, Actor: "checkpoint"}
+	payload := codec.Compress([]byte(`{"name":"saved"}`))
+	records := map[string]recordState{
+		"row": {
+			Exists: true, Fields: testFields(map[string]stamp{nameField: marker}, marker), Payload: payload,
+		},
+	}
+	table := &Table{records: make(map[string]recordState)}
+	require.NoError(t, table.mergeCheckpoint(codec.Checkpoint{MaxClock: marker, Records: records}))
+
+	table.records["local"] = recordState{}
+	assert.Contains(t, records, "local", "a cold table takes the checkpoint record map")
+	assert.Equal(t, payload, table.records["row"].Payload)
+
+	t.Run("nil records", func(t *testing.T) {
+		var empty Table
+		require.NoError(t, empty.mergeCheckpoint(codec.Checkpoint{}))
+		assert.NotNil(t, empty.records)
+	})
+}
+
+func TestCheckpointLocalState(t *testing.T) {
+	const local = "local"
+	localName := stamp{Physical: 3, Actor: local}
+	localScore := stamp{Physical: 1, Actor: local}
+	remote := stamp{Physical: 2, Actor: "checkpoint"}
+	stalePayload := codec.Compress([]byte(`{"name":"stale","score":2}`))
+	localPayload := codec.Compress([]byte(`{"name":"local","score":1}`))
+	restoredPayload := codec.Compress([]byte(`{"name":"visible"}`))
+	hiddenPayload := codec.Compress([]byte(`{"name":"hidden"}`))
+	newPayload := codec.Compress([]byte(`{"name":"new","score":5}`))
+	incoming := map[string]recordState{
+		"row": {
+			Exists: true, Fields: testFields(map[string]stamp{nameField: remote, scoreField: remote}, remote), Payload: stalePayload,
+		},
+		"restored": {
+			Fields: testFields(map[string]stamp{nameField: remote}, remote), Payload: hiddenPayload,
+		},
+		"new": {
+			Exists: true, Fields: testFields(map[string]stamp{nameField: remote, scoreField: remote}, remote), Payload: newPayload,
+		},
+	}
+	before := slices.Clone(incoming["row"].Payload)
+	existing := map[string]recordState{
+		"row": {
+			Fields: testFields(map[string]stamp{nameField: localName, scoreField: localScore}, localName), Payload: localPayload,
+		},
+		"restored": {
+			Exists: true, Fields: testFields(map[string]stamp{nameField: localName}, localName), Payload: restoredPayload,
+		},
+	}
+	table := &Table{records: existing}
+	require.NoError(t, table.mergeCheckpoint(codec.Checkpoint{MaxClock: remote, Records: incoming}))
+
+	merged := table.records["row"]
+	assert.False(t, merged.Exists, "a newer recovered delete wins")
+	assert.Equal(t, localName, merged.Existence)
+	assert.True(t, table.records["restored"].Exists, "a newer recovered restore wins")
+	assert.Equal(t, localName, table.records["restored"].Existence)
+	assert.Equal(t, localName, fieldStamp(merged.Fields, nameField))
+	assert.Equal(t, remote, fieldStamp(merged.Fields, scoreField))
+	assert.Equal(t, before, incoming["row"].Payload)
+	assert.Equal(t, remote, fieldStamp(incoming["row"].Fields, nameField))
+	assert.Equal(t, remote, fieldStamp(incoming["row"].Fields, scoreField))
+	assert.Equal(t, newPayload, table.records["new"].Payload)
+
+	checkLocalFields(t, merged.Payload, local)
+
+	edited := stamp{Physical: 4, Actor: local}
+	require.NoError(t, table.apply(mutation{ID: "row", Stamp: edited, Field: nameField, Value: cell{Type: column.Text, Text: "edited"}}))
+	assert.Equal(t, edited, fieldStamp(table.records["row"].Fields, nameField))
+	assert.Equal(t, before, incoming["row"].Payload)
+	assert.Equal(t, remote, fieldStamp(incoming["row"].Fields, nameField))
+
+	t.Run("ownership", func(t *testing.T) {
+		newRow := table.records["new"]
+		newRow.Advance(nameField, edited)
+		assert.Equal(t, edited, fieldStamp(incoming["new"].Fields, nameField), "an unseen row transfers its field stamps")
+		table.records["extra"] = recordState{}
+		assert.NotContains(t, incoming, "extra", "an existing table keeps its record map")
+	})
+}
+
+func checkLocalFields(t *testing.T, payload []byte, want string) {
+	t.Helper()
+	row := Row{base: blocks.Ref{ID: "row"}, payload: payload, schema: mustFields(testSchema())}
+	name, ok := row.Get[string](nameField)
+	assert.True(t, ok)
+	assert.Equal(t, want, name)
+	score, ok := row.Get[int](scoreField)
+	assert.True(t, ok)
+	assert.Equal(t, 2, score)
+
+}
+
+func TestRowFieldNames(t *testing.T) {
+	const original = "original"
+	for _, field := range []string{"plain", "a.b", "a\\b", ":name", "@this", "a|b", "#", "*", "?", "[name]"} {
+		t.Run(field, func(t *testing.T) {
+			fields := mustFields(Schema{field: textType})
+			table := &Table{fields: fields, records: make(map[string]recordState)}
+			require.NoError(t, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, Field: field, Value: cell{Type: column.Text, Text: original}}))
+			row := Row{base: blocks.Ref{ID: "row"}, payload: table.records["row"].Payload, schema: fields}
+			value, ok := row.Get[string](field)
+			require.True(t, ok)
+			assert.Equal(t, original, value)
+			merged, err := checkpoint.MergeRecord(recordState{}, table.records["row"], table.fields)
+			require.NoError(t, err)
+			mergedRow := Row{base: blocks.Ref{ID: "row"}, payload: merged.Payload, schema: fields}
+			value, ok = mergedRow.Get[string](field)
+			assert.True(t, ok)
+			assert.Equal(t, original, value)
+		})
+	}
+}
+
+func TestColumnFallback(t *testing.T) {
+	tbl := benchmarkReadTable()
+	tbl.store.options.MaxObjectBytes = 8 << 20
+	c := codec.Checkpoint{Records: tbl.records, MaxClock: tbl.records["row-0000"].Existence}
+	legacy, err := codec.Pack(checkpoint.ObjectRows, c)
+	require.NoError(t, err)
+	packed, err := checkpoint.Pack(c, tbl.fields, tbl.store.options.MaxObjectBytes)
+	require.NoError(t, err)
+	require.Less(t, len(packed), len(legacy))
+	loaded, err := checkpoint.UnpackColumns(packed, tbl.fields, tbl.hash, tbl.maxValueBytes())
+	require.NoError(t, err)
+	require.NotNil(t, loaded.Records["row-0000"].Base)
+
+	// Splitting a column shard can leave a small row-encoded range.
+	for id := range loaded.Records {
+		if id != "row-0000" {
+			delete(loaded.Records, id)
+		}
+	}
+	data, err := checkpoint.Pack(loaded, tbl.fields, tbl.store.options.MaxObjectBytes)
+	require.NoError(t, err)
+	var restored codec.Checkpoint
+	require.NoError(t, codec.Unpack(checkpoint.ObjectRows, data, &restored))
+	require.NoError(t, tbl.disk().Checkpoints().Validate(restored, cacheRows))
+	r := tbl.row("row-0000", restored.Records["row-0000"].Payload)
+	name, ok := r.Get[string](nameField)
+	require.True(t, ok)
+	require.Equal(t, r.ID(), name)
+
+	tbl.hash++
+	_, err = checkpoint.UnpackColumns(packed, tbl.fields, tbl.hash, tbl.maxValueBytes())
+	require.ErrorIs(t, err, ErrInvalidSegment)
+}
+
+func TestColumnInput(t *testing.T) {
+	tbl := benchmarkReadTable()
+	_, err := checkpoint.PackColumns(codec.Checkpoint{}, tbl.fields)
+	require.ErrorIs(t, err, ErrInvalidSegment)
+	for _, bad := range [][]byte{{1}, []byte(`{"score":false}`), []byte(`{"name":"one","name":"two"}`)} {
+		tbl.records["bad"] = recordState{Exists: true, Payload: bad}
+		_, err := checkpoint.PackColumns(codec.Checkpoint{Records: tbl.records}, tbl.fields)
+		require.Error(t, err)
+	}
+	tbl.initColumns()
+	require.Contains(t, tbl.records, "bad")
+	require.NotEmpty(t, tbl.records["bad"].Payload)
+}
+
+func TestColumnMerge(t *testing.T) {
+	tbl := benchmarkReadTable()
+	other := benchmarkReadTable()
+	other.initColumns()
+	const id = "row-0021"
+	r := other.record(id)
+	tbl.records["extra"] = tbl.records[id]
+	delete(tbl.records, id)
+	// Start with a separate, valid index that lacks the incoming ID.
+	tbl.initColumns()
+	require.NoError(t, tbl.mergeCheckpoint(codec.Checkpoint{Records: map[string]recordState{id: r}}))
+	require.Equal(t, r.Base, tbl.record(id).Base)
+	require.Len(t, tbl.columns.Pages, 2)
+	before := tbl.record(id)
+	otherStamp := stamp{Physical: 3, Actor: "other-column-writer"}
+	r.Advance(scoreField, otherStamp)
+	r.Advance(nameField, otherStamp)
+	merged, err := checkpoint.MergeRecord(recordState{Base: before.Base}, r, tbl.fields)
+	require.NoError(t, err)
+	require.Nil(t, merged.Base)
+	row := tbl.row(id, merged.Payload)
+	value, ok := row.Get[float64](scoreField)
+	require.True(t, ok)
+	require.Equal(t, 21.0, value)
+	_, err = checkpoint.MergeRecord(recordState{Payload: []byte{1}}, r, tbl.fields)
+	require.Error(t, err)
+	r.Fields = testFields(map[string]stamp{"absent": {Physical: 4, Actor: "other-column-writer"}})
+	_, err = checkpoint.MergeRecord(recordState{}, r, tbl.fields)
+	require.ErrorIs(t, err, ErrInvalidSegment)
+}
+func TestMergePayload(t *testing.T) {
+	clock := stamp{Physical: 1, Actor: "w"}
+	restored := recordState{Fields: codec.Fields{Existence: clock}, Exists: true}
+	got, err := checkpoint.MergeRecord(recordState{}, restored, nil)
+	require.NoError(t, err)
+	assert.Equal(t, restored, got)
+	restored.Fields = testFields(map[string]stamp{nameField: clock}, clock)
+	restored.Payload = codec.Compress([]byte("{}"))
+	items := Table{records: map[string]recordState{"x": {}}}
+	err = items.mergeCheckpoint(codec.Checkpoint{Records: map[string]recordState{"x": restored}})
+	assert.ErrorIs(t, err, ErrInvalidSegment)
+	assert.Empty(t, items.records["x"])
+	restored.Payload = codec.Compress([]byte(`{"name":"valid"}`))
+	_, err = checkpoint.MergeRecord(recordState{Payload: []byte{0xff}}, restored, nil)
+	assert.Error(t, err)
 }

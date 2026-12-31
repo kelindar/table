@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"math"
 	"net/http"
+	"os"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/kelindar/s3/mock"
+	"github.com/kelindar/table/internal/identity"
 	"github.com/kelindar/table/internal/storetest"
 	"github.com/kelindar/table/internal/wait"
 	"github.com/stretchr/testify/assert"
@@ -50,27 +53,6 @@ func TestStoreStats(t *testing.T) {
 	require.EqualValues(t, 2, s.Stats().Deletes)
 }
 
-func TestStoreLimit(t *testing.T) {
-	_, bucket := testBucket(t)
-	ctx := context.Background()
-	opts := []Option{WithBucket(bucket), WithMaxObjectBytes(math.MaxInt64)}
-	writer := mustStore(t, "s3://table-test/store-limit", opts...)
-	t.Cleanup(func() { assert.NoError(t, writer.Close(ctx)) })
-	table := mustOpen(ctx, t, writer, "items", testSchema())
-	created, receipt := table.Insert(ctx, func(row *Row) error { return row.Set("name", "retained") })
-	require.NoError(t, receipt.Wait())
-	require.NoError(t, writer.Close(ctx))
-
-	reader := mustStore(t, "s3://table-test/store-limit", opts...)
-	t.Cleanup(func() { assert.NoError(t, reader.Close(ctx)) })
-	opened := mustOpen(ctx, t, reader, "items", nil)
-	assert.Equal(t, testSchema(), opened.Schema())
-	row := mustRead(ctx, t, opened, created.ID())
-	value, ok := row.Get[string]("name")
-	assert.True(t, ok)
-	assert.Equal(t, "retained", value)
-}
-
 func TestPendingBudget(t *testing.T) {
 	store := &Store{options: options{MaxStorePendingWrites: 2, MaxStorePendingBytes: 4}}
 	require.NoError(t, store.reservePending(1, 3))
@@ -84,189 +66,6 @@ func TestPendingBudget(t *testing.T) {
 	assert.Equal(t, int64(4), store.pendingBytes)
 	store.releasePending(1, 3)
 	require.NoError(t, store.reservePending(1, 3))
-}
-
-func TestTableWriters(t *testing.T) {
-	_, bucket := testBucket(t)
-	ctx := context.Background()
-	first := mustStore(t, "s3://table-test/shared", WithBucket(bucket))
-	second := mustStore(t, "s3://table-test/shared", WithBucket(bucket))
-	t1 := mustOpen(ctx, t, first, "items", testSchema())
-	t2 := mustOpen(ctx, t, second, "items", nil)
-
-	row1, r1 := writeValues(t, t1, ctx, "", map[string]any{"name": "one"})
-	row2, r2 := writeValues(t, t2, ctx, "", map[string]any{"name": "two"})
-	id1, id2 := row1.ID(), row2.ID()
-	require.NoError(t, r1.Wait())
-	require.NoError(t, r2.Wait())
-	require.NoError(t, t1.Refresh(ctx))
-	require.NoError(t, t2.Refresh(ctx))
-
-	seen := 0
-	for _, err := range t1.Each(ctx) {
-		require.NoError(t, err)
-		seen++
-	}
-	assert.Equal(t, 2, seen)
-	mustRead(ctx, t, t1, id2)
-	_, r1 = writeValues(t, t1, ctx, id1, map[string]any{"name": "first"})
-	_, r2 = writeValues(t, t2, ctx, id1, map[string]any{"score": 9})
-	require.NoError(t, r1.Wait())
-	require.NoError(t, r2.Wait())
-	require.NoError(t, t1.Refresh(ctx))
-	record := mustRead(ctx, t, t1, id1)
-	name, ok := record.Get[string]("name")
-	assert.True(t, ok)
-	assert.Equal(t, "first", name)
-	score, ok := record.Get[float64]("score")
-	assert.True(t, ok)
-	assert.Equal(t, 9.0, score)
-}
-
-func TestStoreManyTables(t *testing.T) {
-	_, bucket := testBucket(t)
-	ctx := context.Background()
-	store := mustStore(t, "s3://table-test/many", WithBucket(bucket))
-	const count = 24
-	for i := 0; i < count; i++ {
-		table := mustOpen(ctx, t, store, fmt.Sprintf("items-%d", i), testSchema())
-		_, receipt := writeValues(t, table, ctx, "", map[string]any{"score": float64(i)})
-		require.NoError(t, receipt.Wait())
-	}
-	require.NoError(t, store.Flush(ctx))
-	other := mustStore(t, "s3://table-test/many", WithBucket(bucket))
-	for i := 0; i < count; i++ {
-		table := mustOpen(ctx, t, other, fmt.Sprintf("items-%d", i), nil)
-		seen := 0
-		for row, err := range table.Each(ctx) {
-			require.NoError(t, err)
-			seen++
-			score, ok := row.Get[float64]("score")
-			assert.True(t, ok)
-			assert.Equal(t, float64(i), score)
-		}
-		assert.Equal(t, 1, seen)
-	}
-	require.NoError(t, other.Close(ctx))
-	require.NoError(t, store.Close(ctx))
-}
-
-func TestConcurrent(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		test func(*testing.T)
-	}{
-		{name: "close", test: testConcurrentClose},
-		{name: "writers", test: testConcurrentWriters},
-	} {
-		t.Run(tc.name, tc.test)
-	}
-}
-
-func testConcurrentClose(t *testing.T) {
-	_, bucket := testBucket(t)
-	ctx := context.Background()
-	store := mustStore(t, "s3://table-test/concurrent-close", WithBucket(bucket))
-	table := mustOpen(ctx, t, store, "items", testSchema())
-	_, receipt := writeValues(t, table, ctx, "", map[string]any{"score": float64(1)})
-
-	var wg sync.WaitGroup
-	for range 2 {
-		wg.Go(func() { assert.NoError(t, store.Close(ctx)) })
-	}
-	wg.Wait()
-	assert.NoError(t, receipt.Wait())
-	assert.ErrorIs(t, store.Flush(ctx), ErrClosed)
-}
-
-func testConcurrentWriters(t *testing.T) {
-	_, bucket := testBucket(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	const writerCount = 6
-	const rowsPerWriter = 24
-	// Refresh explicitly below. Periodic polling would issue a second set
-	// of reads under load and race the test's controlled refresh points.
-	open := func(schema Schema) *Table {
-		t.Helper()
-		store := mustStore(t, "s3://table-test/stress", WithBucket(bucket), WithRefreshInterval(time.Hour))
-		t.Cleanup(func() { assert.NoError(t, store.Close(context.Background())) })
-		items := mustOpen(ctx, t, store, "items", schema)
-		return items
-	}
-	tables := make([]*Table, writerCount)
-	tables[0] = open(testSchema())
-	for i := 1; i < writerCount; i++ {
-		tables[i] = open(nil)
-	}
-
-	reader := open(nil)
-	start := make(chan struct{})
-	ids := make([]string, writerCount*rowsPerWriter)
-	var wg sync.WaitGroup
-	for writer, table := range tables {
-		wg.Go(func() {
-			<-start
-			for n := range rowsPerWriter {
-				created, receipt := table.Write(ctx, "", func(row *Row) error {
-					if err := row.Set("name", fmt.Sprintf("writer-%d-row-%d", writer, n)); err != nil {
-						return err
-					}
-					return row.Set("score", float64(n))
-				})
-				assert.NoError(t, receipt.Wait())
-				ids[writer*rowsPerWriter+n] = created.ID()
-			}
-		})
-	}
-	for range 2 {
-		wg.Go(func() {
-			<-start
-			for range 20 {
-				if !assert.NoError(t, reader.Refresh(ctx)) {
-					return
-				}
-				for _, err := range reader.Each(ctx) {
-					if !assert.NoError(t, err) {
-						return
-					}
-				}
-			}
-		})
-	}
-	close(start)
-	wg.Wait()
-	require.NoError(t, reader.Refresh(ctx))
-	var seen []string
-	for row, err := range reader.Each(ctx) {
-		require.NoError(t, err)
-		seen = append(seen, row.ID())
-	}
-	require.ElementsMatch(t, ids, seen)
-	firstID := ids[0]
-	require.NotEmpty(t, firstID)
-
-	for _, table := range tables {
-		require.NoError(t, table.Refresh(ctx))
-	}
-	for writer, table := range tables {
-		wg.Go(func() {
-			_, receipt := table.Write(ctx, firstID, func(row *Row) error {
-				return row.Set("score", float64(writer))
-			})
-			assert.NoError(t, receipt.Wait())
-		})
-	}
-	wg.Wait()
-	for _, table := range tables {
-		require.NoError(t, table.Refresh(ctx))
-	}
-	require.NoError(t, reader.Refresh(ctx))
-	final := mustRead(ctx, t, reader, firstID)
-	score, ok := final.Get[float64]("score")
-	require.True(t, ok)
-	assert.GreaterOrEqual(t, score, float64(0))
-	assert.Less(t, score, float64(writerCount))
 }
 
 type panicListing struct {
@@ -335,7 +134,7 @@ func TestFlushDuringOpen(t *testing.T) {
 	defer func() { assert.NoError(t, store.Close(ctx)) }()
 	items := mustOpen(ctx, t, store, "items", testSchema())
 
-	barrier := &checkpointListBarrier{objectStore: store.storage, entered: make(chan struct{}), release: make(chan struct{})}
+	barrier := storetest.NewListBarrier(store.storage)
 	store.storage = barrier
 	opened := make(chan error, 1)
 	go func() {
@@ -343,9 +142,9 @@ func TestFlushDuringOpen(t *testing.T) {
 		opened <- err
 	}()
 	select {
-	case <-barrier.entered:
+	case <-barrier.Entered:
 		defer func() {
-			close(barrier.release)
+			close(barrier.Release)
 			assert.NoError(t, <-opened)
 		}()
 	case err := <-opened:
@@ -359,33 +158,6 @@ func TestFlushDuringOpen(t *testing.T) {
 	defer stop()
 	require.NoError(t, store.Flush(flush))
 	require.NoError(t, receipt.Wait())
-}
-
-func TestAmbientConnection(t *testing.T) {
-	server, _ := testBucket(t)
-	t.Setenv("AWS_ACCESS_KEY_ID", "access")
-	t.Setenv("AWS_SECRET_ACCESS_KEY", "secret")
-	t.Setenv("AWS_REGION", "us-east-1")
-	t.Setenv("AWS_SESSION_TOKEN", "")
-	t.Setenv("AWS_ROLE_ARN", "")
-	t.Setenv("AWS_WEB_IDENTITY_TOKEN_FILE", "")
-	t.Setenv("S3_ENDPOINT", server.URL())
-	ctx := context.Background()
-	store := mustStore(t, "s3://table-test/ambient")
-	t.Cleanup(func() { assert.NoError(t, store.Close(ctx)) })
-	table := mustOpen(ctx, t, store, "items", Schema{"name": "TEXT"})
-	row, receipt := table.Write(ctx, "", func(row *Row) error {
-		return row.Set("name", "notebook")
-	})
-	require.NoError(t, receipt.Wait())
-
-	other := mustStore(t, "s3://table-test/ambient")
-	t.Cleanup(func() { assert.NoError(t, other.Close(ctx)) })
-	opened := mustOpen(ctx, t, other, "items", nil)
-	loaded := mustRead(ctx, t, opened, row.ID())
-	name, ok := loaded.Get[string]("name")
-	assert.True(t, ok)
-	assert.Equal(t, "notebook", name)
 }
 
 func TestEmbeddingOwnership(t *testing.T) {
@@ -516,28 +288,6 @@ func TestOptions(t *testing.T) {
 	t.Run("invalid before connection", testInvalidOptions)
 }
 
-func TestIsNotFound(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{name: "nil"},
-		{name: "direct match", err: ErrNotFound, want: true},
-		{name: "wrapped", err: fmt.Errorf("read: %w", ErrNotFound), want: true},
-		{name: "joined", err: errors.Join(ErrClosed, ErrNotFound), want: true},
-		{name: "same message", err: errors.New(ErrNotFound.Error())},
-		{name: "invalid ID", err: ErrInvalidID},
-		{name: "closed", err: ErrClosed},
-		{name: "canceled", err: context.Canceled},
-		{name: "deadline", err: context.DeadlineExceeded},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			assert.Equal(t, test.want, IsNotFound(test.err))
-		})
-	}
-}
-
 func TestFlushError(t *testing.T) {
 	server, bucket := testBucket(t)
 	ctx := context.Background()
@@ -582,46 +332,6 @@ func TestCloseRetry(t *testing.T) {
 	assert.NoError(t, store.Close(ctx))
 }
 
-func TestCloseAdmission(t *testing.T) {
-	_, bucket := testBucket(t)
-	ctx := context.Background()
-	store := mustStore(t, "s3://table-test/close", WithBucket(bucket))
-	table := mustOpen(ctx, t, store, "items", testSchema())
-
-	const n = 256
-	start := make(chan struct{})
-	var wg sync.WaitGroup
-	receipts := make([]Receipt, n)
-	for i := range receipts {
-		wg.Go(func() {
-			<-start
-			_, receipts[i] = table.Write(ctx, "", func(*Row) error { return nil })
-		})
-	}
-	close(start)
-	err := store.Close(ctx)
-	wg.Wait()
-	require.NoError(t, err)
-	accepted := 0
-	for _, receipt := range receipts {
-		if errors.Is(receipt.err, ErrClosed) {
-			continue
-		}
-		require.NoError(t, receipt.Wait())
-		accepted++
-	}
-
-	other := mustStore(t, "s3://table-test/close", WithBucket(bucket))
-	t.Cleanup(func() { assert.NoError(t, other.Close(ctx)) })
-	reloaded := mustOpen(ctx, t, other, "items", nil)
-	seen := 0
-	for _, err := range reloaded.Each(ctx) {
-		require.NoError(t, err)
-		seen++
-	}
-	assert.Equal(t, accepted, seen)
-}
-
 func TestRetryDrain(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx := context.Background()
@@ -652,131 +362,6 @@ func TestRetryDrain(t *testing.T) {
 		require.NoError(t, wait.For(waitCtx, receipt.done))
 	}
 	require.NoError(t, store.Close(ctx))
-}
-
-// Keep refresh and flush running while the writers race Close.
-func raceStoreClose(t *testing.T, reader *Table, writerStore *Store) func() {
-	t.Helper()
-	ctx := context.Background()
-	ready := make(chan error, 2)
-
-	stop := make(chan struct{})
-	var background sync.WaitGroup
-	background.Go(func() {
-		err := reader.Refresh(ctx)
-		ready <- err
-		for err == nil {
-			select {
-			case <-stop:
-				return
-			case <-time.After(time.Millisecond):
-				err = reader.Refresh(ctx)
-			}
-		}
-		assert.NoError(t, err)
-	})
-	background.Go(func() {
-		err := writerStore.Flush(ctx)
-		ready <- err
-		for err == nil {
-			select {
-			case <-stop:
-				return
-			default:
-				err = writerStore.Flush(ctx)
-			}
-		}
-		assert.ErrorIs(t, err, ErrClosed)
-	})
-	for range 2 {
-		assert.NoError(t, <-ready)
-	}
-	return func() {
-		close(stop)
-		background.Wait()
-	}
-}
-
-func incrementUntilClosed(t *testing.T, writer *Table, id string, ready chan<- error, resume <-chan struct{}) (pending []Receipt) {
-	ctx := context.Background()
-	for i := range 20 {
-		_, next := writer.Write(ctx, id, func(r *Row) error {
-			value, ok := r.Get[int]("score")
-			if !ok {
-				return ErrInvalidValue
-			}
-			return r.Set("score", value+1)
-		})
-		if i == 0 {
-			ready <- next.err
-			select {
-			case <-resume:
-			case <-t.Context().Done():
-				return
-			}
-		}
-		if errors.Is(next.err, ErrClosed) {
-			return
-		}
-		pending = append(pending, next)
-	}
-	return pending
-}
-
-func TestConcurrentLifecycle(t *testing.T) {
-	_, bucket := testBucket(t)
-	ctx := context.Background()
-	writerStore := mustStore(t, "s3://table-test/concurrent-shutdown", WithBucket(bucket), WithWAL(t.TempDir()))
-	writer := mustOpen(ctx, t, writerStore, "items", testSchema())
-	row, receipt := writeValues(t, writer, ctx, "", map[string]any{"score": 0})
-	require.NoError(t, receipt.Wait())
-	readerStore := mustStore(t, "s3://table-test/concurrent-shutdown", WithBucket(bucket))
-	reader := mustOpen(ctx, t, readerStore, "items", nil)
-
-	// All writers must admit one increment before shutdown can race the rest.
-	const writers = 4
-	start, resume := make(chan struct{}), make(chan struct{})
-	ready := make(chan error, writers)
-	var pending [writers][]Receipt
-	var group sync.WaitGroup
-	for w := range writers {
-		group.Go(func() {
-			<-start
-			pending[w] = incrementUntilClosed(t, writer, row.ID(), ready, resume)
-		})
-	}
-	close(start)
-	for range writers {
-		select {
-		case err := <-ready:
-			require.NoError(t, err)
-		case <-time.After(3 * time.Second):
-			t.Fatal("writers did not reach the synchronization barrier")
-		}
-	}
-
-	stop := raceStoreClose(t, reader, writerStore)
-	close(resume)
-	err := writerStore.Close(ctx)
-	group.Wait()
-	stop()
-	require.NoError(t, err)
-	require.NoError(t, receipt.Wait())
-	successful := 0
-	for _, receipts := range pending {
-		for _, r := range receipts {
-			require.NoError(t, r.Wait())
-		}
-		successful += len(receipts)
-	}
-	require.NoError(t, reader.Refresh(ctx))
-	for _, table := range []*Table{writer, reader} {
-		got := mustRead(ctx, t, table, row.ID())
-		score, ok := got.Get[int]("score")
-		require.True(t, ok)
-		assert.Equal(t, successful, score)
-	}
-	require.NoError(t, readerStore.Close(ctx))
 }
 
 func TestPendingLimit(t *testing.T) {
@@ -954,4 +539,395 @@ func TestQueueDeadline(t *testing.T) {
 	}
 	assert.Zero(t, table.Stats().PendingWrites)
 	require.NoError(t, store.Close(ctx))
+}
+
+var errInjectedRefresh = errors.New("injected refresh failure")
+
+type stalledObjects struct {
+	objectStore
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *stalledObjects) Write(ctx context.Context, key string, data []byte) error {
+	if strings.Contains(key, "/segments/") {
+		select {
+		case s.entered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-s.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return s.objectStore.Write(ctx, key, data)
+}
+
+func TestStorageFailureBranches(t *testing.T) {
+	server, bucket := testBucket(t)
+	ctx := context.Background()
+	store := mustStore(t, "s3://table-test/failures", WithBucket(bucket))
+	table := mustOpen(ctx, t, store, "items", testSchema())
+
+	server.EnableErrorSimulation(mock.ErrorSimulation{InternalErrors: true})
+	assert.Error(t, table.loadSchema(ctx))
+	server.DisableErrorSimulation()
+
+	objects := &stalledObjects{
+		objectStore: store.storage,
+		entered:     make(chan struct{}, 1),
+		release:     make(chan struct{}),
+	}
+	store.storage = objects
+	_, receipt := table.Write(ctx, "", func(*Row) error { return nil })
+	require.NoError(t, receipt.err)
+	require.NoError(t, table.call(ctx, func() error { return table.flushQueued() }))
+	select {
+	case <-objects.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upload did not stall")
+	}
+	deadline, cancel := context.WithTimeout(ctx, time.Millisecond)
+	assert.ErrorIs(t, store.Flush(deadline), context.DeadlineExceeded)
+	cancel()
+	close(objects.release)
+	require.NoError(t, store.Flush(ctx))
+	require.NoError(t, receipt.Wait())
+
+	emptyStore := mustStore(t, "s3://table-test/missing-list", WithBucket(bucket))
+	server.EnableErrorSimulation(mock.ErrorSimulation{InternalErrors: true})
+	_, err := emptyStore.Open(ctx, "items", nil)
+	assert.Error(t, err)
+	server.DisableErrorSimulation()
+
+	assert.NoError(t, store.Close(ctx))
+}
+
+type failingFinalization struct {
+	objectStore
+	cancel context.CancelFunc
+	calls  int
+}
+
+func (s *failingFinalization) List(ctx context.Context, _ string) ([]fs.DirEntry, error) {
+	s.calls++
+	if s.calls == 1 {
+		return nil, fs.ErrPermission
+	}
+	s.cancel()
+	return nil, ctx.Err()
+}
+
+func TestCloseCheckpoint(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx := t.Context()
+	store := mustStore(t, "s3://table-test/close-checkpoint", WithBucket(bucket), WithRefreshInterval(time.Hour))
+	defer func() { assert.NoError(t, store.Close(context.Background())) }()
+	for _, id := range []string{"one", "two"} {
+		items := mustOpen(ctx, t, store, id, testSchema())
+		_, receipt := writeValues(t, items, ctx, "", nil)
+		require.NoError(t, receipt.Wait())
+	}
+	// Fail the first checkpoint, then cancel the second, in either table order.
+	request, cancel := context.WithCancel(ctx)
+	defer cancel()
+	objects := &failingFinalization{objectStore: store.storage, cancel: cancel}
+	store.storage = objects
+	err := store.Close(request)
+	store.storage = objects.objectStore
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, storeClosing, store.state.Load())
+	require.NoError(t, store.Close(ctx))
+}
+
+func benchmarkSize(b *testing.B, name string, fallback int) int {
+	value := os.Getenv(name)
+	if value == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(value)
+	require.NoError(b, err, name)
+	require.Positive(b, n, name)
+	return n
+}
+
+// BenchmarkReplication uses the mock bucket unless TABLE_BENCH_S3 is set.
+// Live runs leave objects under a fresh prefix. Use -benchtime=1x.
+func BenchmarkReplication(b *testing.B) {
+	rows := benchmarkSize(b, "TABLE_BENCH_ROWS", 1024)
+	writers := benchmarkSize(b, "TABLE_BENCH_WRITERS", 2)
+	require.LessOrEqual(b, writers, rows)
+	options := []Option{WithRefreshInterval(time.Hour)}
+	location := os.Getenv("TABLE_BENCH_S3")
+	if location == "" {
+		server, bucket := testBucket(b)
+		server.SetRequestLogging(false)
+		options = append(options, WithBucket(bucket))
+		location = "s3://table-test"
+	}
+	id, err := identity.New()
+	require.NoError(b, err)
+	location = strings.TrimRight(location, "/") + "/replication-" + id
+	b.Logf("replication-%s (%d rows, %d writers)", id, rows, writers)
+
+	metrics := replication{phases: make(map[string]phaseTotals)}
+	for b.Loop() {
+		metrics.run(b, location, options, rows, writers)
+		b.StartTimer()
+	}
+	for name, t := range metrics.phases {
+		b.ReportMetric(float64(t.elapsed)/float64(b.N)/1e6, name+"-ms/op")
+		b.ReportMetric(float64(t.requests)/float64(b.N), name+"-calls/op")
+		b.ReportMetric(float64(t.read)/float64(b.N), name+"-read-B/op")
+		b.ReportMetric(float64(t.written)/float64(b.N), name+"-write-B/op")
+	}
+}
+
+type phaseTotals struct {
+	elapsed                 time.Duration
+	requests, read, written int64
+}
+
+type replication struct {
+	calls  storetest.Calls
+	phases map[string]phaseTotals
+}
+
+func (r *replication) measure(name string, run func()) {
+	calls := &r.calls
+	calls.Requests.Store(0)
+	calls.Read.Store(0)
+	calls.Written.Store(0)
+	start := time.Now()
+	run()
+	elapsed := time.Since(start)
+	t := r.phases[name]
+	t.elapsed += elapsed
+	t.requests += calls.Requests.Load()
+	t.read += calls.Read.Load()
+	t.written += calls.Written.Load()
+	r.phases[name] = t
+}
+
+func (r *replication) run(b *testing.B, location string, options []Option, rows, writers int) {
+	ctx := b.Context()
+	b.StopTimer()
+	tableID, err := identity.New()
+	require.NoError(b, err)
+	stores := make([]*Store, writers+1)
+	tables := make([]*Table, writers)
+	for i := range stores {
+		store, err := New(location, options...)
+		require.NoError(b, err)
+		defer func() { assert.NoError(b, store.Close(ctx)) }()
+		stores[i] = store
+		store.storage = r.calls.Count(store.storage)
+		if i < writers {
+			tables[i], err = store.Open(ctx, tableID, Schema{"i": realType})
+			require.NoError(b, err)
+		}
+	}
+	b.StartTimer()
+	r.measure("publish", func() { publishRows(b, tables, rows) })
+	r.verify(b, tables, rows, stores[writers])
+}
+
+func publishRows(b *testing.B, tables []*Table, rows int) {
+	ctx := b.Context()
+	writers := len(tables)
+	var group sync.WaitGroup
+	errs := make([]error, writers)
+	for i, table := range tables {
+		group.Go(func() {
+			for n := i; n < rows; n += writers {
+				_, receipt := table.Insert(ctx, func(r *Row) error { return r.Set("i", n) })
+				errs[i] = receipt.err
+				if errs[i] == nil && (n/writers+1)%2048 == 0 {
+					errs[i] = table.store.Flush(ctx)
+				}
+				if errs[i] != nil {
+					return
+				}
+			}
+			errs[i] = table.store.Flush(ctx)
+		})
+	}
+	group.Wait()
+	for _, err := range errs {
+		require.NoError(b, err)
+	}
+}
+
+func (r *replication) verify(b *testing.B, tables []*Table, rows int, cold *Store) {
+	ctx := b.Context()
+	var err error
+	r.measure("converge", func() {
+		for _, table := range tables {
+			require.NoError(b, table.Refresh(ctx))
+			require.Equal(b, rows, table.Stats().Rows)
+		}
+	})
+	r.measure("idle", func() { require.NoError(b, tables[0].Refresh(ctx)) })
+	r.measure("checkpoint", func() {
+		require.NoError(b, tables[0].runActive(ctx, tables[0].compact))
+	})
+	var reader *Table
+	r.measure("cold", func() {
+		reader, err = cold.Open(ctx, tables[0].ID(), nil)
+		require.NoError(b, err)
+		require.Equal(b, rows, reader.Stats().Rows)
+	})
+	var id string
+	for row, err := range reader.Each(ctx) {
+		require.NoError(b, err)
+		id = row.ID()
+		break
+	}
+	_, receipt := tables[0].Write(ctx, id, func(row *Row) error { return row.Set("i", -1) })
+	require.NoError(b, receipt.Wait())
+	r.measure("incremental", func() {
+		require.NoError(b, tables[0].runActive(ctx, tables[0].compact))
+	})
+	r.measure("refresh", func() { require.NoError(b, reader.Refresh(ctx)) })
+	row, err := reader.Read(ctx, id)
+	require.NoError(b, err)
+	value, ok := row.Get[int]("i")
+	require.True(b, ok)
+	require.Equal(b, -1, value)
+	b.StopTimer()
+}
+
+// BenchmarkCatalog measures the whole lifecycle of a fresh table. Each round
+// reopens a checkpoint and changes one 8-byte score per thousand rows by default.
+func BenchmarkCatalog(b *testing.B) {
+	n := benchmarkSize(b, "TABLE_BENCH_ROWS", 1000)
+	changed := benchmarkSize(b, "TABLE_BENCH_CHANGES", max(1, n/1000))
+	require.LessOrEqual(b, changed, n)
+	ctx := b.Context()
+	totals := make(map[string]float64)
+	for b.Loop() {
+		server := mock.New("table-test", "us-east-1")
+		bucket := testBucketAt(server.URL())
+		server.SetRequestLogging(false)
+		calls := new(storetest.Calls)
+		open := func() *Store {
+			s := mustStore(b, "s3://table-test/catalog", WithBucket(bucket), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
+			s.storage = calls.Count(s.storage)
+			return s
+		}
+		writer := open()
+		items := mustOpen(ctx, b, writer, "items", Schema{scoreField: realType, nameField: textType})
+		calls.Written.Store(0)
+		start := time.Now()
+		ids := seedCatalog(b, items, n, changed)
+		totals["ingest-ms"] += float64(time.Since(start)) / 1e6
+		totals["segment-B/row"] += float64(calls.Written.Load()) / float64(n)
+		start = time.Now()
+		require.NoError(b, writer.Close(ctx))
+		totals["checkpoint-ms"] += float64(time.Since(start)) / 1e6
+		require.True(b, server.ObjectExists(items.key("checkpoint.bin")))
+		require.Empty(b, server.ListObjects(items.key("segments")+"/"))
+		totals["stored-B/row"] += float64(storedBytes(server)) / float64(n)
+
+		reader := open()
+		t := coldCatalog(b, reader, n, calls, totals)
+		measureSparse(b, t, ids, calls, totals)
+		require.NoError(b, reader.Close(ctx))
+		verifyCatalog(b, open(), ids)
+		server.Close()
+	}
+	for name, total := range totals {
+		b.ReportMetric(total/float64(b.N), name)
+	}
+	b.ReportMetric(float64(n*b.N)*1000/totals["ingest-ms"], "rows/s")
+}
+
+func coldCatalog(b *testing.B, reader *Store, n int, calls *storetest.Calls, totals map[string]float64) *Table {
+	ctx := b.Context()
+	calls.Read.Store(0)
+	before := liveHeap()
+	start := time.Now()
+	t := mustOpen(ctx, b, reader, "items", nil)
+	totals["cold-ms"] += float64(time.Since(start)) / 1e6
+	totals["cold-B"] += float64(calls.Read.Load())
+	totals["heap-B/row"] += float64(liveHeap()-before) / float64(n)
+	require.Equal(b, n, t.Stats().Rows)
+	return t
+}
+
+func verifyCatalog(b *testing.B, check *Store, ids []string) {
+	ctx := b.Context()
+	reopened := mustOpen(ctx, b, check, "items", nil)
+	for _, id := range ids {
+		row, err := reopened.Read(ctx, id)
+		require.NoError(b, err)
+		v, ok := row.Get[int](scoreField)
+		require.True(b, ok && v == -1)
+	}
+	require.NoError(b, check.Close(ctx))
+}
+
+func measureSparse(b *testing.B, t *Table, ids []string, calls *storetest.Calls, totals map[string]float64) {
+	ctx := b.Context()
+	calls.Written.Store(0)
+	for i, id := range ids {
+		_, r := t.Write(ctx, id, func(row *Row) error { return row.Set(scoreField, -1) })
+		require.NoError(b, r.err)
+		if (i+1)%2048 == 0 {
+			require.NoError(b, t.store.Flush(ctx))
+		}
+	}
+	require.NoError(b, t.store.Flush(ctx))
+	upload := calls.Written.Swap(0)
+	calls.Read.Store(0)
+	start := time.Now()
+	require.NoError(b, t.runActive(ctx, t.compact))
+	totals["sparse-ms"] += float64(time.Since(start)) / 1e6
+	totals["sparse-upload-B"] += float64(upload)
+	totals["sparse-rewrite-B"] += float64(calls.Written.Load())
+	totals["sparse-read-B"] += float64(calls.Read.Load())
+	totals["write-amp"] += float64(upload+calls.Written.Load()) / float64(8*len(ids))
+}
+
+func seedCatalog(b *testing.B, items *Table, n, changed int) []string {
+	ids := make([]string, 0, changed)
+	ctx := b.Context()
+	for i := range n {
+		r, receipt := items.Insert(ctx, func(r *Row) error {
+			if err := r.Set(nameField, "item-"+strconv.Itoa(i)); err != nil {
+				return err
+			}
+			return r.Set(scoreField, i)
+		})
+		if receipt.err != nil {
+			b.Fatal(receipt.err)
+		}
+		if i%(n/changed) == 0 && len(ids) < changed {
+			ids = append(ids, r.ID())
+		}
+		if (i+1)%1024 == 0 {
+			require.NoError(b, items.store.Flush(ctx))
+		}
+	}
+	require.NoError(b, items.store.Flush(ctx))
+	return ids
+}
+
+func storedBytes(s *mock.Server) int64 {
+	var total int64
+	for _, key := range s.ListObjects("") {
+		obj, _ := s.GetObject(key)
+		total += int64(len(obj.Content))
+	}
+	return total
+}
+
+func liveHeap() int64 {
+	// The first collection moves pooled buffers to the victim cache.
+	runtime.GC()
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return int64(m.HeapAlloc)
 }

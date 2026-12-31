@@ -3,8 +3,9 @@ package table
 import (
 	"context"
 	"slices"
-	"weak"
 
+	"github.com/kelindar/table/internal/persistence"
+	segments "github.com/kelindar/table/internal/segment"
 	"github.com/kelindar/table/internal/version"
 	"github.com/kelindar/table/internal/wait"
 )
@@ -12,144 +13,117 @@ import (
 // Version identifies an immutable snapshot within one table. Zero is invalid.
 type Version uint64
 
-type snapshot = version.Snapshot
+type tableRoot = version.Root[Version]
 
-// Keep a bounded directory without keeping an unused snapshot (or its
-// ordered index) alive. Released advances on every successful Unpin,
-// including those from another store. Pins and checkpoints alone are safe.
-type versionEntry struct {
-	id                string
-	version, released Version
-	view              weak.Pointer[Table]
-	loading           chan struct{}
-}
-
-// A successful conditional write proves exactly which pin disappeared.
-// Advance only entries validated at the immediately preceding generation.
-// A gap could hide a release from another store.
-func (t *Table) noteRelease(v, generation Version) {
-	t.lastReleased.Store(uint64(v))
+func (t *Table) disk() persistence.Table[Version] {
 	s := t.store
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for i := range s.versions {
-		e := &s.versions[i]
-		if e.id == t.id && e.version != v && e.released == generation-1 {
-			e.released = generation
-		}
+	return persistence.Table[Version]{
+		Reader: segments.Reader{Objects: s.storage, Prefix: s.prefix, Table: t.id, Fields: t.fields, Hash: t.hash, MaxValueBytes: s.options.MaxValueBytes},
+		Limit:  s.options.MaxObjectBytes, MaxRowBytes: t.maxRowBytes, Validation: &t.versions, Mu: &s.mu,
 	}
 }
 
-// Move a hit to the front, or reserve the front slot for one loader.
-// Contenders wait without holding the registry lock.
-func (s *Store) versionSlot(id string, v, released Version) (*Table, chan struct{}, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var cached *Table
-	i := slices.IndexFunc(s.versions[:], func(e versionEntry) bool { return e.id == id && e.version == v })
-	if i < 0 {
-		i = len(s.versions) - 1
-	} else {
-		e := s.versions[i]
-		copy(s.versions[1:], s.versions[:i])
-		s.versions[0] = e
-		cached = e.view.Value()
-		if e.loading != nil || cached != nil && e.released == released {
-			return cached, e.loading, false
-		}
-		i = 0
+// Pin flushes this table's pending writes and retains the durable snapshot
+// until Unpin. Concurrent uploads may be included. IDs start at one.
+func (t *Table) Pin(ctx context.Context) (Version, error) {
+	switch {
+	case t.historical:
+		return 0, ErrReadOnly
+	case t.store.state.Load() != storeOpen:
+		return 0, ErrClosed
 	}
-	copy(s.versions[1:], s.versions[:i])
-	done := make(chan struct{})
-	s.versions[0] = versionEntry{id: id, version: v, released: released, loading: done}
-	return cached, done, true
+	if err := flushTables(ctx, []*Table{t}); err != nil {
+		return 0, err
+	}
+	var v Version
+	err := t.run(ctx, func(ctx context.Context) error {
+		var err error
+		v, err = t.changeVersion(ctx, 0)
+		return err
+	})
+	return v, err
 }
 
-func (s *Store) finishVersion(done chan struct{}, view *Table) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for i := range s.versions {
-		if e := &s.versions[i]; e.loading == done {
-			e.loading = nil
-			e.view = weak.Make(view)
-			break
-		}
+// Unpin releases v for garbage collection. Already opened views stay usable.
+func (t *Table) Unpin(ctx context.Context, v Version) error {
+	switch {
+	case t.historical:
+		return ErrReadOnly
+	case t.store.state.Load() != storeOpen:
+		return ErrClosed
+	case v == 0:
+		return ErrNotFound
 	}
-	close(done)
+	return t.run(ctx, func(ctx context.Context) error {
+		_, err := t.changeVersion(ctx, v)
+		return err
+	})
 }
 
-// Callers can share only a check started after they arrived. An Unpin
-// may have completed while the preceding request was in flight.
-type versionCheck struct {
-	done    chan struct{}
-	started bool
-	root    tableRoot
-	etag    string
-	err     error
+// Each attempt lists segments after reading the root. If a checkpoint
+// advances and prunes any of them, our conditional write must fail.
+func (t *Table) changeVersion(ctx context.Context, remove Version) (Version, error) {
+	for attempt := 0; ; attempt++ {
+		if err := persistence.Attempt(ctx, attempt); err != nil {
+			return 0, err
+		}
+		if t.store.state.Load() != storeOpen {
+			return 0, ErrClosed
+		}
+		disk := t.disk()
+		root, etag, err := disk.ReadRoot(ctx)
+		if err != nil {
+			return 0, err
+		}
+		t.observeHistory(root.Last != 0, root.PendingRelease())
+		change := version.Change{Parts: disk.Parts(), Prefix: &t.prefix}
+		err = root.Update(ctx, &change, remove, t.uncovered, t.isActive)
+		retry, err := disk.RetryCheckpoint(ctx, etag, err)
+		switch {
+		case retry:
+			continue
+		case err != nil:
+			return 0, err
+		}
+		ok, err := disk.PublishRoot(ctx, etag, root)
+		switch {
+		case err != nil:
+			t.requestSweep() // Publication may have left an unreachable proposal.
+			return 0, err
+		case ok:
+			if remove != 0 {
+				t.lastReleased.Store(uint64(remove))
+				t.store.versions.Release(t.id, remove, root.Released)
+			}
+			t.observeHistory(true, root.PendingRelease())
+			change.Commit(ctx)
+			return root.Last, nil
+		}
+		change.Discard(ctx)
+	}
 }
 
-func (t *Table) versionRoot(ctx context.Context) (tableRoot, string, error) {
-	s := t.store
-	s.mu.Lock()
-	prev := t.validation
-	if prev != nil && !prev.started {
-		s.mu.Unlock()
-		if err := wait.For(ctx, prev.done); err != nil {
-			return tableRoot{}, "", err
+// Only the coverage prefix of an inline checkpoint is needed. Never
+// decode its rows or read a shard to pin a version.
+func (t *Table) uncovered(ctx context.Context, root tableRoot) ([]string, error) {
+	disk := t.disk()
+	names, err := disk.SegmentNames(ctx)
+	if err != nil || root.Head.ID == "" || len(names) == 0 {
+		return names, err
+	}
+	// Only reuse standalone coverage. An inline checkpoint or manifest
+	// is part of the snapshot, so its read must still detect damage.
+	covered := t.covered.Segments
+	if root.Coverage.ID == "" || t.covered.Head != root.Coverage {
+		covered, err = disk.Coverage(ctx, root)
+		if err != nil {
+			return nil, err
 		}
-		if prev.err != nil {
-			// A canceled leader must not cancel other callers.
-			return t.readRoot(ctx)
-		}
-		return prev.root, prev.etag, ctx.Err()
-	}
-	// An uncontended validation needs no notification channel.
-	check := &versionCheck{started: prev == nil}
-	if prev != nil {
-		if prev.done == nil {
-			prev.done = make(chan struct{})
-		}
-		check.done = make(chan struct{})
-	}
-	cached := t.validated
-	t.validation = check
-	s.mu.Unlock()
-
-	if prev != nil {
-		check.err = wait.For(ctx, prev.done)
-		s.mu.Lock()
-		check.started = true
-		cached = t.validated
-		s.mu.Unlock()
-	}
-	if check.err == nil {
-		check.root, check.etag, check.err = t.validateRoot(ctx, cached)
-	}
-	s.mu.Lock()
-	if check.err == nil && check.etag != "" {
-		t.validated = check
-	}
-	if t.validation == check {
-		t.validation = nil
-	}
-	if check.done != nil {
-		close(check.done)
-	}
-	s.mu.Unlock()
-	return check.root, check.etag, check.err
-}
-
-// A remote Unpin can invalidate membership at any time. A matching
-// checkpoint ETag proves that the cached release generation still applies.
-func (t *Table) validateRoot(ctx context.Context, cached *versionCheck) (tableRoot, string, error) {
-	if cached != nil {
-		if s, ok := t.store.storage.(interface {
-			Matches(context.Context, string, string) bool
-		}); ok && s.Matches(ctx, t.key("checkpoint.bin"), cached.etag) {
-			return cached.root, cached.etag, ctx.Err()
+		if root.Coverage.ID != "" && t.isActive() {
+			t.covered = version.Snapshot{Head: root.Coverage, Segments: covered}
 		}
 	}
-	return t.readRoot(ctx)
+	return version.ExcludeNames(names, covered), nil
 }
 
 // Version loads v as a read-only table. A missing or released version
@@ -174,7 +148,7 @@ func (t *Table) Version(ctx context.Context, v Version) (*Table, error) {
 		if uint64(v) == t.lastReleased.Load() || v == 0 {
 			return nil, ErrNotFound
 		}
-		root, etag, err := t.versionRoot(ctx)
+		root, etag, err := t.versions.Read(ctx, &t.store.mu, t.store.storage, t.key("checkpoint.bin"))
 		if err != nil {
 			return nil, err
 		}
@@ -182,7 +156,7 @@ func (t *Table) Version(ctx context.Context, v Version) (*Table, error) {
 			return nil, ErrNotFound
 		}
 		view, err := t.loadVersion(ctx, root, v)
-		retry, err := t.retryCheckpoint(ctx, etag, err)
+		retry, err := t.disk().RetryCheckpoint(ctx, etag, err)
 		if !retry {
 			return view, err
 		}
@@ -193,11 +167,11 @@ func (t *Table) Version(ctx context.Context, v Version) (*Table, error) {
 // during this call. A failed load leaves the slot available for retry.
 func (t *Table) loadVersion(ctx context.Context, root tableRoot, v Version) (*Table, error) {
 	for {
-		view, done, load := t.store.versionSlot(t.id, v, root.Released)
+		view, done, load := t.store.versions.Slot(t.id, v, root.Released)
 		switch {
 		case load:
 			view, err := t.openVersion(ctx, root, v, view)
-			t.store.finishVersion(done, view)
+			t.store.versions.Finish(done, view)
 			return view, err
 		case view != nil:
 			return view, nil
@@ -211,34 +185,18 @@ func (t *Table) loadVersion(ctx context.Context, root tableRoot, v Version) (*Ta
 	}
 }
 
-// One validated page also proves membership for other cached views on
-// that page. A later release still requires a fresh membership check.
-func (t *Table) confirmPins(pins version.Groups, released Version) {
-	s := t.store
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for i := range s.versions {
-		e := &s.versions[i]
-		if e.id != t.id || e.loading != nil || e.released >= released {
-			continue
-		}
-		if group, _ := pins.Find(uint64(e.version)); group >= 0 {
-			e.released = released
-		}
-	}
-}
-
 func (t *Table) openVersion(ctx context.Context, root tableRoot, v Version, cached *Table) (*Table, error) {
-	c, err := root.ReadCatalog(ctx, t.parts())
+	parts := t.disk().Parts()
+	c, err := root.ReadCatalog(ctx, parts)
 	if err != nil {
 		return nil, err
 	}
-	pins, err := c.ReadPage(ctx, t.parts(), c.Locate(uint64(v)))
+	pins, err := c.ReadPage(ctx, parts, c.Locate(uint64(v)))
 	if err != nil {
 		return nil, err
 	}
 	if root.Released != 0 {
-		t.confirmPins(pins, root.Released)
+		t.store.versions.Confirm(t.id, pins, root.Released)
 	}
 	i, j := pins.Find(uint64(v))
 	if i < 0 {
@@ -254,7 +212,7 @@ func (t *Table) openVersion(ctx context.Context, root tableRoot, v Version, cach
 		return cached, nil
 	}
 	p := pins[i]
-	names, err := version.ReadPrefix(ctx, t.parts(), p.Prefix, nil)
+	names, err := version.ReadPrefix(ctx, parts, p.Prefix, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -265,8 +223,9 @@ func (t *Table) openVersion(ctx context.Context, root tableRoot, v Version, cach
 	if err := view.refreshCheckpoint(ctx, tableRoot{Head: p.Head}); err != nil {
 		return nil, err
 	}
+	reader := view.disk().Reader
 	for _, name := range names {
-		seg, err := view.readSegment(ctx, name)
+		seg, err := reader.Read(ctx, name)
 		if err != nil {
 			return nil, err
 		}
