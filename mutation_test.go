@@ -18,6 +18,7 @@ import (
 	"github.com/kelindar/table/internal/identity"
 	column "github.com/kelindar/table/internal/schema"
 	"github.com/kelindar/table/internal/wait"
+	"github.com/kelindar/table/internal/wal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -125,6 +126,21 @@ func testMergeReplay(t *testing.T) {
 	assert.Equal(t, want.clock, reader.clock)
 	require.NoError(t, readerStore.Close(ctx))
 	require.NoError(t, store.Close(ctx))
+}
+
+func checkScores(ctx context.Context, t *testing.T, items *Table, want map[string]int64) {
+	t.Helper()
+	seen := 0
+	for row, err := range items.Each(ctx) {
+		require.NoError(t, err)
+		expected, exists := want[row.ID()]
+		require.True(t, exists, "unexpected row %s", row.ID())
+		score, ok := row.Get[int64]("score")
+		require.True(t, ok)
+		require.Equal(t, expected, score, "row %s, differing bits %x", row.ID(), expected^score)
+		seen++
+	}
+	require.Equal(t, len(want), seen)
 }
 
 func TestMutationModel(t *testing.T) {
@@ -293,56 +309,6 @@ func TestMutationErrors(t *testing.T) {
 	assert.ErrorIs(t, receipt.err, ErrClosed)
 	store.state.Store(storeOpen)
 
-	require.NoError(t, store.Close(ctx))
-}
-
-func TestWriteSnapshot(t *testing.T) {
-	_, bucket := testBucket(t)
-	ctx := context.Background()
-	store := mustStore(t, "s3://table-test/owned-row", WithBucket(bucket))
-	table := mustOpen(ctx, t, store, "items", testSchema())
-	var retained *Row
-	created, receipt := table.Write(ctx, "", func(row *Row) error {
-		retained = row
-		if err := row.Set("name", "original"); err != nil {
-			return err
-		}
-		return row.Set("score", 1)
-	})
-	require.NoError(t, receipt.err)
-	require.NoError(t, created.Set("name", "outside"))
-	require.NoError(t, receipt.Wait())
-	readerStore := mustStore(t, "s3://table-test/owned-row", WithBucket(bucket))
-	t.Cleanup(func() { assert.NoError(t, readerStore.Close(ctx)) })
-	reader := mustOpen(ctx, t, readerStore, "items", nil)
-	stored := mustRead(ctx, t, reader, created.ID())
-	raw, err := stored.MarshalJSON()
-	require.NoError(t, err)
-	assert.JSONEq(t, `{"name":"original","score":1}`, string(raw))
-	require.NoError(t, created.Set("name", "original"))
-
-	updated, receipt := table.Write(ctx, created.ID(), func(row *Row) error {
-		name, ok := row.Get[string]("name")
-		if !ok || name != "original" {
-			return ErrInvalidValue
-		}
-		return row.Set("score", 4)
-	})
-	require.NoError(t, receipt.Wait())
-	name, ok := updated.Get[string]("name")
-	assert.True(t, ok)
-	assert.Equal(t, "original", name)
-	score, ok := updated.Get[int]("score")
-	assert.True(t, ok)
-	assert.Equal(t, 4, score)
-	raw, err = updated.MarshalJSON()
-	require.NoError(t, err)
-	assert.JSONEq(t, `{"name":"original","score":4}`, string(raw))
-
-	require.NoError(t, retained.Set("name", "outside"))
-	name, ok = created.Get[string]("name")
-	assert.True(t, ok)
-	assert.Equal(t, "original", name)
 	require.NoError(t, store.Close(ctx))
 }
 
@@ -547,62 +513,6 @@ func FuzzMutationOrder(f *testing.F) {
 	})
 }
 
-func TestConcurrentCreation(t *testing.T) {
-	_, bucket := testBucket(t)
-	ctx := t.Context()
-	open := func(schema Schema) *Table {
-		t.Helper()
-		store, err := New("s3://table-test/shared-id", WithBucket(bucket), WithRefreshInterval(time.Hour))
-		require.NoError(t, err)
-		t.Cleanup(func() { assert.NoError(t, store.Close(context.Background())) })
-		items, err := store.Open(ctx, "items", schema)
-		require.NoError(t, err)
-		return items
-	}
-	left, right := open(testSchema()), open(nil)
-	const id = "shared"
-	var writers sync.WaitGroup
-	for items, edit := range map[*Table]func(*Row) error{
-		left:  func(row *Row) error { return row.Set("name", "book") },
-		right: func(row *Row) error { return row.Set("score", 42) },
-	} {
-		writers.Go(func() {
-			row, receipt := items.Write(ctx, id, edit)
-			assert.NoError(t, receipt.Wait())
-			assert.Equal(t, id, row.ID())
-		})
-	}
-	writers.Wait()
-
-	check := func(items *Table) {
-		t.Helper()
-		assert.Equal(t, 1, items.Stats().Rows)
-		row, err := items.Read(ctx, id)
-		require.NoError(t, err)
-		name, ok := row.Get[string]("name")
-		assert.True(t, ok)
-		assert.Equal(t, "book", name)
-		score, ok := row.Get[int]("score")
-		assert.True(t, ok)
-		assert.Equal(t, 42, score)
-	}
-	for _, items := range []*Table{left, right} {
-		require.NoError(t, items.Refresh(ctx))
-		check(items)
-	}
-	require.NoError(t, left.compact(ctx))
-	check(open(nil))
-
-	// Retrying a visible row must only update fields, even if another
-	// writer has deleted it since our last refresh.
-	require.NoError(t, right.Delete(ctx, id).Wait())
-	_, retry := writeValues(t, left, ctx, id, map[string]any{"name": "book"})
-	require.NoError(t, retry.Wait())
-	require.NoError(t, left.Refresh(ctx))
-	_, err := left.Read(ctx, id)
-	assert.ErrorIs(t, err, ErrNotFound)
-}
-
 func TestReceiptWait(t *testing.T) {
 	receipt := newReceipt()
 	close(receipt.done)
@@ -644,89 +554,6 @@ func TestReceiptConcurrent(t *testing.T) {
 	}
 	close(receipt.done)
 	workers.Wait()
-}
-
-func TestReceiptErrors(t *testing.T) {
-	_, bucket := testBucket(t)
-	ctx := context.Background()
-	store, err := New("s3://table-test/receipt-errors", WithBucket(bucket), WithFlushInterval(time.Hour), WithMaxValueBytes(4), WithPending(1, 0))
-	require.NoError(t, err)
-	t.Cleanup(func() { assert.NoError(t, store.Close(ctx)) })
-	table := mustOpen(ctx, t, store, "items", testSchema())
-	abort := errors.New("abort")
-	for _, test := range []struct {
-		name string
-		id   string
-		edit func(*Row) error
-		err  error
-	}{
-		{name: "nil callback", err: ErrInvalidValue},
-		{name: "invalid ID", id: "bad/id", edit: func(*Row) error { return nil }, err: ErrInvalidID},
-		{name: "new ID callback error", id: "missing", edit: func(*Row) error { return abort }, err: abort},
-		{name: "callback error", edit: func(*Row) error { return abort }, err: abort},
-		{name: "field error", edit: func(row *Row) error { return row.Set("missing", "x") }, err: ErrInvalidValue},
-		{name: "value limit", edit: func(row *Row) error { return row.Set("name", "oversized") }, err: ErrTooLarge},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			row, receipt := table.Write(ctx, test.id, test.edit)
-			assert.Empty(t, row.ID())
-			assert.ErrorIs(t, receipt.Wait(), test.err)
-			assert.ErrorIs(t, receipt.Wait(), test.err)
-			assert.Zero(t, table.pending)
-			assert.Empty(t, table.records)
-		})
-	}
-
-	t.Run("error before canceled wait", func(t *testing.T) {
-		request, cancel := context.WithCancel(ctx)
-		_, receipt := table.Insert(request, func(*Row) error { return abort })
-		cancel()
-		assert.ErrorIs(t, receipt.Wait(), abort)
-	})
-	t.Run("canceled admission", func(t *testing.T) {
-		request, cancel := context.WithCancel(ctx)
-		cancel()
-		_, receipt := table.Insert(request, func(*Row) error { t.Fatal("callback after cancellation"); return nil })
-		assert.ErrorIs(t, receipt.Wait(), context.Canceled)
-		assert.ErrorIs(t, table.Delete(request, "missing").Wait(), context.Canceled)
-		assert.ErrorIs(t, table.Restore(request, "missing").Wait(), context.Canceled)
-	})
-	assert.ErrorIs(t, table.Delete(ctx, "missing").Wait(), ErrNotFound)
-	assert.ErrorIs(t, table.Restore(ctx, "missing").Wait(), ErrNotFound)
-	t.Run("backpressure", func(t *testing.T) {
-		first, _ := table.Insert(ctx, func(row *Row) error { return row.Set("name", "ok") })
-		require.NotEmpty(t, first.ID())
-		row, receipt := table.Insert(ctx, func(*Row) error { t.Fatal("callback after queue filled"); return nil })
-		assert.Empty(t, row.ID())
-		assert.ErrorIs(t, receipt.Wait(), ErrBackpressure)
-		assert.Equal(t, 1, table.pending)
-	})
-}
-
-func TestReceiptCancellation(t *testing.T) {
-	_, bucket := testBucket(t)
-	ctx := context.Background()
-	store := mustStore(t, "s3://table-test/receipt-cancellation", WithBucket(bucket), WithFlushInterval(time.Hour))
-	t.Cleanup(func() { assert.NoError(t, store.Close(ctx)) })
-	table := mustOpen(ctx, t, store, "items", testSchema())
-	request, cancel := context.WithCancel(ctx)
-	defer cancel()
-	created, receipt := table.Insert(request, func(row *Row) error { return row.Set("name", "notebook") })
-	require.NotEmpty(t, created.ID())
-	cancel()
-	assert.ErrorIs(t, receipt.Wait(), context.Canceled)
-	row := mustRead(ctx, t, table, created.ID())
-	name, ok := row.Get[string]("name")
-	assert.True(t, ok)
-	assert.Equal(t, "notebook", name)
-
-	drain, stop := context.WithTimeout(ctx, 3*time.Second)
-	defer stop()
-	require.NoError(t, store.Flush(drain))
-	assert.NoError(t, receipt.Wait())
-	_, unchanged := table.Write(ctx, created.ID(), func(*Row) error { return nil })
-	assert.NoError(t, unchanged.Wait())
-	assert.Zero(t, table.pending)
 }
 
 func TestRowJSON(t *testing.T) {
@@ -838,4 +665,159 @@ func testFields(values map[string]codec.Stamp, existence ...codec.Stamp) codec.F
 func fieldStamp(f codec.Fields, name string) codec.Stamp {
 	s, _ := f.Get(name)
 	return s
+}
+
+func TestTableWALRecovery(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx := context.Background()
+	options := []Option{WithBucket(bucket), WithWAL(t.TempDir()), WithFlushInterval(time.Hour)}
+	writerStore := mustStore(t, "s3://table-test/wal-recovery", options...)
+	writer := mustOpen(ctx, t, writerStore, "items", testSchema())
+	row, receipt := writer.Write(ctx, "custom-id", func(row *Row) error {
+		return row.Set("name", "recovered")
+	})
+	require.NoError(t, receipt.err)
+	require.NotNil(t, receipt.done)
+	require.NoError(t, writer.wal.Close())
+
+	readerStore := mustStore(t, "s3://table-test/wal-recovery", options...)
+	reader := mustOpen(ctx, t, readerStore, "items", nil)
+	assert.Equal(t, "custom-id", row.ID())
+	recovered := mustRead(ctx, t, reader, "custom-id")
+	name, ok := recovered.Get[string]("name")
+	assert.True(t, ok)
+	assert.Equal(t, "recovered", name)
+
+	require.NoError(t, readerStore.Close(ctx))
+	require.NoError(t, writerStore.Close(ctx))
+}
+
+func TestWALBackpressure(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	opts := []Option{WithBucket(bucket), WithWAL(t.TempDir()), WithStorePending(2, 1<<20)}
+	writer := mustStore(t, "s3://table-test/wal-budget", opts...)
+	items := mustOpen(ctx, t, writer, "items", testSchema())
+
+	// Simulate a crash with the first upload outstanding and two later writes durable.
+	var entries []queued
+	for i, id := range []string{"pending", "second", "third"} {
+		m := mutation{ID: id, Stamp: stamp{Physical: int64(i + 1), Actor: "actor"}, Existence: existenceVisible,
+			Field: nameField, Value: cell{Type: column.Text, Text: id}}
+		data, err := codec.Pack(objectMutation, m)
+		require.NoError(t, err)
+		_, err = items.wal.Append(data)
+		require.NoError(t, err)
+		entries = append(entries, queued{Mutation: m})
+	}
+	durable, err := items.prepare(entries[1:], 0)
+	require.NoError(t, err)
+	require.NoError(t, writer.storage.Write(ctx, durable.key, durable.data))
+	require.NoError(t, writer.Close(ctx))
+
+	// Even the first record must fit. A failed open must leave the log recoverable.
+	small := mustStore(t, "s3://table-test/wal-budget", append(opts, WithPending(0, 1))...)
+	_, err = small.Open(ctx, "items", nil)
+	require.ErrorIs(t, err, ErrTooLarge)
+	require.NoError(t, small.Close(ctx))
+
+	reader := mustStore(t, "s3://table-test/wal-budget", opts...)
+	defer func() { assert.NoError(t, reader.Close(ctx)) }()
+	var uploaded []mutation
+	reader.encodeSegment = func(seg segmentOf[queued]) ([]byte, error) {
+		for _, item := range seg.Mutations {
+			uploaded = append(uploaded, item.Mutation)
+		}
+		return codec.Pack(objectSegment, seg)
+	}
+	items = mustOpen(ctx, t, reader, "items", nil)
+	require.NoError(t, reader.Flush(ctx))
+	require.Len(t, uploaded, 1)
+	assert.Equal(t, "pending", uploaded[0].ID)
+	for _, entry := range entries {
+		row := mustRead(ctx, t, items, entry.Mutation.ID)
+		name, ok := row.Get[string]("name")
+		assert.True(t, ok)
+		assert.Equal(t, entry.Mutation.ID, name)
+	}
+}
+
+func TestWALRollback(t *testing.T) {
+	_, bucket := testBucket(t)
+	ctx := context.Background()
+	store := mustStore(t, "s3://table-test/wal-rollback", WithBucket(bucket), WithWAL(t.TempDir()), WithFlushInterval(time.Hour))
+	t.Cleanup(func() { assert.NoError(t, store.Close(ctx)) })
+	table := mustOpen(ctx, t, store, "items", testSchema())
+	row, receipt := table.Write(ctx, "", func(row *Row) error {
+		return row.Set("name", "original")
+	})
+	require.NoError(t, receipt.err)
+	require.NoError(t, table.wal.Close())
+	pending := table.pending
+	_, receipt = table.Write(ctx, row.ID(), func(row *Row) error {
+		return row.Set("name", "rejected")
+	})
+	require.Error(t, receipt.err)
+	assert.Nil(t, receipt.done)
+	assert.Equal(t, pending, table.pending)
+	current := mustRead(ctx, t, table, row.ID())
+	name, ok := current.Get[string]("name")
+	assert.True(t, ok)
+	assert.Equal(t, "original", name)
+}
+
+// BenchmarkRecovery measures opening a nearly full WAL without uploading it.
+func BenchmarkRecovery(b *testing.B) {
+	server, bucket := testBucket(b)
+	server.SetRequestLogging(false)
+	ctx := b.Context()
+	store, err := New("s3://table-test/recovery", WithBucket(bucket), WithWAL(b.TempDir()))
+	require.NoError(b, err)
+	defer func() { assert.NoError(b, store.Close(ctx)) }()
+	schema := testSchema()
+	table := &Table{store: store, id: "items", fields: mustFields(schema), hash: schemaHash(schema), maxRowBytes: column.RowSizeLimit(schema, store.options.MaxValueBytes)}
+	log, err := wal.OpenFor(store.options.WALDir, store.destination, store.prefix, table.id)
+	require.NoError(b, err)
+	value := cell{Type: column.Text, Text: strings.Repeat("x", 15<<10)}
+	for i := range maxPending {
+		data, err := codec.Pack(objectMutation, mutation{ID: fmt.Sprint(i), Stamp: stamp{Actor: store.actor, Physical: int64(i + 1)}, Existence: existenceVisible, Field: "name", Value: value})
+		require.NoError(b, err)
+		_, err = log.Stage(data)
+		require.NoError(b, err)
+		if (i+1)%maxGroupWrites == 0 {
+			require.NoError(b, log.Commit())
+		}
+	}
+	b.SetBytes(log.Bytes())
+	require.NoError(b, log.Close())
+	b.ReportAllocs()
+	for b.Loop() {
+		recovered, err := table.load(ctx)
+		require.NoError(b, err)
+		require.Equal(b, maxPending, recovered.pending)
+		store.releasePending(recovered.pending, recovered.pendingBytes)
+		require.NoError(b, recovered.wal.Close())
+	}
+}
+
+func TestWALAlias(t *testing.T) {
+	ctx := t.Context()
+	_, bucket := testBucket(t)
+	opts := []Option{WithBucket(bucket), WithWAL(t.TempDir()), WithFlushInterval(time.Hour)}
+	a := mustStore(t, "s3://table-test", opts...)
+	x := mustOpen(ctx, t, a, "items", testSchema())
+	row, r := writeValues(t, x, ctx, "", map[string]any{scoreField: 42})
+	require.NoError(t, r.err)
+	a.cancelRefresh()
+	require.NoError(t, a.stopUploads())
+	b := mustStore(t, "s3://table-test/.", opts...)
+	y := mustOpen(ctx, t, b, "items", nil)
+	mustRead(ctx, t, y, row.ID())
+	c := mustStore(t, "s3://table-test/", opts...)
+	_, err := c.Open(ctx, "items", nil)
+	require.ErrorContains(t, err, "already open")
+	require.NoError(t, b.Close(ctx))
+	mustRead(ctx, t, mustOpen(ctx, t, c, "items", nil), row.ID())
+	require.NoError(t, c.Close(ctx))
 }

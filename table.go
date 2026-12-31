@@ -6,12 +6,10 @@ import (
 	"errors"
 	"maps"
 	"math"
-	"math/bits"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/kelindar/bitmap"
 	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/column"
 	"github.com/kelindar/table/internal/row"
@@ -38,7 +36,7 @@ type Table struct {
 	mu            sync.RWMutex           // protects the row view and refresh status
 	records       map[string]recordState // Unsealed and evacuated rows. Nil while asleep.
 	columns       row.Index
-	sealing       *sealJob
+	sealing       *row.Seal
 	view          atomic.Pointer[readView]
 	ordered       *orderDelta
 	orderHint     string
@@ -65,8 +63,7 @@ type Table struct {
 
 	// commandMu protects this mutable state.
 	lastError    error
-	group        *writeGroup
-	staged       []stagedWrite
+	writer       wal.Writer
 	queue        []queued
 	queueBytes   int64
 	batches      []*batch
@@ -116,13 +113,15 @@ func (t *Table) Read(ctx context.Context, id string) (Row, error) {
 	if err := t.lockRows(ctx, t.mu.RLocker()); err != nil {
 		return Row{}, err
 	}
-	if ref := t.columns.Location(id); ref.Block != nil {
-		visible := t.columns.Pages[ref.Block].Visible.Contains(ref.Slot)
-		t.mu.RUnlock()
-		if !visible {
-			return Row{}, ErrNotFound
+	if t.columns.Pages != nil {
+		if ref := t.columns.Location(id); ref.Block != nil {
+			visible := t.columns.Pages[ref.Block].Visible.Contains(ref.Slot)
+			t.mu.RUnlock()
+			if !visible {
+				return Row{}, ErrNotFound
+			}
+			return t.recordRow(id, nil, &ref), nil
 		}
-		return t.recordRow(id, nil, &ref), nil
 	}
 	r := t.records[id]
 	t.mu.RUnlock()
@@ -178,6 +177,92 @@ func (t *Table) Count(ctx context.Context) (int, error) {
 	return n, nil
 }
 
+const blockRows = row.BlockRows
+
+func (t *Table) initColumns() {
+	t.replaceRows(row.Directory(t.records, t.fields))
+	if t.storageGate == nil {
+		t.sealDelta()
+	}
+}
+
+func (t *Table) record(id string) recordState {
+	if t.columns.Packed == nil {
+		return t.records[id]
+	}
+	r, _ := t.columns.Lookup(t.records, id)
+	return r
+}
+
+func (t *Table) rowCount() int {
+	return len(t.records) + t.columns.PackedLen()
+}
+
+// Every logical row change, including replay, updates the directory,
+// count and scan index under the same lock.
+func (t *Table) putRow(id string, before, r recordState) {
+	t.changeOrder(id)
+	t.columns.Change(t.records, id, before, r)
+	if t.columns.Pages == nil && (len(t.records) >= blockRows || r.Base != nil) {
+		t.initColumns()
+		return
+	}
+	if t.storageGate == nil && t.columns.Limit > 0 {
+		t.sealDelta()
+	}
+}
+
+// commandMu serializes freezing and publication. Release the reader lock
+// before allocating or waiting for a builder. Unpublished tables build inline.
+func (t *Table) unlockRows() {
+	t.mu.Unlock()
+	if t.storageGate != nil {
+		t.sealDelta()
+	}
+}
+
+func (t *Table) sealDelta() {
+	for t.columns.Limit > 0 && len(t.records) >= t.columns.Limit {
+		j, async := t.columns.NextSeal(t.records, t.fields, t.storageGate != nil, t.sealing)
+		if j == nil {
+			return
+		}
+		if async {
+			t.sealing = j
+			go t.buildAsync(j)
+			return
+		}
+		if !t.installBlock(j) {
+			return
+		}
+	}
+}
+
+func (t *Table) buildAsync(j *row.Seal) {
+	j.Build(t.fields)
+	t.commandMu.Lock()
+	defer t.commandMu.Unlock()
+	// A writer may already have installed this batch, or the table slept.
+	if t.sealing == j && t.installBlock(j) {
+		t.sealDelta()
+	}
+}
+
+func (t *Table) installBlock(j *row.Seal) bool {
+	t.sealing = nil
+	if j.Err != nil {
+		return t.columns.RetrySeal(j.Err)
+	}
+	if t.storageGate != nil {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+	}
+	j.Install(t.records, &t.columns)
+	t.view.Store(nil)
+	t.ordered = nil
+	return true
+}
+
 // Replace the directory and its visibility index together. Open scans own
 // their captured views and stay valid across sleep, reload and checkpoint adoption.
 func (t *Table) replaceRows(records map[string]recordState, index row.Index) {
@@ -199,28 +284,8 @@ type readView struct {
 	orderPair
 }
 
-type snapshotRows struct {
-	pages []pageView
-	delta []viewRow
-}
-
-type pageView struct {
-	block   *column.Block
-	visible bitmap.Bitmap
-}
-
-type viewRow struct {
-	base    *column.Ref
-	id      string
-	payload []byte
-}
-
-func (r *viewRow) read() (column.Ref, []byte) {
-	if r.base != nil {
-		return *r.base, r.payload
-	}
-	return column.Ref{ID: r.id}, r.payload
-}
+type snapshotRows row.Snapshot
+type viewRow = row.ViewRow
 
 // A short snapshot can stop after the first blocks containing enough
 // visible rows. Only complete views may be shared by later scans.
@@ -230,47 +295,13 @@ func (t *Table) capture(ctx context.Context, limit int) *readView {
 	}
 	v := &readView{requested: t.orderHint}
 	v.scanCache.Rows = t.columns.Visible
-	if len(t.columns.Pages) > 0 && v.capturePages(&t.columns, limit) {
+	if !(*row.Snapshot)(&v.snapshotRows).Capture(ctx, &t.columns, t.records, limit) {
 		return v
-	}
-	v.delta = make([]viewRow, 0, min(limit, len(t.records)))
-	for id, r := range t.records {
-		if r.Exists {
-			v.delta = append(v.delta, viewRow{r.Base, id, r.Payload})
-		}
-		if len(v.delta) == limit || ctx.Err() != nil {
-			return v
-		}
 	}
 	if !t.view.CompareAndSwap(nil, v) {
 		return t.view.Load()
 	}
 	return v
-}
-
-func (v *readView) capturePages(x *row.Index, limit int) bool {
-	v.pages = make([]pageView, 0, min(limit, len(x.Pages)))
-	words := make(bitmap.Bitmap, 0, (min(limit, x.PackedLen())+63)/64+cap(v.pages))
-	short := limit <= 64
-	for b, p := range x.Pages {
-		start := len(words)
-		if short {
-			for _, mask := range p.Visible {
-				words = append(words, mask)
-				limit -= bits.OnesCount64(mask)
-				if limit <= 0 {
-					break
-				}
-			}
-		} else {
-			words = append(words, p.Visible...)
-		}
-		v.pages = append(v.pages, pageView{b, words[start:]})
-		if limit <= 0 {
-			return true
-		}
-	}
-	return false
 }
 
 // Snapshot captures a local view. A positive limit bounds the number of
@@ -304,13 +335,10 @@ func (t *Table) Cursor(ctx context.Context) (next func() (Row, bool), close func
 
 type scan struct {
 	snapshotRows
-	scanCache            *column.ScanCache
-	table                *Table
-	page, pos, remaining int // pos indexes visibility words, then delta rows.
-	mask                 uint64
-	filters              []column.Filter
-	vector               string
-	packed               *column.Values
+	scanCache *column.ScanCache
+	table     *Table
+	row.Cursor
+	remaining int
 }
 
 func (t *Table) scan(ctx context.Context, limit int) (scan, error) {
@@ -324,7 +352,7 @@ func (t *Table) scan(ctx context.Context, limit int) (scan, error) {
 	t.mu.RUnlock()
 	s := scan{table: t, snapshotRows: v.snapshotRows, scanCache: &v.scanCache, remaining: limit}
 	if filters, ok := ctx.Value(column.Filters{}).([]column.Filter); ok {
-		s.filters = filters
+		s.Filters = filters
 	}
 	return s, ctx.Err()
 }
@@ -341,50 +369,17 @@ func (s *scan) next() (Row, bool) {
 	return row, true
 }
 
-func (s *scan) candidates(p pageView) uint64 {
-	mask := p.visible[s.pos]
-	if s.vector != "" {
-		if s.pos == 0 {
-			s.packed = p.block.Fields[s.vector]
-		}
-		if s.packed == nil || s.pos >= len(s.packed.Valid) {
-			return 0
-		}
-		mask &= s.packed.Valid[s.pos]
+func (s *scan) advance(r *Row) bool {
+	if s.Mask != 0 || s.Page < len(s.Pages) && s.LoadMask(s.Pages) {
+		r.base = s.Pages[s.Page].Block.RefAt(s.NextSlot())
+		r.payload = nil
+		return true
 	}
-	for _, f := range s.filters {
-		masks := p.block.Bools[f.Name]
-		if masks == nil || s.pos >= len(masks[f.Bit]) {
-			return 0
-		}
-		mask &= masks[f.Bit][s.pos]
-	}
-	return mask
-}
-
-// Only identity and immutable storage change between rows of a scan.
-func (s *scan) advance(row *Row) bool {
-	for s.page < len(s.pages) {
-		p := s.pages[s.page]
-		if s.mask != 0 {
-			ref := p.block.RefAt(uint32((s.pos-1)*64 + bits.TrailingZeros64(s.mask)))
-			s.mask &= s.mask - 1
-			row.payload, row.base = nil, ref
-			return true
-		}
-		if s.pos == len(p.visible) {
-			s.page++
-			s.pos, s.packed = 0, nil
-			continue
-		}
-		s.mask = s.candidates(p)
-		s.pos++
-	}
-	if s.pos == len(s.delta) {
+	if s.Pos == len(s.Delta) {
 		return false
 	}
-	row.base, row.payload = s.delta[s.pos].read()
-	s.pos++
+	r.base, r.payload = s.Delta[s.Pos].Read()
+	s.Pos++
 	return true
 }
 

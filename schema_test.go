@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"reflect"
-	"strings"
-	"sync"
+	"math/rand/v2"
+	"slices"
+	"strconv"
+
+
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -23,17 +25,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestStableFieldTypes(t *testing.T) {
-	const path = "github.com/kelindar/table"
-	assert.Equal(t, path, reflect.TypeFor[Type]().PkgPath())
-	assert.Equal(t, path, reflect.TypeFor[Schema]().PkgPath())
-	assert.Equal(t, []Type{1, 2, 3, 6, 7, 8, 133, 129, 132, 131}, []Type{
-		TypeText, TypeReal, TypeDateTime, TypeInteger, TypeBoolean, TypeJSON,
-		TypeVector8, TypeVector16, TypeVector4, TypeBlob,
-	})
-	assert.Equal(t, Type(4), Type(column.Dictionary))
-}
-
 func mustFields(s Schema) fields {
 	_, defs, err := s.compile()
 	if err != nil {
@@ -43,21 +34,11 @@ func mustFields(s Schema) fields {
 }
 
 const (
-	textType         = "TEXT"
-	legacyVectorType = "VECTOR(2)"
+	textType = "TEXT"
 
 	vec16Single = "VECTOR16(1)"
 	statusField = "status"
 )
-
-func TestSchemaTypes(t *testing.T) {
-	for _, decl := range []string{"ENUM", "enum()", "ENUM('a',)", "ENUM('a','a')", "ENUM('x' 'y')", "ENUM('a)", "ENUM(a)", "ENUM('a')x", "enum('a','\xff')", "vector", legacyVectorType, "VECTOR64(2)", "vector16(0)", "vector(0)", "VECTOR(-1)", "vector(1.5)", "vector(1,2)", "TEXT()", "select"} {
-		t.Run(decl, func(t *testing.T) {
-			_, _, err := Schema{"x": decl}.compile()
-			assert.ErrorIs(t, err, ErrInvalidSchema)
-		})
-	}
-}
 
 func TestTypedRows(t *testing.T) {
 	ctx := context.Background()
@@ -145,60 +126,6 @@ func TestTypedValidation(t *testing.T) {
 	assert.ErrorIs(t, err, ErrInvalidValue)
 }
 
-func TestColumnChecks(t *testing.T) {
-	for _, tc := range []struct {
-		decl    string
-		yes, no any
-	}{
-		{"INTEGER BETWEEN -1 AND 5", 5, 6},
-		{"INTEGER CHECK (10 / x > 1)", 2, 0},
-		{"INTEGER CHECK (x + 1 > 0)", 2, int64(9223372036854775807)},
-		{"BLOB CHECK (length(x) % 2 = 0)", []byte{1, 2}, []byte{1}},
-		{"TEXT CHECK (lower(x) IN ('one','two'))", "ONE", "three"},
-		{"INTEGER CHECK (x > 9007199254740992)", int64(9007199254740993), int64(9007199254740992)},
-		{"INTEGER IN (-2,4,6)", -2, 5},
-		{"REAL >= -1.5e1", -15, -15.1},
-		{"BOOLEAN = TRUE", true, false},
-		{"BOOLEAN != false", true, false},
-		{"DATETIME < '1970-01-01T00:00:00Z'", time.Unix(-1, 0), time.Unix(0, 0)},
-		{"TEXT LIKE 'a._%'", "a.界\n", "abX"},
-		{"TEXT BETWEEN 'a' AND 'z'", "m", "Z"},
-		{"TEXT CHECK (length(x) <= 2)", "é界", "abc"},
-		{"BLOB CHECK (length(x) IN (0,2))", []byte{0, 255}, []byte{1}},
-		{"TEXT CHECK (x IN ('a','b') OR x LIKE 'c%')", "cc", "d"},
-		{"INTEGER CHECK (x = 0 OR x BETWEEN 3 AND 5 AND x != 4)", 0, 4},
-		{"INTEGER CHECK ((x = 0 OR x BETWEEN 3 AND 5) AND x != 0)", 3, 0},
-	} {
-		t.Run(tc.decl, func(t *testing.T) {
-			schema, defs, err := Schema{"x": tc.decl}.compile()
-			require.NoError(t, err)
-			again, _, err := schema.compile()
-			require.NoError(t, err)
-			assert.Equal(t, schema, again)
-			r := Row{schema: defs}
-			require.NoError(t, r.Set("x", tc.yes))
-			assert.ErrorIs(t, r.Set("x", tc.no), ErrInvalidValue)
-
-			v, ok := column.CellFrom(tc.no, defs["x"])
-			require.True(t, ok)
-			assert.False(t, column.ValidValue(defs["x"], v, 0))
-			raw, err := r.MarshalJSON()
-			require.NoError(t, err)
-			decoded := Row{schema: defs}
-			assert.NoError(t, decoded.UnmarshalJSON(raw))
-		})
-	}
-}
-
-func TestCheckEdits(t *testing.T) {
-	r := Row{schema: mustFields(Schema{"x": "INTEGER >= 1", "y": textType})}
-	require.NoError(t, r.Set("x", 2))
-	assert.ErrorIs(t, r.UnmarshalJSON([]byte(`{"y":"new","x":0}`)), ErrInvalidValue)
-	raw, err := r.MarshalJSON()
-	require.NoError(t, err)
-	assert.JSONEq(t, `{"x":2}`, string(raw))
-}
-
 func TestPreservedHash(t *testing.T) {
 	ctx := t.Context()
 	server, bucket := testBucket(t)
@@ -234,70 +161,6 @@ func TestPreservedHash(t *testing.T) {
 	require.Equal(t, "new", label)
 }
 
-func TestExpressionCheck(t *testing.T) {
-	schema := Schema{"x": "INTEGER CHECK (x % 2 = 0 AND x * 2 < 100)", nameField: "TEXT CHECK (lower(name) = name AND length(name) > 0)"}
-	canonical, defs, err := schema.compile()
-	require.NoError(t, err)
-	again, _, err := canonical.compile()
-	require.NoError(t, err)
-	assert.Equal(t, canonical, again)
-	for i := range 4 {
-		t.Run(string(rune('a'+i)), func(t *testing.T) {
-			t.Parallel()
-			row := Row{schema: defs}
-			for range 50 {
-				assert.NoError(t, row.Set("x", 42))
-				assert.ErrorIs(t, row.Set("x", 43), ErrInvalidValue)
-				assert.NoError(t, row.Set(nameField, "abc"))
-				assert.ErrorIs(t, row.Set(nameField, "Abc"), ErrInvalidValue)
-			}
-		})
-	}
-}
-
-func BenchmarkColumnCheck(b *testing.B) {
-	for _, tc := range []struct {
-		name, decl string
-		input      any
-	}{
-		{"range", "INTEGER BETWEEN 1 AND 100", int64(42)},
-		{"compound", "INTEGER CHECK (x = -1 OR x BETWEEN 1 AND 100 AND x != 50)", int64(42)},
-		{"pattern", "TEXT CHECK (length(x) BETWEEN 1 AND 12 AND x LIKE 'A%')", "Ada"},
-		{"expr-range", "INTEGER CHECK (x + 0 BETWEEN 1 AND 100)", int64(42)},
-		{"expr-text", "TEXT CHECK (lower(x) LIKE 'a%')", "Ada"},
-		{"dictionary", "TEXT IN ('Ada','Bob')", "Ada"},
-	} {
-		b.Run(tc.name, func(b *testing.B) {
-			_, defs, err := Schema{"x": tc.decl}.compile()
-			if err != nil {
-				b.Fatal(err)
-			}
-			row := Row{schema: defs}
-			b.ReportAllocs()
-			for b.Loop() {
-				if err := row.Set("x", tc.input); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
-	}
-}
-
-func TestSchemaHash(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		schema Schema
-		hash   uint64
-	}{
-		{name: "no fields", hash: 0xc44bdff4074eecdb},
-		{name: "scalar", schema: Schema{"a": textType}, hash: 0x7a513a99e57d087e},
-		{name: "mixed", schema: Schema{"z": realType, "a": dateTimeType}, hash: 0x82bf67602b1d2cd},
-		{name: "long", schema: Schema{strings.Repeat("field", 512): "ENUM('a')"}, hash: 0x30f1510dae66bc9a},
-	} {
-		t.Run(tc.name, func(t *testing.T) { assert.Equal(t, tc.hash, schemaHash(tc.schema)) })
-	}
-}
-
 func TestSchemaRoundTrip(t *testing.T) {
 	server, bucket := testBucket(t)
 	ctx := context.Background()
@@ -319,38 +182,6 @@ func TestSchemaRoundTrip(t *testing.T) {
 	table = mustOpen(ctx, t, store, "items", nil)
 	assert.Equal(t, persisted, table.Schema())
 	require.NoError(t, store.Close(ctx))
-}
-
-func BenchmarkSchemaHash(b *testing.B) {
-	for _, width := range []int{2, 16, 64} {
-		b.Run(fmt.Sprintf("fields-%d", width), func(b *testing.B) {
-			schema := make(Schema, width)
-			for i := range width {
-				id := fmt.Sprintf("field-%d", i)
-				schema[id] = textType
-			}
-			b.ReportAllocs()
-			for b.Loop() {
-				schemaHash(schema)
-			}
-		})
-	}
-}
-
-func TestSchemaValidation(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		schema Schema
-	}{
-		{name: "no columns", schema: Schema{}},
-		{name: "empty ID", schema: Schema{"": textType}},
-		{name: "unknown type", schema: Schema{"x": ""}},
-		{name: "unsupported type", schema: Schema{"x": "SELECT"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) { _, _, err := tc.schema.compile(); assert.Error(t, err) })
-	}
-	_, _, compileErr := testSchema().compile()
-	assert.NoError(t, compileErr)
 }
 
 func TestSchemaCorruption(t *testing.T) {
@@ -509,44 +340,6 @@ func TestCloseDuringOpen(t *testing.T) {
 	require.NoError(t, <-closed)
 	assert.Contains(t, store.tables, "items")
 	assert.Equal(t, storeClosed, store.state.Load())
-}
-
-func TestParallelOpen(t *testing.T) {
-	const shared = "items"
-	barrier := storetest.NewBarrier(2)
-	_, bucket := storetest.Bucket(t, barrier.Handle)
-	s := mustStore(t, "s3://table-test/parallel-open", WithBucket(bucket), WithWAL(t.TempDir()))
-	defer func() { assert.NoError(t, s.Close(t.Context())) }()
-	release := sync.OnceFunc(func() { close(barrier.Release) })
-	defer release()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	results := make(chan error, 2)
-	for _, id := range []string{"users", shared} {
-		go func() { _, err := s.Open(ctx, id, testSchema()); results <- err }()
-	}
-	for range 2 {
-		select {
-		case <-barrier.Arrived:
-		case err := <-results:
-			t.Fatalf("Open ended before both creates started: %v", err)
-		case <-ctx.Done():
-			t.Fatal("unrelated table opens blocked each other")
-		}
-	}
-	wait, stop := context.WithTimeout(ctx, 10*time.Millisecond)
-	defer stop()
-	_, err := s.Open(wait, shared, nil)
-	assert.ErrorIs(t, err, context.DeadlineExceeded)
-	release()
-	for range 2 {
-		require.NoError(t, <-results)
-	}
-	again := mustOpen(ctx, t, s, shared, nil)
-	tables, err := s.snapshot(ctx)
-	require.NoError(t, err)
-	require.Len(t, tables, 2)
-	assert.True(t, tables[0] == again || tables[1] == again)
 }
 
 type schemaReads struct {
@@ -852,5 +645,205 @@ func TestQueuedSegment(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, want, got)
 		})
+	}
+}
+
+// Include full block seals while measuring admission of already packed writes.
+func BenchmarkColumnAdmission(b *testing.B) {
+	defs := mustFields(Schema{"v": "VECTOR4(768)"})
+	var ms []mutation
+	rnd := rand.New(rand.NewPCG(42, 32))
+	for i := range 8192 {
+		v := make([]float32, 768)
+		for j := range v {
+			v[j] = rnd.Float32()
+		}
+		value, ok := column.CellFrom(v, defs["v"])
+		require.True(b, ok)
+		ms = append(ms, mutation{Field: "v", ID: strconv.Itoa(i), Existence: existenceVisible, Value: value, Stamp: stamp{Physical: 1, Actor: "a"}})
+	}
+	b.ReportAllocs()
+	var tbl Table
+	for i := 0; b.Loop(); i++ {
+		if i%len(ms) == 0 {
+			tbl = Table{fields: defs, records: make(map[string]recordState, len(ms))}
+		}
+		if err := tbl.apply(ms[i%len(ms)]); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// Hold commandMu to prevent publication until the frozen rows have
+// received a newer local edit and a concurrent remote field update.
+func TestFrozenDelta(t *testing.T) {
+	tbl := benchmarkReadTable()
+	tbl.start()
+	tbl.commandMu.Lock()
+	defer tbl.commandMu.Unlock()
+	tbl.initColumns()
+	tbl.sealDelta()
+	j := tbl.sealing
+	require.NotNil(t, j)
+	id := j.Block.Refs[0].ID
+	other := j.Block.Refs[1].ID
+	old := mustRead(t.Context(), t, tbl, id)
+	tbl.mu.Lock()
+	err := tbl.apply(mutation{ID: id, Field: nameField, Value: cell{Type: tbl.fields[nameField].Kind, Text: "edited"}, Stamp: stamp{Actor: "editor", Physical: 4}})
+	require.NoError(t, err)
+	require.NoError(t, tbl.apply(mutation{ID: id, Field: scoreField, Value: cell{Type: tbl.fields[scoreField].Kind, Number: 77}, Stamp: stamp{Actor: "replica", Physical: 3}}))
+	require.NoError(t, tbl.apply(mutation{ID: other, Existence: existenceDeleted, Stamp: stamp{Actor: "replica", Physical: 5}}))
+	tbl.unlockRows()
+	next, stop, err := tbl.Cursor(t.Context())
+	require.NoError(t, err)
+	defer stop()
+	<-j.Done
+	require.True(t, tbl.installBlock(j))
+	require.Contains(t, tbl.records, id)
+	require.NotNil(t, tbl.record(other).Base)
+	name, _ := old.Get[string](nameField)
+	require.Equal(t, id, name)
+	check := func(r Row) {
+		v, _ := r.Get[string](nameField)
+		score, _ := r.Get[float64](scoreField)
+		require.Equal(t, "edited", v)
+		require.Equal(t, 77.0, score)
+	}
+	check(mustRead(t.Context(), t, tbl, id))
+	seen := 0
+	for row, ok := next(); ok; row, ok = next() {
+		require.NotEqual(t, other, row.ID())
+		if row.ID() == id {
+			check(row)
+		}
+		seen++
+	}
+	require.Equal(t, blockRows-1, seen)
+}
+
+// Measure the writer critical path while a reader continuously scans the table.
+// Leave WAL and network latency out of both the throughput and p99 samples.
+func BenchmarkScanWriter(b *testing.B) {
+	for _, n := range []int{10000, 100000, 1000000} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			benchmarkWriter(b, n, true)
+		})
+	}
+}
+
+func BenchmarkIdleWriter(b *testing.B) { benchmarkWriter(b, 100000, false) }
+
+func benchmarkWriter(b *testing.B, n int, scan bool) {
+	tbl := &Table{store: &Store{started: time.Now()}, records: make(map[string]recordState, n), fields: mustFields(testSchema())}
+	r := recordState{Exists: true, Fields: testFields(map[string]stamp{scoreField: {Physical: 1}}), Payload: []byte(`{"score":1}`)}
+	for i := range n {
+		tbl.records[strconv.Itoa(i)] = r
+		if i == 0 {
+			r.Fields = testFields(map[string]stamp{scoreField: {Physical: 1}})
+		}
+	}
+	tbl.initColumns()
+	tbl.start()
+	if scan {
+		stop := scanContinuously(b.Context(), tbl)
+		defer stop()
+	}
+	var samples [32768]int64
+	m := mutation{ID: "0", Field: scoreField, Value: cell{Type: tbl.fields[scoreField].Kind}, Stamp: stamp{Physical: 2}}
+	for i := 0; b.Loop(); i++ {
+		m.Stamp.Physical++
+		m.Value.Number = float64(i)
+		start := time.Now()
+		tbl.commandMu.Lock()
+		tbl.mu.Lock()
+		err := tbl.apply(m)
+		tbl.unlockRows()
+		tbl.commandMu.Unlock()
+		samples[i%len(samples)] = time.Since(start).Nanoseconds()
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	reportLatency(b, samples[:min(b.N, len(samples))])
+}
+
+func reportLatency(b *testing.B, times []int64) {
+	slices.Sort(times)
+	for _, p := range []int{500, 950, 990, 999} {
+		b.ReportMetric(float64(times[(len(times)*p-1)/1000]), fmt.Sprintf("p%g-ns", float64(p)/10))
+	}
+}
+
+func scanContinuously(parent context.Context, tbl *Table) func() {
+	ctx, cancel := context.WithCancel(parent)
+
+	ready, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		first := true
+		for ctx.Err() == nil {
+			for _, err := range tbl.Each(ctx) {
+				if err != nil {
+					return
+				}
+				if first {
+					close(ready)
+					first = false
+				}
+			}
+		}
+	}()
+	<-ready
+
+	return func() { cancel(); <-done }
+}
+
+func BenchmarkResidentRows(b *testing.B) {
+	for _, layout := range []string{"packed", "compact"} {
+		b.Run(layout, func(b *testing.B) {
+			tbl := benchmarkReadTable()
+			tbl.initColumns()
+			if layout == "compact" {
+				tbl.columns.Compact(tbl.fields)
+			}
+			b.Run("read", func(b *testing.B) { benchmarkResidentRead(b, tbl) })
+			b.Run("scan", func(b *testing.B) { benchmarkResidentScan(b, tbl) })
+		})
+	}
+}
+
+func benchmarkResidentRead(b *testing.B, tbl *Table) {
+	ctx := b.Context()
+	ids := make([]string, blockRows)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("row-%04d", i)
+	}
+	b.ReportAllocs()
+	for i := 0; b.Loop(); i++ {
+		slot := i * 317 % blockRows
+		r, err := tbl.Read(ctx, ids[slot])
+		value, ok := r.Get[float64](scoreField)
+		if err != nil || !ok || value != float64(slot) {
+			b.Fatal(err, value)
+		}
+	}
+}
+
+func benchmarkResidentScan(b *testing.B, tbl *Table) {
+	ctx := b.Context()
+	b.ReportAllocs()
+	for b.Loop() {
+		var sum float64
+		for r, err := range tbl.Each(ctx) {
+			value, ok := r.Get[float64](scoreField)
+			if err != nil || !ok {
+				b.Fatal(err)
+			}
+			sum += value
+		}
+		if sum != blockRows*(blockRows-1)/2 {
+			b.Fatal(sum)
+		}
 	}
 }

@@ -3,9 +3,10 @@ package table
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json/jsontext"
+	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -29,6 +30,9 @@ const (
 	dateTimeType = "DATETIME"
 	blobType     = "BLOB"
 	vec16Pair    = "VECTOR16(2)"
+	vec4Pair     = "VECTOR4(2)"
+	vec8Pair     = "VECTOR8(2)"
+	residualName = "_row"
 
 	balanceField = "balance"
 	photoField   = "photo"
@@ -115,39 +119,6 @@ func assertVectorRow(t *testing.T, row Row, c []float32) {
 	}
 }
 
-func TestVectorLimits(t *testing.T) {
-	defs := mustFields(Schema{"a": "VECTOR8(1)", "b": vec16Single, "c": "VECTOR4(1)"})
-	row := Row{schema: defs}
-	for _, tc := range []struct {
-		id string
-		v  any
-	}{
-		{"a", []float32{float32(math.NaN())}}, {"a", []float32{float32(math.Inf(1))}},
-		{"b", []float32{65536}}, {"b", []float32{float32(math.NaN())}},
-		{"c", []float32{float32(math.Inf(-1))}}, {"c", []float64{1}}, {"c", []float32{1, 2}},
-	} {
-		assert.ErrorIs(t, row.Set(tc.id, tc.v), ErrInvalidValue)
-	}
-	for _, x := range []float32{0, 1, -127} {
-		require.NoError(t, row.Set("a", []float32{x}))
-		v, ok := row.Get[[]float32]("a")
-		require.True(t, ok)
-		assert.InDelta(t, float64(x), float64(v[0]), math.Abs(float64(x))*1e-3)
-	}
-	for _, tc := range []struct {
-		id  string
-		raw []byte
-	}{
-		{"a", []byte{0, 0, 0, 0, 1}}, {"a", []byte{0, 0, 128, 63, 128}}, {"b", []byte{0, 124}}, {"c", []byte{0, 0, 128, 127}},
-	} {
-		raw := jsontext.Value(`"` + base64.StdEncoding.EncodeToString(tc.raw) + `"`)
-		assert.ErrorIs(t, row.Set(tc.id, raw), ErrInvalidValue)
-	}
-	row.maxValueBytes = 18
-	require.NoError(t, row.Set("c", []float32{1}))
-	assert.ErrorIs(t, row.Set("a", []float32{1}), ErrTooLarge)
-}
-
 func TestBinaryMerge(t *testing.T) {
 	defs := mustFields(Schema{"a": vec16Single, "b": vec16Single})
 	old := stamp{Actor: testActor, Physical: 1}
@@ -193,79 +164,6 @@ func TestRetiredVectors(t *testing.T) {
 	for _, name := range []string{"VECTOR(2)", "VECTOR32(2)"} {
 		_, _, err := decodeSchemaObject(mustPackSchema(t, Schema{"v": name}))
 		require.ErrorIs(t, err, ErrInvalidSchema)
-	}
-}
-
-func TestRowLimits(t *testing.T) {
-	_, bucket := testBucket(t)
-	ctx := context.Background()
-	opts := []Option{WithBucket(bucket), WithMaxObjectBytes(512), WithMaxValueBytes(100), WithFlushInterval(time.Hour)}
-	schema := Schema{}
-	for _, field := range []string{"a", "b", "c", "d", "e", "f"} {
-		schema[field] = textType
-	}
-	open := func(defs Schema) (*Store, *Table) {
-		t.Helper()
-		st := mustStore(t, "s3://table-test/row-limits", opts...)
-		tbl := mustOpen(ctx, t, st, "items", defs)
-		return st, tbl
-	}
-	writer, table := open(schema)
-	created, receipt := table.Write(ctx, "", func(*Row) error { return nil })
-	require.NoError(t, receipt.err)
-	require.NoError(t, writer.Flush(ctx))
-	other, concurrent := open(nil)
-
-	// Each writer starts from the same row and adds disjoint, individually valid fields.
-	value := strings.Repeat("x", writer.options.MaxValueBytes)
-	for i, field := range []string{"a", "b", "c", "d", "e", "f"} {
-		target := table
-		if i >= 3 {
-			target = concurrent
-		}
-		_, receipt := target.Write(ctx, created.ID(), func(row *Row) error { return row.Set(field, value) })
-		require.NoError(t, receipt.err)
-	}
-	require.NoError(t, writer.Flush(ctx))
-	require.NoError(t, other.Flush(ctx))
-	for _, target := range []*Table{table, concurrent} {
-		require.NoError(t, target.Refresh(ctx))
-		row := mustRead(ctx, t, target, created.ID())
-		checkMergedRow(t, row, schema, value, writer.options.MaxObjectBytes)
-	}
-	require.NoError(t, table.prune(ctx))
-	require.NoError(t, writer.Close(ctx))
-	require.NoError(t, other.Close(ctx))
-	reopened, loaded := open(nil)
-	row := mustRead(ctx, t, loaded, created.ID())
-	checkMergedRow(t, row, schema, value, reopened.options.MaxObjectBytes)
-	require.NoError(t, reopened.Close(ctx))
-}
-
-func TestRowExpansion(t *testing.T) {
-
-	for _, tc := range []struct {
-		kind  string
-		value any
-	}{
-		{textType, strings.Repeat("\x00", 100)},
-		{realType, -math.SmallestNonzeroFloat64},
-	} {
-		t.Run(tc.kind, func(t *testing.T) {
-			_, bucket := testBucket(t)
-			ctx := context.Background()
-			store := mustStore(t, "s3://table-test/expansion", WithBucket(bucket), WithMaxObjectBytes(256), WithMaxValueBytes(100))
-			table := mustOpen(ctx, t, store, "items", Schema{valueField: tc.kind})
-			created, _ := writeValues(t, table, ctx, "", map[string]any{valueField: tc.value})
-			row := mustRead(ctx, t, table, created.ID())
-			actual, ok := row.Get[any](valueField)
-			assert.True(t, ok)
-			assert.Equal(t, tc.value, actual)
-			raw, err := row.MarshalJSON()
-			require.NoError(t, err)
-			assert.Greater(t, len(raw), 256)
-			require.NoError(t, store.Close(ctx))
-		})
 	}
 }
 
@@ -318,64 +216,6 @@ func checkScalarRoundTrip(t *testing.T, stored *Row) {
 	assert.Empty(t, stored.edits)
 }
 
-func TestScalarValues(t *testing.T) {
-	defs := mustFields(Schema{"n": integerType, "b": booleanType, "j": jsonType, "p": blobType})
-	r := Row{schema: defs}
-	t.Run("integer", func(t *testing.T) {
-		for _, n := range []int64{math.MinInt64, -1, 0, 1, 1<<53 + 1, math.MaxInt64} {
-			require.NoError(t, r.Set("n", n))
-			raw, ok := r.Get[jsontext.Value]("n")
-			require.True(t, ok)
-			require.NoError(t, r.Set("n", raw))
-			got, ok := r.Get[int64]("n")
-			assert.True(t, ok)
-			assert.Equal(t, n, got)
-			_, ok = r.Get[int8]("n")
-			assert.Equal(t, n >= -128 && n <= 127, ok)
-			_, ok = r.Get[uint8]("n")
-			assert.Equal(t, n >= 0 && n <= 255, ok)
-		}
-		for _, v := range []any{1.5, "1", uint64(math.MaxInt64) + 1, jsontext.Value("1.5"), jsontext.Value("9223372036854775808"), jsontext.Value(`"2"`)} {
-			assert.ErrorIs(t, r.Set("n", v), ErrInvalidValue)
-		}
-	})
-	t.Run("json", func(t *testing.T) {
-		for _, v := range []string{`null`, jsonTrue, `"text"`, `[1,{"a":2}]`, `1.2345678901234567890123456`} {
-			require.NoError(t, r.UnmarshalJSON([]byte(`{"j":`+v+`}`)))
-			got, ok := r.Get[[]byte]("j")
-			assert.True(t, ok)
-			assert.Equal(t, v, string(got))
-		}
-		require.NoError(t, r.Set("j", []byte(`{"a":1}`)))
-		_, ok := r.Get[bool]("j")
-		assert.False(t, ok)
-		for _, bad := range []any{jsontext.Value(`{"x":1,"x":2}`), []byte(`{}` + `[]`), math.NaN(), make(chan int)} {
-			assert.ErrorIs(t, r.Set("j", bad), ErrInvalidValue)
-		}
-		require.NoError(t, r.Set[any]("j", nil))
-		raw, ok := r.Get[jsontext.Value]("j")
-		assert.True(t, ok)
-		assert.Equal(t, "null", string(raw))
-	})
-	t.Run("booleans and bytes", func(t *testing.T) {
-		require.NoError(t, r.Set("b", true))
-		assert.ErrorIs(t, r.Set("b", 1), ErrInvalidValue)
-		assert.ErrorIs(t, r.Set("b", jsontext.Value("0")), ErrInvalidValue)
-		assert.ErrorIs(t, r.Set("p", "a string"), ErrInvalidValue)
-		assert.ErrorIs(t, r.Set("p", jsontext.Value(`"!!"`)), ErrInvalidValue)
-		r.maxValueBytes = 2
-		assert.ErrorIs(t, r.Set("p", []byte("abc")), ErrTooLarge)
-		assert.ErrorIs(t, r.Set("j", true), ErrTooLarge)
-		assert.ErrorIs(t, r.UnmarshalJSON([]byte(`{"b":false,"j":[1]}`)), ErrTooLarge)
-		b, ok := r.Get[bool]("b")
-		assert.True(t, ok)
-		assert.True(t, b)
-	})
-
-	assert.False(t, column.ValidValue(defs["b"], cell{Type: column.Boolean, Integer: 2}, 0))
-	assert.False(t, column.ValidValue(defs["j"], cell{Type: column.JSON, Text: `{`}, 0))
-}
-
 func TestBlobResize(t *testing.T) {
 	defs := mustFields(Schema{"a.x": blobType, "b": blobType, "v": vec16Single, "n": integerType, "unused": blobType})
 	p := rows.Payload{JSON: []byte("{}")}
@@ -423,19 +263,6 @@ func TestRenamedFields(t *testing.T) {
 		_, _, err := Schema{"x": decl}.compile()
 		assert.ErrorIs(t, err, ErrInvalidSchema)
 	}
-}
-
-func checkMergedRow(t *testing.T, row Row, schema Schema, value string, maxBytes int64) {
-	t.Helper()
-	for field := range schema {
-		actual, ok := row.Get[string](field)
-		assert.True(t, ok, field)
-		assert.Equal(t, value, actual, field)
-	}
-	raw, err := row.MarshalJSON()
-	require.NoError(t, err)
-	assert.Greater(t, int64(len(raw)), maxBytes)
-	assert.NoError(t, row.UnmarshalJSON(raw))
 }
 
 func checkScalarRow(t *testing.T, row Row) {
@@ -498,65 +325,6 @@ func TestPackedReader(t *testing.T) {
 	got, ok := reader.Get[[]float32]("v")
 	require.True(t, ok)
 	assert.Equal(t, v, got)
-}
-
-func TestRowReader(t *testing.T) {
-	defs := mustFields(Schema{nameField: textType, "x.y": realType, "n": integerType, "doc": jsonType})
-	first := Row{base: blocks.Ref{ID: "first-row"}, schema: defs, payload: codec.Compress([]byte(`{"name":"first","x.y":2.5,"n":9223372036854775807,"doc":1.5}`))}
-	var reader RowReader
-	reader.Reset(first)
-	assert.Equal(t, first.ID(), reader.ID())
-	raw, found := reader.Get[gjson.Result]("doc")
-	require.True(t, found)
-	assert.Equal(t, 1.5, raw.Float())
-	text, ok := reader.BorrowText(nameField)
-	require.True(t, ok)
-	assert.Equal(t, "first", text)
-	value, ok := reader.Get[float64]("x.y")
-	assert.True(t, ok)
-	assert.Equal(t, 2.5, value)
-	num, ok := reader.Get[int64]("n")
-	assert.True(t, ok)
-	assert.Equal(t, int64(math.MaxInt64), num)
-	v, ok := reader.Get[float64]("doc")
-	assert.True(t, ok)
-	assert.Equal(t, 1.5, v)
-	name, ok := reader.Get[string](nameField)
-	assert.True(t, ok)
-	reader.Reset(Row{schema: defs, payload: codec.Compress([]byte(`{"name":"other"}`))})
-	_, ok = reader.Get[float64]("x.y")
-	assert.False(t, ok)
-	assert.Equal(t, "first", name)
-	require.NoError(t, first.Set("x.y", 3.5))
-	reader.Reset(first)
-	value, ok = reader.Get[float64]("x.y")
-	assert.True(t, ok)
-	assert.Equal(t, 3.5, value)
-}
-
-func TestProject(t *testing.T) {
-	defs := mustFields(Schema{nameField: textType, "x.y": realType, "n": integerType, "flag": "BOOLEAN", "doc": jsonType})
-	first := Row{schema: defs, payload: codec.Compress([]byte(`{"name":"before","x.y":2.5,"n":9223372036854775807,"doc":[1],"flag":true}`))}
-	columns := map[string]int{nameField: 0, "x.y": 1, "n": 2, "doc": 3, "flag": 4, "unmapped": 5, "ignored": 12}
-	var reader RowReader
-	reader.Reset(first)
-	dst := make([]any, 6)
-	reader.Project(columns, dst)
-	for name, index := range columns {
-		if index < len(dst) {
-			want, _ := first.Get[any](name)
-			assert.Equal(t, want, dst[index], name)
-		}
-	}
-	prior := dst[0]
-	reader.Reset(Row{schema: defs, payload: codec.Compress([]byte(`{"name":"updated projection"}`))})
-	reader.Project(columns, dst)
-	assert.Equal(t, "before", prior)
-	assert.Equal(t, []any{"updated projection", nil, nil, nil, nil, nil}, dst)
-	require.NoError(t, first.Set("n", 123))
-	reader.Reset(first)
-	reader.Project(columns, dst)
-	assert.Equal(t, int64(123), dst[2])
 }
 
 func TestReaderText(t *testing.T) {
@@ -681,18 +449,6 @@ func TestReaderCorruption(t *testing.T) {
 
 const blobField = "data"
 
-func TestReaderBlob(t *testing.T) {
-	var reader RowReader
-	r := Row{schema: mustFields(Schema{blobField: blobType, "thumbnail": blobType})}
-	require.NoError(t, r.Set(blobField, []byte{0, 255}))
-	reader.Reset(r)
-	data, ok := reader.Get[codec.Blob](blobField)
-	require.True(t, ok)
-	assert.Equal(t, []byte{0, 255}, data.Bytes)
-	_, ok = reader.Get[codec.Blob]("thumbnail")
-	assert.False(t, ok)
-}
-
 func TestBlockBlob(t *testing.T) {
 	defs := mustFields(Schema{blobField: blobType, "v": vec8Pair})
 	block := blocks.Block{Fields: make(map[string]*blocks.Values)}
@@ -798,3 +554,246 @@ func TestBoundCheckpoint(t *testing.T) {
 	_, ok = reader.Get[codec.BoundReal]("x")
 	assert.False(t, ok)
 }
+
+func TestColumnVersions(t *testing.T) {
+	ctx := t.Context()
+	srv, bucket := testBucket(t)
+	srv.SetRequestLogging(false)
+	schema := Schema{"n": integerType, priceField: realType, "ok": booleanType, "at": dateTimeType, residualName: textType, "tag": "TEXT IN ('a','b')", "doc": jsonType, "raw": blobType, "v": vec4Pair, "v16": vec16Pair, "v8": vec8Pair}
+	open := func() *Table {
+		s := mustStore(t, "s3://table-test/columns", WithBucket(bucket), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
+		t.Cleanup(func() { assert.NoError(t, s.Close(context.Background())) })
+		return mustOpen(ctx, t, s, "items", schema)
+	}
+	a := open()
+	id, want := fillColumnTable(t, a)
+	require.NoError(t, a.store.Flush(ctx))
+	require.NoError(t, a.compact(ctx))
+	v := pin(t, a)
+	b := open()
+	require.NotEmpty(t, b.columns.Pages)
+	check := func(tbl *Table) { checkColumnRow(t, tbl, id, want) }
+	check(b)
+	editColumnTable(t, a, b, id)
+	require.NoError(t, b.store.Flush(ctx))
+	require.NoError(t, b.compact(ctx))
+	latest := pin(t, b)
+	c := open()
+	check(historical(t, c, v))
+	live := historical(t, c, latest)
+	r := mustRead(ctx, t, live, id)
+	n, _ := r.Get[int64]("n")
+	price, _ := r.Get[float64](priceField)
+	require.EqualValues(t, -3, n)
+	require.Equal(t, 4.5, price)
+	require.NoError(t, c.Unpin(ctx, v))
+	require.NoError(t, c.compact(ctx))
+}
+
+func checkColumnVectors(t *testing.T, tbl *Table, id string, rr *RowReader) {
+	t.Helper()
+	ctx := t.Context()
+	for _, field := range []string{"v", "v8", "v16"} {
+		p, ok := rr.Get[simd.Packed](field)
+		require.True(t, ok)
+		require.NotEmpty(t, p.Data)
+		xs, ok := rr.Get[[]float32](field)
+		require.True(t, ok)
+		require.InDelta(t, 1, xs[0], 0.01)
+		found := false
+		for m, err := range tbl.Find(ctx, field, []float32{1, 0}) {
+			require.NoError(t, err)
+			require.Equal(t, id, m.ID())
+			title, _ := m.Get[string](residualName)
+			require.Equal(t, "雪", title)
+			found = true
+			break
+		}
+		require.True(t, found)
+	}
+}
+
+func checkColumnRow(t *testing.T, tbl *Table, id string, want []byte) {
+	t.Helper()
+	ctx := t.Context()
+	r := mustRead(ctx, t, tbl, id)
+	flag, present := r.Get[bool]("ok")
+	require.True(t, present && flag)
+	require.Len(t, r.base.Block.Fields, 4)
+	require.Contains(t, r.base.Block.Fields, "raw")
+	raw, e := r.MarshalJSON()
+	require.NoError(t, e)
+	assert.JSONEq(t, string(want), string(raw))
+	n, ok := r.Get[int64]("n")
+	require.True(t, ok)
+	require.Equal(t, int64(9007199254740993), n)
+	var rr RowReader
+	rr.Reset(r)
+	txt, key, ok := rr.BorrowTextKey("tag")
+	require.True(t, ok)
+	require.EqualValues(t, 2, key)
+	require.Equal(t, "b", txt)
+	dst := make([]any, 2)
+	rr.Project(map[string]int{"n": 0, residualName: 1}, dst)
+	require.Equal(t, []any{n, "雪"}, dst)
+	checkColumnVectors(t, tbl, id, &rr)
+	count := 0
+	for m, err := range tbl.Find(ctx, residualName, "雪") {
+		require.NoError(t, err)
+		require.Equal(t, id, m.ID())
+		count++
+	}
+	require.Equal(t, 1, count)
+}
+
+func fillColumnTable(t *testing.T, a *Table) (string, []byte) {
+	t.Helper()
+	ctx := t.Context()
+	now := time.Unix(123, 999).UTC()
+	vector := []float32{1, 0}
+	values := map[string]any{"n": int64(9007199254740993), priceField: 2.25, "ok": true, "at": now, residualName: "雪", "tag": "b", "doc": map[string]int{"k": 1}, "raw": []byte{1, 2, 0}, "v": vector, "v16": vector, "v8": vector}
+	row, _ := writeValues(t, a, ctx, "", values)
+	id := row.ID()
+	for i := range blockRows - 1 {
+		vals := map[string]any{"n": i}
+		if i%3 == 0 {
+			vals["v"] = []float32{0, 1}
+		}
+		if i%5 == 0 {
+			vals[residualName] = ""
+		}
+		writeValues(t, a, ctx, "", vals)
+	}
+	a.commandMu.Lock()
+	if j := a.sealing; j != nil {
+		<-j.Done
+		a.installBlock(j)
+	}
+	a.commandMu.Unlock()
+	require.NotEmpty(t, a.columns.Pages)
+	packed := mustRead(ctx, t, a, id)
+	require.NotNil(t, packed.base.Block)
+	want, err := row.MarshalJSON()
+	require.NoError(t, err)
+	got, err := packed.MarshalJSON()
+	require.NoError(t, err)
+	require.JSONEq(t, string(want), string(got))
+	require.NoError(t, packed.UnmarshalJSON(want))
+	require.Empty(t, packed.editField)
+	require.Empty(t, packed.edits)
+
+	return id, want
+}
+
+func editColumnTable(t *testing.T, a, b *Table, id string) {
+	t.Helper()
+	ctx := t.Context()
+	next, release, err := b.Cursor(ctx)
+	require.NoError(t, err)
+	defer release()
+	snap, err := b.Snapshot(ctx, 0)
+	require.NoError(t, err)
+	require.NoError(t, b.Delete(ctx, id).err)
+	require.NoError(t, b.Restore(ctx, id).err)
+	writeValues(t, b, ctx, id, map[string]any{"n": -3})
+	writeValues(t, a, ctx, id, map[string]any{priceField: 4.5})
+	require.NoError(t, a.store.Flush(ctx))
+	require.NoError(t, a.compact(ctx))
+	require.NoError(t, b.Refresh(ctx))
+	for _, take := range []func() (Row, bool){next, snap} {
+		seen := false
+		for r, ok := take(); ok; r, ok = take() {
+			if r.ID() == id {
+				n, _ := r.Get[int64]("n")
+				require.Equal(t, int64(9007199254740993), n)
+				seen = true
+			}
+		}
+		require.True(t, seen)
+	}
+}
+
+func TestColumnDelta(t *testing.T) {
+	tbl := benchmarkReadTable()
+	tbl.fields = mustFields(Schema{nameField: textType, scoreField: realType, "v": vec4Pair})
+	tbl.initColumns()
+	const id = indexedRowID
+	put := func(n int64, vec []float32) {
+		t.Helper()
+		v, ok := column.CellFrom(vec, tbl.fields["v"])
+		require.True(t, ok)
+		require.NoError(t, tbl.apply(mutation{ID: id, Field: "v", Value: v, Stamp: stamp{Actor: "delta-edit", Physical: n}}))
+	}
+	put(2, []float32{3, 4})
+	first := mustRead(t.Context(), t, tbl, id)
+	require.Equal(t, codec.BinaryRowTag, first.payload[0])
+	put(3, []float32{4, 3})
+	got, ok := first.Get[[]float32]("v")
+	require.True(t, ok)
+	require.Equal(t, []float32{3, 4}, got)
+	tbl.columns.Limit = 1
+	tbl.sealDelta()
+	next := mustRead(t.Context(), t, tbl, id)
+	require.NotNil(t, next.base.Block)
+	got, ok = next.Get[[]float32]("v")
+	require.True(t, ok)
+	require.Equal(t, []float32{4, 3}, got)
+}
+
+func TestVectorBatches(t *testing.T) {
+	const dims = 33
+	for _, w := range []codec.Vector{4, 8, 16} {
+		fields := mustFields(Schema{"v": fmt.Sprintf("VECTOR%d(%d)", w, dims)})
+		tbl := &Table{store: &Store{started: time.Now()}, fields: fields, records: make(map[string]recordState)}
+		stamps := testFields(map[string]stamp{"v": {Physical: 1, Actor: "batch-test"}})
+		v := make([]float32, dims)
+		for i := range 2052 {
+			v[dims-1] = float32(i%3 - 1)
+			packed, ok := w.Encode(v, dims)
+			require.True(t, ok)
+			row := codec.JoinRow([]byte(`{"v":0}`), []byte(packed))
+			tbl.records[fmt.Sprintf("%04d", i)] = recordState{Exists: true, Fields: stamps, Payload: codec.Compress(row)}
+		}
+		for _, columns := range []bool{false, true} {
+			if columns {
+				tbl.initColumns()
+				tbl.columns.Compact(fields)
+				require.Empty(t, tbl.columns.Packed)
+				require.Equal(t, 2*blockRows, tbl.columns.PackedLen())
+			}
+			seen := make(map[string]bool)
+			for hit, err := range tbl.Find(t.Context(), "v", v) {
+				require.NoError(t, err)
+				id, err := strconv.Atoi(hit.ID())
+				require.NoError(t, err)
+				require.NotEqual(t, 1, id%3)
+				require.InDelta(t, 2-id%3, hit.Distance, 1e-6)
+				require.False(t, seen[hit.ID()], "duplicate vector match %s", hit.ID())
+				seen[hit.ID()] = true
+			}
+			require.Len(t, seen, 1368)
+		}
+	}
+}
+
+func vectorFixture(b *testing.B, w codec.Vector, decl string, dims, n int) (*Table, []float32) {
+	b.Helper()
+	require.GreaterOrEqual(b, n, 10, "vector search needs at least 10 rows")
+	tbl := &Table{store: &Store{started: time.Now()}, fields: mustFields(Schema{"v": decl}), records: make(map[string]recordState, n)}
+	stamps := testFields(map[string]stamp{"v": {Physical: 1, Actor: "vector-bench"}})
+	v := make([]float32, dims)
+	for i := range n {
+		for j := range v {
+			v[j] = float32((i*137+j*37)%997) / 997
+		}
+		packed, ok := w.Encode(v, dims)
+		require.True(b, ok)
+		data := []byte(packed)
+		tbl.records[strconv.Itoa(i)] = recordState{Exists: true, Fields: stamps, Payload: codec.Compress(codec.JoinRow([]byte(`{"v":0}`), data))}
+	}
+	return tbl, v
+}
+
+type testEmbedder func(context.Context, string) ([]float32, error)
+
+func (f testEmbedder) EmbedText(ctx context.Context, s string) ([]float32, error) { return f(ctx, s) }

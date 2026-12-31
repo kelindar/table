@@ -2,12 +2,10 @@ package table
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"path"
 	"time"
 
-	"github.com/kelindar/table/internal/identity"
 	segments "github.com/kelindar/table/internal/segment"
 	"github.com/kelindar/table/internal/store"
 	"github.com/kelindar/table/internal/upload"
@@ -16,56 +14,35 @@ import (
 )
 
 func (t *Table) prepare(items []queued, size int64) (*batch, error) {
-	newID := identity.New
-	if t.store.newSegmentID != nil {
-		newID = t.store.newSegmentID
-	}
-	id, err := newID()
+	seg := segmentOf[queued]{SchemaHash: t.hash, Mutations: items}
+	id, data, err := segments.Encode(seg, size, t.batchLimit(), t.store.newSegmentID, t.store.encodeSegment)
 	if err != nil {
 		return nil, err
-	}
-	seg := segmentOf[queued]{ID: id, SchemaHash: t.hash, Mutations: items}
-	var data []byte
-	if encode := t.store.encodeSegment; encode != nil {
-		data, err = encode(seg)
-	} else {
-		data, err = seg.Encode(size)
-	}
-	switch {
-	case err != nil:
-		return nil, err
-	case int64(len(data)) > t.batchLimit():
-		return nil, ErrTooLarge
 	}
 	return &batch{key: path.Join(t.key("segments"), id+".bin"), data: data, items: items, size: size}, nil
 }
 
-// Publish the new batches together. On failure, the original queue stays
-// intact for retry and no prefix is uploaded twice.
 func (t *Table) prepareBatches() error {
-	batches := t.batches
-	limit := t.batchLimit()
-	maxItems := len(t.queue)
-	for items := t.queue; len(items) > 0; {
-		end, size := segments.Prefix(min(len(items), maxItems), limit, func(i int) int64 { return items[i].size })
-		b, err := t.prepare(items[:end:end], size)
-		if err != nil {
-			// A segment can exceed the estimate. Retry with smaller groups.
-			if end > 1 && errors.Is(err, ErrTooLarge) {
-				maxItems = end / 2
-				continue
-			}
-			clear(t.batches[len(t.batches):cap(t.batches)])
-			return err
+	prepare := func(items []queued, size int64, index int) (*batch, error) {
+		b, err := t.prepare(items, size)
+		if err == nil {
+			b.index = index
 		}
-		b.index = len(batches)
-		batches = append(batches, b)
-		items = items[end:]
+		return b, err
 	}
-	t.batches = batches
-	t.queue = nil
-	t.queueBytes = 0
-	return nil
+	batches, err := segments.Batches(t.batches, t.queue, t.batchLimit(), func(q *queued) int64 { return q.size }, prepare)
+	if err == nil {
+		t.batches, t.queue, t.queueBytes = batches, nil, 0
+	}
+	return err
+}
+
+func (t *Table) trimWAL(minBytes int64) error {
+	var keep wal.Position
+	if len(t.queue) > 0 {
+		keep = t.queue[0].pos
+	}
+	return t.wal.TrimPending(minBytes, t.pendingBytes, keep, len(t.batches), func(i int) wal.Position { return t.batches[i].items[0].pos })
 }
 
 func (t *Table) batchLimit() int64 {
@@ -109,7 +86,7 @@ func (t *Table) start() {
 	}
 }
 
-// call runs synchronously so short commands need no task or completion allocation.
+// Synchronous calls need no completion channel.
 func (t *Table) call(ctx context.Context, action func() error) error {
 	if err := t.commandMu.Acquire(ctx); err != nil {
 		return err
@@ -121,7 +98,7 @@ func (t *Table) call(ctx context.Context, action func() error) error {
 	return action()
 }
 
-// post isolates background callback panics, including those from timer goroutines.
+// Recover background callback panics, including timers.
 func (t *Table) post(action func()) {
 	t.commandMu.Lock()
 	defer t.commandMu.Unlock()
@@ -139,7 +116,7 @@ func (t *Table) post(action func()) {
 	action()
 }
 
-// run serializes storage separately from commands; waiting honors cancellation.
+// Storage uses a separate cancelable gate.
 func (t *Table) run(ctx context.Context, action func(context.Context) error) error {
 	// Close takes this gate for final compaction before canceling the store.
 	if err := t.storageGate.Acquire(ctx); err != nil {
@@ -255,7 +232,7 @@ func (t *Table) finish(b *batch, err error) {
 	last.index = b.index
 	t.batches[len(t.batches)-1] = nil
 	t.batches = t.batches[:len(t.batches)-1]
-	// Truncating rewrites the retained part of the segment. Batch small prefixes.
+	// Batch small WAL trims to avoid repeated rewrites.
 	if err := t.trimWAL(4 << 20); err != nil {
 		t.lastError = err
 	}
@@ -265,4 +242,20 @@ func (t *Table) finish(b *batch, err error) {
 		}
 	}
 	clear(b.items)
+}
+
+// Recovery drains synchronously before workers start.
+func (t *Table) drainReplay(ctx context.Context) error {
+	if err := t.prepareBatches(); err != nil {
+		return err
+	}
+	for _, b := range t.batches {
+		if err := t.store.storage.Write(ctx, b.key, b.data); err != nil {
+			return fmt.Errorf("table: drain WAL: %w", err)
+		}
+		t.known[path.Base(b.key)] = segmentState{Generation: t.generation}
+	}
+	t.store.releasePending(t.pending, t.pendingBytes)
+	t.batches, t.pending, t.pendingBytes = nil, 0, 0
+	return nil
 }

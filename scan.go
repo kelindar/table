@@ -70,7 +70,7 @@ func (t *Table) directCursor(q *column.Seek, reader *RowReader) (func(), error) 
 	c.scan, c.reader = s, reader
 	c.reader.Reset(t.row("", nil))
 	q.NextDirect = c.next
-	if q.Limit == 0 && len(s.filters) == 0 {
+	if q.Limit == 0 && len(s.Filters) == 0 {
 		q.Cache = s.scanCache
 		if name := q.AggregateText; name != "" && reader.row.schema[name].Kind == schema.Text {
 			return c.textCursor(q, name), nil
@@ -264,7 +264,7 @@ func (s *scan) findScalar(ctx context.Context, field string, d definition, match
 		if match(cell{Type: schema.Boolean, Integer: 1}) {
 			f.Bit = 1
 		}
-		s.filters = []column.Filter{f}
+		s.Filters = []column.Filter{f}
 	}
 	row := s.table.row("", nil)
 	for s.advance(&row) {
@@ -272,7 +272,7 @@ func (s *scan) findScalar(ctx context.Context, field string, d definition, match
 			return err
 		}
 		// Boolean pages already applied the filter to the visibility mask.
-		if d.Kind != schema.Boolean || s.page >= len(s.pages) {
+		if d.Kind != schema.Boolean || s.Page >= len(s.Pages) {
 			view := row
 			value, _, err := view.lookup(field, d, &buf)
 			switch {
@@ -290,11 +290,11 @@ func (s *scan) findScalar(ctx context.Context, field string, d definition, match
 }
 
 func (s *scan) vectorHits(ctx context.Context, field string, d definition, q simd.Cosine) ([]order.Entry[float32], error) {
-	s.vector = field
-	count := len(s.delta)
-	for _, p := range s.pages {
-		if values := p.block.Fields[field]; values != nil {
-			count += min(p.visible.Count(), values.Valid.Count())
+	s.Vector = field
+	count := len(s.Delta)
+	for _, p := range s.Pages {
+		if values := p.Block.Fields[field]; values != nil {
+			count += min(p.Visible.Count(), values.Valid.Count())
 		}
 	}
 	hits := make([]order.Entry[float32], 0, count)
@@ -329,14 +329,14 @@ func (s *scan) scanVectors[V floats.Vector](ctx context.Context, hits []order.En
 		}
 		var packed []byte
 		var loc location
-		if s.packed != nil {
-			loc = location{Page: uint32(s.page + 1), Slot: row.base.Slot}
-			packed, _ = s.packed.At(row.base.Slot)
+		if s.Packed != nil {
+			loc = location{Page: uint32(s.Page + 1), Slot: row.base.Slot}
+			packed, _ = s.Packed.At(row.base.Slot)
 		} else {
-			loc.Slot = uint32(s.pos - 1)
+			loc.Slot = uint32(s.Pos - 1)
 			var err error
 			view := row
-			_, packed, err = view.lookup(s.vector, d, &buf)
+			_, packed, err = view.lookup(s.Vector, d, &buf)
 			if err != nil {
 				return nil, err
 			}

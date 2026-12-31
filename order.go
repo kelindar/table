@@ -30,16 +30,16 @@ type orderedIndex struct {
 
 func (v *snapshotRows) at(loc location) (column.Ref, []byte) {
 	if page := loc.Page &^ order.MissingPage; page != 0 {
-		return v.pages[page-1].block.RefAt(loc.Slot), nil
+		return v.Pages[page-1].Block.RefAt(loc.Slot), nil
 	}
-	return v.delta[loc.Slot].read()
+	return v.Delta[loc.Slot].Read()
 }
 
 func (v *snapshotRows) id(loc location) string {
 	if page := loc.Page &^ order.MissingPage; page != 0 {
-		return v.pages[page-1].block.RefAt(loc.Slot).ID
+		return v.Pages[page-1].Block.RefAt(loc.Slot).ID
 	}
-	return v.delta[loc.Slot].id
+	return v.Delta[loc.Slot].ID
 }
 
 // Track only distinct IDs since the last full sort. A cursor owns an
@@ -91,17 +91,17 @@ func (idx *orderedIndex) matches(q *column.Seek) bool {
 	return idx != nil && idx.field == q.Field && idx.prefix == q.Prefix && idx.reverseID == q.ReverseID && idx.NullsHigh == q.NullsHigh
 }
 
-// The caller holds the row read lock. Share just the changed rows between
-// readers without copying the full directory or the visibility bitmaps.
+// Under the row read lock, share edits across readers without copying
+// the directory or visibility masks.
 func (d *orderDelta) capture(t *Table) *readView {
 	if v := d.view.Load(); v != nil {
 		return v
 	}
 	v := &readView{base: d.base, changed: maps.Clone(d.ids)}
-	v.delta = make([]viewRow, 0, len(d.ids))
+	v.Delta = make([]viewRow, 0, len(d.ids))
 	for id := range d.ids {
 		if r := t.record(id); r.Exists {
-			v.delta = append(v.delta, viewRow{r.Base, id, r.Payload})
+			v.Delta = append(v.Delta, viewRow{Base: r.Base, ID: id, Payload: r.Payload})
 		}
 	}
 	if d.view.CompareAndSwap(nil, v) {
@@ -121,7 +121,7 @@ func (t *Table) orderedCursor(q *column.Seek) (func(), error) {
 	count := t.columns.Visible
 	if d := t.ordered; d != nil && d.base.find(q) != nil {
 		v = d.capture(t)
-		count = len(v.delta)
+		count = len(v.Delta)
 	} else {
 		v = t.capture(ctx, math.MaxInt)
 	}
@@ -202,13 +202,13 @@ func collectOrder[T cmp.Ordered, K string | int64](ctx context.Context, t *Table
 		}
 		entries = append(entries, order.Entry[T]{Key: key, Location: loc})
 	}
-	for i, p := range v.pages {
+	for i, p := range v.Pages {
 		if ctx.Err() != nil {
 			return nil
 		}
-		p.visible.Range(func(slot uint32) { add(location{Page: uint32(i + 1), Slot: slot}) })
+		p.Visible.Range(func(slot uint32) { add(location{Page: uint32(i + 1), Slot: slot}) })
 	}
-	for i := range v.delta {
+	for i := range v.Delta {
 		if ctx.Err() != nil {
 			return nil
 		}

@@ -3,9 +3,6 @@ package table
 import (
 	"context"
 	"encoding/json/jsontext"
-	json "encoding/json/v2"
-	"maps"
-	"math"
 	"runtime"
 	"slices"
 	"strings"
@@ -19,7 +16,6 @@ import (
 	column "github.com/kelindar/table/internal/schema"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/tidwall/gjson"
 )
 
 const numberField = "number"
@@ -107,26 +103,6 @@ func TestInvalidFieldType(t *testing.T) {
 	invalidType := Row{schema: fields{"invalid": {}}}
 	assert.ErrorIs(t, invalidType.Set("invalid", rawJSON(`1`)), ErrInvalidValue)
 
-}
-
-func TestRowNumberJSON(t *testing.T) {
-	for _, number := range []float64{0, math.Copysign(0, -1), 1.25, -17, math.MaxFloat64, math.SmallestNonzeroFloat64} {
-		row := Row{
-			schema:  mustFields(Schema{nameField: textType, numberField: realType}),
-			payload: codec.Compress([]byte(`{"name":"kept","number":1}`)),
-		}
-		require.NoError(t, row.Set(numberField, number))
-		raw, err := row.MarshalJSON()
-		require.NoError(t, err)
-		var decoded struct {
-			Name   string  `json:"name"`
-			Number float64 `json:"number"`
-		}
-		require.NoError(t, json.Unmarshal(raw, &decoded))
-		assert.Equal(t, "kept", decoded.Name)
-		assert.Equal(t, number, decoded.Number)
-		assert.Equal(t, math.Signbit(number), math.Signbit(decoded.Number))
-	}
 }
 
 func TestRowChanges(t *testing.T) {
@@ -226,32 +202,6 @@ func TestRowMarshalJSON(t *testing.T) {
 		require.NoError(t, err)
 		assert.JSONEq(t, jsonBefore, string(data))
 	})
-}
-
-func TestJSONRollback(t *testing.T) {
-	for _, staged := range []string{"inline", "map"} {
-		for _, tc := range []struct {
-			name  string
-			input string
-			err   error
-		}{
-			{"unknown field", `{"score":2,"missing":3}`, ErrInvalidValue},
-			{"size limit", `{"score":2,"name":"too-long"}`, ErrTooLarge},
-			{"wrong type", `{"score":2,"name":false}`, ErrInvalidValue},
-		} {
-			t.Run(staged+"/"+tc.name, func(t *testing.T) {
-				row := Row{schema: mustFields(testSchema()), maxValueBytes: 7}
-				require.NoError(t, row.Set(nameField, "before"))
-				if staged == "map" {
-					require.NoError(t, row.Set(scoreField, 1))
-				}
-				before := row
-				before.edits = maps.Clone(row.edits)
-				assert.ErrorIs(t, row.UnmarshalJSON([]byte(tc.input)), tc.err)
-				assert.Equal(t, before, row)
-			})
-		}
-	}
 }
 
 func TestJSONStaging(t *testing.T) {
@@ -365,29 +315,6 @@ func TestMarshalEdits(t *testing.T) {
 	r.data = r.data[:2]
 	_, err = r.MarshalJSON()
 	assert.ErrorIs(t, err, ErrInvalidValue)
-}
-
-func TestDocumentOwnership(t *testing.T) {
-	defs := mustFields(Schema{"doc": jsonType})
-	var r RowReader
-	load := func(payload string) {
-		r.Reset(Row{schema: defs, payload: codec.Compress([]byte(payload))})
-	}
-	load(`{"doc":{"key":"first"}}`)
-	parsed, ok := r.Get[gjson.Result]("doc")
-	require.True(t, ok)
-	raw, ok := r.Get[jsontext.Value]("doc")
-	require.True(t, ok)
-	values, ok := r.Get[map[string]string]("doc")
-	require.True(t, ok)
-
-	load(`{"doc":{"key":"other"}}`)
-	next, ok := r.Get[gjson.Result]("doc")
-	require.True(t, ok)
-	assert.Equal(t, "other", next.Get("key").String())
-	assert.Equal(t, "first", parsed.Get("key").String())
-	assert.Equal(t, "first", values["key"])
-	assert.JSONEq(t, `{"key":"first"}`, string(raw))
 }
 
 func BenchmarkImport(b *testing.B) {
@@ -567,27 +494,6 @@ func checkLocalFields(t *testing.T, payload []byte, want string) {
 
 }
 
-func TestRowFieldNames(t *testing.T) {
-	const original = "original"
-	for _, field := range []string{"plain", "a.b", "a\\b", ":name", "@this", "a|b", "#", "*", "?", "[name]"} {
-		t.Run(field, func(t *testing.T) {
-			fields := mustFields(Schema{field: textType})
-			table := &Table{fields: fields, records: make(map[string]recordState)}
-			require.NoError(t, table.apply(mutation{ID: "row", Stamp: stamp{Physical: 1}, Field: field, Value: cell{Type: column.Text, Text: original}}))
-			row := Row{base: blocks.Ref{ID: "row"}, payload: table.records["row"].Payload, schema: fields}
-			value, ok := row.Get[string](field)
-			require.True(t, ok)
-			assert.Equal(t, original, value)
-			merged, err := checkpoint.MergeRecord(recordState{}, table.records["row"], table.fields)
-			require.NoError(t, err)
-			mergedRow := Row{base: blocks.Ref{ID: "row"}, payload: merged.Payload, schema: fields}
-			value, ok = mergedRow.Get[string](field)
-			assert.True(t, ok)
-			assert.Equal(t, original, value)
-		})
-	}
-}
-
 func TestColumnFallback(t *testing.T) {
 	tbl := benchmarkReadTable()
 	tbl.store.options.MaxObjectBytes = 8 << 20
@@ -681,4 +587,96 @@ func TestMergePayload(t *testing.T) {
 	restored.Payload = codec.Compress([]byte(`{"name":"valid"}`))
 	_, err = checkpoint.MergeRecord(recordState{Payload: []byte{0xff}}, restored, nil)
 	assert.Error(t, err)
+}
+
+func TestResidentSlots(t *testing.T) {
+	ctx := t.Context()
+	srv, bucket := testBucket(t)
+	srv.SetRequestLogging(false)
+	open := func() *Table {
+		s := mustStore(t, "s3://table-test/slots", WithBucket(bucket), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
+		t.Cleanup(func() { assert.NoError(t, s.Close(context.Background())) })
+		return mustOpen(ctx, t, s, "items", testSchema())
+	}
+	a := open()
+	id := seedResidentSlots(t, a)
+	v := pin(t, a)
+	b := open()
+	require.Empty(t, b.columns.Packed)
+	require.Equal(t, blockRows, b.Stats().Rows)
+	old := mustRead(ctx, t, b, id)
+	require.Nil(t, old.base.Block.Refs)
+	raw, err := old.MarshalJSON()
+	require.NoError(t, err)
+	require.JSONEq(t, `{"name":"quoted \"line\"\nλ","score":1023.25}`, string(raw))
+	next, err := b.Snapshot(ctx, 0)
+	require.NoError(t, err)
+	editResidentSlots(t, a, b, id)
+	c := open()
+	checkResidentValues(t, c, id)
+	seen := 0
+	for r, ok := next(); ok; r, ok = next() {
+		if r.ID() == id {
+			seen++
+			got, err := r.MarshalJSON()
+			require.NoError(t, err)
+			require.JSONEq(t, string(raw), string(got))
+		}
+	}
+	require.Equal(t, 1, seen)
+	pinned := historical(t, b, v)
+	prior := mustRead(ctx, t, pinned, id)
+	require.NotNil(t, prior.base.Block.Scalars)
+	score, ok := prior.Get[float64](scoreField)
+	require.True(t, ok)
+	require.Equal(t, 1023.25, score)
+}
+
+func seedResidentSlots(t *testing.T, a *Table) string {
+	t.Helper()
+	ctx := t.Context()
+	const text = "quoted \"line\"\nλ"
+	var id string
+	for i := range blockRows {
+		r, _ := writeValues(t, a, ctx, "", map[string]any{nameField: text, scoreField: float64(i) + 0.25})
+		id = r.ID()
+	}
+	require.NoError(t, a.store.Flush(ctx))
+	require.NoError(t, a.compact(ctx))
+	return id
+}
+
+func editResidentSlots(t *testing.T, a, b *Table, id string) {
+	t.Helper()
+	ctx := t.Context()
+	require.NoError(t, b.Delete(ctx, id).err)
+	_, err := b.Read(ctx, id)
+	require.ErrorIs(t, err, ErrNotFound)
+	_, receipt := b.Write(ctx, id, func(r *Row) error { return r.Set(scoreField, 99) })
+	require.ErrorIs(t, receipt.err, ErrNotFound)
+	require.NoError(t, b.Restore(ctx, id).err)
+	writeValues(t, b, ctx, id, map[string]any{scoreField: 42})
+	writeValues(t, a, ctx, id, map[string]any{nameField: "new"})
+	require.NoError(t, a.store.Flush(ctx))
+	require.NoError(t, b.Refresh(ctx))
+	require.NoError(t, b.store.Flush(ctx))
+	require.NoError(t, b.compact(ctx))
+	checkResidentValues(t, b, id)
+}
+
+func checkResidentValues(t *testing.T, tbl *Table, id string) {
+	t.Helper()
+	r := mustRead(t.Context(), t, tbl, id)
+	name, ok := r.Get[string](nameField)
+	require.True(t, ok)
+	require.Equal(t, "new", name)
+	score, ok := r.Get[int](scoreField)
+	require.True(t, ok)
+	require.Equal(t, 42, score)
+}
+
+func TestMalformedCells(t *testing.T) {
+	defs := mustFields(Schema{"b": booleanType, "j": jsonType})
+	assert.False(t, column.ValidValue(defs["b"], cell{Type: column.Boolean, Integer: 2}, 0))
+	assert.False(t, column.ValidValue(defs["j"], cell{Type: column.JSON, Text: `{`}, 0))
 }

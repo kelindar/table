@@ -9,12 +9,12 @@ import (
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/identity"
 	"github.com/kelindar/table/internal/row"
-	segments "github.com/kelindar/table/internal/segment"
 	"github.com/kelindar/table/internal/wait"
 	"github.com/kelindar/table/internal/wal"
 )
 
 const objectMutation = codec.MutationKind
+const maxGroupWrites = wal.MaxGroupWrites
 
 type recordState = codec.Record
 
@@ -138,61 +138,51 @@ func (t *Table) Write(ctx context.Context, id string, edit func(*Row) error) (Ro
 	return result, receipt
 }
 
-// Wait for shared durability only after releasing the command lock.
+// Wait outside the command lock.
 func (t *Table) edit(ctx context.Context, id string, action func() Receipt) Receipt {
 	if t.historical {
 		return Receipt{err: ErrReadOnly}
 	}
-	receipt, group := t.admit(ctx, id, action)
-	if group != nil {
-		<-group.done
-		if group.err != nil {
-			return Receipt{err: group.err}
-		}
-	}
-	return receipt
-}
-
-func (t *Table) admit(ctx context.Context, id string, action func() Receipt) (receipt Receipt, group *writeGroup) {
 	for {
-		if err := t.lockWriter(ctx); err != nil {
-			return Receipt{err: err}, nil
+		if err := wal.Acquire(ctx, t.commandMu, t.handoff, &t.waiting); err != nil {
+			return Receipt{err: err}
 		}
 		if t.records != nil {
 			break
 		}
 		t.commandMu.Unlock()
 		if err := t.runActive(ctx, nil); err != nil {
-			return Receipt{err: err}, nil
+			return Receipt{err: err}
 		}
 	}
+	receipt, group := t.admitLocked(ctx, id, action)
+	if err := group.Wait(); err != nil {
+		return Receipt{err: err}
+	}
+	return receipt
+}
+
+func (t *Table) admitLocked(ctx context.Context, id string, action func() Receipt) (receipt Receipt, group *wal.Group) {
 	defer func() {
-		// Transfer ownership only if a writer is actually receiving it.
-		// Otherwise, including cancellation or panic, finish the group.
-		if group != nil && len(t.staged) < maxGroupWrites {
-			select {
-			case t.handoff <- struct{}{}:
+		if t.writer.Group != nil {
+			if group.Handoff(t.handoff, t.writer.Len()) {
 				return
-			default:
 			}
+			t.writer.Commit(t.wal, t.publish, t.store.releasePending, &t.lastError)
 		}
-		t.commitGroup()
 		t.commandMu.Unlock()
 	}()
 
 	// A callback must see the previous edit to its row.
-	for i := range t.staged {
-		if t.staged[i].Mutation.ID == id {
-			t.commitGroup()
-			break
-		}
+	if t.writer.Contains(id) {
+		t.writer.Commit(t.wal, t.publish, t.store.releasePending, &t.lastError)
 	}
 	switch err := ctx.Err(); {
 	case err != nil:
 		return Receipt{err: err}, nil
 	case t.store.state.Load() != storeOpen:
 		return Receipt{err: ErrClosed}, nil
-	case t.pending+len(t.staged) >= t.store.options.MaxPendingWrites:
+	case t.pending+t.writer.Len() >= t.store.options.MaxPendingWrites:
 		return Receipt{err: ErrBackpressure}, nil
 	}
 	t.touch()
@@ -202,14 +192,13 @@ func (t *Table) admit(ctx context.Context, id string, action func() Receipt) (re
 	defer func() {
 		if receipt.done == nil {
 			t.store.releasePending(1, 0)
+		} else {
+			receipt.ctx = ctx
+			group = t.writer.Group
 		}
 	}()
 	receipt = action()
-	if receipt.done != nil {
-		receipt.ctx = ctx
-		group = t.group
-	}
-	return receipt, group
+	return
 }
 
 // Delete hides a row and returns a durability receipt. A later ordinary update
@@ -270,23 +259,10 @@ func (t *Table) commit(ctx context.Context, m mutation) Receipt {
 	if err := ctx.Err(); err != nil {
 		return Receipt{err: err}
 	}
-	var payload []byte
-	var size int64
+	payload, size, err := t.wal.Encode(m, t.hash, t.batchLimit())
 	switch {
-	case t.wal == nil:
-		size, err = codec.Size(m)
-	default:
-		payload, err = codec.Pack(objectMutation, m)
-		size = int64(len(payload))
-	}
-	if err != nil {
+	case err != nil:
 		return Receipt{err: err}
-	}
-	// The conservative batch allowance avoids re-encoding ordinary writes.
-	// Near the limit, check the exact segment size so small batches still fit.
-	switch {
-	case size+batchOverhead > t.batchLimit() && !segments.Fits(m, t.hash, t.batchLimit()):
-		return Receipt{err: ErrTooLarge}
 	case size > t.store.options.MaxPendingBytes-t.pendingBytes:
 		return Receipt{err: ErrBackpressure}
 	case len(payload) > defaultMaxObjectBytes:
@@ -310,39 +286,25 @@ func (t *Table) commit(ctx context.Context, m mutation) Receipt {
 	if err := t.store.reservePending(0, size); err != nil {
 		return Receipt{err: err}
 	}
-	grouped := t.wal != nil && (t.group != nil || t.waiting.Load() > 0)
-	var pos wal.Position
-	if grouped {
-		pos, err = t.wal.Stage(payload)
-	} else {
-		pos, err = t.wal.Append(payload)
-	}
-	if err != nil {
+	item := wal.Write{Mutation: m, Payload: rowPayload, Size: size}
+	if err := t.writer.Append(t.wal, payload, &item, &t.waiting); err != nil {
 		t.lastError = err
 		t.store.releasePending(0, size)
 		return Receipt{err: err}
 	}
-	receipt := newReceipt()
-	item := stagedWrite{queued{Mutation: m, done: receipt.done, size: size, pos: pos}, rowPayload}
-	if grouped {
-		if t.group == nil {
-			t.group = &writeGroup{done: make(chan struct{})}
-		}
-		t.staged = append(t.staged, item)
-	} else {
-		t.publish([]stagedWrite{item})
+	if t.writer.Group == nil {
+		t.publish([]wal.Write{item})
 	}
-	return receipt
+	return Receipt{done: item.Done, ctx: context.Background()}
 }
 
-// commandMu serializes all record changes. Readers need to wait only while
-// installing the new view, never during a callback or disk sync.
-func (t *Table) publish(writes []stagedWrite) {
+// Lock readers out only during installation.
+func (t *Table) publish(writes []wal.Write) {
 	t.mu.Lock()
 	for i := range writes {
 		item := &writes[i]
-		t.installRow(item.Mutation, item.payload)
-		t.enqueue(item.queued)
+		t.installRow(item.Mutation, item.Payload)
+		t.enqueue(queued{item.Mutation, item.Pos, item.Done, item.Size})
 	}
 	t.unlockRows()
 	if len(t.queue) == len(writes) {
@@ -371,6 +333,32 @@ func (t *Table) apply(m mutation) error {
 func (t *Table) installRow(m mutation, payload []byte) {
 	before := t.record(m.ID)
 	t.putRow(m.ID, before, m.Install(before, payload, &t.columns.Layouts))
+}
+
+func (t *Table) replayWAL(ctx context.Context) error {
+	return t.wal.Recover(ctx, t.replay, t.drainReplay, &t.pending, ErrBackpressure)
+}
+
+func (t *Table) replay(pos wal.Position, payload []byte) error {
+	opts := &t.store.options
+	recovery := wal.Recovery{
+		Fields: t.fields, MaxValueBytes: t.maxValueBytes(),
+		Hash: t.hash, BatchLimit: t.batchLimit(), MaxPendingBytes: opts.MaxPendingBytes,
+	}
+	item, changed, err := recovery.Prepare(payload, t.record)
+	if err != nil || !changed {
+		return err
+	}
+	if t.pending >= opts.MaxPendingWrites || item.Size > opts.MaxPendingBytes-t.pendingBytes {
+		return ErrBackpressure
+	}
+	if err := t.store.reservePending(1, item.Size); err != nil {
+		return err
+	}
+	t.installRow(item.Mutation, item.Payload)
+	t.observe(item.Mutation.Stamp)
+	t.enqueue(queued{Mutation: item.Mutation, size: item.Size, pos: pos})
+	return nil
 }
 
 // Receipt reports a mutation's admission error or waits for its S3 durability.

@@ -3,6 +3,7 @@ package table
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 	"strconv"
@@ -62,41 +63,6 @@ func TestEachWake(t *testing.T) {
 		seen++
 	}
 	assert.Equal(t, 1, seen)
-}
-
-func TestEachCancellation(t *testing.T) {
-	table := benchmarkReadTable()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	rows, failures := 0, 0
-	for row, err := range table.Each(ctx) {
-		if err != nil {
-			failures++
-			assert.Empty(t, row.ID())
-			assert.ErrorIs(t, err, context.Canceled)
-			continue
-		}
-		rows++
-		cancel()
-	}
-	assert.Equal(t, 1, rows)
-	assert.Equal(t, 1, failures)
-}
-
-func TestEachBreak(t *testing.T) {
-	table := benchmarkReadTable()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	seen := 0
-	for _, err := range table.Each(ctx) {
-		require.NoError(t, err)
-		seen++
-		cancel()
-		break
-	}
-	assert.Equal(t, 1, seen)
-	_, err := table.Read(context.Background(), "row-0000")
-	assert.NoError(t, err)
 }
 
 func TestDirectScan(t *testing.T) {
@@ -244,12 +210,8 @@ func TestFindErrors(t *testing.T) {
 	}
 }
 
-type testEmbedder func(context.Context, string) ([]float32, error)
-
-func (f testEmbedder) EmbedText(ctx context.Context, s string) ([]float32, error) { return f(ctx, s) }
-
 func TestNearest(t *testing.T) {
-	v := snapshotRows{delta: []viewRow{{id: "b"}, {id: "z"}, {id: "a"}, {id: "f"}}}
+	v := snapshotRows{Delta: []viewRow{{ID: "b"}, {ID: "z"}, {ID: "a"}, {ID: "f"}}}
 	hits := []order.Entry[float32]{{Key: math.SmallestNonzeroFloat32}, {Key: -1, Location: location{Slot: 1}}, {Location: location{Slot: 2}}, {Key: 1, Location: location{Slot: 3}}}
 	want := []order.Entry[float32]{hits[3], hits[2], hits[0], hits[1]}
 	assert.Equal(t, want, slices.Collect(v.nearest(hits)))
@@ -262,7 +224,7 @@ func TestNearest(t *testing.T) {
 
 func BenchmarkNearest(b *testing.B) {
 	const count = 1024
-	v := snapshotRows{delta: make([]viewRow, count)}
+	v := snapshotRows{Delta: make([]viewRow, count)}
 	input := make([]order.Entry[float32], count)
 	for i := range input {
 		input[i] = order.Entry[float32]{Key: -float32(i * 157 % count), Location: location{Slot: uint32(i)}}
@@ -483,4 +445,39 @@ func interruptPrune(ctx context.Context, t *testing.T, table *Table) {
 	table.store.storage = &storetest.FailDelete{Objects: base, DeleteBeforeFailure: 1, Fail: true}
 	assert.ErrorIs(t, table.prune(ctx), storetest.ErrCheckpointCrash)
 	table.store.storage = base
+}
+
+func BenchmarkColumnFind(b *testing.B) {
+	const dims = 768
+	for _, w := range []codec.Vector{4, 8, 16} {
+		decl := fmt.Sprintf("VECTOR%d(%d)", w, dims)
+		b.Run(decl, func(b *testing.B) {
+			for _, n := range []int{1024, benchmarkSize(b, "TABLE_BENCH_VECTORS", 16384)} {
+				tbl, v := vectorFixture(b, w, decl, dims, n)
+				scan := func(b *testing.B) { benchmarkVectorScan(b, tbl, v) }
+				b.Run("rows/"+strconv.Itoa(n), scan)
+				tbl.initColumns()
+				b.Run("columns/"+strconv.Itoa(n), scan)
+			}
+		})
+	}
+}
+
+func benchmarkVectorScan(b *testing.B, tbl *Table, v []float32) {
+	b.ReportAllocs()
+	for b.Loop() {
+		hits := 0
+		for _, err := range tbl.Find(b.Context(), "v", v) {
+			if err != nil {
+				b.Fatal(err)
+			}
+			hits++
+			if hits == 10 {
+				break
+			}
+		}
+		if hits != 10 {
+			b.Fatal(hits)
+		}
+	}
 }

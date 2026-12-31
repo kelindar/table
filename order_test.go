@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
+
 	"testing"
 	"time"
 	"unsafe"
@@ -13,6 +13,8 @@ import (
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/column"
 	"github.com/kelindar/table/internal/order"
+	"github.com/kelindar/table/internal/row"
+	"github.com/kelindar/table/internal/schema"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -38,64 +40,6 @@ func (t *Table) orderedRows(ctx context.Context, params *column.Seek) (func() (R
 		ok := q.NextDirect()
 		return reader.row, ok
 	}, release, nil
-}
-
-func TestOrderIDs(t *testing.T) {
-	items := benchmarkReadTable()
-	items.initColumns()
-	var reader RowReader
-	q := &column.Seek{Order: column.Order{Field: nameField, Text: true, Desc: true}, Context: t.Context(), Reader: &reader}
-	_, release, err := items.Cursor(q)
-	require.NoError(t, err)
-	defer release()
-	var saved []any
-	for range 65 {
-		require.True(t, q.NextDirect())
-		id := q.BoxedID()
-		require.Equal(t, reader.ID(), id)
-		saved = append(saved, id)
-	}
-	require.Equal(t, "row-1023", saved[0])
-	require.Equal(t, "row-0959", saved[64])
-}
-
-func TestOrderSnapshot(t *testing.T) {
-	items := orderedTable(t)
-	ctx := t.Context()
-	for i, id := range []string{"b", "c", "a"} {
-		writeValues(t, items, ctx, id, map[string]any{"n": i, nameField: "same"})
-	}
-	v := pin(t, items)
-	old := historical(t, items, v)
-	seek := &column.Seek{Order: column.Order{Field: "n"}, Low: column.Bound{Value: int64(0), Inclusive: true}}
-	next, closeScan, err := items.orderedRows(ctx, seek)
-	require.NoError(t, err)
-	defer closeScan()
-	writeValues(t, items, ctx, "b", map[string]any{"n": 9})
-	require.NoError(t, items.Delete(ctx, "c").Wait())
-	for _, id := range []string{"b", "c", "a"} {
-		row, ok := next()
-		require.True(t, ok)
-		assert.Equal(t, id, row.ID())
-	}
-	_, ok := next()
-	assert.False(t, ok)
-	read := func(source *Table) []string {
-		next, release, err := source.orderedRows(ctx, seek)
-		require.NoError(t, err)
-		defer release()
-		var ids []string
-		for row, ok := next(); ok; row, ok = next() {
-			ids = append(ids, row.ID())
-		}
-		return ids
-	}
-	assert.Equal(t, []string{"a", "b"}, read(items))
-	assert.Equal(t, []string{"b", "c", "a"}, read(old))
-	require.NoError(t, items.Restore(ctx, "c").Wait())
-	assert.Equal(t, []string{"c", "a", "b"}, read(items))
-	require.NoError(t, items.Unpin(ctx, v))
-	assert.Equal(t, []string{"b", "c", "a"}, read(old))
 }
 
 func seedOrder(b *testing.B) (*Table, string) {
@@ -154,16 +98,16 @@ func benchmarkPartition(b *testing.B, pinned *Table, layout string) {
 		if layout == "interleaved" {
 			group = i % 100
 		}
-		view.delta = append(view.delta, viewRow{
-			id:      fmt.Sprintf("row-%05d", i),
-			payload: []byte(fmt.Sprintf(`{"name":"team-%d","n":%d}`, group, i*7919%10000)),
+		view.Delta = append(view.Delta, viewRow{
+			ID:      fmt.Sprintf("row-%05d", i),
+			Payload: []byte(fmt.Sprintf(`{"name":"team-%d","n":%d}`, group, i*7919%10000)),
 		})
 	}
 	q := &column.Seek{Order: column.Order{Field: "n"}, Prefix: nameField, Equal: "team-42"}
 	ctx := b.Context()
 	b.ReportAllocs()
 	for b.Loop() {
-		entries := buildOrder[int64](ctx, pinned, view, q, len(view.delta))
+		entries := buildOrder[int64](ctx, pinned, view, q, len(view.Delta))
 		if len(view.Restrict(q, entries, view.id)) != 100 {
 			b.Fatal("wrong partition size")
 		}
@@ -217,74 +161,13 @@ func benchmarkOrderWrite(b *testing.B, items *Table, id string, indexed bool) {
 	}
 }
 
-func TestOrderConcurrent(t *testing.T) {
-	items := orderedTable(t)
-	ctx := t.Context()
-	want := make([]string, 100)
-	for i := range want {
-		want[i] = fmt.Sprintf("r%03d", i)
-		writeValues(t, items, ctx, want[i], map[string]any{"n": i, nameField: "a"})
-	}
-	v := pin(t, items)
-	orders := []column.Seek{{Order: column.Order{Field: "n"}}, {Order: column.Order{Field: nameField, Text: true, Desc: true, ReverseID: true}}}
-	var views [8]*Table
-	var ids [8][]string
-	var group sync.WaitGroup
-	for i := range views {
-		group.Go(func() {
-			view, err := items.Version(ctx, v)
-			if !assert.NoError(t, err) {
-				return
-			}
-			views[i] = view
-			next, release, err := view.orderedRows(ctx, &orders[i%len(orders)])
-			if !assert.NoError(t, err) {
-				return
-			}
-			defer release()
-			for row, ok := next(); ok; row, ok = next() {
-				ids[i] = append(ids[i], row.ID())
-			}
-		})
-	}
-	group.Wait()
-	for i, view := range views {
-		assert.Same(t, views[0], view)
-		assert.Equal(t, want, ids[i])
-	}
-}
-
-func TestOrderBounds(t *testing.T) {
-	items := orderedTable(t)
-	ctx := t.Context()
-	for _, id := range []string{"a", "b", "c", "d"} {
-		writeValues(t, items, ctx, id, map[string]any{"n": 5})
-	}
-	q := &column.Seek{Order: column.Order{Field: "n", Desc: true}, Probe: true,
-		Low:  column.Bound{Value: int64(5), Tuple: true, ID: "a"},
-		High: column.Bound{Value: int64(5), Tuple: true, ID: "c", Inclusive: true}}
-	next, _, err := items.orderedRows(ctx, q)
-	require.NoError(t, err)
-	require.Nil(t, next)
-	next, release, err := items.orderedRows(ctx, q)
-	require.NoError(t, err)
-	defer release()
-	for _, id := range []string{"c", "b"} {
-		row, ok := next()
-		require.True(t, ok)
-		assert.Equal(t, id, row.ID())
-	}
-	_, ok := next()
-	assert.False(t, ok)
-}
-
 func TestOrderMixedRows(t *testing.T) {
 	items := benchmarkReadTable()
 	items.initColumns()
 	require.NotEmpty(t, items.columns.Pages)
 	// Move a sealed row into the middle of a different range.
 	require.NoError(t, items.apply(mutation{
-		ID: indexedRowID, Field: nameField, Value: cell{Type: items.fields[nameField].Kind, Text: "row-0500x"},
+		ID: indexedRowID, Field: nameField, Value: cell{Type: schema.Text, Text: "row-0500x"},
 		Stamp: stamp{Physical: 2, Actor: editActor},
 	}))
 	q := &column.Seek{Order: column.Order{Field: nameField, Text: true}, Low: column.Bound{Value: "row-0500", Inclusive: true}, High: column.Bound{Value: "row-0502"}}
@@ -387,7 +270,7 @@ func TestOrderEditLimit(t *testing.T) {
 	release()
 	for i := range minOrderEdits + 1 {
 		id := fmt.Sprintf("row-%04d", i)
-		require.NoError(t, items.apply(mutation{ID: id, Field: nameField, Value: cell{Type: items.fields[nameField].Kind, Text: "edited name"}, Stamp: stamp{Physical: 2, Actor: editActor}}))
+		require.NoError(t, items.apply(mutation{ID: id, Field: nameField, Value: cell{Type: schema.Text, Text: "edited name"}, Stamp: stamp{Physical: 2, Actor: editActor}}))
 	}
 	require.Nil(t, items.ordered)
 	q.Probe = true
@@ -400,40 +283,6 @@ func TestOrderEditLimit(t *testing.T) {
 	defer release()
 	require.True(t, q.NextDirect())
 	require.Equal(t, "row-0000", reader.ID())
-}
-
-func TestOrderProjection(t *testing.T) {
-	items := benchmarkReadTable()
-	items.initColumns()
-	for _, tc := range []struct {
-		name        string
-		desc        bool
-		first, step int
-	}{
-		{"ascending", false, 0, 1},
-		{"descending", true, blockRows - 1, -1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			offset := 37
-			q := &column.Seek{Offset: &offset, Order: column.Order{Field: nameField, Text: true, Desc: tc.desc}, Context: t.Context()}
-			_, release, err := items.Cursor(q)
-			require.NoError(t, err)
-			defer release()
-			var kept []any
-			require.Zero(t, offset)
-			for i := range 70 {
-				require.True(t, q.NextDirect())
-				kept = append(kept, q.BoxedKey())
-				if i%3 == 1 {
-					require.Equal(t, q.BoxedKey(), q.BoxedID())
-					require.Equal(t, q.ID(), q.BoxedID())
-				}
-			}
-			for i, v := range kept {
-				require.Equal(t, fmt.Sprintf("row-%04d", tc.first+tc.step*(37+i)), v)
-			}
-		})
-	}
 }
 
 // Forty replacements skip more than one batch of the original index.
@@ -452,7 +301,7 @@ func TestProjectionEdits(t *testing.T) {
 		if i >= 30 && i < 70 {
 			keys[i] += "!"
 			require.NoError(t, items.apply(mutation{
-				ID: id, Field: nameField, Value: cell{Type: items.fields[nameField].Kind, Text: keys[i]},
+				ID: id, Field: nameField, Value: cell{Type: schema.Text, Text: keys[i]},
 				Stamp: stamp{Physical: 2, Actor: editActor},
 			}))
 		}
@@ -479,18 +328,6 @@ func TestProjectionEdits(t *testing.T) {
 	}
 }
 
-func TestProjectID(t *testing.T) {
-	items := benchmarkReadTable()
-	items.initColumns()
-	var reader RowReader
-	q := &column.Seek{Order: column.Order{Field: nameField, Text: true}, Limit: 1, Reader: &reader, Context: t.Context()}
-	_, release, err := items.Cursor(q)
-	require.NoError(t, err)
-	defer release()
-	require.True(t, q.NextDirect())
-	require.Equal(t, reader.ID(), q.BoxedID())
-}
-
 func TestProjectionBatch(t *testing.T) {
 	items := benchmarkReadTable()
 	items.initColumns()
@@ -506,29 +343,6 @@ func TestProjectionBatch(t *testing.T) {
 		}
 		release()
 		require.Equal(t, tc.width, projectionBatch(new([32]string), tc.limit).Len())
-	}
-}
-
-func TestOrderOffset(t *testing.T) {
-	items := benchmarkReadTable()
-	items.initColumns()
-	for _, tc := range []struct {
-		desc   bool
-		offset int
-		want   string
-	}{
-		{false, 900, "row-0911"},
-		{true, 900, "row-0123"},
-		{true, 2000, ""},
-	} {
-		q := &column.Seek{Order: column.Order{Field: nameField, Text: true, Desc: tc.desc}, Offset: &tc.offset, Low: column.Bound{Value: "row-0010"}}
-		next, release, err := items.orderedRows(t.Context(), q)
-		require.NoError(t, err)
-		require.Zero(t, tc.offset)
-		row, ok := next()
-		release()
-		assert.Equal(t, tc.want != "", ok)
-		assert.Equal(t, tc.want, row.ID())
 	}
 }
 
@@ -550,7 +364,7 @@ func TestOrderEviction(t *testing.T) {
 	require.Same(t, first, open(a))
 	replacement := open(b)
 	require.NotSame(t, second, replacement)
-	require.NoError(t, items.apply(mutation{ID: indexedRowID, Field: nameField, Value: cell{Type: items.fields[nameField].Kind, Text: "aaa"}, Stamp: stamp{Physical: 2, Actor: editActor}}))
+	require.NoError(t, items.apply(mutation{ID: indexedRowID, Field: nameField, Value: cell{Type: schema.Text, Text: "aaa"}, Stamp: stamp{Physical: 2, Actor: editActor}}))
 	for _, idx := range []*orderedIndex{first, replacement, first} {
 		next, release, err := items.orderedRows(t.Context(), &column.Seek{Order: column.Order{Field: nameField, Text: true, ReverseID: idx.reverseID}})
 		require.NoError(t, err)
@@ -602,23 +416,23 @@ func TestOrderPartition(t *testing.T) {
 func TestPartitionRuns(t *testing.T) {
 	items := orderedTable(t)
 	rows := []viewRow{
-		{id: "a", payload: []byte(`{"name":"one","n":3}`)},
-		{id: "b", payload: []byte(`{"name":"one"}`)},
-		{id: "c", payload: []byte(`{"name":"one","n":1}`)},
-		{id: "d", payload: []byte(`{"name":"one","n":1}`)},
-		{id: "e", payload: []byte(`{"name":"two","n":2}`)},
-		{id: "f", payload: []byte(`{"name":"two"}`)},
-		{id: "g", payload: []byte(`{"n":4}`)},
+		{ID: "a", Payload: []byte(`{"name":"one","n":3}`)},
+		{ID: "b", Payload: []byte(`{"name":"one"}`)},
+		{ID: "c", Payload: []byte(`{"name":"one","n":1}`)},
+		{ID: "d", Payload: []byte(`{"name":"one","n":1}`)},
+		{ID: "e", Payload: []byte(`{"name":"two","n":2}`)},
+		{ID: "f", Payload: []byte(`{"name":"two"}`)},
+		{ID: "g", Payload: []byte(`{"n":4}`)},
 	}
 	// Both prefixes share a scratch buffer when reading compressed frames.
 	for _, i := range []int{0, 2, 4, 5} {
-		rows[i].payload = codec.Compress(rows[i].payload)
+		rows[i].Payload = codec.Compress(rows[i].Payload)
 	}
 	for _, sequence := range []string{"abcdefg", "abecgfd", "faegdbc"} {
 		for _, high := range []bool{false, true} {
 			v := &orderedIndex{Index: order.Index{NullsHigh: high}}
 			for _, id := range sequence {
-				v.delta = append(v.delta, rows[id-'a'])
+				v.Delta = append(v.Delta, rows[id-'a'])
 			}
 			q := &column.Seek{Order: column.Order{Field: "n"}, Prefix: nameField, Equal: "one"}
 			entries := buildOrder[int64](t.Context(), items, v, q, len(rows))
@@ -727,56 +541,6 @@ func BenchmarkOrderAfterWrite(b *testing.B) {
 	b.ReportMetric(float64(scans), "fallbacks")
 }
 
-func TestCoveredRange(t *testing.T) {
-	items := benchmarkReadTable()
-	items.initColumns()
-	offset := 1
-	q := &column.Seek{Order: column.Order{Field: nameField, Text: true, Desc: true}, Context: t.Context(), Offset: &offset,
-		Low: column.Bound{Value: indexedRowID}, High: column.Bound{Value: "row-0005"}}
-	next, release, err := items.Cursor(q)
-	require.NoError(t, err)
-	require.Nil(t, next)
-	require.NotNil(t, release)
-	defer release()
-	require.NotNil(t, q.NextDirect)
-	for _, want := range []string{"row-0003", "row-0002"} {
-		require.True(t, q.NextDirect())
-		require.Equal(t, want, q.BoxedKey())
-		require.Equal(t, want, q.BoxedID())
-	}
-	require.False(t, q.NextDirect())
-}
-
-func TestDirectIntegerCursor(t *testing.T) {
-	items := orderedTable(t)
-	ctx := t.Context()
-	writeValues(t, items, ctx, "a", map[string]any{"n": 0})
-	writeValues(t, items, ctx, "b", map[string]any{"n": 1})
-	writeValues(t, items, ctx, "c", map[string]any{nameField: "c"})
-	q := &column.Seek{Order: column.Order{Field: "n", Desc: true}, Context: t.Context(), Offset: new(int)}
-	for _, v := range []int64{1, 1<<53 + 1} {
-		if v != 1 {
-			writeValues(t, items, ctx, "b", map[string]any{"n": v})
-		}
-		next, release, err := items.Cursor(q)
-		require.NoError(t, err)
-		require.Nil(t, next)
-		for _, want := range []struct {
-			id  string
-			key int64
-		}{{"b", v}, {"a", 0}, {"c", 0}} {
-			require.True(t, q.NextDirect())
-			require.Equal(t, want.id, q.ID())
-			require.Equal(t, want.id != "c", q.KeyValid)
-			if q.KeyValid {
-				require.Equal(t, want.key, q.IntValue)
-			}
-		}
-		require.False(t, q.NextDirect())
-		release()
-	}
-}
-
 func TestOrderScratch(t *testing.T) {
 	items := benchmarkReadTable()
 	items.initColumns()
@@ -810,21 +574,241 @@ func TestOrderScratch(t *testing.T) {
 	}
 }
 
-func TestDirectReader(t *testing.T) {
-	items := benchmarkReadTable()
-	items.initColumns()
-	var reader RowReader
-	offset := 1
-	q := &column.Seek{Order: column.Order{Field: nameField, Text: true, Desc: true}, Offset: &offset, Reader: &reader, Context: t.Context()}
-	next, release, err := items.Cursor(q)
-	require.NoError(t, err)
-	defer release()
-	require.Nil(t, next)
-	for i := 1022; i >= 0; i-- {
-		require.True(t, q.NextDirect())
-		score, ok := reader.Get[float64](scoreField)
-		require.True(t, ok)
-		require.Equal(t, float64(i), score)
+const flagField = "flag"
+
+func TestPackedDirectory(t *testing.T) {
+	tbl := benchmarkReadTable()
+	tbl.initColumns()
+	tbl.start()
+	require.Empty(t, tbl.records)
+	require.Len(t, tbl.columns.Packed, blockRows)
+	const id = "row-0000"
+	change := func(n int64, state existence) {
+		t.Helper()
+		require.NoError(t, tbl.apply(mutation{ID: id, Existence: state, Stamp: stamp{Physical: n, Actor: "packed-writer"}}))
+		require.Equal(t, blockRows, tbl.Stats().Rows)
+		require.Empty(t, tbl.records)
 	}
-	require.False(t, q.NextDirect())
+	change(3, existenceDeleted)
+	change(2, existenceVisible)
+	_, err := tbl.Read(t.Context(), id)
+	require.ErrorIs(t, err, ErrNotFound)
+	require.Equal(t, blockRows-1, tbl.columns.Visible)
+	next, err := tbl.Snapshot(t.Context(), 3)
+	require.NoError(t, err)
+	for range 3 {
+		r, ok := next()
+		require.True(t, ok)
+		require.NotEqual(t, id, r.ID())
+	}
+	_, ok := next()
+	require.False(t, ok)
+	change(4, existenceVisible)
+	r := mustRead(t.Context(), t, tbl, id)
+	name, ok := r.Get[string](nameField)
+	require.True(t, ok)
+	require.Equal(t, id, name)
+	require.Equal(t, blockRows, tbl.columns.Visible)
+
+	// Restoring a packed row changes its index entry without creating a payload.
+	delta := orderDelta{ids: map[string]struct{}{id: {}}}
+	view := delta.capture(tbl)
+	require.Len(t, view.Delta, 1)
+	ref, payload := view.at(location{})
+	require.Same(t, r.base.Block, ref.Block)
+	require.Equal(t, r.base.Slot, ref.Slot)
+	require.Equal(t, ref.ID, view.id(location{}))
+	require.Empty(t, payload)
+}
+
+func TestColumnChurn(t *testing.T) {
+	ctx := t.Context()
+	tbl := benchmarkReadTable()
+	tbl.initColumns()
+	require.Len(t, tbl.columns.Pages, 1)
+	for i := range blockRows + 20 {
+		id := fmt.Sprintf("row-%04d", i%blockRows)
+		require.NoError(t, tbl.apply(mutation{ID: id, Field: scoreField, Value: cell{Type: schema.Real, Number: float64(i + 1)}, Stamp: stamp{Physical: int64(i + 2), Actor: editActor}}))
+	}
+	seen := map[string]bool{}
+	for r, err := range tbl.Each(ctx) {
+		require.NoError(t, err)
+		require.False(t, seen[r.ID()])
+		seen[r.ID()] = true
+	}
+	require.Len(t, seen, blockRows)
+	require.Len(t, tbl.columns.Pages, 1)
+}
+
+func TestBooleanIndex(t *testing.T) {
+	tbl := benchmarkReadTable()
+	tbl.fields = mustFields(Schema{nameField: textType, scoreField: realType, flagField: booleanType, "absent": booleanType})
+	ctx := t.Context()
+	const first = indexedRowID
+	const second = "row-0002"
+	change := func(id string, n int64, m mutation) {
+		t.Helper()
+		m.ID = id
+		m.Stamp = stamp{Actor: "flags", Physical: n}
+		require.NoError(t, tbl.apply(m))
+	}
+	flag := func(bit int64) mutation {
+		return mutation{Field: flagField, Value: cell{Type: schema.Boolean, Integer: bit}}
+	}
+	change(first, 2, flag(1))
+	change(second, 2, flag(0))
+	require.Len(t, tbl.columns.Pages, 1)
+	check := func(field string, query any, want ...string) {
+		t.Helper()
+		var ids []string
+		for m, err := range tbl.Find(ctx, field, query) {
+			require.NoError(t, err)
+			ids = append(ids, m.ID())
+		}
+		require.ElementsMatch(t, want, ids)
+	}
+	check(flagField, true, first)
+	check(flagField, false, second)
+	check("absent", false)
+	old := mustRead(ctx, t, tbl, first)
+	change(first, 3, mutation{Existence: existenceDeleted})
+	check(flagField, true)
+	change(first, 4, mutation{Existence: existenceVisible})
+	check(flagField, true, first)
+	change(first, 5, flag(0))
+	check(flagField, false, first, second)
+	check(flagField, true)
+	v, ok := old.Get[bool](flagField)
+	require.True(t, ok && v)
+	missing := mustRead(ctx, t, tbl, "row-0003")
+	_, ok = missing.Get[bool](flagField)
+	require.False(t, ok)
+	t.Run("repack", func(t *testing.T) { checkRepack(t, tbl, first, second) })
+}
+
+func checkRepack(t *testing.T, tbl *Table, first, second string) {
+	t.Helper()
+	// Repack a mix of delta and sealed rows. The original block is immutable.
+	b, err := row.BuildBlock([]string{first, second}, map[string]recordState{first: tbl.record(first), second: tbl.record(second)}, tbl.fields)
+	require.NoError(t, err)
+	require.Equal(t, 2, b.Bools[flagField][0].Count())
+	require.Empty(t, b.Bools[flagField][1])
+	require.Empty(t, b.Fields)
+}
+
+func BenchmarkBooleanFind(b *testing.B) {
+	tbl := benchmarkReadTable()
+	tbl.fields = mustFields(Schema{nameField: textType, scoreField: realType, flagField: booleanType})
+	for i := range blockRows {
+		id := fmt.Sprintf("row-%04d", i)
+		v, _ := schema.CellFrom(i%8 == 0, schema.Definition{Kind: schema.Boolean})
+		require.NoError(b, tbl.apply(mutation{ID: id, Field: flagField, Value: v, Stamp: stamp{Physical: 2, Actor: "boolean-bench"}}))
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		n := 0
+		for _, err := range tbl.Find(b.Context(), flagField, true) {
+			if err != nil {
+				b.Fatal(err)
+			}
+			n++
+		}
+		if n != blockRows/8 {
+			b.Fatal(n)
+		}
+	}
+}
+
+func TestSnapshotChurn(t *testing.T) {
+	tbl := benchmarkReadTable()
+	tbl.initColumns()
+	ctx := t.Context()
+	next, stop, err := tbl.Cursor(ctx)
+	require.NoError(t, err)
+	defer stop()
+	n := 0
+	for row, err := range tbl.Each(ctx) {
+		require.NoError(t, err)
+		tbl.mu.Lock()
+		err = tbl.apply(mutation{ID: row.ID(), Field: nameField, Value: cell{Type: schema.Text, Text: "changed"}, Stamp: stamp{Actor: "churn", Physical: 2}})
+		tbl.mu.Unlock()
+		require.NoError(t, err)
+		n++
+	}
+	require.Equal(t, blockRows, n)
+	for row, ok := next(); ok; row, ok = next() {
+		v, _ := row.Get[string](nameField)
+		require.Equal(t, row.ID(), v)
+		n--
+	}
+	require.Zero(t, n)
+	for row, err := range tbl.Find(ctx, nameField, "changed") {
+		require.NoError(t, err)
+		tbl.mu.Lock()
+		err = tbl.apply(mutation{ID: row.ID(), Existence: existenceDeleted, Stamp: stamp{Actor: "churn", Physical: 3}})
+		tbl.mu.Unlock()
+		require.NoError(t, err)
+		n++
+	}
+	require.Equal(t, blockRows, n)
+}
+
+func TestColumnScan(t *testing.T) {
+	tbl := benchmarkReadTable()
+	tbl.fields = mustFields(Schema{nameField: textType, scoreField: realType, "v": vec4Pair, "tag": "TEXT IN ('a','b')"})
+	tbl.initColumns()
+	r := mustRead(t.Context(), t, tbl, "row-0000")
+	var reader RowReader
+	reader.Reset(r)
+	_, _, ok := reader.BorrowTextKey("tag")
+	require.False(t, ok)
+	_, ok = reader.Get[[]float32]("v")
+	require.False(t, ok)
+	require.NoError(t, tbl.apply(mutation{ID: r.ID(), Field: scoreField, Value: cell{Type: schema.Real, Number: 42}, Stamp: stamp{Actor: "editor", Physical: 2}}))
+	for _, err := range tbl.Find(t.Context(), nameField, "*") {
+		require.NoError(t, err)
+		break
+	}
+	for _, err := range tbl.Each(t.Context()) {
+		require.NoError(t, err)
+		break
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var last error
+	for _, err := range tbl.Each(ctx) {
+		last = err
+		cancel()
+	}
+	require.ErrorIs(t, last, context.Canceled)
+	for m, err := range tbl.Find(t.Context(), nameField, "row-0000") {
+		require.NoError(t, err)
+		require.Equal(t, r.ID(), m.ID())
+		break
+	}
+	score, ok := r.Get[float64](scoreField)
+	require.True(t, ok)
+	require.Zero(t, score)
+}
+
+func TestScanCancellation(t *testing.T) {
+	tbl := benchmarkReadTable()
+	tbl.fields = mustFields(Schema{nameField: textType, scoreField: realType, "v": vec4Pair})
+	tbl.initColumns()
+	for _, err := range tbl.Find(t.Context(), "v", []float32{1, 0}) {
+		t.Fatalf("unexpected result for missing vectors: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, _, err := tbl.Cursor(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+	_, err = tbl.Count(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+	for _, at := range []int{2, 3, blockRows + 4} {
+		var last error
+		for _, err := range tbl.Find(&countContext{cancelAt: at}, nameField, "*") {
+			last = err
+		}
+		require.ErrorIs(t, last, context.Canceled)
+	}
 }
