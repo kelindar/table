@@ -5,6 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -451,4 +457,108 @@ func TestConcurrentLifecycle(t *testing.T) {
 		assert.Equal(t, successful, score)
 	}
 	require.NoError(t, readerStore.Close(ctx))
+}
+
+func fileLocation(dir string) string {
+	path := "/" + strings.TrimPrefix(filepath.ToSlash(dir), "/")
+	return (&url.URL{Scheme: "file", Path: path}).String()
+}
+
+func TestMemoryIsolation(t *testing.T) {
+	ctx := t.Context()
+	first := mustStore(t, ":memory:")
+	defer func() { assert.NoError(t, first.Close(ctx)) }()
+	items := mustOpen(ctx, t, first, "items", testSchema())
+	_, receipt := items.Write(ctx, "a", func(row *api.Row) error { return row.Set(scoreField, 1) })
+	require.NoError(t, first.Flush(ctx))
+	require.NoError(t, receipt.Wait())
+	ids, err := first.Tables(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"items"}, ids)
+
+	second := mustStore(t, ":memory:")
+	defer func() { assert.NoError(t, second.Close(ctx)) }()
+	ids, err = second.Tables(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, ids)
+}
+
+func TestFileWriters(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	location := fileLocation(t.TempDir())
+	first := mustStore(t, location, api.WithFlushInterval(time.Millisecond))
+	second := mustStore(t, location, api.WithFlushInterval(time.Millisecond))
+	tables := []*api.Table{mustOpen(ctx, t, first, "items", testSchema()), mustOpen(ctx, t, second, "items", nil)}
+	const count = 64
+	var writers sync.WaitGroup
+	for i := range count {
+		writers.Go(func() {
+			_, receipt := tables[i%2].Write(ctx, strconv.Itoa(i), func(row *api.Row) error {
+				return row.Set(scoreField, i)
+			})
+			assert.NoError(t, receipt.Wait())
+		})
+	}
+	writers.Wait()
+	require.NoError(t, first.Close(ctx))
+	require.NoError(t, second.Close(ctx))
+
+	reader := mustStore(t, location)
+	defer func() { assert.NoError(t, reader.Close(ctx)) }()
+	items := mustOpen(ctx, t, reader, "items", nil)
+	for i := range count {
+		row := mustRead(ctx, t, items, strconv.Itoa(i))
+		score, ok := row.Get[int](scoreField)
+		assert.True(t, ok)
+		assert.Equal(t, i, score)
+	}
+}
+
+func TestFileRecovery(t *testing.T) {
+	const crashExit = 17
+	const pending, flushed = "pending", "flushed"
+	ctx := t.Context()
+	if root := os.Getenv("TABLE_CRASH_ROOT"); root != "" {
+		store := mustStore(t, fileLocation(filepath.Join(root, "db")),
+			api.WithWAL(filepath.Join(root, "wal")), api.WithFlushInterval(time.Hour))
+		items := mustOpen(ctx, t, store, "items", testSchema())
+		edit := func(row *api.Row) error { return row.Set(nameField, "book") }
+		_, receipt := items.Write(ctx, flushed, edit)
+		require.NoError(t, store.Flush(ctx))
+		require.NoError(t, receipt.Wait())
+		row, _ := items.Write(ctx, pending, edit)
+		require.Equal(t, pending, row.ID())
+		require.Equal(t, 1, items.Stats().PendingWrites)
+		os.Exit(crashExit)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFileRecovery$")
+	cmd.Env = append(os.Environ(), "TABLE_CRASH_ROOT="+root)
+	output, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	require.ErrorAs(t, err, &exit, "%s", output)
+	require.Equal(t, crashExit, exit.ExitCode(), "%s", output)
+
+	// Check the durable segment independently before replaying the WAL.
+	location := fileLocation(filepath.Join(root, "db"))
+	disk := mustStore(t, location)
+	items := mustOpen(ctx, t, disk, "items", nil)
+	mustRead(ctx, t, items, flushed)
+	_, err = items.Read(ctx, pending)
+	assert.ErrorIs(t, err, api.ErrNotFound)
+	require.NoError(t, disk.Close(ctx))
+
+	recovered := mustStore(t, location, api.WithWAL(filepath.Join(root, "wal")))
+	defer func() { assert.NoError(t, recovered.Close(ctx)) }()
+	items = mustOpen(ctx, t, recovered, "items", nil)
+	for _, id := range []string{flushed, pending} {
+		row := mustRead(ctx, t, items, id)
+		name, ok := row.Get[string](nameField)
+		assert.True(t, ok)
+		assert.Equal(t, "book", name)
+	}
 }

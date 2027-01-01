@@ -1,4 +1,4 @@
-// Package table provides local tables backed by S3 with automatic uploads
+// Package table provides tables backed by memory, local files or S3 with automatic uploads
 // and refreshes across writers.
 package table
 
@@ -75,8 +75,11 @@ func (s *Store) Stats() StoreStats {
 	return StoreStats{Gets: r.Gets.Load(), Lists: r.Lists.Load(), Puts: r.Puts.Load(), Deletes: r.Deletes.Load()}
 }
 
-// New opens a store at s3://bucket or s3://bucket/prefix. The bucket must
-// already exist. Unless [WithBucket] supplies a client, New resolves AWS
+// New opens an isolated :memory: store, a persistent file:///absolute/path
+// directory, or an S3 location (s3://bucket or s3://bucket/prefix).
+// Memory stores reject [WithWAL]. Only S3 accepts [WithBucket].
+//
+// The S3 bucket must already exist. Unless [WithBucket] supplies a client, New resolves AWS
 // credentials and S3_ENDPOINT and may contact AWS during setup.
 //
 // Options are applied in order and validated before connecting. Nil options
@@ -93,16 +96,9 @@ func New(location string, opts ...Option) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	objects, prefix, err := store.Open(location, config.Bucket, config.MaxObjectBytes)
+	conn, err := store.Connect(location, config.Bucket, config.MaxObjectBytes, config.WALDir != "")
 	if err != nil {
 		return nil, err
-	}
-	var destination string
-	if config.WALDir != "" {
-		destination, err = objects.Destination()
-		if err != nil {
-			return nil, err
-		}
 	}
 	actor, err := identity.New()
 	if err != nil {
@@ -111,10 +107,10 @@ func New(location string, opts ...Option) (*Store, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	refreshCtx, cancelRefresh := context.WithCancel(context.Background())
 	return &Store{
-		storage:       objects,
-		requests:      objects.Requests,
-		destination:   destination,
-		prefix:        prefix,
+		storage:       conn.Objects,
+		requests:      conn.Requests,
+		destination:   conn.Destination,
+		prefix:        conn.Prefix,
 		actor:         actor,
 		started:       time.Now(),
 		tables:        make(map[string]*Table),
@@ -129,7 +125,7 @@ func New(location string, opts ...Option) (*Store, error) {
 	}, nil
 }
 
-// Flush submits pending writes across all open tables and waits for S3.
+// Flush submits pending writes across all open tables and waits for storage.
 // Uploads normally start automatically after a 100 ms batching delay.
 // Each table takes its own queue snapshot. Later writes may need another Flush.
 // Canceling the wait leaves uploads running. Retry with a fresh context.
