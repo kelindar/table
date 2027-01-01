@@ -4,6 +4,8 @@
 <img src="https://img.shields.io/github/go-mod/go-version/kelindar/table" alt="Go version">
 <a href="https://pkg.go.dev/github.com/kelindar/table"><img src="https://pkg.go.dev/badge/github.com/kelindar/table.svg" alt="Go reference"></a>
 <a href="https://github.com/kelindar/table/actions/workflows/test.yml"><img src="https://github.com/kelindar/table/actions/workflows/test.yml/badge.svg?branch=main" alt="Tests"></a>
+<a href="https://coveralls.io/github/kelindar/table?branch=main"><img src="https://coveralls.io/repos/github/kelindar/table/badge.svg?branch=main" alt="Coverage Status"></a>
+<a href="https://goreportcard.com/report/github.com/kelindar/table"><img src="https://goreportcard.com/badge/github.com/kelindar/table" alt="Go Report Card"></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="Apache 2.0"></a>
 </p>
 
