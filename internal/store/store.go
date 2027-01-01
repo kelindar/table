@@ -80,25 +80,33 @@ func (s Store) ReadVersion(ctx context.Context, key string) ([]byte, string, err
 		return nil, "", err
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	switch {
-	case err != nil:
+	data, err := readBounded(f, s.maxObjectBytes)
+	if err != nil {
 		return nil, "", err
-	case info.Size() > s.maxObjectBytes:
-		return nil, "", ErrTooLarge
-	}
-	data, err := io.ReadAll(io.LimitReader(f, min(s.maxObjectBytes, math.MaxInt64-1)+1))
-	switch {
-	case err != nil:
-		return nil, "", err
-	case int64(len(data)) > s.maxObjectBytes:
-		return nil, "", ErrTooLarge
 	}
 	file, ok := f.(*s3.File)
 	if !ok {
 		return data, "", nil
 	}
 	return data, file.Reader.ETag, nil
+}
+
+func readBounded(f fs.File, limit int64) ([]byte, error) {
+	info, err := f.Stat()
+	switch {
+	case err != nil:
+		return nil, err
+	case info.Size() > limit:
+		return nil, ErrTooLarge
+	}
+	data, err := io.ReadAll(io.LimitReader(f, min(limit, math.MaxInt64-1)+1))
+	switch {
+	case err != nil:
+		return nil, err
+	case int64(len(data)) > limit:
+		return nil, ErrTooLarge
+	}
+	return data, nil
 }
 
 // List returns the objects under a prefix.

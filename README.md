@@ -9,9 +9,9 @@
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="Apache 2.0"></a>
 </p>
 
-## S3-backed tables for Go
+## In-memory tables for Go
 
-`table` is an **in-memory database for Go** that stores its data in S3.
+`table` is an **in-memory database for Go** with optional local disk or S3 storage.
 Each process queries its own local copy. To share tables across services,
 point them at the same bucket and prefix.
 
@@ -42,7 +42,23 @@ Requires Go 1.27 or later.
 go get github.com/kelindar/table
 ```
 
-A store manages the tables under one S3 prefix. The examples use the
+Choose a location when opening a store. All three modes use the same table and SQL APIs.
+
+| Location passed to `table.New` | Storage |
+| --- | --- |
+| `:memory:` | Private to one store. No files, credentials or server. |
+| `file:///var/lib/catalog` or `file:///C:/data/catalog` | Persistent local directory, created if missing. |
+| `s3://my-bucket/catalog` | Shared S3 bucket and prefix. |
+
+For tests, use `table.New(":memory:")` and close the store at cleanup.
+For local persistence, use a dedicated directory on a local filesystem that
+supports file locks and atomic rename. Writers can share the directory.
+Wait for a write receipt or call `Flush` before relying on a write after a
+process crash. To recover pending writes, give each writer its own
+`WithWAL` directory and reuse it on restart. Memory stores reject `WithWAL`.
+Only S3 accepts `WithBucket` and contributes to the S3 request counters.
+
+The examples use the
 `catalog` prefix in an existing bucket. Import `github.com/kelindar/table`
 and pass your application's context as `ctx`.
 

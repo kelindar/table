@@ -13,10 +13,11 @@ import (
 	"strconv"
 
 	"github.com/kelindar/table/internal/codec"
+	"github.com/kelindar/table/internal/filelock"
 	tidwallwal "github.com/tidwall/wal"
 )
 
-var errWALLocked = errors.New("WAL directory is already open")
+var errWALLocked = filelock.ErrBusy
 
 // Log stores durable records. Its owner must serialize calls, and Open permits
 // one owner per directory until Close or process exit. A nil Log disables persistence.
@@ -128,7 +129,7 @@ func open(path string) (*Log, error) {
 	if err != nil {
 		return nil, fmt.Errorf("table: open WAL lock: %w", err)
 	}
-	if err := lockWAL(lock); err != nil {
+	if err := filelock.Try(lock); err != nil {
 		return nil, errors.Join(fmt.Errorf("table: lock WAL directory: %w", err), lock.Close())
 	}
 	fail := func(err error) (*Log, error) {
@@ -292,7 +293,7 @@ func (w *Log) Close() error {
 }
 
 func releaseWALLock(file *os.File) error {
-	return errors.Join(unlockWAL(file), file.Close())
+	return errors.Join(filelock.Unlock(file), file.Close())
 }
 
 func recoverTail(path string) error {
