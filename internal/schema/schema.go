@@ -86,6 +86,8 @@ func parseType(decl string) (string, Definition) {
 		d.Kind = Vector8
 	case "VECTOR16":
 		d.Kind = Vector16
+	case "VECTOR32":
+		d.Kind = Vector32
 	case "VECTOR4":
 		d.Kind = Vector4
 	default:

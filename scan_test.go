@@ -449,7 +449,7 @@ func interruptPrune(ctx context.Context, t *testing.T, table *Table) {
 
 func BenchmarkColumnFind(b *testing.B) {
 	const dims = 768
-	for _, w := range []codec.Vector{4, 8, 16} {
+	for _, w := range []codec.Vector{4, 8, 16, 32} {
 		decl := fmt.Sprintf("VECTOR%d(%d)", w, dims)
 		b.Run(decl, func(b *testing.B) {
 			for _, n := range []int{1024, benchmarkSize(b, "TABLE_BENCH_VECTORS", 16384)} {

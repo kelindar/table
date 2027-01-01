@@ -15,7 +15,7 @@ require (
 	github.com/go-ole/go-ole v1.3.0 // indirect
 	github.com/kelindar/binary v1.2.3 // indirect
 	github.com/kelindar/bitmap v1.7.0 // indirect
-	github.com/kelindar/floats v0.3.3 // indirect
+	github.com/kelindar/floats v0.4.0 // indirect
 	github.com/klauspost/compress v1.21.0 // indirect
 	github.com/lufia/plan9stats v0.0.0-20261101121723-be84dd9509a0 // indirect
 	github.com/molecule-man/go-brrr v1.3.2-0.20261101111244-7f3bd1ff320b // indirect

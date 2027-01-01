@@ -282,20 +282,22 @@ for match, err := range descriptions.Find(ctx, "embedding", query) {
 }
 ```
 
-Choose the dimension to match your model. All three formats take and return
+Choose the dimension to match your model. All four formats take and return
 `[]float32` in Go. Storage uses [kelindar/floats](https://github.com/kelindar/floats).
 
 | Column | Encoding | Bytes per 768 dimensions |
 | --- | --- | ---: |
+| `VECTOR32(n)` | IEEE FP32 | 3,072 |
 | `VECTOR16(n)` | IEEE FP16 | 1,536 |
 | `VECTOR8(n)` | GGML Q8_0 | 816 |
 | `VECTOR4(n)` | GGML Q4_0 | 432 |
 
+Use `VECTOR32` to preserve each finite float32 exactly. `VECTOR16` uses half the space.
 Q8 and Q4 store one FP16 scale per 32 components. The last block is
 zero-padded on disk. Reads and SQL functions see only the declared dimensions.
 Cosine search scores packed rows directly and skips zero vectors.
 
-To migrate older `VECTOR8`, `VECTOR32` or `VECTOR` columns, export the
+To migrate older per-row `VECTOR8` or Base64 `VECTOR` columns, export the
 decoded vectors with the previous release. After upgrading, insert them
 into a new table using the format you want.
 

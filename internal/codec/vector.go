@@ -2,6 +2,7 @@ package codec
 
 import (
 	"encoding/binary"
+	"math"
 
 	"github.com/kelindar/floats"
 	"github.com/kelindar/table/internal/simd"
@@ -19,6 +20,8 @@ func (w Vector) Size(dims int) int {
 		return floats.SizeQ8(simd.Padded(dims))
 	case 16:
 		return floats.SizeFP16(dims)
+	case 32:
+		return floats.SizeFP32(dims)
 	}
 	return 0
 }
@@ -29,19 +32,24 @@ func (w Vector) Encode(input any, dims int) (string, bool) {
 	if !ok || len(v) != dims || dims <= 0 {
 		return "", false
 	}
-	if n := simd.Padded(dims); w != 16 && n != dims {
+	if n := simd.Padded(dims); w < 16 && n != dims {
 		padded := make([]float32, n)
 		copy(padded, v)
 		v = padded
 	}
-	b := make([]byte, w.Size(dims))
+	var b []byte
 	switch w {
 	case 4:
-		floats.NewQ4(len(v), b).Encode(v)
+		b = floats.NewQ4(v).Bytes()
 	case 8:
-		floats.NewQ8(len(v), b).Encode(v)
+		b = floats.NewQ8(v).Bytes()
 	case 16:
-		floats.NewFP16(dims, b).Encode(v)
+		b = floats.NewFP16(v).Bytes()
+	case 32:
+		b = make([]byte, floats.SizeFP32(dims))
+		for i, x := range v {
+			binary.LittleEndian.PutUint32(b[4*i:], math.Float32bits(x))
+		}
 	default:
 		return "", false
 	}
@@ -52,14 +60,17 @@ func (w Vector) Encode(input any, dims int) (string, bool) {
 	return raw, true
 }
 
-// Valid rejects nonfinite binary16 values and block scales. Padded
+// Valid rejects nonfinite components and block scales. Padded
 // coordinates must be zero so they cannot affect cosine or norm.
 func (w Vector) Valid(raw string, dims int) bool {
 	if dims <= 0 || len(raw) != w.Size(dims) {
 		return false
 	}
-	if w == 16 {
+	switch w {
+	case 16:
 		return simd.Finite16(raw)
+	case 32:
+		return simd.Finite32(raw)
 	}
 	stride := w.Size(floats.QBlockSize)
 	if stride == 0 {

@@ -34,6 +34,7 @@ func TestCellFrom(t *testing.T) {
 		{"BLOB", `"YWJj"`, []byte("abc")},
 		{"JSON", `{"z":1,"a":2}`, map[string]int{"a": 2, "z": 1}},
 		{"VECTOR16(1)", `"ADw="`, []float32{1}},
+		{"VECTOR32(1)", `"AACAPw=="`, []float32{1}},
 	} {
 		t.Run(tc.decl, func(t *testing.T) {
 			_, d := parseColumn("x", tc.decl)

@@ -326,7 +326,7 @@ func TestColumnChecks(t *testing.T) {
 func TestPackedSearch(t *testing.T) {
 	db, store := database(t)
 	ctx := t.Context()
-	for _, width := range []int{4, 8, 16} {
+	for _, width := range []int{4, 8, 16, 32} {
 		name := fmt.Sprintf("items%d", width)
 		tbl, err := store.Open(ctx, name, table.Schema{"name": "TEXT", "vec": fmt.Sprintf("VECTOR%d(33)", width)})
 		require.NoError(t, err)

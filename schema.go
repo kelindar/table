@@ -15,7 +15,7 @@ import (
 )
 
 // Schema maps field IDs to TEXT, REAL, INTEGER, BOOLEAN, DATETIME, BLOB,
-// JSON, VECTOR4(n), VECTOR8(n) or VECTOR16(n).
+// JSON, VECTOR4(n), VECTOR8(n), VECTOR16(n) or VECTOR32(n).
 // Type names ignore case. Use a column CHECK or shorthand such as
 // "TEXT IN ('a','b')" and "INTEGER >= 0". Missing fields are allowed.
 // Double a single quote inside a label to escape it.
@@ -42,6 +42,8 @@ const (
 	TypeVector8 = Type(column.Vector8)
 	// TypeVector16 stores IEEE binary16 components.
 	TypeVector16 = Type(column.Vector16)
+	// TypeVector32 preserves finite IEEE binary32 components.
+	TypeVector32 = Type(column.Vector32)
 	// TypeVector4 stores GGML Q4_0 blocks.
 	TypeVector4 = Type(column.Vector4)
 	// TypeBlob stores variable-length byte strings.

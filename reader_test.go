@@ -161,7 +161,7 @@ func TestBinaryMerge(t *testing.T) {
 }
 
 func TestRetiredVectors(t *testing.T) {
-	for _, name := range []string{"VECTOR(2)", "VECTOR32(2)"} {
+	for _, name := range []string{"VECTOR(2)", "VECTOR64(2)"} {
 		_, _, err := decodeSchemaObject(mustPackSchema(t, Schema{"v": name}))
 		require.ErrorIs(t, err, ErrInvalidSchema)
 	}
@@ -742,7 +742,7 @@ func TestColumnDelta(t *testing.T) {
 
 func TestVectorBatches(t *testing.T) {
 	const dims = 33
-	for _, w := range []codec.Vector{4, 8, 16} {
+	for _, w := range []codec.Vector{4, 8, 16, 32} {
 		fields := mustFields(Schema{"v": fmt.Sprintf("VECTOR%d(%d)", w, dims)})
 		tbl := &Table{store: &Store{started: time.Now()}, fields: fields, records: make(map[string]recordState)}
 		stamps := testFields(map[string]stamp{"v": {Physical: 1, Actor: "batch-test"}})

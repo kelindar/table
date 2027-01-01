@@ -13,8 +13,8 @@ github.com/kelindar/binary v1.2.3 h1:mgTKgZjQxbxwOKBBog+Re4WJ8glVX4ZNjyjiAyr4iNg
 github.com/kelindar/binary v1.2.3/go.mod h1:WeRDW1ZGXDsyx270wTg5OwBelrArAz7RUNqkldmu+HQ=
 github.com/kelindar/bitmap v1.7.0 h1:ymW3ELov7emCA537B45dj7sUcgC8uYLfyexTBfFDq5s=
 github.com/kelindar/bitmap v1.7.0/go.mod h1:c8yv0r8KtSIFXu7OHs8Kg7JIJC+IVWx2uUFYowRZDxQ=
-github.com/kelindar/floats v0.3.3 h1:MAYST4Ng3UCLEf/nMwG+vpZsEcOqAra2ikEMu7a0aA8=
-github.com/kelindar/floats v0.3.3/go.mod h1:YZIQWiOY1H8VbruOvXUpKUMNcSaQ67OHwRvcfzJOXdM=
+github.com/kelindar/floats v0.4.0 h1:Ia1d/8KAuz8tVDS/9ZlIY7wbTtaA2OeCsALefas8b5A=
+github.com/kelindar/floats v0.4.0/go.mod h1:YZIQWiOY1H8VbruOvXUpKUMNcSaQ67OHwRvcfzJOXdM=
 github.com/kelindar/s3 v0.4.5 h1:WqnZvxGMKn6J0jTRoWxQ4MZmYB/CtU8cC7j4ee/z/5E=
 github.com/kelindar/s3 v0.4.5/go.mod h1:TAEdBueE40MsmluJ9HTzfAqXP+Hju59XkYDlJ258as4=
 github.com/klauspost/compress v1.21.0 h1:sGk6j2IOVftytfzKQhHFlCqk29knNsn5S4tp4k0vNGw=

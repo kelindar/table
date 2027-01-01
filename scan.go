@@ -303,6 +303,8 @@ func (s *scan) vectorHits(ctx context.Context, field string, d definition, q sim
 		return s.scanVectors(ctx, hits, d, q, floats.NewQ4)
 	case 8:
 		return s.scanVectors(ctx, hits, d, q, floats.NewQ8)
+	case 32:
+		return s.scanVectors(ctx, hits, d, q, simd.FP32)
 	default:
 		return s.scanVectors(ctx, hits, d, q, floats.NewFP16)
 	}

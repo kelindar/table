@@ -20,9 +20,9 @@ func TestStableFieldTypes(t *testing.T) {
 	const path = "github.com/kelindar/table"
 	assert.Equal(t, path, reflect.TypeFor[api.Type]().PkgPath())
 	assert.Equal(t, path, reflect.TypeFor[api.Schema]().PkgPath())
-	assert.Equal(t, []api.Type{1, 2, 3, 6, 7, 8, 133, 129, 132, 131}, []api.Type{
+	assert.Equal(t, []api.Type{1, 2, 3, 6, 7, 8, 133, 129, 132, 131, 130}, []api.Type{
 		api.TypeText, api.TypeReal, api.TypeDateTime, api.TypeInteger, api.TypeBoolean, api.TypeJSON,
-		api.TypeVector8, api.TypeVector16, api.TypeVector4, api.TypeBlob,
+		api.TypeVector8, api.TypeVector16, api.TypeVector4, api.TypeBlob, api.TypeVector32,
 	})
 	assert.Equal(t, api.Type(4), api.Type(column.Dictionary))
 }

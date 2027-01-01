@@ -17,7 +17,7 @@ import (
 )
 
 func TestVectorLimits(t *testing.T) {
-	defs := api.Schema{"a": "VECTOR8(1)", "b": "VECTOR16(1)", "c": "VECTOR4(1)"}
+	defs := api.Schema{"a": "VECTOR8(1)", "b": "VECTOR16(1)", "c": "VECTOR4(1)", "d": "VECTOR32(1)"}
 	row := editableRow(t, defs)
 	for _, tc := range []struct {
 		id string
@@ -26,6 +26,7 @@ func TestVectorLimits(t *testing.T) {
 		{"a", []float32{float32(math.NaN())}}, {"a", []float32{float32(math.Inf(1))}},
 		{"b", []float32{65536}}, {"b", []float32{float32(math.NaN())}},
 		{"c", []float32{float32(math.Inf(-1))}}, {"c", []float64{1}}, {"c", []float32{1, 2}},
+		{"d", []float32{float32(math.NaN())}}, {"d", []float32{float32(math.Inf(1))}}, {"d", []float32{1, 2}},
 	} {
 		assert.ErrorIs(t, row.Set(tc.id, tc.v), api.ErrInvalidValue)
 	}
@@ -40,6 +41,7 @@ func TestVectorLimits(t *testing.T) {
 		raw []byte
 	}{
 		{"a", []byte{0, 0, 0, 0, 1}}, {"a", []byte{0, 0, 128, 63, 128}}, {"b", []byte{0, 124}}, {"c", []byte{0, 0, 128, 127}},
+		{"d", []byte{0, 0, 128, 127}},
 	} {
 		raw := jsontext.Value(`"` + base64.StdEncoding.EncodeToString(tc.raw) + `"`)
 		assert.ErrorIs(t, row.Set(tc.id, raw), api.ErrInvalidValue)
@@ -47,6 +49,29 @@ func TestVectorLimits(t *testing.T) {
 	row = limitedRow(t, defs, 18)
 	require.NoError(t, row.Set("c", []float32{1}))
 	assert.ErrorIs(t, row.Set("a", []float32{1}), api.ErrTooLarge)
+}
+
+func TestVectorPrecision(t *testing.T) {
+	ctx := t.Context()
+	_, bucket := testBucket(t)
+	const location = "s3://table-test/vector-precision"
+	writer := mustStore(t, location, api.WithBucket(bucket))
+	items := mustOpen(ctx, t, writer, "items", api.Schema{"v": "VECTOR32(3)"})
+	want := []float32{math.Nextafter32(1, 2), math.SmallestNonzeroFloat32, -math.MaxFloat32}
+	created, _ := writeValues(ctx, t, items, "", map[string]any{"v": want})
+	require.NoError(t, writer.Close(ctx))
+
+	reader := mustStore(t, location, api.WithBucket(bucket))
+	defer func() { assert.NoError(t, reader.Close(ctx)) }()
+	items = mustOpen(ctx, t, reader, "items", nil)
+	row := mustRead(ctx, t, items, created.ID())
+	got, ok := row.Get[[]float32]("v")
+	require.True(t, ok)
+	assert.Equal(t, want, got)
+	clear(got)
+	again, ok := row.Get[[]float32]("v")
+	require.True(t, ok)
+	assert.Equal(t, want, again)
 }
 
 func TestRowLimits(t *testing.T) {

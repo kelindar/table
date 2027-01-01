@@ -56,8 +56,9 @@ func (r Row) Clone() Row {
 // JSON parses []byte or jsontext.Value and marshals other Go values.
 // For other fields a jsontext.Value must match the public row JSON format.
 // Vectors borrow []float32 for the call.
-// Values must be finite and match the declared size. All vector types
-// round on write. JSON vectors are base64 strings of packed bytes.
+// Values must be finite and match the declared size. VECTOR32 preserves
+// each float32 exactly. Other vector types round on write.
+// JSON vectors are base64 strings of packed bytes.
 // WithEmbedder also accepts a string on a vector field inside Insert or Write.
 // Embedding runs synchronously under the writer lock with the write context.
 // A jsontext.Value is borrowed only for this call.

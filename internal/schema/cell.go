@@ -40,7 +40,8 @@ const (
 	_ Type = binaryType + iota // Retired per-row INT8.
 	// Vector16 stores IEEE binary16 components.
 	Vector16
-	_ // Retired binary32.
+	// Vector32 stores IEEE binary32 components.
+	Vector32
 	// Blob stores variable-length byte strings.
 	Blob
 	// Vector4 stores GGML Q4_0 blocks.
@@ -59,6 +60,8 @@ func (kind Type) VectorWidth() codec.Vector {
 		return 8
 	case Vector16:
 		return 16
+	case Vector32:
+		return 32
 	case Vector4:
 		return 4
 	case Text, Real, DateTime, Dictionary, Integer, Boolean, JSON, Blob:
