@@ -1,6 +1,10 @@
 package store
 
 import (
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/kelindar/s3"
@@ -71,4 +75,20 @@ func TestDestination(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "https://example.test/"+name, destination)
 	}
+}
+
+func TestConnect(t *testing.T) {
+	bucket := testStore(t, 1024).bucket
+	c, err := Connect("s3://alias/path", bucket, 1024, true)
+	require.NoError(t, err)
+	assert.Equal(t, "path", c.Prefix)
+	assert.NotEmpty(t, c.Destination)
+	assert.NotNil(t, c.Requests)
+	_, err = Connect("invalid", nil, 1024, false)
+	assert.Error(t, err)
+	file := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(file, nil, 0600))
+	u := url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(file), "/")}
+	_, err = Connect(u.String(), nil, 1024, false)
+	assert.ErrorContains(t, err, "create database directory")
 }

@@ -135,3 +135,60 @@ func TestFileStaging(t *testing.T) {
 	_, err = s.Read(ctx, key)
 	assert.ErrorIs(t, err, ErrTooLarge)
 }
+
+func TestLocalFailures(t *testing.T) {
+	ctx := t.Context()
+	s := &local{gate: wait.NewGate(), memory: make(map[string][]byte), limit: 8}
+	const key = "a/b"
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, _, err := s.ReadVersion(canceled, key)
+	assert.ErrorIs(t, err, context.Canceled)
+	_, err = s.List(canceled, "a")
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.ErrorIs(t, s.Write(canceled, key, nil), context.Canceled)
+	for _, etag := range []string{"", "stale"} {
+		_, ok, err := s.Replace(ctx, key, etag, nil)
+		require.NoError(t, err)
+		assert.False(t, ok)
+	}
+	_, err = s.Read(ctx, key)
+	assert.ErrorIs(t, err, fs.ErrNotExist)
+	require.NoError(t, s.Write(ctx, key, []byte("one")))
+	require.NoError(t, s.Write(ctx, "other/key", nil))
+	entries, err := s.List(ctx, "a")
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	entry := entries[0]
+	assert.True(t, entry.Type().IsRegular())
+	info, err := entry.Info()
+	require.NoError(t, err)
+	assert.Equal(t, "b", info.Name())
+	assert.False(t, info.IsDir())
+	assert.EqualValues(t, 3, info.Size())
+	assert.True(t, info.Mode().IsRegular())
+	assert.True(t, info.ModTime().IsZero())
+	assert.Nil(t, info.Sys())
+}
+
+func TestFileFailures(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	s := &local{gate: wait.NewGate(), dir: dir, limit: 8}
+	const key = "a/b"
+	require.NoError(t, os.Mkdir(filepath.Join(dir, ".table.lock"), 0700))
+	_, err := s.Read(ctx, key)
+	require.Error(t, err)
+	require.NoError(t, os.Remove(filepath.Join(dir, ".table.lock")))
+	require.NoError(t, s.Write(ctx, key, []byte("old")))
+	require.NoError(t, os.Mkdir(filepath.Join(dir, ".table.pending"), 0700))
+	require.Error(t, s.Write(ctx, key, []byte("new")))
+	data, err := s.Read(ctx, key)
+	require.NoError(t, err)
+	assert.Equal(t, "old", string(data))
+	require.Error(t, s.Write(ctx, key+"/child", nil))
+	require.Error(t, s.Delete(ctx, "a"))
+	s.limit = 2
+	_, _, err = s.Replace(ctx, key, tag(data), nil)
+	assert.ErrorIs(t, err, ErrTooLarge)
+}
