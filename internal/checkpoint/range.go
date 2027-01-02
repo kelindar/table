@@ -8,7 +8,6 @@ import (
 
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/row"
-	"github.com/kelindar/table/internal/schema"
 	"github.com/kelindar/table/internal/segment"
 	"github.com/zeebo/xxh3"
 )
@@ -67,43 +66,23 @@ func (s Store) ReadRange(ctx context.Context, head Pointer, m Manifest, r Range)
 // Replay applies uncovered mutations to the supplied range. If the tail
 // outgrows a page, discard the partial result and retry smaller ranges.
 func (r Range) Replay(ctx context.Context, reader segment.Reader, names []string, records map[string]codec.Record) (codec.Stamp, bool, error) {
-	var clock codec.Stamp
-	var layouts codec.Layouts
-	var growth int64
+	var batch row.Replay
 	for _, name := range names {
 		seg, err := reader.Read(ctx, name)
 		if err != nil {
-			return clock, false, err
+			return batch.Clock, false, err
 		}
 		for _, m := range seg.Mutations {
 			if !r.Contains(m.ID) {
 				continue
 			}
-			delta, err := applyMutation(reader.Fields, records, &layouts, &clock, &m)
-			if err != nil {
-				return clock, false, fmt.Errorf("table: apply segment %q for checkpoint: %w", seg.ID+".bin", err)
+			if err := m.Apply(records, reader.Fields, &batch); err != nil {
+				return batch.Clock, false, fmt.Errorf("table: apply segment %q for checkpoint: %w", seg.ID+".bin", err)
 			}
-			growth += delta
-			if growth > Target && r.Low < r.High && len(records) > 1 {
-				return clock, true, nil
+			if batch.Growth > Target && r.Low < r.High && len(records) > 1 {
+				return batch.Clock, true, nil
 			}
 		}
 	}
-	return clock, false, nil
-}
-
-// Track payload replacement and the map entry for each new row.
-func applyMutation(fields map[string]schema.Definition, records map[string]codec.Record, layouts *codec.Layouts, clock *codec.Stamp, m *row.Mutation) (int64, error) {
-	old, ok := records[m.ID]
-	if err := m.Apply(records, fields, layouts); err != nil {
-		return 0, err
-	}
-	if m.Stamp.Newer(*clock) {
-		*clock = m.Stamp
-	}
-	delta := int64(len(records[m.ID].Payload) - len(old.Payload))
-	if !ok {
-		delta += int64(len(m.ID)) + 128
-	}
-	return delta, nil
+	return batch.Clock, false, nil
 }

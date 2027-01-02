@@ -30,7 +30,7 @@ func TestColumnEdit(t *testing.T) {
 	}
 	records := map[string]codec.Record{"id": {Base: ref}}
 	m := Mutation{ID: "id", Field: "b", Value: schema.Cell{Type: schema.Blob, Text: "replacement"}}
-	require.NoError(t, m.Apply(records, defs, new(codec.Layouts)))
+	require.NoError(t, m.Apply(records, defs, new(Replay)))
 	assert.Nil(t, records["id"].Base)
 	original, _ := ColumnCell(ref, "b", defs["b"])
 	assert.Equal(t, "first", original.Text)

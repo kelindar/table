@@ -12,26 +12,32 @@ import (
 )
 
 func TestReplay(t *testing.T) {
+	var batch Replay
 	records := make(map[string]codec.Record)
 	m := Mutation{ID: "x", Stamp: codec.Stamp{Physical: 2}, Existence: Visible, Field: "a", Value: schema.Cell{Type: schema.Integer, Integer: 7}}
-	require.NoError(t, m.Apply(records, nil, new(codec.Layouts)))
+	require.NoError(t, m.Apply(records, nil, &batch))
 	first := records[m.ID]
+	initial := batch.Growth
+	require.Greater(t, initial, int64(len(first.Payload)))
 	require.True(t, first.Exists)
 	assert.JSONEq(t, `{"a":7}`, string(first.Payload))
 	m.Stamp.Physical = 1
 	m.Existence = Deleted
 	m.Field = ""
 	m.Values = map[string]schema.Cell{"a": {Type: schema.Integer, Integer: 8}, "b": {Type: schema.Boolean, Integer: 1}}
-	require.NoError(t, m.Apply(records, nil, new(codec.Layouts)))
+	require.NoError(t, m.Apply(records, nil, &batch))
 	current := records[m.ID]
 	assert.True(t, current.Exists)
 	assert.JSONEq(t, `{"a":7,"b":true}`, string(current.Payload))
 	assert.Equal(t, map[string]codec.Stamp{"a": first.Existence, "b": m.Stamp}, maps.Collect(current.All))
-	require.NoError(t, m.Apply(records, nil, new(codec.Layouts)))
+	require.NoError(t, m.Apply(records, nil, &batch))
 	assert.Same(t, &current.Payload[0], &records[m.ID].Payload[0])
+	assert.Equal(t, first.Existence, batch.Clock)
+	assert.Equal(t, initial+int64(len(current.Payload)-len(first.Payload)), batch.Growth)
 	m.Stamp.Physical = 3
 	m.Values = nil
-	require.NoError(t, m.Apply(records, nil, new(codec.Layouts)))
+	require.NoError(t, m.Apply(records, nil, &batch))
+	assert.Equal(t, m.Stamp, batch.Clock)
 	assert.False(t, records[m.ID].Exists)
 	assert.Equal(t, current.Payload, records[m.ID].Payload)
 }
@@ -63,7 +69,7 @@ func TestFailedEdit(t *testing.T) {
 	m := Mutation{ID: "x", Values: map[string]schema.Cell{"b": {Type: schema.Blob, Text: "abc"}}}
 	for _, payload := range [][]byte{{255}, []byte(`{"b":55}`)} {
 		records := map[string]codec.Record{"x": {Payload: payload}}
-		require.Error(t, m.Apply(records, nil, new(codec.Layouts)))
+		require.Error(t, m.Apply(records, nil, new(Replay)))
 		assert.Equal(t, codec.Record{Payload: payload}, records["x"])
 	}
 }

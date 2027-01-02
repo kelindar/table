@@ -196,27 +196,29 @@ func (p *pageScan) checkHead(ctx context.Context, original error) error {
 	return original
 }
 
-// A single page or a fully cached view can be held locally without a pin.
+// Load at most one missing shard before yielding. Once all maps are held,
+// the scan cannot lose data to a concurrent eviction or checkpoint cleanup.
 func (p *pageScan) prepare(ctx context.Context) (iter.Seq2[Row, error], error) {
 	t := p.table
 	if t.store.state.Load() != storeOpen {
 		return nil, ErrClosed
 	}
-	if len(p.slots) == 1 {
-		records, split, err := p.load(ctx, t, p.manifest.Span(0), true)
+	held, missing := t.store.cache.hold(p.slots)
+	if held == nil {
+		return p.stream(ctx)
+	}
+	if missing >= 0 {
+		records, split, err := p.load(ctx, t, p.manifest.Span(missing), false)
 		if err != nil {
 			return nil, err
 		}
-		if !split {
-			p.held = []map[string]recordState{records}
+		if split {
+			return p.stream(ctx)
 		}
-	} else {
-		p.held = t.store.cache.hold(p.slots)
+		held[missing] = records
 	}
-	if p.held != nil {
-		return p.rows(ctx), nil
-	}
-	return p.stream(ctx)
+	p.held = held
+	return p.rows(ctx), nil
 }
 
 // Register before checking the root so a concurrent collector cannot miss
@@ -248,20 +250,26 @@ func (p *pageScan) stream(ctx context.Context) (iter.Seq2[Row, error], error) {
 }
 
 // Take references under one lock so eviction cannot change the set mid-scan.
-func (c *pageCache) hold(slots []*pageSlot) []map[string]recordState {
+func (c *pageCache) hold(slots []*pageSlot) ([]map[string]recordState, int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(slots) > c.lru.Len() {
-		return nil
+	if len(slots) > c.lru.Len()+1 {
+		return nil, -1
 	}
 	held := make([]map[string]recordState, len(slots))
+	missing := -1
 	for i, slot := range slots {
-		if slot == nil || slot.link == nil {
-			return nil
+		switch {
+		case slot != nil && slot.link != nil:
+			c.lru.MoveToFront(slot.link)
+			held[i] = slot.records
+		case missing >= 0:
+			return nil, -1
+		default:
+			missing = i
 		}
-		held[i] = slot.records
 	}
-	return held
+	return held, missing
 }
 
 func (p *pageScan) rows(ctx context.Context) iter.Seq2[Row, error] {
@@ -416,8 +424,8 @@ func (t *Table) pageCursor(q *column.Seek) (func(), error) {
 	return stop, nil
 }
 
-// Slots are private to one generation. Evicting a slot drops the cache's
-// reference only. An in-flight scan can finish reading its immutable map.
+// Unchanged shards can share a slot across generations. Eviction clears
+// the slot, while active scans keep their immutable record maps.
 type pageSlot struct {
 	link    *list.Element
 	records map[string]recordState
@@ -545,11 +553,12 @@ func (p *pages) absent(id string) bool {
 func (t *Table) uploaded(b *batch) {
 	name := path.Base(b.key)
 	t.known[name] = segmentState{Generation: t.generation}
-	if t.pages == nil {
+	p := t.pages
+	if p == nil {
 		return
 	}
-	t.pages.retire(b)
-	current := t.pages.current
+	ids := p.retire(b)
+	current := p.current
 	if _, ok := slices.BinarySearch(current.manifest.Meta.Coverage, name); ok {
 		return
 	}
@@ -557,22 +566,32 @@ func (t *Table) uploaded(b *batch) {
 	if ok {
 		return
 	}
-	if current.head.ID == "" && len(current.segments) == len(t.pages.initial) {
-		hashes := make([]uint32, len(b.items))
-		for i, item := range b.items {
-			hashes[i] = uint32(xxh3.HashString(item.Mutation.ID))
+	if current.head.ID == "" && len(current.segments) == len(p.initial) {
+		hashes := make([]uint32, 0, len(ids))
+		for id := range ids {
+			hashes = append(hashes, uint32(xxh3.HashString(id)))
 		}
 		slices.Sort(hashes)
-		t.pages.initial = append(t.pages.initial, hashes)
+		p.initial = append(p.initial, hashes)
 	}
-	t.pages.current = &pageSet{
+	// Copy the directory, leaving old scans and the LRU entries intact.
+	slots := make([]*pageSlot, len(current.slots))
+	if len(slots) > 1 {
+		t.store.cache.mu.Lock()
+		copy(slots, current.slots)
+		t.store.cache.mu.Unlock()
+		for id := range ids {
+			slots[checkpoint.Index(current.manifest.Shards, id)] = nil
+		}
+	}
+	p.current = &pageSet{
 		head: current.head, manifest: current.manifest,
 		segments: slices.Insert(slices.Clone(current.segments), index, name),
-		slots:    make([]*pageSlot, len(current.slots)),
+		slots:    slots,
 	}
 }
 
-func (p *pages) retire(b *batch) {
+func (p *pages) retire(b *batch) map[string]bool {
 	done := make(map[stamp]bool, len(b.items))
 	ids := make(map[string]bool, len(b.items))
 	for _, item := range b.items {
@@ -592,4 +611,5 @@ func (p *pages) retire(b *batch) {
 			p.pending[id] = keep
 		}
 	}
+	return ids
 }

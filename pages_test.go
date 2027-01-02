@@ -210,6 +210,43 @@ func TestPageCancellation(t *testing.T) {
 	}
 }
 
+func TestPageReuse(t *testing.T) {
+	ctx := t.Context()
+	server, bucket := testBucket(t)
+	scores := seedShards(t, openShards(t, server.URL()))
+	s := mustStore(t, "s3://table-test/sharded", WithBucket(bucket), WithMaxMemory(1<<20), WithRefreshInterval(time.Hour))
+	defer func() { assert.NoError(t, s.Close(ctx)) }()
+	reads := &checkpointReads{objectStore: s.storage}
+	s.storage = reads
+	items := mustOpen(ctx, t, s, "items", nil)
+	require.Greater(t, len(items.pages.current.slots), 1)
+	checkScores(ctx, t, items, scores)
+	var changed string
+	seen := map[string]int64{}
+	for r, err := range items.Each(ctx) {
+		require.NoError(t, err)
+		if changed == "" {
+			for id := range scores {
+				if id != r.ID() {
+					changed = id
+					break
+				}
+			}
+			writeValues(t, items, ctx, changed, map[string]any{scoreField: 99})
+			require.NoError(t, s.Flush(ctx))
+		}
+		seen[r.ID()], _ = r.Get[int64](scoreField)
+	}
+	assert.Equal(t, scores, seen)
+	scores[changed] = 99
+	reads.reads = 0
+	before := s.Stats()
+	checkScores(ctx, t, items, scores)
+	assert.Equal(t, before.Puts, s.Stats().Puts, "a locally held scan needs no remote pin")
+	assert.EqualValues(t, 2, s.Stats().Gets-before.Gets, "one shard and one new segment")
+	assert.Equal(t, 1, reads.reads, "only the modified shard should be reloaded")
+}
+
 func TestPageRouting(t *testing.T) {
 	ctx := t.Context()
 	server, bucket := testBucket(t)

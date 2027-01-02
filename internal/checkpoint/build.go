@@ -58,7 +58,7 @@ func (s Store) Build(ctx context.Context, previous, next Manifest, names []strin
 // Load each affected shard once, leaving untouched ranges for reuse.
 func (s Store) replaySegment(ctx context.Context, previous Manifest, next *Manifest, dirty []map[string]codec.Record, seg segment.Segment[row.Mutation]) error {
 	var err error
-	var layouts codec.Layouts
+	batch := row.Replay{Clock: next.Meta.MaxClock}
 	for _, m := range seg.Mutations {
 		i := Index(previous.Shards, m.ID)
 		if dirty[i] == nil {
@@ -67,13 +67,11 @@ func (s Store) replaySegment(ctx context.Context, previous Manifest, next *Manif
 				return err
 			}
 		}
-		if err := m.Apply(dirty[i], s.Fields, &layouts); err != nil {
+		if err := m.Apply(dirty[i], s.Fields, &batch); err != nil {
 			return fmt.Errorf("table: apply segment %q for checkpoint: %w", seg.ID+".bin", err)
 		}
-		if m.Stamp.Newer(next.Meta.MaxClock) {
-			next.Meta.MaxClock = m.Stamp
-		}
 	}
+	next.Meta.MaxClock = batch.Clock
 	return nil
 }
 
