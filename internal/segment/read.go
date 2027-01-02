@@ -3,7 +3,6 @@ package segment
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/kelindar/table/internal/codec"
@@ -49,10 +48,5 @@ func (r Reader) Names(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	names, err := Listing(nil).Unseen(ctx, entries, 0)
-	if err != nil {
-		return nil, err
-	}
-	slices.Sort(names)
-	return slices.Compact(names), nil
+	return Listing(nil).Unseen(ctx, entries, 0)
 }

@@ -3,6 +3,7 @@ package segment
 import (
 	"context"
 	"io/fs"
+	"slices"
 	"strings"
 )
 
@@ -16,8 +17,9 @@ type State struct {
 }
 
 // Unseen marks known segments and returns the names still to read.
-// Unseen segments are recorded only after their mutations have been applied.
+// A nil listing requests the complete, sorted set for checkpoint replay.
 func (l Listing) Unseen(ctx context.Context, entries []fs.DirEntry, generation uint64) ([]string, error) {
+	ordered := true
 	var names []string
 	if len(l) == 0 {
 		names = make([]string, 0, len(entries))
@@ -30,12 +32,18 @@ func (l Listing) Unseen(ctx context.Context, entries []fs.DirEntry, generation u
 		if entry.IsDir() || !strings.HasSuffix(name, ".bin") {
 			continue
 		}
-		if state, ok := l[name]; ok {
+		if l == nil {
+			ordered = ordered && (len(names) == 0 || names[len(names)-1] < name)
+		} else if state, ok := l[name]; ok {
 			state.Generation = generation
 			l[name] = state
-		} else {
-			names = append(names, name)
+			continue
 		}
+		names = append(names, name)
+	}
+	if !ordered {
+		slices.Sort(names)
+		names = slices.Compact(names)
 	}
 	return names, nil
 }
