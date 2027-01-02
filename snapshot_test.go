@@ -25,7 +25,7 @@ func TestPageSnapshot(t *testing.T) {
 	vectors := [][]float32{{1, 0}, {0, 1}, {-1, 0}}
 	for i := range count {
 		id := fmt.Sprint(i)
-		data := make([]byte, 4096)
+		data := make([]byte, (i+1)<<10) // Include rows larger than the 64 KiB spill batch.
 		rand.Read(data)
 		input[id] = data
 		writeValues(t, items, ctx, id, map[string]any{"v": vectors[i%3], "data": data, "on": true})

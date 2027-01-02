@@ -15,8 +15,12 @@ func TestSpill(t *testing.T) {
 	t.Run("map", func(t *testing.T) {
 		s, err := NewSpill()
 		require.NoError(t, err)
-		defer s.Close()
-		path := s.file.Name()
+		t.Cleanup(func() {
+			if err := s.Close(); err != nil {
+				require.ErrorIs(t, err, os.ErrClosed)
+			}
+		})
+		path := s.Name()
 		data := bytes.Repeat([]byte("abcde"), 20000)
 		var out io.Writer = s
 		for _, part := range [][]byte{data[:37], data[37:]} {
@@ -24,25 +28,26 @@ func TestSpill(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, part, n)
 		}
-		view, err := s.Map()
+		view, err := MapSpill(s)
 		require.NoError(t, err)
-		assert.Equal(t, data, view)
+		defer view.Close()
+		assert.Equal(t, data, view.Data)
 		_, err = out.Write(data)
 		assert.ErrorIs(t, err, os.ErrClosed)
-		_, err = s.Map()
+		_, err = MapSpill(s)
 		assert.ErrorIs(t, err, os.ErrClosed)
-		s.Close()
+		view.Close()
+		assert.Nil(t, view.Data)
 		_, err = os.Stat(path)
 		assert.ErrorIs(t, err, os.ErrNotExist)
 	})
 	t.Run("empty", func(t *testing.T) {
 		s, err := NewSpill()
 		require.NoError(t, err)
-		path := s.file.Name()
-		_, err = s.Map()
+		path := s.Name()
+		_, err = MapSpill(s)
 		assert.ErrorIs(t, err, os.ErrInvalid)
-		s.Close()
-		s.Close()
+		require.NoError(t, s.Close())
 		_, err = os.Stat(path)
 		assert.ErrorIs(t, err, os.ErrNotExist)
 	})
@@ -51,11 +56,10 @@ func TestSpill(t *testing.T) {
 		require.NoError(t, err)
 		_, err = s.Write([]byte("partial"))
 		require.NoError(t, err)
-		require.NoError(t, s.file.Close())
-		view, err := s.Map()
+		require.NoError(t, s.Close())
+		view, err := MapSpill(s)
 		assert.Error(t, err)
 		assert.Nil(t, view)
-		s.Close()
 	})
 	t.Run("missing directory", func(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), "missing")

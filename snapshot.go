@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"math"
+	"os"
 	"runtime"
 	"slices"
 
@@ -19,10 +20,12 @@ import (
 // their rows before returning, spilling large views to a private mapping.
 // Ranked scans sort each batch and merge the runs as the caller advances.
 type snapshotBuffer struct {
-	data    []byte
-	offsets []int
-	sizes   []int
-	spill   *store.Spill
+	data, scratch []byte
+	binary        []byte // Reused while reconstructing the next column row.
+	offsets       []int
+	sizes         []int
+	spill         *os.File
+	batch         int64
 }
 
 type rowScore func(Row) (float64, bool, error)
@@ -33,15 +36,14 @@ func (t *Table) capturePages(ctx context.Context, limit int, score rowScore) (*p
 	})
 }
 
-func (p *pageScan) capture(ctx context.Context, limit int, score rowScore) (*pageIterator, error) {
+func (p *pageScan) capture(ctx context.Context, limit int, score rowScore) (_ *pageIterator, err error) {
 	t := p.table
-	var b snapshotBuffer
+	b := snapshotBuffer{batch: min(4<<20, max(64<<10, t.store.options.MaxMemory/8))}
 	defer func() {
 		if b.spill != nil {
-			b.spill.Close()
+			err = cmp.Or(err, b.spill.Close())
 		}
 	}()
-	batch := min(4<<20, max(64<<10, t.store.options.MaxMemory/8))
 	for r, err := range p.rows(ctx) {
 		if err != nil {
 			return nil, err
@@ -53,7 +55,7 @@ func (p *pageScan) capture(ctx context.Context, limit int, score rowScore) (*pag
 		if limit == 0 {
 			break
 		}
-		if int64(len(b.data)+8*len(b.offsets)) >= batch {
+		if int64(len(b.data)+8*len(b.offsets)) >= b.batch {
 			if err := b.flush(); err != nil {
 				return nil, err
 			}
@@ -80,11 +82,15 @@ func (b *snapshotBuffer) add(r Row, score rowScore) error {
 	}
 	payload := r.payload
 	if ref := r.ref(); ref != nil {
-		var raw row.Payload
+		raw := row.Payload{Data: b.binary[:0]}
 		if err := raw.LoadRecord(recordState{Base: ref}, r.schema); err != nil {
 			return err
 		}
 		payload = raw.Freeze(row.CacheRows)
+		// Do not retain a single decompressed value larger than the batch.
+		if int64(cap(raw.Data)) <= b.batch {
+			b.binary = raw.Data
+		}
 	}
 	b.data = binary.LittleEndian.AppendUint64(b.data, math.Float64bits(distance))
 	b.data = binary.LittleEndian.AppendUint32(b.data, uint32(len(r.ID())))
@@ -122,11 +128,12 @@ func (b *snapshotBuffer) sorted() []byte {
 	slices.SortFunc(b.offsets, func(i, j int) int {
 		return compareRuns(b.data[i:], b.data[j:])
 	})
-	out := make([]byte, 0, len(b.data))
+	out := slices.Grow(b.scratch[:0], len(b.data))
 	for _, start := range b.offsets {
 		r := snapshotRun(b.data[start:])
 		out = append(out, r[:r.size()]...)
 	}
+	b.scratch = out
 	return out
 }
 
@@ -163,10 +170,15 @@ func (b *snapshotBuffer) open(template Row) (*pageIterator, error) {
 	if err := b.flush(); err != nil {
 		return nil, err
 	}
-	data, err := b.spill.Map()
+	mapping, err := store.MapSpill(b.spill)
 	if err != nil {
 		return nil, err
 	}
+	b.spill = nil
+	c.mapping = mapping
+	data := mapping.Data
+	// Snapshot has no close method. Release abandoned iterators too.
+	c.cleanup = runtime.AddCleanup(c, (*store.Mapping).Close, c.mapping)
 	// Unranked batches form a single sequential run.
 	if len(b.sizes) == 0 {
 		b.sizes = []int{len(data)}
@@ -177,16 +189,13 @@ func (b *snapshotBuffer) open(template Row) (*pageIterator, error) {
 		data = data[n:]
 	}
 	heap.Init(c.runs, c.less)
-	// Snapshot has no close method. Also release abandoned iterators.
-	c.spill, b.spill = b.spill, nil
-	c.cleanup = runtime.AddCleanup(c, (*store.Spill).Close, c.spill)
 	return c, nil
 }
 
 type pageIterator struct {
 	template Row
 	runs     []snapshotRun
-	spill    *store.Spill
+	mapping  *store.Mapping
 	cleanup  runtime.Cleanup
 }
 
@@ -195,9 +204,9 @@ func (c *pageIterator) less(i, j int) bool {
 }
 
 func (c *pageIterator) close() {
-	if c.spill != nil {
+	if c.mapping != nil {
 		c.cleanup.Stop()
-		c.spill.Close()
+		c.mapping.Close()
 	}
 	*c = pageIterator{}
 }
