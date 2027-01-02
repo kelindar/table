@@ -22,6 +22,7 @@ func Borrow(data []byte) string {
 // quotes and including the value quotes. It retains no input bytes.
 type compactField struct {
 	key, start, end int
+	plain           bool
 }
 
 // scanCompact validates a flat object with plain keys and scalar values.
@@ -42,11 +43,11 @@ func scanCompact(data []byte, fields []compactField) int {
 		if start == 0 {
 			return 0
 		}
-		end := valueEnd(data, raw, start)
+		end, plain := valueEnd(data, raw, start)
 		if end == 0 {
 			return 0
 		}
-		fields[n] = compactField{key, start, end}
+		fields[n] = compactField{key, start, end, plain}
 		n++
 		if end == len(data)-1 {
 			return n
@@ -79,17 +80,17 @@ func valueStart(raw string, key int, previous []compactField) int {
 
 // Plain strings and small integers need no second pass. Validate all
 // other tokens with jsontext before handing the document to the caller.
-func valueEnd(data []byte, raw string, start int) int {
+func valueEnd(data []byte, raw string, start int) (int, bool) {
 	end := len(raw) - 1
 	switch raw[start] {
 	case '"':
 		i := strings.IndexByte(raw[start+1:], '"')
 		if i < 0 {
-			return 0
+			return 0, false
 		}
 		end = start + i + 2
 		if simd.PlainJSON(raw[start+1 : end-1]) {
-			return end
+			return end, true
 		}
 		if raw[end-2] == '\\' {
 			end = start + len(gjson.Parse(raw[start:]).Raw)
@@ -99,15 +100,15 @@ func valueEnd(data []byte, raw string, start int) int {
 			end = start + i
 		}
 		if _, ok := ParseInteger(raw[start:end]); ok {
-			return end
+			return end, false
 		}
 	default:
-		return 0
+		return 0, false
 	}
 	if end >= len(data) || !jsontext.Value(data[start:end]).IsValid() {
-		return 0
+		return 0, false
 	}
-	return end
+	return end, false
 }
 
 // ObjectLen validates the object and counts its fields, returning -1 on invalid input.
@@ -138,7 +139,12 @@ func VisitCompact(data []byte, visit func(string, gjson.Result) bool) bool {
 	doc := string(data)
 	for _, f := range fields[:n] {
 		raw := doc[f.start:f.end]
-		v := parseScalar(raw, 0)
+		var v gjson.Result
+		if f.plain {
+			v = gjson.Result{Type: gjson.String, Raw: raw, Str: raw[1 : len(raw)-1]}
+		} else {
+			v = parseScalar(raw, 0)
+		}
 		if !visit(doc[f.key:f.start-2], v) {
 			break
 		}
