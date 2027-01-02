@@ -163,7 +163,7 @@ func (t *Table) eachPage(ctx context.Context, query *scalarQuery, yield func(Row
 	if p.release != nil {
 		defer p.release()
 	}
-	p.rows()(yield)
+	p.rows(yield)
 }
 
 // A peer may replace and prune a checkpoint while we read it. Only retry
@@ -253,16 +253,14 @@ func (c *pageCache) hold(slots []*pageSlot) []*pageData {
 		return nil
 	}
 	held := make([]*pageData, len(slots))
-	missing := false
+	misses := 0
 	for i, slot := range slots {
-		switch {
-		case slot != nil && slot.link != nil:
-			c.lru.MoveToFront(slot.link)
-			held[i] = slot.data
-		case missing:
-			return nil
-		default:
-			missing = true
+		held[i] = c.touch(slot)
+		if held[i] == nil {
+			misses++
+			if misses > 1 {
+				return nil
+			}
 		}
 	}
 	return held
@@ -286,41 +284,36 @@ func (d *pageData) add(id string, r recordState) {
 	}
 }
 
-func (p *pageScan) rows() iter.Seq2[Row, error] {
-	return func(yield func(Row, error) bool) {
-		p.walk()(func(d *pageData, err error) bool {
-			if err != nil {
-				yield(Row{}, err)
-				return false
-			}
-			s := scan{table: p.table}
-			s.Pages, s.Delta = []row.Page{d.page}, d.delta
-			return s.each(p.ctx, p.query, yield)
-		})
-	}
+func (p *pageScan) rows(yield func(Row, error) bool) {
+	p.walk(func(d *pageData, err error) bool {
+		if err != nil {
+			yield(Row{}, err)
+			return false
+		}
+		s := scan{table: p.table}
+		s.Pages, s.Delta = []row.Page{d.page}, d.delta
+		return s.each(p.ctx, p.query, yield)
+	})
 }
 
-func (p *pageScan) walk() iter.Seq2[*pageData, error] {
-	return func(yield func(*pageData, error) bool) {
-		byShard := make(map[int][]string)
-		for id := range p.pending {
-			i := checkpoint.Index(p.manifest.Shards, id)
-			byShard[i] = append(byShard[i], id)
-		}
-		for i := range p.slots {
-			if !p.visit(p.manifest.Span(i), byShard[i], yield) {
-				return
-			}
+func (p *pageScan) walk(yield func(*pageData, error) bool) {
+	byShard := make(map[int][]string)
+	for id := range p.pending {
+		i := checkpoint.Index(p.manifest.Shards, id)
+		byShard[i] = append(byShard[i], id)
+	}
+	for i := range p.slots {
+		if !p.visit(p.manifest.Span(i), byShard[i], yield) {
+			return
 		}
 	}
 }
 
 func (p *pageScan) visit(span checkpoint.Range, ids []string, yield func(*pageData, error) bool) bool {
 	var d *pageData
-	if p.held != nil {
+	if p.held != nil && p.held[span.Index] != nil {
 		d = p.held[span.Index]
-	}
-	if d == nil {
+	} else {
 		var split bool
 		var err error
 		d, split, err = p.load(p.ctx, p.table, span, p.held == nil)
@@ -454,7 +447,10 @@ func (c *pageCache) get(p *pageSet, span checkpoint.Range) *pageData {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	slot := p.slots[span.Index]
+	return c.touch(p.slots[span.Index])
+}
+
+func (c *pageCache) touch(slot *pageSlot) *pageData {
 	if slot == nil || slot.link == nil {
 		return nil
 	}
@@ -565,11 +561,8 @@ func (t *Table) uploaded(b *batch) {
 	}
 	ids := p.retire(b)
 	current := p.current
-	if _, ok := slices.BinarySearch(current.manifest.Meta.Coverage, name); ok {
-		return
-	}
-	index, ok := slices.BinarySearch(current.segments, name)
-	if ok {
+	index, listed := slices.BinarySearch(current.segments, name)
+	if _, covered := slices.BinarySearch(current.manifest.Meta.Coverage, name); listed || covered {
 		return
 	}
 	if current.head.ID == "" && len(current.segments) == len(p.initial) {

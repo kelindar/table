@@ -22,7 +22,6 @@ func Borrow(data []byte) string {
 // quotes and including the value quotes. It retains no input bytes.
 type compactField struct {
 	key, start, end int
-	plain           bool
 }
 
 // scanCompact validates a flat object with plain keys and scalar values.
@@ -43,11 +42,11 @@ func scanCompact(data []byte, fields []compactField) int {
 		if start == 0 {
 			return 0
 		}
-		end, plain := valueEnd(data, raw, start)
+		end := valueEnd(data, raw, start)
 		if end == 0 {
 			return 0
 		}
-		fields[n] = compactField{key, start, end, plain}
+		fields[n] = compactField{key, start, end}
 		n++
 		if end == len(data)-1 {
 			return n
@@ -78,49 +77,44 @@ func valueStart(raw string, key int, previous []compactField) int {
 	return end + 2
 }
 
-// valueEnd validates one scalar and marks strings that need no unescaping.
-func valueEnd(data []byte, raw string, start int) (int, bool) {
-	end := len(raw) - 1
+// Validate simple strings and integers directly. For other scalars GJSON
+// locates the token and jsontext enforces strict JSON and UTF-8.
+func valueEnd(data []byte, raw string, start int) int {
 	switch raw[start] {
 	case '"':
-		end = stringEnd(raw, start+1)
-		if end < 0 || end >= len(raw) {
-			return 0, false
+		if i := strings.IndexByte(raw[start+1:], '"'); i >= 0 && simd.PlainJSON(raw[start+1:start+1+i]) {
+			return start + i + 2
 		}
-		if simd.PlainJSON(raw[start+1 : end-1]) {
-			return end, true
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		if _, n := decimal(raw[start:]); n > 0 && (raw[start+n] == ',' || raw[start+n] == '}') {
+			return start + n
 		}
-	case 't', 'f', 'n', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
-		if i := strings.IndexByte(raw[start:end], ','); i >= 0 {
-			end = start + i
-		}
+	case 't', 'f', 'n':
 	default:
-		return 0, false
+		return 0
 	}
-	if !jsontext.Value(data[start:end]).IsValid() {
-		return 0, false
+	end := start + len(gjson.Parse(raw[start:]).Raw)
+	if end >= len(data) || !jsontext.Value(data[start:end]).IsValid() {
+		return 0
 	}
-	return end, false
+	return end
 }
 
-// stringEnd returns the byte after the first unescaped closing quote.
-// The caller validates the enclosed bytes separately.
-func stringEnd(raw string, pos int) int {
-	for {
-		i := strings.IndexByte(raw[pos:], '"')
-		if i < 0 {
-			return -1
-		}
-		quote := pos + i
-		j := quote
-		for j > pos && raw[j-1] == '\\' {
-			j--
-		}
-		if (quote-j)%2 == 0 {
-			return quote + 1
-		}
-		pos = quote + 1
+// ObjectLen validates the object and counts its fields, returning -1 on invalid input.
+func ObjectLen(doc []byte) int {
+	var fields [8]compactField
+	if n := scanCompact(doc, fields[:]); n > 0 {
+		return n
 	}
+	if jsontext.Value(doc).Kind() != '{' || !jsontext.Value(doc).IsValid() {
+		return -1
+	}
+	n := 0
+	gjson.Parse(Borrow(doc)).ForEach(func(_, _ gjson.Result) bool {
+		n++
+		return true
+	})
+	return n
 }
 
 // VisitCompact copies the validated document once. Staged field names and
@@ -134,12 +128,7 @@ func VisitCompact(data []byte, visit func(string, gjson.Result) bool) bool {
 	doc := string(data)
 	for _, f := range fields[:n] {
 		raw := doc[f.start:f.end]
-		var v gjson.Result
-		if f.plain {
-			v = gjson.Result{Type: gjson.String, Raw: raw, Str: raw[1 : len(raw)-1]}
-		} else {
-			v = parseScalar(raw, 0)
-		}
+		v := parseScalar(raw, 0)
 		if !visit(doc[f.key:f.start-2], v) {
 			break
 		}
@@ -147,44 +136,13 @@ func VisitCompact(data []byte, visit func(string, gjson.Result) bool) bool {
 	return true
 }
 
-// Zero entries fall back to GJSON for Unicode escapes.
-var escapes = [256]byte{'n': '\n', 'r': '\r', 't': '\t', 'b': '\b', 'f': '\f', '"': '"', '/': '/', '\\': '\\'}
-
-// readString scans a quoted value in a validated row. Unescaped text borrows
-// the row. Unicode escapes use GJSON's surrogate-pair handling.
+// readString borrows plain text. GJSON handles escapes in validated rows.
 func readString(tail string) (string, int) {
-	var out strings.Builder
-	quote := 0
-	for pos := 1; pos < len(tail); {
-		if quote < pos {
-			i := strings.IndexByte(tail[pos:], '"')
-			if i < 0 {
-				break
-			}
-			quote = pos + i
-		}
-		i := strings.IndexByte(tail[pos:quote], '\\')
-		if i < 0 {
-			s := tail[pos:quote]
-			if pos != 1 {
-				out.WriteString(s)
-				s = out.String()
-			}
-			return s, quote + 1
-		}
-		i += pos
-		ch := escapes[tail[i+1]]
-		if ch == 0 {
-			return "", 0
-		}
-		if pos == 1 {
-			out.Grow(quote - 1)
-		}
-		out.WriteString(tail[pos:i])
-		out.WriteByte(ch)
-		pos = i + 2
+	if i := strings.IndexByte(tail[1:], '"'); i >= 0 && !strings.Contains(tail[1:1+i], "\\") {
+		return tail[1 : 1+i], i + 2
 	}
-	return "", 0
+	v := gjson.Parse(tail)
+	return v.Str, len(v.Raw)
 }
 
 // LookupText borrows the string in a validated row. Fall back for escaped
@@ -192,9 +150,8 @@ func readString(tail string) (string, int) {
 func LookupText(data []byte, field string) (string, bool) {
 	raw := Borrow(data)
 	if off := simd.FieldOffset(raw, field); off != 0 && raw[off] == '"' {
-		if s, n := readString(raw[off:]); n != 0 {
-			return s, true
-		}
+		s, _ := readString(raw[off:])
+		return s, true
 	}
 	v := gjson.Get(raw, Path(field))
 	return v.Str, v.Type == gjson.String
@@ -327,7 +284,6 @@ func Lookup(data []byte, field string) gjson.Result {
 // parseScalar reads the first validated scalar in tail.
 func parseScalar(tail string, off int) gjson.Result {
 	switch {
-	// Every 19-digit magnitude fits uint64. Keep the original digits for exact reads.
 	case tail[0] >= '0' && tail[0] <= '9':
 		var n uint64
 		i := 0
@@ -339,9 +295,8 @@ func parseScalar(tail string, off int) gjson.Result {
 			return gjson.Result{Type: gjson.Number, Raw: tail[:i], Num: float64(n), Index: off}
 		}
 	case tail[0] == '"':
-		if s, n := readString(tail); n != 0 {
-			return gjson.Result{Type: gjson.String, Str: s, Raw: tail[:n], Index: off}
-		}
+		s, n := readString(tail)
+		return gjson.Result{Type: gjson.String, Str: s, Raw: tail[:n], Index: off}
 	}
 	value := gjson.Parse(tail)
 	value.Index = off

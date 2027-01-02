@@ -3,7 +3,6 @@ package checkpoint
 import (
 	"bytes"
 	"encoding/binary"
-	"encoding/json/jsontext"
 	"errors"
 	"maps"
 	"slices"
@@ -14,7 +13,6 @@ import (
 	"github.com/kelindar/table/internal/row"
 	"github.com/kelindar/table/internal/schema"
 	"github.com/kelindar/table/internal/store"
-	"github.com/tidwall/gjson"
 )
 
 // ObjectRows identifies a row checkpoint.
@@ -109,13 +107,7 @@ func bindColumns(page *columnCheckpoint, defs map[string]schema.Definition, hash
 func checkSlot(ref *column.Ref, stamps codec.Fields, clock codec.Stamp, defs map[string]schema.Definition, maxValueBytes int) (int, error) {
 	scalars := 0
 	if doc, ok := ref.Block.Row.At(ref.Slot); ok {
-		if jsontext.Value(doc).Kind() != '{' || !jsontext.Value(doc).IsValid() {
-			return 0, ErrInvalidSegment
-		}
-		gjson.Parse(codec.Borrow(doc)).ForEach(func(_, _ gjson.Result) bool {
-			scalars++
-			return true
-		})
+		scalars = codec.ObjectLen(doc)
 	}
 	count := 0
 	for name, s := range stamps.All {

@@ -176,7 +176,7 @@ func (t *Table) Count(ctx context.Context) (int, error) {
 	if t.pages != nil {
 		return scanPages(ctx, t, nil, func(p *pageScan) (int, error) {
 			n := 0
-			for d, err := range p.walk() {
+			for d, err := range p.walk {
 				if err != nil {
 					return 0, err
 				}

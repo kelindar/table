@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -74,16 +73,7 @@ func (s *local) read(key string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The directory lock prevents replacement between Stat and ReadFull.
-	info, err := f.Stat()
-	if err != nil {
-		return nil, errors.Join(err, f.Close())
-	}
-	if info.Size() > s.limit || int64(int(info.Size())) != info.Size() {
-		return nil, errors.Join(ErrTooLarge, f.Close())
-	}
-	data := make([]byte, info.Size())
-	_, err = io.ReadFull(f, data)
+	data, err := readBounded(f, s.limit)
 	return data, errors.Join(err, f.Close())
 }
 

@@ -192,3 +192,13 @@ func TestIntegerRow(t *testing.T) {
 		assert.False(t, row.Decode(fields, &got), row)
 	}
 }
+
+func TestObjectLen(t *testing.T) {
+	for doc, n := range map[string]int{
+		`{}`: 0, `{"a":"ok","b":2}`: 2, `{"a":[1, 2],"s":"a\"b"}`: 2,
+		`{"a":0,"a":1}`: -1, `{"a":1,"\u0061":2}`: -1, `{"x":1,}`: -1,
+		`{"x":01}`: -1, `{"x":"\uD800"}`: -1, `null`: -1, `[]`: -1,
+	} {
+		assert.Equal(t, n, ObjectLen([]byte(doc)), doc)
+	}
+}

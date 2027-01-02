@@ -8,15 +8,6 @@ import (
 	"os"
 )
 
-// NewSpill creates a private temporary file removed by the OS on exit.
-func NewSpill() (*os.File, error) {
-	f, err := openSpill()
-	if err != nil {
-		return nil, fmt.Errorf("table: create spill: %w", err)
-	}
-	return f, nil
-}
-
 // Mapping owns a read-only view of a finished spill until Close.
 type Mapping struct{ Data []byte }
 

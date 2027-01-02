@@ -141,18 +141,11 @@ func (t Store) publishShard(ctx context.Context, m *Manifest, end uint64, c code
 	if err := t.Validate(c, row.KeepFrames); err != nil {
 		return err
 	}
-	data, err := Pack(c, t.Fields, t.Limit)
+	head, err := t.writeRows(ctx, c)
 	if err != nil {
 		return err
 	}
-	id, err := identity.New()
-	if err != nil {
-		return err
-	}
-	if err := t.Create(ctx, id+".bin", data); err != nil {
-		return err
-	}
-	m.Shards = append(m.Shards, Shard{End: end, ID: id})
+	m.Shards = append(m.Shards, Shard{End: end, ID: head.ID})
 	return nil
 }
 
@@ -161,12 +154,16 @@ func (t Store) WriteManifest(ctx context.Context, m Manifest) (Pointer, error) {
 	if len(m.Shards) > 0 {
 		return t.Write(ctx, ManifestTag, m)
 	}
+	return t.writeRows(ctx, m.Meta)
+}
+
+func (t Store) writeRows(ctx context.Context, c codec.Checkpoint) (Pointer, error) {
 	id, err := identity.New()
 	head := Pointer{ID: id}
 	if err != nil {
 		return head, err
 	}
-	data, err := Pack(m.Meta, t.Fields, t.Limit)
+	data, err := Pack(c, t.Fields, t.Limit)
 	if err != nil {
 		return head, err
 	}

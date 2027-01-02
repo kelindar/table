@@ -84,29 +84,25 @@ func (s Store) ReadVersion(ctx context.Context, key string) ([]byte, string, err
 	if err != nil {
 		return nil, "", err
 	}
-	file, ok := f.(*s3.File)
-	if !ok {
-		return data, "", nil
+	if file, ok := f.(*s3.File); ok {
+		return data, file.ETag, nil
 	}
-	return data, file.Reader.ETag, nil
+	return data, "", nil
 }
 
+// Both backends provide a stable length, from S3 Content-Length or a
+// file opened under the directory lock. Allocate the exact size once.
 func readBounded(f fs.File, limit int64) ([]byte, error) {
 	info, err := f.Stat()
 	switch {
 	case err != nil:
 		return nil, err
-	case info.Size() > limit:
+	case info.Size() < 0 || info.Size() > min(limit, math.MaxInt):
 		return nil, ErrTooLarge
 	}
-	data, err := io.ReadAll(io.LimitReader(f, min(limit, math.MaxInt64-1)+1))
-	switch {
-	case err != nil:
-		return nil, err
-	case int64(len(data)) > limit:
-		return nil, ErrTooLarge
-	}
-	return data, nil
+	data := make([]byte, info.Size())
+	_, err = io.ReadFull(f, data)
+	return data, err
 }
 
 // List returns the objects under a prefix.

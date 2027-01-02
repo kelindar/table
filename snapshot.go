@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"os"
 	"runtime"
@@ -44,7 +45,7 @@ func (p *pageScan) capture(limit int, score rowScore) (_ *pageIterator, err erro
 			err = cmp.Or(err, b.spill.Close())
 		}
 	}()
-	for r, err := range p.rows() {
+	for r, err := range p.rows {
 		if err != nil {
 			return nil, err
 		}
@@ -142,11 +143,10 @@ func (b *snapshotBuffer) flush() error {
 		return nil
 	}
 	if b.spill == nil {
-		f, err := store.NewSpill()
-		if err != nil {
-			return err
+		var err error
+		if b.spill, err = store.NewSpill(); err != nil {
+			return fmt.Errorf("table: create spill: %w", err)
 		}
-		b.spill = f
 	}
 	n, err := b.spill.Write(b.sorted())
 	if err != nil {

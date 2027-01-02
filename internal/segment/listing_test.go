@@ -66,3 +66,11 @@ func FuzzObjectUnpack(f *testing.F) {
 		}
 	})
 }
+
+func TestListingOrder(t *testing.T) {
+	entries, err := fstest.MapFS{"second.bin": {}, "first.bin": {}, "c.bin/sub": {}, "ignore": {}}.ReadDir(".")
+	require.NoError(t, err)
+	names, err := Listing(nil).Unseen(t.Context(), append(entries, entries[1]), 0)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"first.bin", "second.bin"}, names)
+}

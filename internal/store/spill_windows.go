@@ -10,7 +10,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func openSpill() (*os.File, error) {
+// NewSpill creates private scratch storage removed by the OS on exit.
+func NewSpill() (*os.File, error) {
 	path := filepath.Join(os.TempDir(), "table-spill-"+rand.Text())
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {

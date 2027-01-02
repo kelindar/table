@@ -19,33 +19,40 @@ type State struct {
 // Unseen marks known segments and returns the names still to read.
 // A nil listing requests the complete, sorted set for checkpoint replay.
 func (l Listing) Unseen(ctx context.Context, entries []fs.DirEntry, generation uint64) ([]string, error) {
-	ordered := true
 	var names []string
 	if len(l) == 0 {
 		names = make([]string, 0, len(entries))
 	}
-	for _, entry := range entries {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+	ordered := true
+	var prev string
+	for i, entry := range entries {
+		switch {
+		case i%256 == 0 && ctx.Err() != nil:
+			return nil, ctx.Err()
+		case entry.IsDir():
+			continue
 		}
 		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".bin") {
+		if !strings.HasSuffix(name, ".bin") {
 			continue
 		}
-		if l == nil {
-			ordered = ordered && (len(names) == 0 || names[len(names)-1] < name)
-		} else if state, ok := l[name]; ok {
-			state.Generation = generation
-			l[name] = state
-			continue
+		if len(l) > 0 {
+			if state, ok := l[name]; ok {
+				state.Generation = generation
+				l[name] = state
+				continue
+			}
+		} else if name <= prev {
+			ordered = false
 		}
+		prev = name
 		names = append(names, name)
 	}
 	if !ordered {
 		slices.Sort(names)
 		names = slices.Compact(names)
 	}
-	return names, nil
+	return names, ctx.Err()
 }
 
 // Sweep forgets missing segments after a full scan and counts those held by pins.

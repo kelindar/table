@@ -9,7 +9,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func openSpill() (*os.File, error) {
+// NewSpill creates private scratch storage removed by the OS on exit.
+func NewSpill() (*os.File, error) {
 	f, err := os.CreateTemp("", "table-spill-*")
 	if err != nil {
 		return nil, err

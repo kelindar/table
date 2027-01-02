@@ -18,67 +18,10 @@ func (s Store) Build(ctx context.Context, previous, next Manifest, names []strin
 	if len(previous.Meta.Coverage) > 0 {
 		names = ExcludeNames(slices.Clone(names), previous.Meta.Coverage)
 	}
-	if s.Paged {
-		return s.buildPaged(ctx, previous, next, names, reader)
+	b := builder{Store: s, reader: reader, previous: previous, next: &next}
+	if !s.Paged {
+		return b.resident(ctx, names)
 	}
-	// Load only ranges touched by new durable mutations. An empty table
-	// and a legacy checkpoint both start with one full-range partition.
-	inline := len(previous.Shards) == 0
-	if inline {
-		previous.Shards = []Shard{{End: ^uint64(0)}}
-	}
-	dirty := make([]map[string]codec.Record, len(previous.Shards))
-	dirty[0] = previous.Meta.Records
-	for batch := range slices.Chunk(names, store.MaxShardReads) {
-		segments, err := store.ReadBatch(ctx, len(batch), func(ctx context.Context, i int) (segment.Segment[row.Mutation], error) {
-			return reader.Read(ctx, batch[i])
-		})
-		if err != nil {
-			return nil, err
-		}
-		for _, seg := range segments {
-			if err := s.replaySegment(ctx, previous, &next, dirty, seg); err != nil {
-				return nil, err
-			}
-		}
-	}
-	for i, part := range previous.Shards {
-		if dirty[i] == nil {
-			next.Shards = append(next.Shards, part)
-			continue
-		}
-		Frame(dirty[i])
-		if err := s.WriteShard(ctx, &next, part.End, dirty[i], inline); err != nil {
-			return nil, err
-		}
-	}
-	return &next, nil
-}
-
-// Load each affected shard once, leaving untouched ranges for reuse.
-func (s Store) replaySegment(ctx context.Context, previous Manifest, next *Manifest, dirty []map[string]codec.Record, seg segment.Segment[row.Mutation]) error {
-	var err error
-	batch := row.Replay{Clock: next.Meta.MaxClock}
-	for _, m := range seg.Mutations {
-		i := Index(previous.Shards, m.ID)
-		if dirty[i] == nil {
-			dirty[i], err = s.ReadShard(ctx, previous, i, row.KeepFrames)
-			if err != nil {
-				return err
-			}
-		}
-		if err := m.Apply(dirty[i], s.Fields, &batch); err != nil {
-			return fmt.Errorf("table: apply segment %q for checkpoint: %w", seg.ID+".bin", err)
-		}
-	}
-	next.Meta.MaxClock = batch.Clock
-	return nil
-}
-
-// buildPaged rewrites one dirty shard at a time. It has the same publication
-// contract as Build, but rereads segments instead of retaining all dirty rows.
-func (s Store) buildPaged(ctx context.Context, previous, next Manifest, names []string, reader segment.Reader) (*Manifest, error) {
-	b := pagedBuild{Store: s, reader: reader, previous: previous, next: &next}
 	dirty, err := previous.Route(ctx, reader, names)
 	if err != nil {
 		return nil, err
@@ -86,20 +29,67 @@ func (s Store) buildPaged(ctx context.Context, previous, next Manifest, names []
 	for i, parts := range dirty {
 		if len(parts) == 0 && len(previous.Shards) > 0 {
 			next.Shards = append(next.Shards, previous.Shards[i])
-			continue
-		}
-		if err := b.write(ctx, previous.Span(i), parts); err != nil {
+		} else if err := b.writeRange(ctx, previous.Span(i), parts); err != nil {
 			return nil, err
 		}
 	}
 	return &next, nil
 }
 
-type pagedBuild struct {
+type builder struct {
 	Store
 	reader   segment.Reader
 	previous Manifest
 	next     *Manifest
+}
+
+// Resident builds apply each segment once, even when it spans many shards.
+func (b *builder) resident(ctx context.Context, names []string) (*Manifest, error) {
+	dirty := make([]map[string]codec.Record, max(1, len(b.previous.Shards)))
+	dirty[0] = b.previous.Meta.Records
+	for chunk := range slices.Chunk(names, store.MaxShardReads) {
+		segments, err := store.ReadBatch(ctx, len(chunk), func(ctx context.Context, i int) (segment.Segment[row.Mutation], error) {
+			return b.reader.Read(ctx, chunk[i])
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, seg := range segments {
+			if err := b.apply(ctx, dirty, seg); err != nil {
+				return nil, err
+			}
+		}
+	}
+	for i, records := range dirty {
+		if records == nil && len(b.previous.Shards) > 0 {
+			b.next.Shards = append(b.next.Shards, b.previous.Shards[i])
+			continue
+		}
+		Frame(records)
+		if err := b.WriteShard(ctx, b.next, b.previous.Span(i).High, records, len(b.previous.Shards) == 0); err != nil {
+			return nil, err
+		}
+	}
+	return b.next, nil
+}
+
+func (b *builder) apply(ctx context.Context, dirty []map[string]codec.Record, seg segment.Segment[row.Mutation]) error {
+	batch := row.Replay{Clock: b.next.Meta.MaxClock}
+	for _, m := range seg.Mutations {
+		i := Index(b.previous.Shards, m.ID)
+		if dirty[i] == nil {
+			records, err := b.ReadRange(ctx, Pointer{ID: b.next.ParentID}, b.previous, b.previous.Span(i))
+			if err != nil {
+				return err
+			}
+			dirty[i] = records
+		}
+		if err := m.Apply(dirty[i], b.Fields, &batch); err != nil {
+			return fmt.Errorf("table: apply segment %q for checkpoint: %w", seg.ID+".bin", err)
+		}
+	}
+	b.next.Meta.MaxClock = batch.Clock
+	return nil
 }
 
 // Route groups segment names by touched shard in replay order. A single
@@ -124,7 +114,7 @@ func (m Manifest) Route(ctx context.Context, reader segment.Reader, pending []st
 	return dirty, nil
 }
 
-func (b *pagedBuild) write(ctx context.Context, span Range, names []string) error {
+func (b *builder) writeRange(ctx context.Context, span Range, names []string) error {
 	inline := len(b.previous.Shards) == 0 && span == b.previous.Span(0)
 	records, err := b.ReadRange(ctx, Pointer{ID: b.next.ParentID}, b.previous, span)
 	if err != nil {
@@ -137,10 +127,10 @@ func (b *pagedBuild) write(ctx context.Context, span Range, names []string) erro
 		return err
 	case split:
 		left, right := span.Split()
-		if err := b.write(ctx, left, names); err != nil {
+		if err := b.writeRange(ctx, left, names); err != nil {
 			return err
 		}
-		return b.write(ctx, right, names)
+		return b.writeRange(ctx, right, names)
 	case clock.Newer(b.next.Meta.MaxClock):
 		b.next.Meta.MaxClock = clock
 	}
