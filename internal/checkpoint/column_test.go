@@ -28,7 +28,7 @@ func TestPackLimit(t *testing.T) {
 	}
 	packed, err := Pack(c, defs, Target)
 	require.NoError(t, err)
-	loaded, err := UnpackColumns(packed, defs, 0, 0)
+	loaded, err := Store{Fields: defs, Hash: 0}.UnpackColumns(packed)
 	require.NoError(t, err)
 
 	// A smaller budget must materialize the sealed records for row encoding.
@@ -105,7 +105,7 @@ func TestColumnCorruption(t *testing.T) {
 		data, err := codec.Pack(ObjectColumns, raw)
 		require.NoError(t, err)
 		for _, b := range [][]byte{data, data[:len(data)-1]} {
-			_, err = UnpackColumns(b, defs, 0, 0)
+			_, err = Store{Fields: defs, Hash: 0}.UnpackColumns(b)
 			require.ErrorIs(t, err, ErrInvalidSegment)
 		}
 	}
@@ -124,12 +124,12 @@ func TestColumnWire(t *testing.T) {
 	got, err := PackColumns(c, defs)
 	require.NoError(t, err)
 	require.Equal(t, want, got)
-	loaded, err := UnpackColumns(want, defs, 0, 0)
+	loaded, err := Store{Fields: defs, Hash: 0}.UnpackColumns(want)
 	require.NoError(t, err)
 	got, err = PackColumns(loaded, defs)
 	require.NoError(t, err)
 	require.Equal(t, want, got)
-	_, err = UnpackColumns(want, defs, 1, 0)
+	_, err = Store{Fields: defs, Hash: 1}.UnpackColumns(want)
 	require.ErrorIs(t, err, ErrInvalidSegment)
 	_, err = PackColumns(codec.Checkpoint{}, defs)
 	require.ErrorIs(t, err, ErrInvalidSegment)

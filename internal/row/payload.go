@@ -192,7 +192,12 @@ func PatchJSON(raw []byte, field string, value schema.Cell) ([]byte, error) {
 	case value.Type == schema.JSON:
 		encoded = []byte(value.Text)
 	case value.Type == schema.Real || value.Type == schema.Dictionary:
-		encoded = strconv.AppendFloat(nil, value.Number, 'f', -1, 64)
+		var buf [32]byte
+		number := strconv.AppendFloat(buf[:0], value.Number, 'f', -1, 64)
+		if out := codec.PatchScalar(raw, field, codec.Borrow(number), ""); out != nil {
+			return out, nil
+		}
+		encoded = slices.Clone(number)
 	case value.Type.Binary():
 		encoded = simd.Base64JSON(value.Text)
 	default:

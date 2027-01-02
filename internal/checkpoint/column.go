@@ -1,20 +1,18 @@
 package checkpoint
 
 import (
+	"bytes"
 	"encoding/binary"
-	"encoding/json/jsontext"
 	"errors"
 	"maps"
 	"slices"
 
 	kbinary "github.com/kelindar/binary"
-	"github.com/kelindar/bitmap"
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/column"
 	"github.com/kelindar/table/internal/row"
 	"github.com/kelindar/table/internal/schema"
 	"github.com/kelindar/table/internal/store"
-	"github.com/tidwall/gjson"
 )
 
 // ObjectRows identifies a row checkpoint.
@@ -33,29 +31,18 @@ type columnCheckpoint struct {
 
 // PackColumns encodes a checkpoint with slots ordered by record ID.
 func PackColumns(c codec.Checkpoint, defs map[string]schema.Definition) ([]byte, error) {
-	ids := slices.Sorted(maps.Keys(c.Records))
-	b, err := row.BuildBlock(ids, c.Records, defs)
+	c.Slots = slices.AppendSeq(make([]string, 0, len(c.Records)), maps.Keys(c.Records))
+	slices.Sort(c.Slots)
+	b, err := row.BuildBlock(c.Slots, c.Records, defs)
 	if err != nil {
 		return nil, err
 	}
-	meta := c
-	meta.Records = make(map[string]codec.Record, len(ids))
-	slots := make([]byte, 8*len(ids))
-	for i, id := range ids {
-		r := c.Records[id]
-		size := uint32(len(r.Payload))
-		if r.Base != nil {
-			size = r.Base.FrameSize
-		}
-		r.Payload = slots[i*8 : i*8+8 : i*8+8]
-		binary.LittleEndian.PutUint32(r.Payload[4:], size)
-		binary.LittleEndian.PutUint32(r.Payload, uint32(i))
-		meta.Records[id] = r
-	}
-	raw, err := kbinary.Marshal(columnCheckpoint{Meta: meta, Block: *b})
-	if err != nil {
+	var buf bytes.Buffer
+	buf.Grow(len(c.Slots)*128 + len(b.Row.Data))
+	if err := kbinary.MarshalTo(columnCheckpoint{Meta: c, Block: *b}, &buf); err != nil {
 		return nil, err
 	}
+	raw := buf.Bytes()
 	if len(raw) > row.MaxBlockBytes {
 		return nil, store.ErrTooLarge
 	}
@@ -63,12 +50,13 @@ func PackColumns(c codec.Checkpoint, defs map[string]schema.Definition) ([]byte,
 }
 
 // UnpackColumns decodes and validates a column checkpoint.
-func UnpackColumns(data []byte, defs map[string]schema.Definition, hash uint64, maxValueBytes int) (codec.Checkpoint, error) {
+func (s Store) UnpackColumns(data []byte) (codec.Checkpoint, error) {
 	var page columnCheckpoint
 	if err := decodeColumns(data, &page); err != nil {
 		return codec.Checkpoint{}, err
 	}
-	if err := bindColumns(&page, defs, hash, maxValueBytes); err != nil {
+	page.Block.Paged = s.Paged
+	if err := bindColumns(&page, s.Fields, s.Hash, s.MaxValueBytes); err != nil {
 		return codec.Checkpoint{}, err
 	}
 	return page.Meta, nil
@@ -87,7 +75,6 @@ func bindColumns(page *columnCheckpoint, defs map[string]schema.Definition, hash
 		return err
 	}
 	b.Refs = make([]column.Ref, n)
-	var seen bitmap.Bitmap
 	values := 0
 	for _, col := range b.Fields {
 		values += col.Valid.Count()
@@ -97,10 +84,9 @@ func bindColumns(page *columnCheckpoint, defs map[string]schema.Definition, hash
 			return ErrInvalidSegment
 		}
 		slot := binary.LittleEndian.Uint32(r.Payload)
-		if slot >= uint32(n) || seen.Contains(slot) {
+		if slot >= uint32(n) || b.Refs[slot].Block != nil {
 			return ErrInvalidSegment
 		}
-		seen.Set(slot)
 		ref := &b.Refs[slot]
 		*ref = column.Ref{ID: id, Slot: slot, Block: b, FrameSize: binary.LittleEndian.Uint32(r.Payload[4:])}
 		count, err := checkSlot(ref, r.Fields, c.MaxClock, defs, maxValueBytes)
@@ -121,13 +107,7 @@ func bindColumns(page *columnCheckpoint, defs map[string]schema.Definition, hash
 func checkSlot(ref *column.Ref, stamps codec.Fields, clock codec.Stamp, defs map[string]schema.Definition, maxValueBytes int) (int, error) {
 	scalars := 0
 	if doc, ok := ref.Block.Row.At(ref.Slot); ok {
-		if jsontext.Value(doc).Kind() != '{' || !jsontext.Value(doc).IsValid() {
-			return 0, ErrInvalidSegment
-		}
-		gjson.Parse(codec.Borrow(doc)).ForEach(func(_, _ gjson.Result) bool {
-			scalars++
-			return true
-		})
+		scalars = codec.ObjectLen(doc)
 	}
 	count := 0
 	for name, s := range stamps.All {

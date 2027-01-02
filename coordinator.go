@@ -222,7 +222,7 @@ func (t *Table) finish(b *batch, err error) {
 		return
 	}
 	t.mu.Lock()
-	t.known[path.Base(b.key)] = segmentState{Generation: t.generation}
+	t.uploaded(b)
 	t.mu.Unlock()
 	t.pending -= len(b.items)
 	t.pendingBytes -= b.size
@@ -253,7 +253,7 @@ func (t *Table) drainReplay(ctx context.Context) error {
 		if err := t.store.storage.Write(ctx, b.key, b.data); err != nil {
 			return fmt.Errorf("table: drain WAL: %w", err)
 		}
-		t.known[path.Base(b.key)] = segmentState{Generation: t.generation}
+		t.uploaded(b)
 	}
 	t.store.releasePending(t.pending, t.pendingBytes)
 	t.batches, t.pending, t.pendingBytes = nil, 0, 0

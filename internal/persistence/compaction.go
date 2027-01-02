@@ -40,19 +40,28 @@ func (t Table[V]) CheckpointObjects(ctx context.Context) (*version.Retention[V],
 			continue
 		case err != nil:
 			return nil, err
-		case next == nil:
+		case next == nil && len(plan.Names) == 0:
 			return &plan, nil
 		}
-		if err := t.writeCurrent(ctx, &root, *next, plan.Names); err != nil {
+		if next != nil {
+			if err := t.writeCurrent(ctx, &root, *next, plan.Names); err != nil {
+				return nil, err
+			}
+			advanced, err := t.advance(ctx, etag, &root, *next, &plan)
+			if err != nil {
+				return nil, fmt.Errorf("table: advance checkpoint pointer: %w", err)
+			}
+			if !advanced {
+				continue
+			}
+		}
+		if err := plan.RetainScans(ctx, t.Reader.Objects, t.Key("scans"), t.Checkpoints()); err != nil {
 			return nil, err
 		}
-		advanced, err := t.advance(ctx, etag, &root, *next, &plan)
-		switch {
-		case err != nil:
-			return nil, fmt.Errorf("table: advance checkpoint pointer: %w", err)
-		case advanced:
-			return &plan, t.Parts().Collect(ctx, candidates, plan.Live, root.Head, next.Shards)
+		if next == nil {
+			return &plan, nil
 		}
+		return &plan, t.Parts().Collect(ctx, candidates, plan.Live, root.Head, next.Shards)
 	}
 }
 

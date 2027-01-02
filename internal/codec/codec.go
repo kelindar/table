@@ -41,6 +41,10 @@ func Size(value any) (int64, error) {
 
 // Pack encodes a value into an owned, checksummed KTBL object.
 func Pack(kind byte, value any) ([]byte, error) {
+	// Match the column packer's initial estimate for framed row checkpoints.
+	if c, ok := value.(Checkpoint); ok {
+		return PackSized(kind, value, min(len(c.Records), 1<<16)*128)
+	}
 	return PackSized(kind, value, 64)
 }
 

@@ -313,8 +313,8 @@ func (p *Plan) countAll() bool { return p.counts != nil && len(p.inputs) == 0 }
 
 // TextInput identifies an unfiltered scan of one stored text input.
 func (p *Plan) TextInput() string {
-	if len(p.keys) == 2 && p.countAll() && p.keys[0].Integer != nil && p.keys[0].Name != "" && p.keys[1].DirectText() {
-		return p.keys[1].Name
+	if n := len(p.keys); p.countAll() && (n == 1 || n == 2 && p.keys[0].Integer != nil && p.keys[0].Name != "") && p.keys[n-1].DirectText() {
+		return p.keys[n-1].Name
 	}
 	if len(p.inputs) == 1 && len(p.keys) == 0 && !p.filtered && p.inputs[0].DirectText() {
 		return p.inputs[0].Name

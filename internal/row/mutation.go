@@ -47,14 +47,30 @@ func (m *Mutation) Valid(defs map[string]schema.Definition, maxBytes int) bool {
 	return true
 }
 
-// Apply replays a durable mutation into a checkpoint.
-func (m Mutation) Apply(records map[string]codec.Record, defs map[string]schema.Definition, layouts *codec.Layouts) error {
-	r := records[m.ID]
+// Replay tracks the newest stamp and estimated growth of a checkpoint batch.
+type Replay struct {
+	Clock   codec.Stamp
+	Growth  int64
+	layouts codec.Layouts
+}
+
+// Apply merges one durable edit and accounts for its effect on the batch.
+func (m Mutation) Apply(records map[string]codec.Record, defs map[string]schema.Definition, batch *Replay) error {
+	r, ok := records[m.ID]
 	payload, changed, err := m.Prepare(r, defs, KeepFrames)
-	if err != nil || !changed {
+	if err != nil {
 		return err
 	}
-	records[m.ID] = m.Install(r, payload, layouts)
+	if m.Stamp.Newer(batch.Clock) {
+		batch.Clock = m.Stamp
+	}
+	if changed {
+		records[m.ID] = m.Install(r, payload, &batch.layouts)
+		batch.Growth += int64(len(payload) - len(r.Payload))
+		if !ok {
+			batch.Growth += int64(len(m.ID)) + 128
+		}
+	}
 	return nil
 }
 

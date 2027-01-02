@@ -19,31 +19,49 @@ import (
 
 // Each scans a consistent local view in unspecified order. Callbacks run
 // without table locks. Use Clone to keep a row beyond the range body.
+// Paged scans may use temporary disk space before yielding the first row.
 // Cancellation or load failure yields one zero Row and the error.
 func (t *Table) Each(ctx context.Context) iter.Seq2[Row, error] {
 	return func(yield func(Row, error) bool) {
+		if t.pages != nil {
+			t.eachPage(ctx, nil, yield)
+			return
+		}
 		s, err := t.scan(ctx, 0)
 		if err != nil {
 			yield(Row{}, err)
 			return
 		}
-		s.each(ctx, yield)
+		s.each(ctx, nil, yield)
 	}
 }
 
-func (s *scan) each(ctx context.Context, yield func(Row, error) bool) {
-	row := s.table.row("", nil)
-	for s.advance(&row) {
-		if ctx.Err() != nil {
-			break
+// Both resident views and loaded shards use the same mask and delta cursor.
+func (s *scan) each(ctx context.Context, q *scalarQuery, yield func(Row, error) bool) bool {
+	if q != nil && q.filters != nil {
+		s.Filters = q.filters
+	}
+	r := s.table.row("", nil)
+	for s.advance(&r) && ctx.Err() == nil {
+		// Boolean masks already selected the matching column slots.
+		if q != nil && (q.filters == nil || s.Page >= len(s.Pages)) {
+			switch ok, err := q.accept(r); {
+			case err != nil:
+				yield(Row{}, err)
+				return false
+			case !ok:
+				continue
+			}
 		}
-		if !yield(row, nil) {
-			return
+		if !yield(r, nil) {
+			return false
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		yield(Row{}, err)
+		return false
 	}
+	return true
 }
 
 // A full SQL scan advances the reader in place. The pooled cursor keeps
@@ -72,8 +90,11 @@ func (t *Table) directCursor(q *column.Seek, reader *RowReader) (func(), error) 
 	q.NextDirect = c.next
 	if q.Limit == 0 && len(s.Filters) == 0 {
 		q.Cache = s.scanCache
-		if name := q.AggregateText; name != "" && reader.row.schema[name].Kind == schema.Text {
-			return c.textCursor(q, name), nil
+		if name := q.AggregateText; name != "" {
+			d := reader.row.schema[name]
+			if d.Kind == schema.Text || d.Kind == schema.Dictionary {
+				return c.textCursor(q, name, d.IDs), nil
+			}
 		}
 	}
 	return c.release, nil
@@ -81,6 +102,7 @@ func (t *Table) directCursor(q *column.Seek, reader *RowReader) (func(), error) 
 
 type scanText struct {
 	name, value string
+	ids         map[string]int
 	valid       bool
 	col         *column.Text
 	i           uint32
@@ -92,7 +114,7 @@ const textSlotBytes = (8 << 20) + 4_000_000 // Payload and uint32 offsets.
 // Only build on a repeated scan of the same field. Reserve at most two
 // slots per snapshot. A nil entry means busy or over budget, so competing
 // scans never wait for a build.
-func (c *directCursor) textCursor(q *column.Seek, name string) func() {
+func (c *directCursor) textCursor(q *column.Seek, name string, ids map[string]int) func() {
 	cache := c.scanCache
 	if cache.Rows < 512 || cache.Rows > textSlotBytes/4 || !cache.Mu.TryLock() {
 		return c.release
@@ -108,7 +130,7 @@ func (c *directCursor) textCursor(q *column.Seek, name string) func() {
 	if col == nil {
 		return c.release
 	}
-	t := scanText{name: name, col: col, building: col.Ends == nil}
+	t := scanText{name: name, ids: ids, col: col, building: col.Ends == nil}
 	if t.building {
 		cache.Text[name] = nil
 		col.Ends = make([]uint32, 0, cache.Rows)
@@ -224,15 +246,23 @@ func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Mat
 			yield(Match{}, invalidField(field))
 			return
 		}
-		s, err := t.scan(ctx, 0)
-		switch {
-		case err != nil:
-			yield(Match{}, err)
+		if t.pages != nil {
+			if match == nil {
+				t.pageVectors(ctx, field, d, vector, yield)
+			} else {
+				q := newScalarQuery(field, d, match)
+				t.eachPage(ctx, &q, func(r Row, err error) bool { return yield(Match{Row: r}, err) })
+			}
 			return
-		case match == nil:
+		}
+		s, err := t.scan(ctx, 0)
+		if err == nil {
+			if match != nil {
+				q := newScalarQuery(field, d, match)
+				s.each(ctx, &q, func(r Row, err error) bool { return yield(Match{Row: r}, err) })
+				return
+			}
 			err = s.findVector(ctx, field, d, vector, yield)
-		default:
-			err = s.findScalar(ctx, field, d, match, yield)
 		}
 		if err != nil {
 			yield(Match{}, err)
@@ -257,36 +287,30 @@ func (s *scan) findVector(ctx context.Context, field string, d definition, vecto
 	return nil
 }
 
-func (s *scan) findScalar(ctx context.Context, field string, d definition, match func(cell) bool, yield func(Match, error) bool) error {
-	var buf row.Buffer
+type scalarQuery struct {
+	field   string
+	d       definition
+	match   func(cell) bool
+	buf     row.Buffer
+	filters []column.Filter
+}
+
+// Lookups may unpack into the query's scratch buffer. Keep the yielded row independent.
+func (q *scalarQuery) accept(r Row) (bool, error) {
+	value, _, err := r.lookup(q.field, q.d, &q.buf)
+	return value.Type != 0 && q.match(value), err
+}
+
+func newScalarQuery(field string, d definition, match func(cell) bool) scalarQuery {
+	q := scalarQuery{field: field, d: d, match: match}
 	if d.Kind == schema.Boolean {
 		f := column.Filter{Name: field}
 		if match(cell{Type: schema.Boolean, Integer: 1}) {
 			f.Bit = 1
 		}
-		s.Filters = []column.Filter{f}
+		q.filters = []column.Filter{f}
 	}
-	row := s.table.row("", nil)
-	for s.advance(&row) {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		// Boolean pages already applied the filter to the visibility mask.
-		if d.Kind != schema.Boolean || s.Page >= len(s.Pages) {
-			view := row
-			value, _, err := view.lookup(field, d, &buf)
-			switch {
-			case err != nil:
-				return err
-			case value.Type == 0 || !match(value):
-				continue
-			}
-		}
-		if !yield(Match{Row: row}, nil) {
-			return nil
-		}
-	}
-	return ctx.Err()
+	return q
 }
 
 func (s *scan) vectorHits(ctx context.Context, field string, d definition, q simd.Cosine) ([]order.Entry[float32], error) {

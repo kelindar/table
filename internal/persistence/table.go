@@ -15,6 +15,7 @@ import (
 // Validation and Mu are optional and must be supplied together.
 type Table[V ~uint64] struct {
 	Reader      segment.Reader
+	Paged       bool // Build checkpoints one hash range at a time.
 	Limit       int64
 	MaxRowBytes int64
 	Validation  *version.Validation[V]
@@ -33,7 +34,7 @@ func (t Table[V]) Parts() checkpoint.Parts {
 
 // Checkpoints binds the current schema and size limits to checkpoint storage.
 func (t Table[V]) Checkpoints() checkpoint.Store {
-	return checkpoint.Store{Parts: t.Parts(), Fields: t.Reader.Fields, Hash: t.Reader.Hash, MaxRowBytes: t.MaxRowBytes, MaxValueBytes: t.Reader.MaxValueBytes}
+	return checkpoint.Store{Paged: t.Paged, Parts: t.Parts(), Fields: t.Reader.Fields, Hash: t.Reader.Hash, MaxRowBytes: t.MaxRowBytes, MaxValueBytes: t.Reader.MaxValueBytes}
 }
 
 // ReadRoot returns the published root and its conditional write token.

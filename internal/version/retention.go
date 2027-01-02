@@ -43,13 +43,15 @@ func (plan *Retention[V]) Begin(index checkpoint.Pointer) {
 	plan.Live = make(map[string]int)
 	plan.held = nil
 	if index.ID != "" {
-		plan.held = make(map[string]bool)
 		plan.Live[index.ID] = int(index.Parts)
 	}
 }
 
 // Mark retains the generation and queues unseen manifests for shard discovery.
-func (plan Retention[V]) Mark(heads []checkpoint.Pointer, p Generation, prefix []string) []checkpoint.Pointer {
+func (plan *Retention[V]) Mark(heads []checkpoint.Pointer, p Generation, prefix []string) []checkpoint.Pointer {
+	if plan.held == nil {
+		plan.held = make(map[string]bool)
+	}
 	for _, name := range prefix {
 		plan.held[name] = true
 	}

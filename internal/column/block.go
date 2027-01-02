@@ -32,6 +32,7 @@ type Order struct {
 // Seek carries an exact SQL range or a full scan (empty Field) to a cursor. Missing values
 // never match a range. A bound may include the row ID for keyset pages.
 type Seek struct {
+	ScanError     error // Deferred I/O failure from a paged scan.
 	Cache         *ScanCache
 	AggregateText string
 	context.Context
@@ -76,6 +77,7 @@ type Bound struct {
 // Block stores scalars in the built-in _row column and extracts blobs and
 // vectors into Fields. A user field called _row remains unambiguous.
 type Block struct {
+	Paged bool `binary:"-"` // Detach retained rows from evictable pages.
 	// Compact blocks in a resident view store fixed-width IDs back to back.
 	IDWidth int                `binary:"-"`
 	IDs     string             `binary:"-"`

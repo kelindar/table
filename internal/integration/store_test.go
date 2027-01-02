@@ -16,6 +16,7 @@ import (
 	"time"
 
 	api "github.com/kelindar/table"
+	"github.com/kelindar/table/sql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -484,11 +485,16 @@ func TestMemoryIsolation(t *testing.T) {
 }
 
 func TestFileWriters(t *testing.T) {
+	t.Run("resident", func(t *testing.T) { testFileWriters(t, 0) })
+	t.Run("paged", func(t *testing.T) { testFileWriters(t, 1<<20) })
+}
+
+func testFileWriters(t *testing.T, budget int64) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	location := fileLocation(t.TempDir())
-	first := mustStore(t, location, api.WithFlushInterval(time.Millisecond))
-	second := mustStore(t, location, api.WithFlushInterval(time.Millisecond))
+	first := mustStore(t, location, api.WithFlushInterval(time.Millisecond), api.WithMaxMemory(budget))
+	second := mustStore(t, location, api.WithFlushInterval(time.Millisecond), api.WithMaxMemory(budget))
 	tables := []*api.Table{mustOpen(ctx, t, first, "items", testSchema()), mustOpen(ctx, t, second, "items", nil)}
 	const count = 64
 	var writers sync.WaitGroup
@@ -515,12 +521,127 @@ func TestFileWriters(t *testing.T) {
 	}
 }
 
+func seedPages(t *testing.T, location string) {
+	t.Helper()
+	ctx := t.Context()
+	seed := mustStore(t, location)
+	schema := testSchema()
+	schema["active"] = booleanType
+	items := mustOpen(ctx, t, seed, "items", schema)
+	for i, name := range []string{"a", "b", "a", "b"} {
+		writeValues(ctx, t, items, strconv.Itoa(i), map[string]any{
+			nameField: name, scoreField: i + 1, "active": i != 3,
+		})
+	}
+	require.NoError(t, seed.Close(ctx))
+}
+
+func TestPagedQueries(t *testing.T) {
+	ctx := t.Context()
+	location := fileLocation(t.TempDir())
+	seedPages(t, location)
+
+	writer := mustStore(t, location, api.WithRefreshInterval(time.Hour))
+	defer func() { assert.NoError(t, writer.Close(ctx)) }()
+	live := mustOpen(ctx, t, writer, "items", nil)
+	writeValues(ctx, t, live, "0", map[string]any{scoreField: 7})
+	require.NoError(t, writer.Flush(ctx))
+
+	reader := mustStore(t, location, api.WithMaxMemory(1<<20), api.WithRefreshInterval(time.Hour))
+	defer func() { assert.NoError(t, reader.Close(ctx)) }()
+	view := mustOpen(ctx, t, reader, "items", nil)
+	db := sql.Open(reader)
+	defer func() { assert.NoError(t, db.Close()) }()
+	t.Run("concurrent aggregation", func(t *testing.T) {
+		var readers sync.WaitGroup
+		for range 8 {
+			readers.Go(func() {
+				var count, sum int
+				err := db.QueryRowContext(ctx, "SELECT COUNT(*), SUM(score) FROM items").Scan(&count, &sum)
+				assert.NoError(t, err)
+				assert.Equal(t, 4, count)
+				assert.Equal(t, 16, sum)
+			})
+		}
+		readers.Wait()
+	})
+	var name string
+	var score int
+	const projection = "SELECT name, score FROM items WHERE active = TRUE AND score > 2 ORDER BY score DESC LIMIT 1"
+	require.NoError(t, db.QueryRowContext(ctx, projection).Scan(&name, &score))
+	assert.Equal(t, "a", name)
+	assert.Equal(t, 7, score)
+	const grouped = "SELECT name, SUM(score) FROM items GROUP BY name ORDER BY SUM(score) DESC LIMIT 1"
+	require.NoError(t, db.QueryRowContext(ctx, grouped).Scan(&name, &score))
+	assert.Equal(t, "a", name)
+	assert.Equal(t, 10, score)
+
+	writeValues(ctx, t, live, "0", map[string]any{scoreField: 2})
+	require.NoError(t, writer.Flush(ctx))
+	require.NoError(t, view.Refresh(ctx))
+	row := mustRead(ctx, t, view, "0")
+	value, ok := row.Get[int](scoreField)
+	assert.True(t, ok)
+	assert.Equal(t, 2, value)
+	require.NoError(t, db.QueryRowContext(ctx, projection).Scan(&name, &score))
+	assert.Equal(t, 3, score)
+}
+
+func TestPagedWrites(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	location := fileLocation(t.TempDir())
+	seedPages(t, location)
+	opts := []api.Option{api.WithMaxMemory(1 << 20), api.WithRefreshInterval(50 * time.Millisecond)}
+	first := mustStore(t, location, append(opts, api.WithFlushInterval(time.Hour))...)
+	defer func() { assert.NoError(t, first.Close(ctx)) }()
+	second := mustStore(t, location, append(opts, api.WithFlushInterval(time.Millisecond))...)
+	defer func() { assert.NoError(t, second.Close(ctx)) }()
+	left := mustOpen(ctx, t, first, "items", nil)
+	right := mustOpen(ctx, t, second, "items", nil)
+	db := sql.Open(second)
+	defer func() { assert.NoError(t, db.Close()) }()
+
+	_, update := writeValues(ctx, t, left, "0", map[string]any{scoreField: 9})
+	row := mustRead(ctx, t, left, "0")
+	score, ok := row.Get[int](scoreField)
+	require.True(t, ok)
+	require.Equal(t, 9, score)
+	deleted := left.Delete(ctx, "0")
+	_, err := left.Read(ctx, "0")
+	require.ErrorIs(t, err, api.ErrNotFound)
+	restored := left.Restore(ctx, "0")
+	mustRead(ctx, t, left, "0")
+
+	// A refresh must merge the remote field without losing pending local edits.
+	_, err = db.ExecContext(ctx, "UPDATE items SET name = 'remote' WHERE score = 1")
+	require.NoError(t, err)
+	merged := func(items *api.Table) bool {
+		row, err := items.Read(ctx, "0")
+		name, _ := row.Get[string](nameField)
+		score, _ := row.Get[int](scoreField)
+		return err == nil && name == "remote" && score == 9
+	}
+	require.Eventually(t, func() bool { return merged(left) }, 3*time.Second, 10*time.Millisecond)
+	require.Positive(t, left.Stats().PendingWrites)
+	require.NoError(t, first.Flush(ctx))
+	for _, receipt := range []api.Receipt{update, deleted, restored} {
+		require.NoError(t, receipt.Wait())
+	}
+	require.Eventually(t, func() bool { return merged(right) }, 3*time.Second, 10*time.Millisecond)
+}
+
 func TestFileRecovery(t *testing.T) {
+	t.Run("resident", func(t *testing.T) { testFileRecovery(t, 0) })
+	t.Run("paged", func(t *testing.T) { testFileRecovery(t, 1<<20) })
+}
+
+func testFileRecovery(t *testing.T, budget int64) {
 	const crashExit = 17
 	const pending, flushed = "pending", "flushed"
 	ctx := t.Context()
 	if root := os.Getenv("TABLE_CRASH_ROOT"); root != "" {
-		store := mustStore(t, fileLocation(filepath.Join(root, "db")),
+		store := mustStore(t, fileLocation(filepath.Join(root, "db")), api.WithMaxMemory(budget),
 			api.WithWAL(filepath.Join(root, "wal")), api.WithFlushInterval(time.Hour))
 		items := mustOpen(ctx, t, store, "items", testSchema())
 		edit := func(row *api.Row) error { return row.Set(nameField, "book") }
@@ -536,7 +657,7 @@ func TestFileRecovery(t *testing.T) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	root := t.TempDir()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFileRecovery$")
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$")
 	cmd.Env = append(os.Environ(), "TABLE_CRASH_ROOT="+root)
 	output, err := cmd.CombinedOutput()
 	var exit *exec.ExitError
@@ -552,7 +673,7 @@ func TestFileRecovery(t *testing.T) {
 	assert.ErrorIs(t, err, api.ErrNotFound)
 	require.NoError(t, disk.Close(ctx))
 
-	recovered := mustStore(t, location, api.WithWAL(filepath.Join(root, "wal")))
+	recovered := mustStore(t, location, api.WithMaxMemory(budget), api.WithWAL(filepath.Join(root, "wal")))
 	defer func() { assert.NoError(t, recovered.Close(ctx)) }()
 	items = mustOpen(ctx, t, recovered, "items", nil)
 	for _, id := range []string{flushed, pending} {
@@ -560,5 +681,30 @@ func TestFileRecovery(t *testing.T) {
 		name, ok := row.Get[string](nameField)
 		assert.True(t, ok)
 		assert.Equal(t, "book", name)
+	}
+}
+
+func TestPageErrors(t *testing.T) {
+	ctx := t.Context()
+	server, bucket := testBucket(t)
+	const location = "s3://table-test/page-errors"
+	writer := mustStore(t, location, api.WithBucket(bucket))
+	live := mustOpen(ctx, t, writer, "items", testSchema())
+	writeValues(ctx, t, live, "id", map[string]any{scoreField: 1})
+	require.NoError(t, writer.Close(ctx))
+	reader := mustStore(t, location, api.WithBucket(bucket), api.WithMaxMemory(1024))
+	defer func() { assert.NoError(t, reader.Close(ctx)) }()
+	items := mustOpen(ctx, t, reader, "items", nil)
+	db := sql.Open(reader)
+	defer func() { assert.NoError(t, db.Close()) }()
+	keys := server.ListObjects("page-errors/tables/items/checkpoints/")
+	require.Len(t, keys, 1)
+	require.True(t, server.DeleteObject(keys[0]))
+	_, err := items.Read(ctx, "id")
+	require.Error(t, err)
+	assert.False(t, api.IsNotFound(err))
+	for _, q := range []string{"SELECT score FROM items", "SELECT SUM(score) FROM items", "SELECT COUNT(*) FROM items"} {
+		var n int
+		assert.ErrorContains(t, db.QueryRowContext(ctx, q).Scan(&n), "checkpoint")
 	}
 }

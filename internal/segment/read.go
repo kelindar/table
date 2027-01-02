@@ -3,7 +3,6 @@ package segment
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/kelindar/table/internal/codec"
@@ -49,27 +48,5 @@ func (r Reader) Names(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	names := make([]string, 0, len(entries))
-	ordered := true
-	for _, entry := range entries {
-		switch err := ctx.Err(); {
-		case err != nil:
-			return nil, err
-		case entry.IsDir():
-			continue
-		}
-		name := entry.Name()
-		if !strings.HasSuffix(name, ".bin") {
-			continue
-		}
-		if n := len(names); n > 0 && names[n-1] >= name {
-			ordered = false
-		}
-		names = append(names, name)
-	}
-	if ordered {
-		return names, nil
-	}
-	slices.Sort(names)
-	return slices.Compact(names), nil
+	return Listing(nil).Unseen(ctx, entries, 0)
 }

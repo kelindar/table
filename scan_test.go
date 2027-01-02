@@ -170,6 +170,37 @@ func checkTextScan(t *testing.T, q *column.Seek, r *RowReader) {
 	require.Equal(t, 1024, n)
 }
 
+func TestDictionaryCursor(t *testing.T) {
+	items := benchmarkReadTable()
+	items.fields = mustFields(Schema{nameField: "TEXT IN ('open','closed')"})
+	for id, r := range items.records {
+		r.Payload = []byte(`{"name":1}`)
+		if id == indexedRowID {
+			r.Payload = []byte(`{}`)
+		}
+		items.records[id] = r
+	}
+	items.initColumns()
+	for range 3 {
+		r := new(RowReader)
+		q := &column.Seek{Context: t.Context(), Reader: r, AggregateText: nameField}
+		_, finish, err := items.Cursor(q)
+		require.NoError(t, err)
+		for q.NextDirect() {
+			v, key, ok := r.BorrowTextKey(nameField)
+			if r.ID() == indexedRowID {
+				require.False(t, ok)
+				require.Zero(t, key)
+				continue
+			}
+			require.True(t, ok)
+			require.Equal(t, "closed", v)
+			require.EqualValues(t, 2, key)
+		}
+		finish()
+	}
+}
+
 func TestTextCapacity(t *testing.T) {
 	cache := &column.ScanCache{Rows: 1_000_000, Text: map[string]*column.Text{"first": nil, "nextColumn": nil}}
 	require.Equal(t, 8<<20, textCapacity(cache))

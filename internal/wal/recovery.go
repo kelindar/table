@@ -38,7 +38,7 @@ type Recovery struct {
 
 // Prepare validates a record before looking up its row. Obsolete records
 // require no upload and are exempt from the current pending and batch limits.
-func (r Recovery) Prepare(payload []byte, record func(string) codec.Record) (Write, bool, error) {
+func (r Recovery) Prepare(payload []byte, record func(string) (codec.Record, error)) (Write, bool, error) {
 	var m row.Mutation
 	if err := codec.Unpack(codec.MutationKind, payload, &m); err != nil {
 		return Write{}, false, fmt.Errorf("table: decode WAL record: %w", err)
@@ -46,7 +46,11 @@ func (r Recovery) Prepare(payload []byte, record func(string) codec.Record) (Wri
 	if !m.Valid(r.Fields, r.MaxValueBytes) {
 		return Write{}, false, fmt.Errorf("table: validate WAL record: %w", row.ErrInvalidSegment)
 	}
-	data, changed, err := m.Prepare(record(m.ID), r.Fields, row.CacheRows)
+	current, err := record(m.ID)
+	if err != nil {
+		return Write{}, false, err
+	}
+	data, changed, err := m.Prepare(current, r.Fields, row.CacheRows)
 	if err != nil || !changed {
 		return Write{}, false, err
 	}

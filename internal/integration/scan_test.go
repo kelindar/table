@@ -92,6 +92,11 @@ func TestFind(t *testing.T) {
 	s, items = open()
 	t.Run("reopened", check)
 	require.NoError(t, s.Close(ctx))
+	s = mustStore(t, "s3://table-test/find", api.WithBucket(bucket), api.WithMaxMemory(1024))
+	items = mustOpen(ctx, t, s, "items", nil)
+	t.Run("paged", check)
+	t.Run("paged stop", func(t *testing.T) { checkFindStop(t, items) })
+	require.NoError(t, s.Close(ctx))
 }
 
 type testEmbedder func(context.Context, string) ([]float32, error)

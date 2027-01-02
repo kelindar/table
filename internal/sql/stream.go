@@ -137,6 +137,9 @@ func (s *rowStream) NextRow() error {
 		case err != nil:
 			return Failure("execution", err)
 		case !s.next():
+			if s.request.ScanError != nil {
+				return Failure("execution", s.request.ScanError)
+			}
 			return io.EOF
 		case s.match != nil || s.meter != nil:
 			matched, err := s.accept(nil)
@@ -220,41 +223,16 @@ func planScan(fields []record.Expression, key string) (p scanPlan) {
 	return p
 }
 
-// Check the sign as well as the round trip. A negative int64 can round
-// trip through uint64. Let database/sql report all conversion errors.
-func storeInteger[T int | int8 | int16 | int32 | uint | uint8 | uint16 | uint32 | uint64](ptr *T, v int64) bool {
-	n := T(v)
-	if ptr == nil || int64(n) != v || v < 0 && n >= 0 {
-		return false
-	}
-	*ptr = n
-	return true
-}
-
+// Leave named types to database/sql so custom Scanners still run.
 func scanIntegerValue(dest any, v int64) bool {
-	if ptr, ok := dest.(*int64); ok && ptr != nil {
-		*ptr = v
-		return true
-	}
 	switch ptr := dest.(type) {
-	case *int:
-		return storeInteger(ptr, v)
-	case *uint32:
-		return storeInteger(ptr, v)
-	case *uint64:
-		return storeInteger(ptr, v)
-	case *int32:
-		return storeInteger(ptr, v)
-	case *uint:
-		return storeInteger(ptr, v)
-	case *int8:
-		return storeInteger(ptr, v)
-	case *int16:
-		return storeInteger(ptr, v)
-	case *uint8:
-		return storeInteger(ptr, v)
-	case *uint16:
-		return storeInteger(ptr, v)
+	case *int64:
+		if ptr != nil {
+			*ptr = v
+			return true
+		}
+	case *int, *int8, *int16, *int32, *uint, *uint8, *uint16, *uint32, *uint64:
+		return codec.SetInteger(ptr, v)
 	}
 	return false
 }

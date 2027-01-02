@@ -50,7 +50,7 @@ func TestReplayLimits(t *testing.T) {
 	assert.Equal(t, int64(len(payload)), size)
 	_, _, err = (*Log)(nil).Encode(m, 0, 1)
 	assert.ErrorIs(t, err, store.ErrTooLarge)
-	record := func(string) codec.Record { return codec.Record{} }
+	record := func(string) (codec.Record, error) { return codec.Record{}, nil }
 	item, changed, err := r.Prepare(payload, record)
 	require.NoError(t, err)
 	assert.True(t, changed)
@@ -64,7 +64,7 @@ func TestReplayLimits(t *testing.T) {
 	r.BatchLimit = 1
 	_, _, err = r.Prepare(payload, record)
 	assert.ErrorContains(t, err, "segment limit")
-	_, changed, err = r.Prepare(payload, func(string) codec.Record { return codec.Record{Existence: m.Stamp} })
+	_, changed, err = r.Prepare(payload, func(string) (codec.Record, error) { return codec.Record{Existence: m.Stamp}, nil })
 	assert.NoError(t, err)
 	assert.False(t, changed)
 }

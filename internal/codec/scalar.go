@@ -26,20 +26,22 @@ func IntegerAs[T any](n int64) (out T, ok bool) {
 	if exact, ok := any(n).(T); ok {
 		return exact, true
 	}
-	v := reflect.ValueOf(&out).Elem()
+	ok = SetInteger(&out, n)
+	return out, ok
+}
+
+// SetInteger assigns an exact integer to a typed destination, leaving it untouched on overflow.
+func SetInteger(ptr any, n int64) bool {
+	v := reflect.ValueOf(ptr).Elem()
 	switch k := v.Kind(); {
-	case k >= reflect.Int && k <= reflect.Int64:
-		if !v.OverflowInt(n) {
-			v.SetInt(n)
-			return out, true
-		}
-	case k >= reflect.Uint && k <= reflect.Uint64:
-		if n >= 0 && !v.OverflowUint(uint64(n)) {
-			v.SetUint(uint64(n))
-			return out, true
-		}
+	case k >= reflect.Int && k <= reflect.Int64 && !v.OverflowInt(n):
+		v.SetInt(n)
+	case k >= reflect.Uint && k <= reflect.Uint64 && n >= 0 && !v.OverflowUint(uint64(n)):
+		v.SetUint(uint64(n))
+	default:
+		return false
 	}
-	return out, false
+	return true
 }
 
 // NormalizeJSON sorts keys for stable equality, preserving numeric literals without

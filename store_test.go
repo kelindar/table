@@ -27,6 +27,32 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestMaxMemory(t *testing.T) {
+	for _, invalid := range []string{"", "20", "-1%", "101%", "20.5%", "20%%", " 20%"} {
+		_, err := New(":memory:", WithMaxMemory(invalid))
+		assert.ErrorContains(t, err, "percentage")
+	}
+	_, bucket := testBucket(t)
+	const location = "s3://table-test/percent"
+	for _, tc := range []struct {
+		opts  []Option
+		paged bool
+	}{
+		{nil, false},
+		{[]Option{WithMaxMemory("20%")}, true},
+		{[]Option{WithMaxMemory("20%"), WithMaxMemory(0)}, false},
+		{[]Option{WithMaxMemory(int64(1024)), WithMaxMemory("0%")}, false},
+	} {
+		s := mustStore(t, location, append(tc.opts, WithBucket(bucket))...)
+		assert.Equal(t, tc.paged, s.cache != nil)
+		if tc.paged {
+			require.Positive(t, s.cache.budget)
+			t.Logf("20%% = %d bytes", s.cache.budget)
+		}
+		require.NoError(t, s.Close(t.Context()))
+	}
+}
+
 func TestStoreStats(t *testing.T) {
 	ctx := t.Context()
 	_, bucket := testBucket(t)
