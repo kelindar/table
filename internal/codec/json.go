@@ -77,23 +77,33 @@ func valueStart(raw string, key int, previous []compactField) int {
 	return end + 2
 }
 
-// Validate simple strings and integers directly. For other scalars GJSON
-// locates the token and jsontext enforces strict JSON and UTF-8.
+// Plain strings and small integers need no second pass. Validate all
+// other tokens with jsontext before handing the document to the caller.
 func valueEnd(data []byte, raw string, start int) int {
+	end := len(raw) - 1
 	switch raw[start] {
 	case '"':
-		if i := strings.IndexByte(raw[start+1:], '"'); i >= 0 && simd.PlainJSON(raw[start+1:start+1+i]) {
-			return start + i + 2
+		i := strings.IndexByte(raw[start+1:], '"')
+		if i < 0 {
+			return 0
 		}
-	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
-		if _, n := decimal(raw[start:]); n > 0 && (raw[start+n] == ',' || raw[start+n] == '}') {
-			return start + n
+		end = start + i + 2
+		if simd.PlainJSON(raw[start+1 : end-1]) {
+			return end
 		}
-	case 't', 'f', 'n':
+		if raw[end-2] == '\\' {
+			end = start + len(gjson.Parse(raw[start:]).Raw)
+		}
+	case 't', 'f', 'n', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		if i := strings.IndexByte(raw[start:end], ','); i >= 0 {
+			end = start + i
+		}
+		if _, ok := ParseInteger(raw[start:end]); ok {
+			return end
+		}
 	default:
 		return 0
 	}
-	end := start + len(gjson.Parse(raw[start:]).Raw)
 	if end >= len(data) || !jsontext.Value(data[start:end]).IsValid() {
 		return 0
 	}
@@ -136,10 +146,21 @@ func VisitCompact(data []byte, visit func(string, gjson.Result) bool) bool {
 	return true
 }
 
-// readString borrows plain text. GJSON handles escapes in validated rows.
+var escapes = [256]string{'n': "\n", 'r': "\r", 't': "\t", 'b': "\b", 'f': "\f", '"': "\"", '/': "/", '\\': "\\"}
+
+// Borrow plain strings and decode a single escape with one allocation.
+// GJSON handles Unicode, escaped quotes and multiple escapes.
 func readString(tail string) (string, int) {
-	if i := strings.IndexByte(tail[1:], '"'); i >= 0 && !strings.Contains(tail[1:1+i], "\\") {
-		return tail[1 : 1+i], i + 2
+	s, _, closed := strings.Cut(tail[1:], "\"")
+	if !closed {
+		return "", 0
+	}
+	before, after, escaped := strings.Cut(s, "\\")
+	if !escaped {
+		return s, len(s) + 2
+	}
+	if len(after) > 0 && escapes[after[0]] != "" && !strings.Contains(after[1:], "\\") {
+		return before + escapes[after[0]] + after[1:], len(s) + 2
 	}
 	v := gjson.Parse(tail)
 	return v.Str, len(v.Raw)
@@ -150,8 +171,8 @@ func readString(tail string) (string, int) {
 func LookupText(data []byte, field string) (string, bool) {
 	raw := Borrow(data)
 	if off := simd.FieldOffset(raw, field); off != 0 && raw[off] == '"' {
-		s, _ := readString(raw[off:])
-		return s, true
+		s, n := readString(raw[off:])
+		return s, n > 0
 	}
 	v := gjson.Get(raw, Path(field))
 	return v.Str, v.Type == gjson.String
