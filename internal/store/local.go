@@ -244,3 +244,18 @@ func (e localEntry) Mode() fs.FileMode          { return e.mode }
 func (e localEntry) Size() int64                { return e.size }
 func (e localEntry) Sys() any                   { return nil }
 func (e localEntry) ModTime() time.Time         { return time.Time{} }
+
+// IsFile reports whether the bucket supports local positional reads.
+func IsFile(bucket Bucket) bool {
+	s, ok := bucket.(*local)
+	return ok && s.memory == nil
+}
+
+// OpenFile exposes immutable objects for positional reads. Publication
+// renames a complete file, so an open descriptor survives replacement.
+func OpenFile(bucket Bucket, key string) (*os.File, error) {
+	if s, ok := bucket.(*local); ok && s.memory == nil {
+		return os.Open(s.path(key))
+	}
+	return nil, nil
+}

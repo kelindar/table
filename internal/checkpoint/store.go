@@ -28,6 +28,10 @@ func (t Store) readObject(ctx context.Context, id string, mode row.Mode) (codec.
 	if err != nil {
 		return codec.Checkpoint{}, fmt.Errorf("table: read checkpoint object: %w", err)
 	}
+	return t.unpackObject(data, mode)
+}
+
+func (t Store) unpackObject(data []byte, mode row.Mode) (codec.Checkpoint, error) {
 	if len(data) > 5 && data[5] == ObjectColumns {
 		return t.UnpackColumns(data)
 	}
@@ -82,7 +86,14 @@ func (t Store) decodeManifest(data []byte) (Manifest, error) {
 
 // ReadShard verifies the records against their manifest range and clock.
 func (t Store) ReadShard(ctx context.Context, m Manifest, i int, mode row.Mode) (map[string]codec.Record, error) {
-	c, err := t.readObject(ctx, m.Shards[i].ID, mode)
+	data, err := t.Bucket.Read(ctx, path.Join(t.Dir, m.Shards[i].ID+".bin"))
+	if err != nil {
+		return nil, fmt.Errorf("table: read checkpoint object: %w", err)
+	}
+	if len(data) > 5 && data[5] == objectBlocks {
+		return t.unpackBlocks(ctx, data, m, i)
+	}
+	c, err := t.unpackObject(data, mode)
 	if err != nil {
 		return nil, err
 	}
@@ -141,7 +152,7 @@ func (t Store) publishShard(ctx context.Context, m *Manifest, end uint64, c code
 	if err := t.Validate(c, row.KeepFrames); err != nil {
 		return err
 	}
-	head, err := t.writeRows(ctx, c)
+	head, err := t.writeRows(ctx, c, size)
 	if err != nil {
 		return err
 	}
@@ -154,16 +165,19 @@ func (t Store) WriteManifest(ctx context.Context, m Manifest) (Pointer, error) {
 	if len(m.Shards) > 0 {
 		return t.Write(ctx, ManifestTag, m)
 	}
-	return t.writeRows(ctx, m.Meta)
+	return t.writeRows(ctx, m.Meta, 0)
 }
 
-func (t Store) writeRows(ctx context.Context, c codec.Checkpoint) (Pointer, error) {
+func (t Store) writeRows(ctx context.Context, c codec.Checkpoint, size int64) (Pointer, error) {
 	id, err := identity.New()
 	head := Pointer{ID: id}
 	if err != nil {
 		return head, err
 	}
-	data, err := Pack(c, t.Fields, t.Limit)
+	data, err := t.packBlocks(c, size)
+	if err == nil && data == nil {
+		data, err = Pack(c, t.Fields, t.Limit)
+	}
 	if err != nil {
 		return head, err
 	}

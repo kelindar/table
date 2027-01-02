@@ -77,7 +77,8 @@ type Bound struct {
 // Block stores scalars in the built-in _row column and extracts blobs and
 // vectors into Fields. A user field called _row remains unambiguous.
 type Block struct {
-	Paged bool `binary:"-"` // Detach retained rows from evictable pages.
+	Part  uint8 `binary:"-"` // Local block number within a paged shard.
+	Paged bool  `binary:"-"` // Detach retained rows from evictable pages.
 	// Compact blocks in a resident view store fixed-width IDs back to back.
 	IDWidth int                `binary:"-"`
 	IDs     string             `binary:"-"`

@@ -192,3 +192,24 @@ func TestFileFailures(t *testing.T) {
 	_, _, err = s.Replace(ctx, key, tag(data), nil)
 	assert.ErrorIs(t, err, ErrTooLarge)
 }
+
+func TestOpenFile(t *testing.T) {
+	u := url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(t.TempDir()), "/")}
+	for _, location := range []string{":memory:", u.String()} {
+		c, err := Connect(location, nil, 32, false)
+		require.NoError(t, err)
+		require.NoError(t, c.Objects.Write(t.Context(), "file", []byte("abcd")))
+		require.Equal(t, location != ":memory:", IsFile(c.Objects))
+		f, err := OpenFile(c.Objects, "file")
+		require.NoError(t, err)
+		if location == ":memory:" {
+			require.Nil(t, f)
+			continue
+		}
+		var b [2]byte
+		_, err = f.ReadAt(b[:], 1)
+		require.NoError(t, f.Close())
+		require.NoError(t, err)
+		require.Equal(t, "bc", string(b[:]))
+	}
+}

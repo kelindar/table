@@ -643,3 +643,136 @@ func TestPageCursor(t *testing.T) {
 		assert.ErrorContains(t, err, "checkpoint")
 	})
 }
+
+func seedPoints(t *testing.T, rows int) string {
+	t.Helper()
+	ctx := t.Context()
+	u := url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(t.TempDir()), "/")}
+	location := u.String()
+	writer := mustStore(t, location)
+	live := mustOpen(ctx, t, writer, "items", Schema{blobField: "BLOB", "v": "VECTOR32(2)", scoreField: "INTEGER"})
+
+	data := make([]byte, 16<<10)
+	for i := range rows {
+		rand.Read(data)
+		data[0] = byte(i)
+		writeValues(t, live, ctx, strconv.Itoa(i), map[string]any{blobField: data, "v": []float32{float32(i), 1}, scoreField: i})
+		if i%128 == 127 {
+			require.NoError(t, writer.Flush(ctx))
+		}
+	}
+	require.NoError(t, writer.Close(ctx))
+	return location
+}
+
+func TestPagePoints(t *testing.T) {
+	ctx := t.Context()
+	const rows = 640
+	location := seedPoints(t, rows)
+	s := mustStore(t, location, WithMaxMemory(128<<10), WithRefreshInterval(time.Hour), WithFlushInterval(time.Hour))
+	items := mustOpen(ctx, t, s, "items", nil)
+	checkPointCache(t, items)
+	checkPointReaders(t, items)
+	pin, err := items.Pin(ctx)
+	require.NoError(t, err)
+	view, err := items.Version(ctx, pin)
+	require.NoError(t, err)
+	writeValues(t, items, ctx, "1", map[string]any{scoreField: 999})
+	require.NoError(t, items.Delete(ctx, "2").err)
+	checkPointScan(t, items, 999, rows-1)
+	checkPointScan(t, view, 1, rows)
+	require.NoError(t, s.Close(ctx))
+	_, err = view.Read(ctx, "1")
+	require.ErrorIs(t, err, ErrClosed)
+	resident := mustStore(t, location)
+	defer func() { require.NoError(t, resident.Close(ctx)) }()
+	items = mustOpen(ctx, t, resident, "items", nil)
+	checkPointScan(t, items, 999, rows-1)
+	view, err = items.Version(ctx, pin)
+	require.NoError(t, err)
+	checkPointScan(t, view, 1, rows)
+}
+
+func checkPointCache(t *testing.T, items *Table) {
+	t.Helper()
+	ctx := t.Context()
+	s := items.store
+	p := items.pages.current
+	require.Greater(t, len(p.slots), 1)
+	first := mustRead(ctx, t, items, "1")
+	require.Len(t, s.cache.points, 1)
+	again := mustRead(ctx, t, items, "1")
+	require.Same(t, first.base.Block, again.base.Block)
+	for _, slot := range p.slots {
+		require.Nil(t, slot)
+	}
+	_, err := items.Read(ctx, "missing")
+	require.ErrorIs(t, err, ErrNotFound)
+	for i := range 20 {
+		r := mustRead(ctx, t, items, strconv.Itoa(i))
+		v, ok := r.Get[[]float32]("v")
+		require.True(t, ok)
+		require.Equal(t, []float32{float32(i), 1}, v)
+	}
+	require.Less(t, len(s.cache.points), 20)
+	require.LessOrEqual(t, s.cache.used, s.cache.budget)
+}
+
+func checkPointScan(t *testing.T, items *Table, want int64, n int) {
+	t.Helper()
+	ctx := t.Context()
+	r := mustRead(ctx, t, items, "1")
+	score, ok := r.Get[int64](scoreField)
+	require.True(t, ok)
+	require.Equal(t, want, score)
+	count, err := items.Count(ctx)
+	require.NoError(t, err)
+	require.Equal(t, n, count)
+	seen := make(map[string]bool)
+	for r, err := range items.Each(ctx) {
+		require.NoError(t, err)
+		b, ok := r.Get[[]byte](blobField)
+		require.True(t, ok)
+		id, err := strconv.Atoi(r.ID())
+		require.NoError(t, err)
+		require.Equal(t, byte(id), b[0])
+		seen[r.ID()] = true
+	}
+	require.Len(t, seen, n)
+}
+
+func checkPointReaders(t *testing.T, items *Table) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := items.Read(ctx, "1")
+	require.ErrorIs(t, err, context.Canceled)
+	results := make(chan error, 8)
+	for range cap(results) {
+		go func() {
+			r, err := items.Read(t.Context(), "101")
+			if err == nil {
+				b, ok := r.Get[[]byte](blobField)
+				assert.True(t, ok)
+				assert.Equal(t, byte(101), b[0])
+			}
+			results <- err
+		}()
+	}
+	for range cap(results) {
+		require.NoError(t, <-results)
+	}
+	// A full page already in the cache also serves point reads.
+	items.store.cache.resize(32 << 20)
+	_, err = items.Count(t.Context())
+	require.NoError(t, err)
+	mustRead(t.Context(), t, items, "256")
+}
+
+func TestSparsePage(t *testing.T) {
+	block := &column.Block{Part: 2}
+	d := pageData{records: map[string]recordState{"remaining": {Exists: true, Base: &column.Ref{Block: block}}}}
+	require.Positive(t, d.index())
+	require.Len(t, d.blocks, 3)
+	require.True(t, d.blocks[2].Visible.Contains(0))
+}

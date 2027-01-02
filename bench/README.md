@@ -9,6 +9,7 @@ Run these commands from `table/bench` on Windows, macOS or Linux.
 | `go run . scale` | Random reads, SQL at 1K, 100K and 1M rows, and 768/1536-dimensional vector search |
 | `go run . load` | Mixed traffic, indexed reads after writes, replication, retries and backpressure |
 | `go run . cost` | Heap, stored bytes, request counts, pin history, cleanup and migration |
+| `go run . embeddings` | Random file-backed embedding reads against batched SQLite, followed by full Table scans |
 | `go run . clickbench FILE...` | Compare 13 ClickBench queries on Table, SQLite and DuckDB |
 | `go run . list` | Quick names, Go benchmarks by package, and SQLite suites with seeds and query counts |
 | `go run . go` | All Go benchmarks with allocations and workload metrics |
@@ -17,6 +18,21 @@ Run these commands from `table/bench` on Windows, macOS or Linux.
 | `go run . sqlite basics/0/001` | One query against Table and SQLite |
 | `go run . sqlite` | All timed [SQLite fixtures](../internal/sql/test/README.md) |
 | `go run . all` | Quick, Go and SQLite suites in sequence |
+
+## Random embeddings
+
+`go run . embeddings` builds temporary databases with 32,768 SHA-256 keys
+and 2 KiB BLOBs containing 512 random float32 values each. It samples 3,179
+distinct keys, compares Table reads with prepared SQLite `IN` batches of 128,
+and checks every result byte outside the timer. Both paths build a result map.
+The first pass has a fresh Table cache. Warm numbers are medians of three
+replays of those same keys. Filesystem caches stay warm. The full scan reads
+every BLOB and checks the total size.
+
+Use `-rows`, `-reads`, `-runs`, `-batch` and `-memory` (Table page cache in MiB,
+default 16) to adjust the workload. Setup uses a resident writer, so allow
+additional memory and temporary disk space for both databases. For example,
+`go run . embeddings -rows 131072 -memory 64 -runs 5` uses 256 MiB of payloads.
 
 ## ClickBench
 
