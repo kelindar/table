@@ -107,6 +107,77 @@ An accepted write shows up locally right away and uploads automatically.
 `receipt.Wait()` reports errors and waits for S3 to save that write.
 You don't need to call `Flush` first.
 
+## Tables larger than memory
+
+Set `WithMaxMemory` once on a filesystem or S3 store. All tables and
+versions share the budget. Reads, writes, automatic refresh and
+WAL recovery use the same store.
+
+```go
+store, err := table.New("file:///var/lib/catalog", table.WithMaxMemory(1 << 30)) // 1 GiB
+if err != nil {
+    return err
+}
+defer store.Close(context.Background())
+
+books, err := store.Open(ctx, "books", nil)
+if err != nil {
+    return err
+}
+for book, err := range books.Each(ctx) {
+    if err != nil {
+        return err
+    }
+    fmt.Println(book.ID())
+}
+```
+
+For a percentage, use `table.WithMaxMemory("20%")`. Each store calculates its
+own budget at open time from the smallest detected limit. This includes the
+Go runtime memory limit, physical RAM on Linux, Windows and macOS, Linux
+address-space and cgroup limits under `/sys/fs/cgroup`, and Windows job
+limits. Use bytes for an exact budget or when limits are hidden. Percentages
+are whole numbers from 0 to 100. Both `"0%"` and `0` disable paging.
+
+`Read` loads the shard for one ID. `Count` scans one page at a time.
+`Each`, scalar `Find` and SQL scans stream pages. Single-page and fully
+cached views need no extra storage requests. Other scans write a temporary
+pin under `tables/<id>/scans/` and check the current checkpoint before
+yielding rows. This keeps the required files available during cleanup
+without flushing writes or allocating a version number. The pin renews
+during long scans and is released when iteration ends. After a crash,
+cleanup can reclaim the pin after five minutes. Writers must also support
+scan pins. If the pin cannot be written, the reader captures the view
+locally and may use temporary disk space.
+Open the SQL pool with `sql.Open(store)` using
+`github.com/kelindar/table/sql`. Always check iteration errors.
+
+`Cursor` and `Snapshot` capture rows before returning so storage errors
+are reported at open. A positive `Snapshot` limit stops capture early.
+Vector `Find` sorts batches and merges them by distance and row ID.
+Large captures and ranked results use a private memory-mapped file in the
+system temporary directory. Allow disk space for the selected rows, including
+their binary fields. Exhaust the iterator or close the cursor to release
+the mapping promptly.
+
+Pending writes reserve their encoded size and evict least recently used
+pages as needed. A write that exceeds the remaining pending-write allowance
+returns `ErrBackpressure` through its receipt. Oversized pages pass through
+without being cached. The budget estimates retained data. Leave extra memory
+for metadata, active readers, decoding, checkpoints and SQL workspace. Large sorts,
+distinct values, groups and buffered results can still exhaust memory.
+A selective query or a small `LIMIT` can reduce the result size.
+
+Local writes are visible immediately. Call `books.Refresh(ctx)` to pick up
+remote changes before the next poll. Many writes since the last checkpoint
+can slow scans and compaction because each shard may reread multiple segments.
+If cleanup changes the checkpoint while a scan opens or captures rows,
+the scan refreshes and retries once. Pin a version and use
+`books.Version(ctx, v)` to share the same view across multiple scans.
+
+A zero budget keeps the default resident behavior. The `:memory:` backend
+has no persistent storage to page from and requires a zero budget.
+
 ## Column Types
 
 A `Schema` maps column names to type declarations and optional checks.

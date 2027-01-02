@@ -84,3 +84,76 @@ func (s Store) replaySegment(ctx context.Context, previous Manifest, next *Manif
 	}
 	return nil
 }
+
+// BuildPaged rewrites one dirty shard at a time. It has the same publication
+// contract as Build, but rereads segments instead of retaining all dirty rows.
+func (s Store) BuildPaged(ctx context.Context, previous, next Manifest, names []string, reader segment.Reader) (*Manifest, error) {
+	b := pagedBuild{Store: s, reader: reader, previous: previous, next: &next}
+	dirty, err := previous.Route(ctx, reader, previous.pending(names))
+	if err != nil {
+		return nil, err
+	}
+	for i, parts := range dirty {
+		if len(parts) == 0 && len(previous.Shards) > 0 {
+			next.Shards = append(next.Shards, previous.Shards[i])
+			continue
+		}
+		if err := b.write(ctx, previous.Span(i), parts); err != nil {
+			return nil, err
+		}
+	}
+	return &next, nil
+}
+
+type pagedBuild struct {
+	Store
+	reader   segment.Reader
+	previous Manifest
+	next     *Manifest
+}
+
+// Route groups segment names by touched shard in replay order. A single
+// range needs no routing pass.
+func (m Manifest) Route(ctx context.Context, reader segment.Reader, pending []string) ([][]string, error) {
+	if len(m.Shards) <= 1 {
+		return [][]string{pending}, nil
+	}
+	dirty := make([][]string, len(m.Shards))
+	for _, name := range pending {
+		seg, err := reader.Read(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		for _, edit := range seg.Mutations {
+			i := Index(m.Shards, edit.ID)
+			if n := len(dirty[i]); n == 0 || dirty[i][n-1] != name {
+				dirty[i] = append(dirty[i], name)
+			}
+		}
+	}
+	return dirty, nil
+}
+
+func (b *pagedBuild) write(ctx context.Context, span Range, names []string) error {
+	inline := len(b.previous.Shards) == 0 && span == b.previous.Span(0)
+	records, err := b.ReadRange(ctx, Pointer{ID: b.next.ParentID}, b.previous, span)
+	if err != nil {
+		return err
+	}
+	b.previous.Meta.Records = nil // A split must reopen the unmodified parent.
+	clock, split, err := span.Replay(ctx, b.reader, names, records)
+	switch {
+	case err != nil:
+		return err
+	case split:
+		left, right := span.Split()
+		if err := b.write(ctx, left, names); err != nil {
+			return err
+		}
+		return b.write(ctx, right, names)
+	case clock.Newer(b.next.Meta.MaxClock):
+		b.next.Meta.MaxClock = clock
+	}
+	Frame(records)
+	return b.WriteShard(ctx, b.next, span.High, records, inline)
+}

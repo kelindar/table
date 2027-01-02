@@ -19,9 +19,19 @@ import (
 
 // Each scans a consistent local view in unspecified order. Callbacks run
 // without table locks. Use Clone to keep a row beyond the range body.
+// Paged scans may use temporary disk space before yielding the first row.
 // Cancellation or load failure yields one zero Row and the error.
 func (t *Table) Each(ctx context.Context) iter.Seq2[Row, error] {
 	return func(yield func(Row, error) bool) {
+		if t.pages != nil {
+			rows, err := scanPages(ctx, t, (*pageScan).prepare)
+			if err != nil {
+				yield(Row{}, err)
+				return
+			}
+			rows(yield)
+			return
+		}
 		s, err := t.scan(ctx, 0)
 		if err != nil {
 			yield(Row{}, err)
@@ -222,6 +232,14 @@ func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Mat
 			return
 		case !ok:
 			yield(Match{}, invalidField(field))
+			return
+		}
+		if t.pages != nil {
+			if match != nil {
+				t.pageMatches(ctx, field, d, match, yield)
+			} else {
+				t.pageVectors(ctx, field, d, vector, yield)
+			}
 			return
 		}
 		s, err := t.scan(ctx, 0)

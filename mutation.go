@@ -3,6 +3,7 @@ package table
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"math"
 	"time"
 
@@ -135,6 +136,9 @@ func (t *Table) Write(ctx context.Context, id string, edit func(*Row) error) (Ro
 	if receipt.err != nil {
 		return Row{}, receipt
 	}
+	if result.base.Block != nil && result.base.Block.Paged {
+		result = result.Clone()
+	}
 	return result, receipt
 }
 
@@ -143,26 +147,34 @@ func (t *Table) edit(ctx context.Context, id string, action func() Receipt) Rece
 	if t.historical {
 		return Receipt{err: ErrReadOnly}
 	}
+	refreshed := false
 	for {
 		if err := wal.Acquire(ctx, t.commandMu, t.handoff, &t.waiting); err != nil {
 			return Receipt{err: err}
 		}
-		if t.records != nil {
-			break
+		if t.records == nil {
+			t.commandMu.Unlock()
+			if err := t.runActive(ctx, nil); err != nil {
+				return Receipt{err: err}
+			}
+			continue
 		}
-		t.commandMu.Unlock()
-		if err := t.runActive(ctx, nil); err != nil {
+		receipt, group, missing := t.admitLocked(ctx, id, action)
+		if err := group.Wait(); err != nil {
 			return Receipt{err: err}
 		}
+		// Only a missing page before the callback may retry after cleanup.
+		if !missing || refreshed {
+			return receipt
+		}
+		if err := t.Refresh(ctx); err != nil {
+			return Receipt{err: err}
+		}
+		refreshed = true
 	}
-	receipt, group := t.admitLocked(ctx, id, action)
-	if err := group.Wait(); err != nil {
-		return Receipt{err: err}
-	}
-	return receipt
 }
 
-func (t *Table) admitLocked(ctx context.Context, id string, action func() Receipt) (receipt Receipt, group *wal.Group) {
+func (t *Table) admitLocked(ctx context.Context, id string, action func() Receipt) (receipt Receipt, group *wal.Group, missing bool) {
 	defer func() {
 		if t.writer.Group != nil {
 			if group.Handoff(t.handoff, t.writer.Len()) {
@@ -179,15 +191,15 @@ func (t *Table) admitLocked(ctx context.Context, id string, action func() Receip
 	}
 	switch err := ctx.Err(); {
 	case err != nil:
-		return Receipt{err: err}, nil
+		return Receipt{err: err}, nil, false
 	case t.store.state.Load() != storeOpen:
-		return Receipt{err: ErrClosed}, nil
+		return Receipt{err: ErrClosed}, nil, false
 	case t.pending+t.writer.Len() >= t.store.options.MaxPendingWrites:
-		return Receipt{err: ErrBackpressure}, nil
+		return Receipt{err: ErrBackpressure}, nil, false
 	}
 	t.touch()
 	if err := t.store.reservePending(1, 0); err != nil {
-		return Receipt{err: err}, nil
+		return Receipt{err: err}, nil, false
 	}
 	defer func() {
 		if receipt.done == nil {
@@ -197,6 +209,12 @@ func (t *Table) admitLocked(ctx context.Context, id string, action func() Receip
 			group = t.writer.Group
 		}
 	}()
+	if t.pages != nil {
+		if err := t.stagePage(ctx, id); err != nil {
+			return Receipt{err: err}, nil, errors.Is(err, fs.ErrNotExist)
+		}
+		defer delete(t.records, id)
+	}
 	receipt = action()
 	return
 }
@@ -242,7 +260,7 @@ func (t *Table) exist(ctx context.Context, id string, change existence, check fu
 			return Receipt{err: ErrExists}
 		}
 		if check != nil {
-			if err := check(t.recordRow(id, r.Payload, r.Base)); err != nil {
+			if err := check(t.recordRow(id, r.Payload, r.Base).Clone()); err != nil {
 				return Receipt{err: err}
 			}
 		}
@@ -331,21 +349,37 @@ func (t *Table) apply(m mutation) error {
 }
 
 func (t *Table) installRow(m mutation, payload []byte) {
+	if t.pages != nil {
+		t.pages.pending[m.ID] = append(t.pages.pending[m.ID], m)
+		return
+	}
 	before := t.record(m.ID)
 	t.putRow(m.ID, before, m.Install(before, payload, &t.columns.Layouts))
 }
 
 func (t *Table) replayWAL(ctx context.Context) error {
-	return t.wal.Recover(ctx, t.replay, t.drainReplay, &t.pending, ErrBackpressure)
+	return t.wal.Recover(ctx, func(pos wal.Position, payload []byte) error { return t.replay(ctx, pos, payload) }, t.drainReplay, &t.pending, ErrBackpressure)
 }
 
-func (t *Table) replay(pos wal.Position, payload []byte) error {
+func (t *Table) replay(ctx context.Context, pos wal.Position, payload []byte) error {
 	opts := &t.store.options
 	recovery := wal.Recovery{
 		Fields: t.fields, MaxValueBytes: t.maxValueBytes(),
 		Hash: t.hash, BatchLimit: t.batchLimit(), MaxPendingBytes: opts.MaxPendingBytes,
 	}
-	item, changed, err := recovery.Prepare(payload, t.record)
+	lookup := t.record
+	var readErr error
+	if t.pages != nil {
+		lookup = func(id string) recordState {
+			var r recordState
+			r, _, readErr = t.pageRecord(ctx, id)
+			return r
+		}
+	}
+	item, changed, err := recovery.Prepare(payload, lookup)
+	if readErr != nil {
+		return readErr
+	}
 	if err != nil || !changed {
 		return err
 	}

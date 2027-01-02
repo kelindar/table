@@ -289,7 +289,7 @@ func (s *selection) reduce(ctx context.Context, b *binder, t *table.Table) error
 			return cmp.Or(b.evalErr, err)
 		}
 	}
-	return ctx.Err()
+	return cmp.Or(ctx.Err(), stream.request.ScanError)
 }
 
 // Ranking projects rows after sorting, when the predicate's value is stale.

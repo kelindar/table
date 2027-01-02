@@ -15,6 +15,7 @@ import (
 // Validation and Mu are optional and must be supplied together.
 type Table[V ~uint64] struct {
 	Reader      segment.Reader
+	Paged       bool // Build checkpoints one hash range at a time.
 	Limit       int64
 	MaxRowBytes int64
 	Validation  *version.Validation[V]

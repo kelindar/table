@@ -45,6 +45,13 @@ func (r *Row) ref() *blocks.Ref {
 // It copies staged edits and shares the immutable payload and schema.
 func (r Row) Clone() Row {
 	r.embed = nil
+	if r.base.Block != nil && r.base.Block.Paged {
+		b := &blocks.Block{Fields: make(map[string]*blocks.Values)}
+		b.Copy(0, &r.base)
+		if row.SealBlock(b, 1, r.schema) {
+			r.base = blocks.Ref{ID: r.base.ID, Block: b}
+		}
+	}
 	r.edits = maps.Clone(r.edits)
 	return r
 }

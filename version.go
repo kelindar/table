@@ -19,7 +19,7 @@ func (t *Table) disk() persistence.Table[Version] {
 	s := t.store
 	return persistence.Table[Version]{
 		Reader: segments.Reader{Objects: s.storage, Prefix: s.prefix, Table: t.id, Fields: t.fields, Hash: t.hash, MaxValueBytes: s.options.MaxValueBytes},
-		Limit:  s.options.MaxObjectBytes, MaxRowBytes: t.maxRowBytes, Validation: &t.versions, Mu: &s.mu,
+		Paged:  t.pages != nil, Limit: s.options.MaxObjectBytes, MaxRowBytes: t.maxRowBytes, Validation: &t.versions, Mu: &s.mu,
 	}
 }
 
@@ -220,6 +220,13 @@ func (t *Table) openVersion(ctx context.Context, root tableRoot, v Version, cach
 	slices.Sort(names)
 	view := t.emptyView()
 	view.historical = true
+	if t.pages != nil {
+		view.pages = new(pages)
+		if err := view.setPages(ctx, tableRoot{Head: p.Head}, names); err != nil {
+			return nil, err
+		}
+		return view, nil
+	}
 	if err := view.refreshCheckpoint(ctx, tableRoot{Head: p.Head}); err != nil {
 		return nil, err
 	}

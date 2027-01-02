@@ -137,6 +137,9 @@ func (s *rowStream) NextRow() error {
 		case err != nil:
 			return Failure("execution", err)
 		case !s.next():
+			if s.request.ScanError != nil {
+				return Failure("execution", s.request.ScanError)
+			}
 			return io.EOF
 		case s.match != nil || s.meter != nil:
 			matched, err := s.accept(nil)

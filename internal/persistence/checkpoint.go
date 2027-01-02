@@ -65,6 +65,9 @@ func (t Table[V]) buildCheckpoint(ctx context.Context, root version.Root[V], obj
 	if root.Index.ID == "" || len(plan.Names) < SegmentLimit {
 		next.Meta.Coverage = plan.Names
 	}
+	if t.Paged {
+		return storage.BuildPaged(ctx, previous, next, plan.Names, t.Reader)
+	}
 	return storage.Build(ctx, previous, next, plan.Names, t.Reader)
 }
 

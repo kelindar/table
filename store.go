@@ -35,6 +35,7 @@ const (
 // A Store is safe for concurrent use. Create it with [New].
 type Store struct {
 	storage       objectStore
+	cache         *pageCache
 	requests      *store.Requests
 	prefix        string
 	destination   string
@@ -96,9 +97,16 @@ func New(location string, opts ...Option) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	if config.MaxMemory > 0 && location == ":memory:" {
+		return nil, errors.New("table: memory budget requires persistent storage")
+	}
 	conn, err := store.Connect(location, config.Bucket, config.MaxObjectBytes, config.WALDir != "")
 	if err != nil {
 		return nil, err
+	}
+	var cache *pageCache
+	if config.MaxMemory > 0 {
+		cache = &pageCache{budget: config.MaxMemory, load: wait.NewGate()}
 	}
 	actor, err := identity.New()
 	if err != nil {
@@ -108,6 +116,7 @@ func New(location string, opts ...Option) (*Store, error) {
 	refreshCtx, cancelRefresh := context.WithCancel(context.Background())
 	return &Store{
 		storage:       conn.Objects,
+		cache:         cache,
 		requests:      conn.Requests,
 		destination:   conn.Destination,
 		prefix:        conn.Prefix,
@@ -304,6 +313,9 @@ func (s *Store) stopUploads() error {
 		}))
 	}
 	s.cancel()
+	if s.cache != nil {
+		s.cache.resize(0)
+	}
 	return err
 }
 
@@ -315,6 +327,9 @@ func (s *Store) reservePending(writes int, bytes int64) error {
 	}
 	s.pending += writes
 	s.pendingBytes += bytes
+	if s.cache != nil && bytes != 0 {
+		s.cache.resize(s.options.MaxMemory - s.pendingBytes)
+	}
 	return nil
 }
 
@@ -322,6 +337,9 @@ func (s *Store) releasePending(writes int, bytes int64) {
 	s.mu.Lock()
 	s.pending -= writes
 	s.pendingBytes -= bytes
+	if s.cache != nil && bytes != 0 {
+		s.cache.resize(s.options.MaxMemory - s.pendingBytes)
+	}
 	s.mu.Unlock()
 }
 
@@ -349,6 +367,8 @@ const (
 type Option func(*options)
 
 type options struct {
+	MaxMemory             int64
+	memoryErr             error
 	Bucket                *s3.Bucket
 	Embedder              Embedder
 	FlushInterval         time.Duration
@@ -453,15 +473,38 @@ func WithMaxObjectBytes(bytes int64) Option {
 	return func(o *options) { o.MaxObjectBytes = bytes }
 }
 
-// WithRefreshInterval sets a fixed polling interval for resident tables.
+// WithMaxMemory enables paged reads and writes on persistent stores. Pass
+// bytes or a whole percentage such as "20%" of the memory available to
+// the process. New resolves percentages once, separately for each store.
+// The byte budget is shared by decoded pages and pending writes across all
+// tables. Allow extra memory for active scans, decoding and SQL workspaces.
+// Zero keeps the default resident engine.
+func WithMaxMemory[T int | int64 | string](limit T) Option {
+	return func(o *options) {
+		o.memoryErr = nil
+		switch v := any(limit).(type) {
+		case int:
+			o.MaxMemory = int64(v)
+		case int64:
+			o.MaxMemory = v
+		case string:
+			o.MaxMemory, o.memoryErr = store.MemoryPercent(v)
+		}
+	}
+}
+
+// WithRefreshInterval sets a fixed polling interval for open tables.
 // Zero restores adaptive polling (5 seconds to 5 minutes). Busy tables may
-// skip polls. Idle tables hibernate after twelve base intervals.
+// skip polls. Idle resident tables hibernate after twelve base intervals.
 func WithRefreshInterval(interval time.Duration) Option {
 	return func(o *options) { o.RefreshInterval = interval }
 }
 
 func (o options) defaults() (options, error) {
-	if o.FlushInterval < 0 || o.MaxBatchBytes < 0 || o.MaxPendingWrites < 0 || o.MaxPendingBytes < 0 || o.MaxStorePendingWrites < 0 || o.MaxStorePendingBytes < 0 || o.MaxValueBytes < 0 || o.MaxObjectBytes < 0 || o.RefreshInterval < 0 {
+	if o.memoryErr != nil {
+		return options{}, o.memoryErr
+	}
+	if o.MaxMemory < 0 || o.FlushInterval < 0 || o.MaxBatchBytes < 0 || o.MaxPendingWrites < 0 || o.MaxPendingBytes < 0 || o.MaxStorePendingWrites < 0 || o.MaxStorePendingBytes < 0 || o.MaxValueBytes < 0 || o.MaxObjectBytes < 0 || o.RefreshInterval < 0 {
 		return options{}, errors.New("table: options must not be negative")
 	}
 
@@ -471,6 +514,9 @@ func (o options) defaults() (options, error) {
 	o.MaxPendingBytes = cmp.Or(o.MaxPendingBytes, defaultMaxObjectBytes)
 	o.MaxStorePendingWrites = cmp.Or(o.MaxStorePendingWrites, maxPending*maxUploads)
 	o.MaxStorePendingBytes = cmp.Or(o.MaxStorePendingBytes, 256<<20)
+	if o.MaxMemory > 0 {
+		o.MaxStorePendingBytes = min(o.MaxStorePendingBytes, o.MaxMemory)
+	}
 	o.MaxValueBytes = cmp.Or(o.MaxValueBytes, 1<<20)
 	o.MaxObjectBytes = cmp.Or(o.MaxObjectBytes, defaultMaxObjectBytes)
 	o.fixedRefresh = o.RefreshInterval > 0

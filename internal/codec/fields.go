@@ -100,12 +100,13 @@ func (f Fields) Accepts(name string, s Stamp) bool {
 // SetExistence preserves all previous field clocks on delete or restore.
 func (f *Fields) SetExistence(s Stamp) {
 	if f.layout() != nil {
-		f.detach()
+		f.Detach()
 	}
 	f.Existence = s
 }
 
-func (f *Fields) detach() {
+// Detach copies the clocks so later edits cannot mutate a shared snapshot.
+func (f *Fields) Detach() {
 	next := NewFields(f.Len())
 	for name, s := range f.All {
 		next.Advance(name, s)
@@ -123,7 +124,7 @@ func (f *Fields) Advance(name string, s Stamp) {
 		old, ok := f.Get(name)
 		switch {
 		case !ok:
-			f.detach()
+			f.Detach()
 		case !s.Newer(old):
 			return
 		case f.set.shared:

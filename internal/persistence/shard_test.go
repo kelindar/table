@@ -540,3 +540,43 @@ func TestShardBounds(t *testing.T) {
 	_, err = items.disk.Checkpoints().ReadShard(ctx, m, 1-i, row.KeepFrames)
 	assert.ErrorIs(t, err, table.ErrInvalidSegment, "record belongs in the other shard")
 }
+
+func TestPagedCheckpoint(t *testing.T) {
+	ctx := t.Context()
+	server := newServer(t)
+	writer := openShards(t, server.URL())
+	writer.disk.Paged = true
+	scores := seedShards(t, writer)
+	before, _, err := writer.manifest(ctx)
+	require.NoError(t, err)
+	require.Greater(t, len(before.Shards), 2)
+
+	// Leave the first shard alone, delete one row and edit every other range.
+	var deleted string
+	var receipt table.Receipt
+	for id, score := range scores {
+		switch {
+		case checkpoint.Index(before.Shards, id) == 0:
+			continue
+		case deleted == "":
+			deleted = id
+			receipt = writer.Delete(ctx, id)
+			delete(scores, id)
+		default:
+			writer.write(t, id, scoreField, score+1000)
+			scores[id] += 1000
+		}
+	}
+	require.NoError(t, writer.store.Flush(ctx))
+	require.NoError(t, receipt.Wait())
+	require.NoError(t, writer.compact(ctx))
+	after, _, err := writer.manifest(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, before.Shards[0], after.Shards[0])
+	assert.True(t, after.Meta.MaxClock.Newer(before.Meta.MaxClock))
+	peer := openShards(t, server.URL())
+	checkScores(ctx, t, peer.Table, scores)
+	restore := peer.Restore(ctx, deleted)
+	require.NoError(t, peer.store.Flush(ctx))
+	require.NoError(t, restore.Wait())
+}

@@ -25,6 +25,7 @@ import (
 type Table struct {
 	store        *Store
 	historical   bool
+	pages        *pages
 	id           string
 	hash         uint64
 	schema       Schema
@@ -104,11 +105,14 @@ func (t *Table) recordRow(id string, payload []byte, base *column.Ref) Row {
 // Read returns an owned copy of a visible row from the local view. It returns
 // ErrNotFound and a zero row when the row is missing or deleted. Use IsNotFound
 // to distinguish absence from cancellation and other read failures.
-// After Store.Close starts, loaded tables remain readable; sleeping tables
-// return ErrClosed because they cannot reload.
+// After Store.Close starts, resident tables remain readable. Sleeping and
+// paged tables return ErrClosed because they cannot reload.
 func (t *Table) Read(ctx context.Context, id string) (Row, error) {
 	if err := validateID(id); err != nil {
 		return Row{}, cmp.Or(ctx.Err(), err)
+	}
+	if t.pages != nil {
+		return t.readPage(ctx, id)
 	}
 	if err := t.lockRows(ctx, t.mu.RLocker()); err != nil {
 		return Row{}, err
@@ -169,6 +173,18 @@ func (t *Table) Stats() Stats {
 
 // Count returns the number of visible rows in the local view.
 func (t *Table) Count(ctx context.Context) (int, error) {
+	if t.pages != nil {
+		return scanPages(ctx, t, func(p *pageScan, ctx context.Context) (int, error) {
+			n := 0
+			for _, err := range p.rows(ctx) {
+				if err != nil {
+					return 0, err
+				}
+				n++
+			}
+			return n, nil
+		})
+	}
 	if err := t.lockRows(ctx, t.mu.RLocker()); err != nil {
 		return 0, err
 	}
@@ -195,6 +211,17 @@ func (t *Table) record(id string) recordState {
 }
 
 func (t *Table) rowCount() int {
+	if t.pages != nil {
+		t.store.cache.mu.Lock()
+		defer t.store.cache.mu.Unlock()
+		n := 0
+		for _, slot := range t.pages.current.slots {
+			if slot != nil {
+				n += len(slot.records)
+			}
+		}
+		return n
+	}
 	return len(t.records) + t.columns.PackedLen()
 }
 
@@ -305,8 +332,16 @@ func (t *Table) capture(ctx context.Context, limit int) *readView {
 }
 
 // Snapshot captures a local view. A positive limit bounds the number of
-// rows returned. The single-consumer iterator owns no locks.
+// rows returned. The single-consumer iterator owns no locks. With paging,
+// opening captures up to limit rows and may use temporary disk space.
 func (t *Table) Snapshot(ctx context.Context, limit int) (func() (Row, bool), error) {
+	if t.pages != nil {
+		c, err := t.capturePages(ctx, limit, nil)
+		if err != nil {
+			return nil, err
+		}
+		return c.next, nil
+	}
 	s, err := t.scan(ctx, limit)
 	if err != nil {
 		return nil, err
@@ -316,15 +351,28 @@ func (t *Table) Snapshot(ctx context.Context, limit int) (func() (Row, bool), er
 
 // Cursor returns a single-consumer snapshot. Call close to release it.
 // Context controls opening only. Do not call next and close concurrently.
+// With paging, opening captures the full view and may use temporary disk
+// space.
 func (t *Table) Cursor(ctx context.Context) (next func() (Row, bool), close func(), err error) {
 	if q, ok := ctx.(*column.Seek); ok {
 		q.NextDirect = nil
+		if t.pages != nil {
+			release, err := t.pageCursor(q)
+			return nil, release, err
+		}
 		if reader, ok := q.Reader.(*RowReader); ok && q.Field == "" {
 			release, err := t.directCursor(q, reader)
 			return nil, release, err
 		}
 		release, err := t.orderedCursor(q)
 		return nil, release, err
+	}
+	if t.pages != nil {
+		c, err := t.capturePages(ctx, 0, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		return c.next, c.close, nil
 	}
 	s, err := t.scan(ctx, 0)
 	if err != nil {
@@ -446,6 +494,9 @@ func (t *Table) emptyView() *Table {
 
 func (t *Table) load(ctx context.Context) (loaded *Table, err error) {
 	candidate := t.emptyView()
+	if t.store.cache != nil {
+		candidate.pages = &pages{pending: make(map[string][]mutation)}
+	}
 	candidate.wal, err = wal.OpenFor(t.store.options.WALDir, t.store.destination, t.store.prefix, t.id)
 	if err != nil {
 		return nil, err

@@ -75,7 +75,7 @@ func (t *Table) pollReady(now int64) bool {
 		return false
 	}
 	defer t.mu.RUnlock()
-	if t.records == nil || t.skipPolls == 0 || t.idle(now) || t.due(len(t.known)) {
+	if t.records == nil || t.skipPolls == 0 || t.idle(now) || t.due(t.segmentCount()) {
 		return true
 	}
 	t.skipPolls--
@@ -103,7 +103,7 @@ func (t *Table) maintain(ctx context.Context) {
 		}
 		return
 	}
-	evict := t.idle(int64(time.Since(t.store.started)))
+	evict := t.pages == nil && t.idle(int64(time.Since(t.store.started)))
 	t.skipPolls = 0
 	if !t.backgroundRefresh(ctx) {
 		return
@@ -115,7 +115,7 @@ func (t *Table) maintain(ctx context.Context) {
 		t.skipPolls = t.pollDelay - 1
 	}
 	t.mu.RLock()
-	checkpoint := t.due(len(t.known))
+	checkpoint := t.due(t.segmentCount())
 	t.mu.RUnlock()
 	switch {
 	case evict:
@@ -226,7 +226,7 @@ func (t *Table) recordCompaction(err error) {
 
 func (t *Table) compact(ctx context.Context) error {
 	t.mu.RLock()
-	sleeping, hasSegments := t.records == nil, len(t.known) > 0
+	sleeping, hasSegments := t.records == nil, t.segmentCount() > 0
 	t.mu.RUnlock()
 	if (sleeping || !hasSegments && !t.versioned) && !t.sweepDue(sleeping) {
 		return nil
@@ -249,6 +249,11 @@ func (t *Table) compact(ctx context.Context) error {
 			return err
 		}
 	}
+	if t.pages != nil && t.store.state.Load() == storeOpen {
+		if err := t.refresh(ctx); err != nil {
+			return err
+		}
+	}
 	t.recordCompaction(nil)
 	// Pinned segments stay visible in listings. Wait for a fresh backlog
 	// instead of rebuilding the same checkpoint on every poll.
@@ -256,6 +261,9 @@ func (t *Table) compact(ctx context.Context) error {
 	t.held = len(plan.Names) - len(names)
 	if t.versioned && len(names) >= checkpointSegmentLimit && t.held == 0 {
 		t.requestSweep() // Retire the now-empty coverage list on the next poll.
+	}
+	if t.pages != nil {
+		t.held = 0 // Paged listings already exclude covered segments.
 	}
 	return nil
 }
@@ -277,7 +285,16 @@ func (t *Table) finishSweep(ctx context.Context, released Version) error {
 type segmentState = segments.State
 type segmentListing = segments.Listing
 
-// Refresh pulls changes from S3 into this table without waiting for uploads.
+// Caller holds mu. Paged views keep the uncovered names in replay order.
+func (t *Table) segmentCount() int {
+	if t.pages != nil {
+		return len(t.pages.current.segments)
+	}
+	return len(t.known)
+}
+
+// Refresh pulls changes from storage without waiting for uploads.
+// For a paged reader it replaces the manifest for subsequent scans.
 // This bypasses the automatic polling delay and resets its backoff.
 // If a read fails or the context expires, already merged changes remain
 // visible. Retrying resumes the merge. [Table.Stats] reports the outcome.
@@ -294,20 +311,30 @@ func (t *Table) Refresh(ctx context.Context) error {
 }
 
 func (t *Table) refresh(ctx context.Context) error {
-	for {
-		retry, err := t.refreshOnce(ctx)
+	for attempt := 0; ; attempt++ {
+		retry, err := t.refreshOnce(ctx, attempt)
 		if !retry {
 			return err
 		}
 	}
 }
 
-func (t *Table) refreshOnce(ctx context.Context) (bool, error) {
-	// A concurrent upload may be absent from the listing. Stamp it
-	// with this generation so it survives the sweep below.
-	t.mu.Lock()
-	t.generation++
-	t.mu.Unlock()
+func (t *Table) refreshOnce(ctx context.Context, attempt int) (bool, error) {
+	// Resident uploads carry the generation of the listing they may miss.
+	// Paged tables serialize the listing with publication instead.
+	if t.pages == nil {
+		t.mu.Lock()
+		t.generation++
+		t.mu.Unlock()
+	} else {
+		if err := persistence.Attempt(ctx, attempt); err != nil {
+			return false, err
+		}
+		if err := t.commandMu.Acquire(ctx); err != nil {
+			return false, err
+		}
+		defer t.commandMu.Unlock()
+	}
 
 	// List before reading the pointer: a segment already pruned from this
 	// listing must be represented by the snapshot we are about to read.
@@ -320,6 +347,21 @@ func (t *Table) refreshOnce(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	t.observeHistory(root.Last != 0, root.PendingRelease())
+	if t.pages != nil {
+		names, err := segments.Names(ctx, entries)
+		if err != nil {
+			return false, err
+		}
+		if err := t.setPages(ctx, root, names); err != nil {
+			return t.disk().RetryCheckpoint(ctx, etag, err)
+		}
+		t.checkpoint = root.Head.ID
+		return false, nil
+	}
+	return t.refreshResident(ctx, entries, root, etag)
+}
+
+func (t *Table) refreshResident(ctx context.Context, entries []fs.DirEntry, root tableRoot, etag string) (bool, error) {
 	if root.Coverage != t.covered.Head {
 		t.covered = version.Snapshot{}
 	}
@@ -459,7 +501,7 @@ func (t *Table) mergeSegment(name string, seg segment) error {
 }
 
 func (t *Table) pruneObjects(ctx context.Context, names []string) error {
-	if err := t.disk().Prune(ctx, names); err != nil {
+	if err := t.disk().Prune(ctx, names); err != nil || t.pages != nil {
 		return err
 	}
 	return t.call(ctx, func() error {

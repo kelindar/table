@@ -1,0 +1,425 @@
+package table
+
+import (
+	"context"
+	"crypto/rand"
+	"io/fs"
+	"net/url"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kelindar/table/internal/column"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestPages(t *testing.T) {
+	ctx := t.Context()
+	server, bucket := testBucket(t)
+	const location = "s3://table-test/sharded"
+	writer := openShards(t, server.URL())
+	scores := seedShards(t, writer)
+	pin, err := writer.Pin(ctx)
+	require.NoError(t, err)
+	s := mustStore(t, location, WithBucket(bucket), WithMaxMemory(4096))
+	reads := &checkpointReads{objectStore: s.storage}
+	s.storage = reads
+	items := mustOpen(ctx, t, s, "items", nil)
+	p := items.pages.current
+	require.Greater(t, len(p.slots), 1)
+	for i := range p.slots {
+		require.Nil(t, p.slots[i])
+	}
+	reads.reads = 0
+	for id := range scores {
+		mustRead(ctx, t, items, id)
+		mustRead(ctx, t, items, id)
+		break
+	}
+	assert.Equal(t, 1, reads.reads)
+	assert.Positive(t, items.Stats().Rows)
+	checkScores(ctx, t, items, scores)
+	assert.Less(t, s.cache.lru.Len(), len(p.slots))
+	assert.LessOrEqual(t, s.cache.used, s.cache.budget)
+	count, err := items.Count(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, len(scores), count)
+	version, err := items.Version(ctx, pin)
+	require.NoError(t, err)
+	checkScores(ctx, t, version, scores)
+	assert.ErrorIs(t, version.Refresh(ctx), ErrReadOnly)
+	assert.LessOrEqual(t, s.cache.used, s.cache.budget)
+	require.NoError(t, s.Close(ctx))
+	assert.Zero(t, s.cache.used)
+	_, err = items.Read(ctx, "missing")
+	assert.ErrorIs(t, err, ErrClosed)
+}
+
+func TestScanCleanup(t *testing.T) {
+	ctx := t.Context()
+	server, bucket := testBucket(t)
+	writer := openShards(t, server.URL())
+	scores := seedShards(t, writer)
+	writeValues(t, writer, ctx, "tail", map[string]any{scoreField: 88})
+	scores["tail"] = 88
+	require.NoError(t, writer.store.Flush(ctx))
+	s := mustStore(t, "s3://table-test/sharded", WithBucket(bucket), WithMaxMemory(1), WithRefreshInterval(time.Hour))
+	defer func() { assert.NoError(t, s.Close(ctx)) }()
+	items := mustOpen(ctx, t, s, "items", nil)
+	seen := make(map[string]int64)
+	before := s.Stats().Gets
+	for r, err := range items.Each(ctx) {
+		require.NoError(t, err)
+		if len(seen) == 0 {
+			require.Less(t, s.Stats().Gets-before, uint64(len(items.pages.current.slots)))
+			require.Len(t, server.ListObjects("sharded/tables/items/scans/"), 1)
+			// Replace every shard while the reader is paused on its first row.
+			for id, score := range scores {
+				writeValues(t, writer, ctx, id, map[string]any{scoreField: score + 100})
+			}
+			writeValues(t, writer, ctx, "late", map[string]any{scoreField: 99})
+			require.NoError(t, writer.store.Close(ctx))
+			require.Len(t, server.ListObjects("sharded/tables/items/segments/"), 1)
+		}
+		score, ok := r.Get[int64](scoreField)
+		require.True(t, ok)
+		require.NotContains(t, seen, r.ID())
+		seen[r.ID()] = score
+	}
+	assert.Equal(t, scores, seen)
+	require.Empty(t, server.ListObjects("sharded/tables/items/scans/"))
+	// The next scan starts with a stale head and must reopen before yielding.
+	for id := range scores {
+		scores[id] += 100
+	}
+	scores["late"] = 99
+	checkScores(ctx, t, items, scores)
+	require.Empty(t, server.ListObjects("sharded/tables/items/scans/"))
+
+	// A later compaction can reclaim the files held by the scan.
+	items.requestSweep()
+	require.NoError(t, items.compact(ctx))
+	require.Empty(t, server.ListObjects("sharded/tables/items/segments/"))
+	root, _, err := items.disk().ReadRoot(ctx)
+	require.NoError(t, err)
+	assert.Zero(t, root.Last)
+}
+
+func TestPageRouting(t *testing.T) {
+	ctx := t.Context()
+	server, bucket := testBucket(t)
+	writer := openShards(t, server.URL())
+	scores := seedShards(t, writer)
+	for i := range 4 {
+		id := strconv.Itoa(i)
+		writeValues(t, writer, ctx, id, map[string]any{scoreField: i})
+		require.NoError(t, writer.store.Flush(ctx))
+		scores[id] = int64(i)
+	}
+	s := mustStore(t, "s3://table-test/sharded", WithBucket(bucket), WithMaxMemory(1), WithRefreshInterval(time.Hour))
+	defer func() { assert.NoError(t, s.Close(ctx)) }()
+	items := mustOpen(ctx, t, s, "items", nil)
+	shards := len(items.pages.current.manifest.Shards)
+	require.Greater(t, shards, 2)
+	// Nothing fits in the cache. Each segment touches one shard and is
+	// read once more to establish its destination on the first scan.
+	for _, extra := range []int{8, 4} {
+		before := s.Stats().Gets
+		checkScores(ctx, t, items, scores)
+		// One root read validates the temporary scan pin.
+		assert.EqualValues(t, shards+extra+1, s.Stats().Gets-before)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	defer cancel()
+	for _, err := range items.Each(canceled) {
+		require.NoError(t, err)
+		cancel()
+		break
+	}
+	require.Empty(t, server.ListObjects("sharded/tables/items/scans/"))
+	writeValues(t, writer, ctx, "0", map[string]any{scoreField: 10})
+	require.NoError(t, writer.store.Flush(ctx))
+	require.NoError(t, items.Refresh(ctx))
+	scores["0"] = 10
+	checkScores(ctx, t, items, scores)
+}
+
+func TestPageFlush(t *testing.T) {
+	ctx := t.Context()
+	_, bucket := testBucket(t)
+	const budget = 4096
+	s := mustStore(t, "s3://table-test/flush", WithBucket(bucket), WithMaxMemory(budget),
+		WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
+	defer func() { assert.NoError(t, s.Close(ctx)) }()
+	items := mustOpen(ctx, t, s, "items", testSchema())
+	write := func(id string, score int) {
+		writeValues(t, items, ctx, id, map[string]any{scoreField: score})
+	}
+	write("a", 0)
+	require.NoError(t, s.Flush(ctx))
+	write("a", 1)
+	write("b", 2)
+	mustRead(ctx, t, items, "b")
+	require.Positive(t, s.pendingBytes)
+	assert.LessOrEqual(t, s.cache.used+s.pendingBytes, int64(budget))
+	seen := make(map[string]int)
+	for row, err := range items.Each(ctx) {
+		require.NoError(t, err)
+		if len(seen) == 0 {
+			require.NoError(t, s.Flush(ctx))
+			write("b", 3)
+			write("c", 4)
+			require.NoError(t, items.Refresh(ctx))
+		}
+		score, ok := row.Get[int](scoreField)
+		require.True(t, ok)
+		seen[row.ID()] = score
+	}
+	assert.Equal(t, map[string]int{"a": 1, "b": 2}, seen)
+	checkScores(ctx, t, items, map[string]int64{"a": 1, "b": 3, "c": 4})
+	require.NoError(t, s.Flush(ctx))
+	assert.EqualValues(t, budget, s.cache.budget)
+	checkScores(ctx, t, items, map[string]int64{"a": 1, "b": 3, "c": 4})
+}
+
+func TestPageOptions(t *testing.T) {
+	for _, opt := range []Option{WithMaxMemory(-1), WithMaxMemory(32)} {
+		_, err := New(":memory:", opt)
+		assert.Error(t, err)
+	}
+	_, bucket := testBucket(t)
+	ctx := t.Context()
+	const location = "s3://table-test/options"
+	s := mustStore(t, location, WithBucket(bucket), WithMaxMemory(1))
+	defer func() { assert.NoError(t, s.Close(ctx)) }()
+	items := mustOpen(ctx, t, s, "items", testSchema())
+	_, receipt := items.Write(ctx, "absent", func(*Row) error { return nil })
+	require.ErrorIs(t, receipt.Wait(), ErrBackpressure)
+	_, err := items.Read(ctx, "absent")
+	assert.ErrorIs(t, err, ErrNotFound)
+	next, err := items.Snapshot(ctx, 0)
+	require.NoError(t, err)
+	_, ok := next()
+	assert.False(t, ok)
+	next, stop, err := items.Cursor(ctx)
+	require.NoError(t, err)
+	_, ok = next()
+	assert.False(t, ok)
+	stop()
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = items.Count(canceled)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.ErrorIs(t, items.Refresh(canceled), context.Canceled)
+}
+
+func TestPageRows(t *testing.T) {
+	ctx := t.Context()
+	_, bucket := testBucket(t)
+	const location = "s3://table-test/columns"
+	const active = "active"
+	s := mustStore(t, location, WithBucket(bucket))
+	writer := mustOpen(ctx, t, s, "items", Schema{"b": "BLOB", active: "BOOLEAN"})
+	for i := range 96 {
+		writeValues(t, writer, ctx, strconv.Itoa(i), map[string]any{"b": []byte{byte(i)}, active: i%2 == 0})
+	}
+	require.NoError(t, s.Close(ctx))
+	reader := mustStore(t, location, WithBucket(bucket), WithMaxMemory(1))
+	defer func() { assert.NoError(t, reader.Close(ctx)) }()
+	items := mustOpen(ctx, t, reader, "items", nil)
+	count := 0
+	for match, err := range items.Find(ctx, active, true) {
+		require.NoError(t, err)
+		clone := match.Clone()
+		require.NotNil(t, clone.base.Block)
+		require.Equal(t, 1, clone.base.Block.Len())
+		b, ok := clone.Get[[]byte]("b")
+		require.True(t, ok)
+		assert.Equal(t, clone.ID(), strconv.Itoa(int(b[0])))
+		count++
+	}
+	assert.Equal(t, 48, count)
+	assert.Zero(t, reader.cache.used)
+	for _, err := range items.Each(ctx) {
+		require.NoError(t, err)
+		break
+	}
+}
+
+func TestPagedTail(t *testing.T) {
+	ctx := t.Context()
+	u := url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(t.TempDir()), "/")}
+	location := u.String()
+	writer := mustStore(t, location, WithRefreshInterval(time.Hour))
+	defer func() { assert.NoError(t, writer.Close(ctx)) }()
+	live := mustOpen(ctx, t, writer, "items", Schema{"payload": "BLOB"})
+	// Leave more than a shard of incompressible rows outside the checkpoint.
+	const size = 512 << 10
+	const rows = 17
+	data := make([]byte, size)
+	for i := range rows {
+		rand.Read(data)
+		data[0] = byte(i)
+		_, receipt := live.Write(ctx, strconv.Itoa(i), func(r *Row) error { return r.Set("payload", data) })
+		require.NoError(t, writer.Flush(ctx))
+		require.NoError(t, receipt.Wait())
+	}
+	reader := mustStore(t, location, WithMaxMemory(2<<20))
+	defer func() { assert.NoError(t, reader.Close(ctx)) }()
+	items := mustOpen(ctx, t, reader, "items", nil)
+	seen := map[string]bool{}
+	for r, err := range items.Each(ctx) {
+		require.NoError(t, err)
+		b, ok := r.Get[[]byte]("payload")
+		require.True(t, ok)
+		require.Len(t, b, size)
+		assert.Equal(t, r.ID(), strconv.Itoa(int(b[0])))
+		assert.False(t, seen[r.ID()])
+		seen[r.ID()] = true
+	}
+	assert.Len(t, seen, rows)
+	mustRead(ctx, t, items, "1")
+}
+
+type replacedManifest struct {
+	objectStore
+	skip    int
+	replace func()
+}
+
+func (s *replacedManifest) Read(ctx context.Context, key string) ([]byte, error) {
+	if s.replace != nil && strings.Contains(key, "/checkpoints/") {
+		if s.skip > 0 {
+			s.skip--
+			return s.objectStore.Read(ctx, key)
+		}
+		s.replace()
+		s.replace = nil
+		return nil, fs.ErrNotExist
+	}
+	return s.objectStore.Read(ctx, key)
+}
+
+func TestPageRefresh(t *testing.T) {
+	ctx := t.Context()
+	server, bucket := testBucket(t)
+	writer := openShards(t, server.URL())
+	scores := seedShards(t, writer)
+	s := mustStore(t, "s3://table-test/sharded", WithBucket(bucket), WithMaxMemory("20%"), WithRefreshInterval(time.Hour))
+	defer func() { assert.NoError(t, s.Close(ctx)) }()
+	s.storage = &replacedManifest{objectStore: s.storage, replace: func() {
+		writeValues(t, writer, ctx, "extra", map[string]any{scoreField: 99})
+		require.NoError(t, writer.store.Flush(ctx))
+		require.NoError(t, writer.writeCheckpoint(ctx))
+		scores["extra"] = 99
+	}}
+	items := mustOpen(ctx, t, s, "items", nil)
+	require.Contains(t, scores, "extra")
+	checkScores(ctx, t, items, scores)
+}
+
+func TestScanRetry(t *testing.T) {
+	ctx := t.Context()
+	server, bucket := testBucket(t)
+	writer := openShards(t, server.URL())
+	scores := seedShards(t, writer)
+	s := mustStore(t, "s3://table-test/sharded", WithBucket(bucket), WithMaxMemory(1), WithRefreshInterval(time.Hour))
+	defer func() { assert.NoError(t, s.Close(ctx)) }()
+	store := &replacedManifest{objectStore: s.storage}
+	s.storage = store
+	items := mustOpen(ctx, t, s, "items", nil)
+	// Lose the second shard after the first has already been captured.
+	store.skip = 1
+	store.replace = func() {
+		writeValues(t, writer, ctx, "late", map[string]any{scoreField: 99})
+		require.NoError(t, writer.store.Close(ctx))
+		scores["late"] = 99
+	}
+	count, err := items.Count(ctx)
+	require.NoError(t, err)
+	require.Contains(t, scores, "late")
+	assert.Equal(t, len(scores), count)
+}
+
+func TestPagePrune(t *testing.T) {
+	ctx := t.Context()
+	server, bucket := testBucket(t)
+	const location = "s3://table-test/prune"
+	writer := mustStore(t, location, WithBucket(bucket))
+	live := mustOpen(ctx, t, writer, "items", testSchema())
+	writeValues(t, live, ctx, "first", map[string]any{scoreField: 1})
+	require.NoError(t, writer.Flush(ctx))
+	open := func() *Table {
+		s := mustStore(t, location, WithBucket(bucket), WithMaxMemory(1<<20), WithRefreshInterval(time.Hour))
+		t.Cleanup(func() { assert.NoError(t, s.Close(context.Background())) })
+		items := mustOpen(ctx, t, s, "items", nil)
+		require.Len(t, items.pages.current.segments, 1)
+		return items
+	}
+	reader, peer := open(), open()
+	require.NoError(t, writer.Close(ctx))
+	require.Empty(t, server.ListObjects("prune/tables/items/segments/"))
+	mustRead(ctx, t, reader, "first")
+	calls := 0
+	_, receipt := peer.Write(ctx, "first", func(r *Row) error {
+		calls++
+		score, ok := r.Get[int](scoreField)
+		assert.True(t, ok)
+		assert.Equal(t, 1, score)
+		return r.Set(scoreField, 2)
+	})
+	require.NoError(t, receipt.Wait())
+	assert.Equal(t, 1, calls)
+}
+
+func TestPageCursor(t *testing.T) {
+	ctx := t.Context()
+	server, bucket := testBucket(t)
+	const location = "s3://table-test/paged"
+	writer := mustStore(t, location, WithBucket(bucket))
+	live := mustOpen(ctx, t, writer, "items", testSchema())
+	writeValues(t, live, ctx, "first", map[string]any{scoreField: 1})
+	require.NoError(t, writer.Close(ctx))
+
+	writer = mustStore(t, location, WithBucket(bucket), WithRefreshInterval(time.Hour))
+	defer func() { assert.NoError(t, writer.Close(ctx)) }()
+	live = mustOpen(ctx, t, writer, "items", nil)
+	writeValues(t, live, ctx, "second", map[string]any{scoreField: 2})
+	require.NoError(t, writer.Flush(ctx))
+	reader := mustStore(t, location, WithBucket(bucket), WithMaxMemory(1))
+	defer func() { assert.NoError(t, reader.Close(ctx)) }()
+	items := mustOpen(ctx, t, reader, "items", nil)
+	r := new(RowReader)
+	q := &column.Seek{Context: ctx, Reader: r}
+	q.Field = scoreField
+	_, release, err := items.Cursor(q)
+	require.NoError(t, err)
+	require.Nil(t, release)
+	q.Field = ""
+	_, release, err = items.Cursor(q)
+	require.NoError(t, err)
+	defer release()
+	var ids []string
+	for q.NextDirect() {
+		ids = append(ids, r.ID())
+	}
+	assert.NoError(t, q.ScanError)
+	assert.ElementsMatch(t, []string{"first", "second"}, ids)
+
+	t.Run("missing objects", func(t *testing.T) {
+		keys := server.ListObjects("paged/tables/items/segments/")
+		require.Len(t, keys, 1)
+		require.True(t, server.DeleteObject(keys[0]))
+		_, err := items.Count(ctx)
+		assert.ErrorContains(t, err, "segment")
+		require.NoError(t, items.Refresh(ctx))
+		keys = server.ListObjects("paged/tables/items/checkpoints/")
+		require.Len(t, keys, 1)
+		require.True(t, server.DeleteObject(keys[0]))
+		_, err = items.Read(ctx, "first")
+		assert.ErrorContains(t, err, "checkpoint")
+	})
+}
