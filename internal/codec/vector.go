@@ -2,10 +2,10 @@ package codec
 
 import (
 	"encoding/binary"
-	"math"
 
 	"github.com/kelindar/floats"
 	"github.com/kelindar/table/internal/simd"
+	"golang.org/x/sys/cpu"
 )
 
 // Vector is the nominal component width in bits.
@@ -46,9 +46,11 @@ func (w Vector) Encode(input any, dims int) (string, bool) {
 	case 16:
 		b = floats.NewFP16(v).Bytes()
 	case 32:
-		b = make([]byte, floats.SizeFP32(dims))
-		for i, x := range v {
-			binary.LittleEndian.PutUint32(b[4*i:], math.Float32bits(x))
+		b = floats.NewFP32(v).Bytes()
+		if cpu.IsBigEndian {
+			for i := 0; i < len(b); i += 4 {
+				binary.LittleEndian.PutUint32(b[i:], binary.NativeEndian.Uint32(b[i:]))
+			}
 		}
 	default:
 		return "", false

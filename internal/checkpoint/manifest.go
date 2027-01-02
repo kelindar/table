@@ -65,6 +65,9 @@ func Changed(old, next []Shard) []int {
 
 // Index locates the range containing the hash of id.
 func Index(shards []Shard, id string) int {
+	if len(shards) < 2 {
+		return 0
+	}
 	hash := xxh3.HashString(id)
 	return sort.Search(len(shards), func(i int) bool { return shards[i].End >= hash })
 }

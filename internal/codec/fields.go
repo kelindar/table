@@ -1,7 +1,5 @@
 package codec
 
-import "github.com/zeebo/xxh3"
-
 // Fields keeps the visibility clock and the field clocks for one row.
 // When they coincide, many rows can share one immutable set of names.
 type Fields struct {
@@ -219,35 +217,32 @@ func (l *Layouts) Start(clock Stamp, n int) Fields {
 	return f
 }
 
-// Share finishes a fresh set. The hash only selects a cache slot. Equal
-// counts and exact name checks prevent collisions from aliasing two layouts.
+// Share interns the field names, storing only clocks that differ from the row.
 func (l *Layouts) Share(f *Fields) {
 	if f.set == nil || f.layout() != nil {
 		return
 	}
-	var hash uint64
 	changed := 0
-	for name, s := range f.set.all {
+	for _, s := range f.set.all {
 		if s != f.Existence {
 			changed++
 		}
-		hash ^= xxh3.HashString(name)
 	}
 	if changed == f.Len() {
 		return
 	}
-	slot := &l.slots[hash%uint64(len(l.slots))]
-	prev := Fields{set: *slot}
-	if !prev.sameNames(*f) {
+	base := l.find(*f)
+	if base == nil {
 		if changed == 0 {
 			f.set.shared = true
-			*slot = f.set
+			copy(l.slots[1:], l.slots[:])
+			l.slots[0] = f.set
 		}
 		return
 	}
 	l.spare = f.set
 	if changed == 0 {
-		f.set = prev.set
+		f.set = base
 		return
 	}
 	next := NewFields(changed)
@@ -256,20 +251,28 @@ func (l *Layouts) Share(f *Fields) {
 			next.Advance(name, s)
 		}
 	}
-	next.set.base = prev.set
+	next.set.base = base
 	f.set = next.set
 }
 
-func (f Fields) sameNames(other Fields) bool {
-	if f.Len() != other.Len() {
-		return false
-	}
-	for name := range other.set.all {
-		if _, ok := f.Get(name); !ok {
-			return false
+// The newest layouts usually match. Compare sets without sorting or hashing.
+func (l *Layouts) find(f Fields) *fieldSet {
+next:
+	for _, set := range l.slots {
+		if set == nil {
+			break
 		}
+		if len(set.small)+len(set.wide) != f.Len() {
+			continue
+		}
+		for name := range f.set.all {
+			if _, ok := set.lookup(name); !ok {
+				continue next
+			}
+		}
+		return set
 	}
-	return true
+	return nil
 }
 
 // FieldColumn stores the clocks for a packed block. Rows with the same

@@ -246,11 +246,14 @@ func (s *selection) collect(ctx context.Context, b *binder, t *table.Table, ids 
 // reader before advancing, preserving input order and borrowed lifetimes.
 func (s *selection) reduce(ctx context.Context, b *binder, t *table.Table) error {
 	stream := b.streamFor(s)
-	if s.groups != nil {
-		if b.match == nil {
-			stream.request.AggregateText = s.groups.TextInput()
-		} else if s.groups.Shared != nil {
-			stream.request.AggregateText = b.shared
+	switch {
+	case s.groups != nil && b.match == nil:
+		stream.request.AggregateText = s.groups.TextInput()
+	case s.groups != nil && s.groups.Shared != nil:
+		stream.request.AggregateText = b.shared
+	case s.counting && b.test.Node != nil:
+		if id, ok := b.test.Node.X.(*ast.Ident); ok && b.schema[id.Name] == plainText {
+			stream.request.AggregateText = id.Name
 		}
 	}
 	release, err := stream.cursor(ctx, t, 0)
@@ -258,7 +261,7 @@ func (s *selection) reduce(ctx context.Context, b *binder, t *table.Table) error
 		return err
 	}
 	defer release()
-	if name := stream.request.AggregateText; name != "" && (b.match == nil || b.test.Name == name) {
+	if name := stream.request.AggregateText; s.groups != nil && name != "" && (b.match == nil || b.test.Name == name) {
 		if done, err := s.groups.ScanText(ctx, &stream.request, b.reader, stream.next, b.test); done {
 			return err
 		}

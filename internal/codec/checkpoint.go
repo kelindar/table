@@ -1,7 +1,6 @@
 package codec
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -46,14 +45,8 @@ func (a Stamp) Valid() bool {
 
 // Newer compares hybrid timestamps, using the writer ID to break ties.
 func (a Stamp) Newer(b Stamp) bool {
-	switch {
-	case a.Physical != b.Physical:
-		return a.Physical > b.Physical
-	case a.Logical != b.Logical:
-		return a.Logical > b.Logical
-	default:
-		return a.Actor > b.Actor
-	}
+	return a.Physical > b.Physical || a.Physical == b.Physical &&
+		(a.Logical > b.Logical || a.Logical == b.Logical && a.Actor > b.Actor)
 }
 
 // Encode record and field maps directly without reflection over their entries.
@@ -73,11 +66,11 @@ func (checkpointCodec) EncodeTo(e *kbinary.Encoder, value reflect.Value) error {
 		if err := writeCheckpointKey(e, id); err != nil {
 			return err
 		}
-		var exists uint64
 		if record.Exists {
-			exists = 1
+			e.WriteUvarint(1)
+		} else {
+			e.WriteUvarint(0)
 		}
-		e.WriteUvarint(exists)
 		writeCheckpointStamp(e, record.Existence)
 		e.WriteUvarint(uint64(record.Len()))
 		for field, marker := range record.All {
@@ -174,12 +167,10 @@ func (checkpointCodec) DecodeTo(d *kbinary.Decoder, value reflect.Value) error {
 		}
 		layouts.Share(&record.Fields)
 		payload, err := d.ReadSlice()
-		switch {
-		case err != nil:
+		if err != nil {
 			return err
-		case len(payload) > 0:
-			record.Payload = bytes.Clone(payload)
 		}
+		record.Payload = append([]byte(nil), payload...)
 		records[id] = record
 	}
 	if len(records) != count {

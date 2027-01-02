@@ -34,6 +34,9 @@ func (m Manifest) Span(i int) Range {
 
 // Contains checks whether an ID belongs to this range.
 func (r Range) Contains(id string) bool {
+	if r.Low == 0 && r.High == math.MaxUint64 {
+		return true
+	}
 	h := xxh3.HashString(id)
 	return h >= r.Low && h <= r.High
 }

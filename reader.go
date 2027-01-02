@@ -96,6 +96,9 @@ func (r *RowReader) BorrowText(field string) (string, bool) {
 // plain text. Keys are local to a column. Text is borrowed until Reset.
 func (r *RowReader) BorrowTextKey(field string) (string, int64, bool) {
 	if t := r.text; t != nil && t.name == field {
+		if t.valid && t.ids != nil {
+			return t.value, int64(t.ids[t.value]) + 1, true
+		}
 		return t.value, 0, t.valid
 	}
 	row := &r.row

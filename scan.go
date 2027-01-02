@@ -90,8 +90,11 @@ func (t *Table) directCursor(q *column.Seek, reader *RowReader) (func(), error) 
 	q.NextDirect = c.next
 	if q.Limit == 0 && len(s.Filters) == 0 {
 		q.Cache = s.scanCache
-		if name := q.AggregateText; name != "" && reader.row.schema[name].Kind == schema.Text {
-			return c.textCursor(q, name), nil
+		if name := q.AggregateText; name != "" {
+			d := reader.row.schema[name]
+			if d.Kind == schema.Text || d.Kind == schema.Dictionary {
+				return c.textCursor(q, name, d.IDs), nil
+			}
 		}
 	}
 	return c.release, nil
@@ -99,6 +102,7 @@ func (t *Table) directCursor(q *column.Seek, reader *RowReader) (func(), error) 
 
 type scanText struct {
 	name, value string
+	ids         map[string]int
 	valid       bool
 	col         *column.Text
 	i           uint32
@@ -110,7 +114,7 @@ const textSlotBytes = (8 << 20) + 4_000_000 // Payload and uint32 offsets.
 // Only build on a repeated scan of the same field. Reserve at most two
 // slots per snapshot. A nil entry means busy or over budget, so competing
 // scans never wait for a build.
-func (c *directCursor) textCursor(q *column.Seek, name string) func() {
+func (c *directCursor) textCursor(q *column.Seek, name string, ids map[string]int) func() {
 	cache := c.scanCache
 	if cache.Rows < 512 || cache.Rows > textSlotBytes/4 || !cache.Mu.TryLock() {
 		return c.release
@@ -126,7 +130,7 @@ func (c *directCursor) textCursor(q *column.Seek, name string) func() {
 	if col == nil {
 		return c.release
 	}
-	t := scanText{name: name, col: col, building: col.Ends == nil}
+	t := scanText{name: name, ids: ids, col: col, building: col.Ends == nil}
 	if t.building {
 		cache.Text[name] = nil
 		col.Ends = make([]uint32, 0, cache.Rows)
