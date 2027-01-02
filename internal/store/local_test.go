@@ -206,6 +206,16 @@ func TestOpenFile(t *testing.T) {
 			require.Nil(t, f)
 			continue
 		}
+		view, err := MapObject(c.Objects, "file", 2)
+		require.NoError(t, err)
+		require.Nil(t, view)
+		view, err = MapObject(c.Objects, "file", 32)
+		require.NoError(t, err)
+		if view != nil {
+			require.Equal(t, "abcd", string(view.Data))
+			view.Close()
+		}
+		require.NoError(t, c.Objects.Delete(t.Context(), "file"))
 		var b [2]byte
 		_, err = f.ReadAt(b[:], 1)
 		require.NoError(t, f.Close())

@@ -776,3 +776,46 @@ func TestSparsePage(t *testing.T) {
 	require.Len(t, d.blocks, 3)
 	require.True(t, d.blocks[2].Visible.Contains(0))
 }
+
+func TestBinaryCache(t *testing.T) {
+	ctx := t.Context()
+	u := url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(t.TempDir()), "/")}
+	writer := mustStore(t, u.String())
+	live := mustOpen(ctx, t, writer, "items", Schema{blobField: "BLOB"})
+	data := make([]byte, 16<<10)
+	for i := range 600 {
+		rand.Read(data)
+		data[0] = byte(i)
+		writeValues(t, live, ctx, strconv.Itoa(i), map[string]any{blobField: data})
+		if i%128 == 127 {
+			require.NoError(t, writer.Flush(ctx))
+		}
+	}
+	require.NoError(t, writer.Close(ctx))
+	s := mustStore(t, u.String(), WithMaxMemory(1<<20), WithFlushInterval(time.Hour), WithRefreshInterval(time.Hour))
+	defer func() { require.NoError(t, s.Close(ctx)) }()
+	items := mustOpen(ctx, t, s, "items", nil)
+	first := mustRead(ctx, t, items, "1")
+	require.Nil(t, first.base.Block)
+	require.NotEmpty(t, s.cache.points)
+	pin, err := items.Pin(ctx)
+	require.NoError(t, err)
+	view, err := items.Version(ctx, pin)
+	require.NoError(t, err)
+	writeValues(t, items, ctx, "1", map[string]any{blobField: []byte{9}})
+	changed := mustRead(ctx, t, items, "1")
+	value, ok := changed.Get[[]byte](blobField)
+	require.True(t, ok)
+	require.Equal(t, []byte{9}, value)
+	for i := range 100 {
+		r := mustRead(ctx, t, view, strconv.Itoa(i))
+		b, ok := r.Get[[]byte](blobField)
+		require.True(t, ok)
+		require.Equal(t, byte(i), b[0])
+		b[0] = 255
+	}
+	require.NoError(t, s.Close(ctx))
+	b, ok := first.Get[[]byte](blobField)
+	require.True(t, ok)
+	require.Equal(t, byte(1), b[0])
+}

@@ -3,12 +3,17 @@ package checkpoint
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json/jsontext"
 	"errors"
 	"io"
+	"os"
 	"path"
+	"sync"
+	"sync/atomic"
 
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/row"
+	"github.com/kelindar/table/internal/schema"
 	"github.com/kelindar/table/internal/store"
 	"github.com/zeebo/xxh3"
 )
@@ -110,44 +115,150 @@ func (s Store) decodeBlock(data []byte, i int, m Manifest, shard int) (codec.Che
 	return c, nil
 }
 
-// ReadBlock returns nil for an ordinary shard. Never issue additional
-// requests against an object store.
-func (s Store) ReadBlock(ctx context.Context, m Manifest, shard int, id string) (records map[string]codec.Record, err error) {
-	i := int(xxh3.HashString(id) % blockCount)
-	if err := ctx.Err(); err != nil {
-		return nil, err
+// Readers keeps a bounded set of immutable local shard handles. Collisions
+// replace one handle, and independent slots read concurrently.
+type Readers struct {
+	closed atomic.Bool
+	files  []readerSlot
+}
+
+type readerSlot struct {
+	sync.Mutex
+	file *blockFile
+}
+
+// NewReaders budgets one file and its directory per 512 KiB of page cache.
+func NewReaders(budget int64) Readers {
+	return Readers{files: make([]readerSlot, min(512, max(1, budget>>19)))}
+}
+
+type blockFile struct {
+	*os.File
+	directory
+	shard, table string
+	field        string
+	prefix       []byte
+}
+
+// Close drains in-flight reads and prevents the cache from reopening files.
+func (r *Readers) Close() error {
+	var err error
+	r.closed.Store(true)
+	for i := range r.files {
+		slot := &r.files[i]
+		slot.Lock()
+		if slot.file != nil {
+			err = errors.Join(err, slot.file.Close())
+			slot.file = nil
+		}
+		slot.Unlock()
 	}
-	f, err := store.OpenFile(s.Bucket, path.Join(s.Dir, m.Shards[shard].ID+".bin"))
+	return err
+}
+
+func (s Store) openBlocks(shard string) (*blockFile, error) {
+	f, err := store.OpenFile(s.Bucket, path.Join(s.Dir, shard+".bin"))
 	if f == nil {
 		return nil, err
 	}
-	defer func() { err = errors.Join(err, f.Close()) }()
+	b := &blockFile{File: f, shard: shard, table: s.Dir}
 	header := make([]byte, directorySize)
 	n, err := f.ReadAt(header, 0)
-	if err != nil && !errors.Is(err, io.EOF) {
-		return nil, err
+	switch {
+	case err != nil && !errors.Is(err, io.EOF):
+		return nil, errors.Join(err, f.Close())
+	case n < 6 || header[5] != objectBlocks:
+		return nil, f.Close()
 	}
-	if n < 6 || header[5] != objectBlocks {
-		return nil, nil
-	}
-	var d directory
 	info, err := f.Stat()
-	if err != nil {
-		return nil, err
+	if err != nil || info.Size() > min(s.Limit, row.MaxBlockBytes) || !b.decode(header[:n], info.Size()) {
+		return nil, errors.Join(ErrInvalidSegment, err, f.Close())
 	}
-	if info.Size() > min(s.Limit, row.MaxBlockBytes) || !d.decode(header[:n], info.Size()) {
-		return nil, ErrInvalidSegment
+	if err := b.prepare(s); err != nil {
+		return nil, errors.Join(err, f.Close())
 	}
-	lo, hi := d.offset(i), d.offset(i+1)
+	return b, nil
+}
+
+// A single binary column always starts at offset zero in an owned row.
+func (f *blockFile) prepare(s Store) error {
+	if len(s.Fields) != 1 {
+		return nil
+	}
+	for name, d := range s.Fields {
+		if !d.Kind.Binary() {
+			break
+		}
+		doc, err := jsontext.AppendQuote([]byte{'{'}, name)
+		if err != nil {
+			return err
+		}
+		doc = append(doc, ':', '0', '}')
+		f.field = name
+		f.prefix = append(binary.AppendUvarint([]byte{codec.BinaryRowTag}, uint64(len(doc))), doc...)
+	}
+	return nil
+}
+
+var frames = sync.Pool{New: func() any { return new([]byte) }}
+
+// ReadBlock returns false for an ordinary shard.
+func (r *Readers) ReadBlock(ctx context.Context, s Store, m Manifest, shard int, id string) (codec.Record, bool, error) {
+	if err := ctx.Err(); err != nil || len(r.files) == 0 {
+		return codec.Record{}, false, err
+	}
+	slot := &r.files[shard%len(r.files)]
+	slot.Lock()
+	defer slot.Unlock()
+	if r.closed.Load() {
+		return codec.Record{}, false, os.ErrClosed
+	}
+	name := m.Shards[shard].ID
+	f := slot.file
+	if f != nil && f.shard == name && f.table == s.Dir {
+		return f.read(s, m, shard, id)
+	}
+	if f != nil {
+		slot.file = nil
+		if err := f.Close(); err != nil {
+			return codec.Record{}, false, err
+		}
+	}
+	f, err := s.openBlocks(name)
+	if f == nil {
+		return codec.Record{}, false, err
+	}
+	slot.file = f
+	return f.read(s, m, shard, id)
+}
+
+func (f *blockFile) read(s Store, m Manifest, shard int, id string) (codec.Record, bool, error) {
+	i := int(xxh3.HashString(id) % blockCount)
+	lo, hi := f.offset(i), f.offset(i+1)
 	if hi == lo {
-		return make(map[string]codec.Record), nil
+		return codec.Record{}, true, nil
 	}
-	frame := make([]byte, hi-lo)
-	if _, err = f.ReadAt(frame, directorySize+lo); err != nil {
-		return nil, err
+	buf, ok := frames.Get().(*[]byte)
+	if !ok {
+		panic("table: invalid frame buffer")
+	}
+	defer frames.Put(buf)
+	frame := *buf
+	if cap(frame) < int(hi-lo) {
+		frame = make([]byte, hi-lo)
+		if len(frame) <= 128<<10 {
+			*buf = frame
+		}
+	}
+	frame = frame[:hi-lo]
+	if _, err := f.ReadAt(frame, directorySize+lo); err != nil {
+		return codec.Record{}, false, err
+	}
+	if record, ok := f.binaryPoint(s, frame, id, m, shard); ok {
+		return record, true, nil
 	}
 	c, err := s.decodeBlock(frame, i, m, shard)
-	return c.Records, err
+	return c.Records[id], true, err
 }
 
 // Full scans read the entire file once and adopt the same column blocks.
@@ -206,4 +317,23 @@ func (d *directory) decode(raw []byte, size int64) bool {
 		}
 	}
 	return d.offset(0) == 0 && d.offset(blockCount) == size-directorySize
+}
+
+func (f *blockFile) binaryPoint(s Store, frame []byte, id string, m Manifest, shard int) (codec.Record, bool) {
+	if f.prefix == nil || !m.Span(shard).Contains(id) {
+		return codec.Record{}, false
+	}
+	d := s.Fields[f.field]
+	r, data := m.Meta.BinarySlot(rawColumns, frame, id, f.field, d.Size)
+	if data == nil || !schema.ValidValue(d, schema.Cell{Type: d.Kind, Text: codec.Borrow(data)}, s.MaxValueBytes) {
+		return codec.Record{}, false
+	}
+	raw := make([]byte, len(f.prefix), len(data)+len(f.prefix)+10)
+	copy(raw, f.prefix)
+	if d.Size == 0 {
+		raw = binary.AppendUvarint(raw, uint64(len(data)))
+	}
+	raw = append(raw, data...)
+	r.Payload = raw
+	return r, true
 }

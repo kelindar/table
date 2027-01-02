@@ -25,8 +25,10 @@ Run these commands from `table/bench` on Windows, macOS or Linux.
 and 2 KiB BLOBs containing 512 random float32 values each. It samples 3,179
 distinct keys, compares Table reads with prepared SQLite `IN` batches of 128,
 and checks every result byte outside the timer. Both paths build a result map.
-The first pass has a fresh Table cache. Warm numbers are medians of three
-replays of those same keys. Filesystem caches stay warm. The full scan reads
+Each run reopens both databases and alternates which engine goes first.
+The first pass starts with fresh application caches. The warm pass immediately
+replays the same keys. Both timings report medians across runs, excluding
+open and prepare time. Filesystem caches stay warm. The full scan reads
 every BLOB and checks the total size.
 
 Use `-rows`, `-reads`, `-runs`, `-batch` and `-memory` (Table page cache in MiB,

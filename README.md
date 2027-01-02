@@ -141,7 +141,12 @@ are whole numbers from 0 to 100. Both `"0%"` and `0` disable paging.
 
 For large local BLOB and vector shards, new checkpoints can store independently
 readable blocks. With paging enabled, `Read` loads one block and caches the
-requested row. Older checkpoints, highly compressible shards, shards with
+requested row. A paged store reuses local shard handles across tables. The
+limit is one handle per 512 KiB of configured cache, with a minimum of one
+and a maximum of 512. Eviction and store close release the handles.
+For a single BLOB or vector column,
+Table can decode the requested slot directly from a dense block.
+Older checkpoints, highly compressible shards, shards with
 unmerged segments and S3 use whole-shard reads. Existing files remain readable.
 Upgrade all local readers before writing these checkpoints as v0.9.0 cannot
 read the new blocks.

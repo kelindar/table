@@ -9,8 +9,10 @@ import (
 	"testing"
 
 	kbinary "github.com/kelindar/binary"
+	"github.com/kelindar/table/internal/column"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/zeebo/xxh3"
 )
 
 // Keep the original map-based representation independent of the live record.
@@ -195,4 +197,85 @@ func TestStampOrder(t *testing.T) {
 	assert.True(t, Stamp{Physical: 1, Logical: 2}.Newer(Stamp{Physical: 1, Logical: 1}))
 	assert.True(t, Stamp{Physical: 1, Logical: 2, Actor: "b"}.Newer(Stamp{Physical: 1, Logical: 2, Actor: "a"}))
 	assert.False(t, marker.Newer(marker))
+}
+
+const slotField = "data"
+
+// Use the production encoder to exercise the borrowed slot reader.
+func slotFixture(t *testing.T, n, width int) []byte {
+	t.Helper()
+	stamp := Stamp{Physical: 17, Logical: 3, Actor: "writer"}
+	c := Checkpoint{SchemaHash: 3, MaxClock: stamp, Records: make(map[string]Record)}
+	b := column.Block{Fields: make(map[string]*column.Values)}
+	for i := range n {
+		id := fmt.Sprint(i)
+		c.Slots = append(c.Slots, id)
+		r := Record{Exists: i != 0}
+		r.Existence = stamp
+		r.Advance(slotField, stamp)
+		c.Records[id] = r
+		b.AppendBinary(slotField, uint32(i), width, bytes.Repeat([]byte{byte(i)}, max(width, i*5+1)))
+	}
+	frame, err := Pack(22, struct {
+		Meta  Checkpoint
+		Block column.Block
+	}{c, b})
+	require.NoError(t, err)
+	return frame
+}
+
+func TestBinarySlot(t *testing.T) {
+	ceiling := Stamp{Physical: 21, Actor: "reader"}
+	for _, n := range []int{1, 17, 64} {
+		for _, width := range []int{0, 320} {
+			t.Run(fmt.Sprintf("%d/%d", n, width), func(t *testing.T) {
+				frame := slotFixture(t, n, width)
+				for i := range n {
+					c := Checkpoint{SchemaHash: 3, MaxClock: ceiling}
+					r, data := c.BinarySlot(22, frame, fmt.Sprint(i), slotField, width)
+					require.Equal(t, bytes.Repeat([]byte{byte(i)}, max(width, i*5+1)), data)
+					require.Equal(t, i != 0, r.Exists)
+					require.Equal(t, "writer", r.Existence.Actor)
+					marker, ok := r.Get(slotField)
+					require.True(t, ok)
+					require.Equal(t, r.Existence, marker)
+				}
+			})
+		}
+	}
+}
+
+func TestSlotFallback(t *testing.T) {
+	ceiling := Stamp{Physical: 21, Actor: "reader"}
+	frame := slotFixture(t, 2, 0)
+	for _, tc := range []struct {
+		name      string
+		frame     []byte
+		id, field string
+		hash      uint64
+		width     int
+	}{
+		{"absent key", frame, "x", slotField, 3, 0},
+		{"different field", frame, "0", "other", 3, 0},
+		{"schema mismatch", frame, "1", slotField, 1, 0},
+		{"multiple words", slotFixture(t, 65, 0), "1", slotField, 3, 0},
+		{"unexpected offsets", frame, "0", slotField, 3, 4},
+		{"incorrect width", slotFixture(t, 2, 320), "0", slotField, 3, 0},
+		{"invalid checksum", frame[:len(frame)-1], "1", slotField, 3, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Checkpoint{SchemaHash: tc.hash, MaxClock: ceiling}
+			_, data := c.BinarySlot(22, tc.frame, tc.id, tc.field, tc.width)
+			require.Nil(t, data)
+		})
+	}
+	// Even when the framing checksum is valid, short metadata must fall back.
+	for end := headerSize; end < len(frame); end++ {
+		b := bytes.Clone(frame[:end])
+		binary.BigEndian.PutUint32(b[6:], uint32(end-headerSize))
+		binary.BigEndian.PutUint64(b[10:], xxh3.Hash(b[headerSize:]))
+		c := Checkpoint{SchemaHash: 3, MaxClock: ceiling}
+		_, data := c.BinarySlot(22, b, "1", slotField, 0)
+		require.Nil(t, data)
+	}
 }
