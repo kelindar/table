@@ -31,7 +31,7 @@ type snapshotBuffer struct {
 type rowScore func(Row) (float64, bool, error)
 
 func (t *Table) capturePages(ctx context.Context, limit int, score rowScore) (*pageIterator, error) {
-	return scanPages(ctx, t, func(p *pageScan, ctx context.Context) (*pageIterator, error) {
+	return scanPages(ctx, t, nil, func(p *pageScan, ctx context.Context) (*pageIterator, error) {
 		return p.capture(ctx, limit, score)
 	})
 }

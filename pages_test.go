@@ -127,7 +127,13 @@ func TestScanStorage(t *testing.T) {
 	}
 	checkScores(ctx, t, items, scores)
 	before := s.Stats()
+	n, err := items.Count(ctx)
+	require.NoError(t, err)
+	require.Equal(t, len(scores), n)
 	checkScores(ctx, t, items, scores)
+	n, err = items.Count(canceled)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, n)
 	assert.Equal(t, before, s.Stats())
 	require.NoError(t, s.Close(ctx))
 	for _, err := range items.Each(ctx) {
@@ -241,6 +247,9 @@ func TestPageReuse(t *testing.T) {
 	scores[changed] = 99
 	reads.reads = 0
 	before := s.Stats()
+	n, err := items.Count(ctx)
+	require.NoError(t, err)
+	require.Equal(t, len(scores), n)
 	checkScores(ctx, t, items, scores)
 	assert.Equal(t, before.Puts, s.Stats().Puts, "a locally held scan needs no remote pin")
 	assert.EqualValues(t, 2, s.Stats().Gets-before.Gets, "one shard and one new segment")
@@ -424,7 +433,13 @@ func TestPageFilters(t *testing.T) {
 	writeValues(t, items, ctx, "0", map[string]any{active: false})
 	require.NoError(t, reader.Flush(ctx))
 	require.NoError(t, items.Delete(ctx, "1").err)
+	n, err := items.Count(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 255, n)
 	writeValues(t, items, ctx, "new", map[string]any{active: true})
+	n, err = items.Count(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 256, n)
 	for _, flag := range []bool{true, false, true} {
 		var ids []string
 		for m, err := range items.Find(ctx, active, flag) {

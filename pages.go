@@ -85,17 +85,17 @@ func (t *Table) setPages(ctx context.Context, root tableRoot, names []string) er
 }
 
 func (t *Table) readPage(ctx context.Context, id string) (Row, error) {
-	r, ok, err := t.pageRecord(ctx, id)
+	r, _, err := t.pageRecord(ctx, id)
 	if !t.historical && errors.Is(err, fs.ErrNotExist) {
 		if err := t.Refresh(ctx); err != nil {
 			return Row{}, err
 		}
-		r, ok, err = t.pageRecord(ctx, id)
+		r, _, err = t.pageRecord(ctx, id)
 	}
 	if err != nil {
 		return Row{}, err
 	}
-	if !ok || !r.Exists {
+	if !r.Exists {
 		return Row{}, ErrNotFound
 	}
 	return t.recordRow(id, r.Payload, r.Base).Clone(), nil
@@ -106,20 +106,19 @@ func (t *Table) pageRecord(ctx context.Context, id string) (recordState, bool, e
 	p, edits := t.pages.current, t.pages.pending[id]
 	t.mu.RUnlock()
 	i := checkpoint.Index(p.manifest.Shards, id)
-	records, split, err := p.load(ctx, t, p.manifest.Span(i), false)
+	d, split, err := p.load(ctx, t, p.manifest.Span(i), false)
 	if split {
 		h := xxh3.HashString(id)
-		records, _, err = p.load(ctx, t, checkpoint.Range{Index: i, Low: h, High: h}, false)
+		d, _, err = p.load(ctx, t, checkpoint.Range{Index: i, Low: h, High: h}, false)
 	}
 	if err != nil {
 		return recordState{}, false, err
 	}
-	r, ok := records[id]
-	if len(edits) == 0 {
-		return r, ok, nil
+	r, ok := d.records[id]
+	if len(edits) > 0 {
+		r, err = t.overlay(r, edits)
 	}
-	r, err = t.overlay(r, edits)
-	return r, true, err
+	return r, ok || len(edits) > 0, err
 }
 
 // Apply pending mutations to a private copy of the field clocks. Published
@@ -143,17 +142,12 @@ type pageScan struct {
 	*pageSet
 	table   *Table
 	pending map[string][]mutation
-	held    []map[string]recordState
-	page    row.Page
-	delta   []row.ViewRow
+	held    []*pageData
 	query   *scalarQuery
 }
 
 func (t *Table) eachPage(ctx context.Context, query *scalarQuery, yield func(Row, error) bool) {
-	rows, err := scanPages(ctx, t, func(p *pageScan, ctx context.Context) (iter.Seq2[Row, error], error) {
-		p.query = query
-		return p.prepare(ctx)
-	})
+	rows, err := scanPages(ctx, t, query, (*pageScan).prepare)
 	if err != nil {
 		yield(Row{}, err)
 		return
@@ -163,12 +157,16 @@ func (t *Table) eachPage(ctx context.Context, query *scalarQuery, yield func(Row
 
 // A peer may replace and prune a checkpoint while we read it. Only retry
 // private work, before the caller has observed any rows.
-func scanPages[T any](ctx context.Context, t *Table, run func(*pageScan, context.Context) (T, error)) (T, error) {
+func scanPages[T any](ctx context.Context, t *Table, query *scalarQuery, run func(*pageScan, context.Context) (T, error)) (result T, err error) {
 	for attempt := 0; ; attempt++ {
 		t.mu.RLock()
-		p := pageScan{pageSet: t.pages.current, table: t, pending: maps.Clone(t.pages.pending)}
+		p := pageScan{pageSet: t.pages.current, table: t, query: query, pending: maps.Clone(t.pages.pending)}
 		t.mu.RUnlock()
-		result, err := run(&p, ctx)
+		if t.store.state.Load() != storeOpen {
+			return result, ErrClosed
+		}
+		p.held = t.store.cache.hold(p.slots)
+		result, err = run(&p, ctx)
 		if err == nil || attempt != 0 || t.historical {
 			return result, err
 		}
@@ -199,31 +197,22 @@ func (p *pageScan) checkHead(ctx context.Context, original error) error {
 // Load at most one missing shard before yielding. Once all maps are held,
 // the scan cannot lose data to a concurrent eviction or checkpoint cleanup.
 func (p *pageScan) prepare(ctx context.Context) (iter.Seq2[Row, error], error) {
-	t := p.table
-	if t.store.state.Load() != storeOpen {
-		return nil, ErrClosed
-	}
-	held, missing := t.store.cache.hold(p.slots)
-	if held == nil {
-		return p.stream(ctx)
-	}
-	if missing >= 0 {
-		records, split, err := p.load(ctx, t, p.manifest.Span(missing), false)
+	if i := slices.Index(p.held, nil); i >= 0 {
+		d, split, err := p.load(ctx, p.table, p.manifest.Span(i), false)
 		if err != nil {
 			return nil, err
 		}
 		if split {
-			return p.stream(ctx)
+			p.held = nil
+		} else {
+			p.held[i] = d
 		}
-		held[missing] = records
 	}
-	p.held = held
-	return p.rows(ctx), nil
-}
+	if p.held != nil {
+		return p.rows(ctx), nil
+	}
 
-// Register before checking the root so a concurrent collector cannot miss
-// the pin and remove our shards.
-func (p *pageScan) stream(ctx context.Context) (iter.Seq2[Row, error], error) {
+	// Register before checking the root so cleanup cannot miss our pin.
 	t := p.table
 	view := version.Snapshot{Head: p.head, Segments: p.segments}
 	scan, release, err := version.PinScan(ctx, t.store.storage, t.key("scans"), view)
@@ -250,111 +239,117 @@ func (p *pageScan) stream(ctx context.Context) (iter.Seq2[Row, error], error) {
 }
 
 // Take references under one lock so eviction cannot change the set mid-scan.
-func (c *pageCache) hold(slots []*pageSlot) ([]map[string]recordState, int) {
+func (c *pageCache) hold(slots []*pageSlot) []*pageData {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(slots) > c.lru.Len()+1 {
-		return nil, -1
+		return nil
 	}
-	held := make([]map[string]recordState, len(slots))
-	missing := -1
+	held := make([]*pageData, len(slots))
+	missing := false
 	for i, slot := range slots {
 		switch {
 		case slot != nil && slot.link != nil:
 			c.lru.MoveToFront(slot.link)
-			held[i] = slot.records
-		case missing >= 0:
-			return nil, -1
+			held[i] = slot.data
+		case missing:
+			return nil
 		default:
-			missing = i
+			missing = true
 		}
 	}
-	return held, missing
+	return held
+}
+
+// Each shard has one immutable column block and a tail of individually encoded rows.
+type pageData struct {
+	records map[string]recordState
+	page    row.Page
+	delta   []row.ViewRow
+}
+
+func (d *pageData) add(id string, r recordState) {
+	if r.Base != nil {
+		d.page.Block = r.Base.Block
+		if r.Exists {
+			d.page.Visible.Set(r.Base.Slot)
+		}
+	} else if r.Exists {
+		d.delta = append(d.delta, row.ViewRow{ID: id, Payload: r.Payload})
+	}
 }
 
 func (p *pageScan) rows(ctx context.Context) iter.Seq2[Row, error] {
 	return func(yield func(Row, error) bool) {
+		p.walk(ctx)(func(d *pageData, err error) bool {
+			if err != nil {
+				yield(Row{}, err)
+				return false
+			}
+			s := scan{table: p.table}
+			s.Pages, s.Delta = []row.Page{d.page}, d.delta
+			return s.each(ctx, p.query, yield)
+		})
+	}
+}
+
+func (p *pageScan) walk(ctx context.Context) iter.Seq2[*pageData, error] {
+	return func(yield func(*pageData, error) bool) {
 		for i := range p.slots {
 			if !p.visit(ctx, p.manifest.Span(i), yield) {
 				return
 			}
 		}
-		for id := range p.pending {
-			if err := p.add(id, recordState{}); err != nil {
-				yield(Row{}, err)
-				return
-			}
-		}
-		if len(p.delta) > 0 {
-			p.emit(ctx, yield)
+		if len(p.pending) > 0 {
+			p.merge(ctx, nil, maps.Keys(p.pending), yield)
 		}
 	}
 }
 
-// A checkpoint shard has one immutable block. Replayed rows and pending
-// changes form the delta consumed by the same cursor as a resident table.
-func (p *pageScan) add(id string, r recordState) error {
-	if edits := p.pending[id]; len(edits) != 0 {
-		var err error
-		r, err = p.table.overlay(r, edits)
-		if err != nil {
-			return err
-		}
-		delete(p.pending, id)
-	}
-	if !r.Exists {
-		return nil
-	}
-	if r.Base == nil {
-		p.delta = append(p.delta, row.ViewRow{ID: id, Payload: r.Payload})
-	} else {
-		p.page.Block = r.Base.Block
-		p.page.Visible.Set(r.Base.Slot)
-	}
-	return nil
-}
-
-func (p *pageScan) emit(ctx context.Context, yield func(Row, error) bool) bool {
-	s := scan{table: p.table}
-	s.Delta = p.delta
-	if p.page.Block != nil {
-		s.Pages = []row.Page{p.page}
-	}
-	more := s.each(ctx, p.query, yield)
-	clear(p.delta)
-	p.delta = p.delta[:0]
-	clear(p.page.Visible)
-	p.page.Block = nil
-	return more
-}
-
-func (p *pageScan) visit(ctx context.Context, span checkpoint.Range, yield func(Row, error) bool) bool {
-	var records map[string]recordState
+func (p *pageScan) visit(ctx context.Context, span checkpoint.Range, yield func(*pageData, error) bool) bool {
+	var d *pageData
 	if p.held != nil {
-		records = p.held[span.Index]
-	} else {
+		d = p.held[span.Index]
+	}
+	if d == nil {
 		var split bool
 		var err error
-		records, split, err = p.load(ctx, p.table, span, true)
+		d, split, err = p.load(ctx, p.table, span, p.held == nil)
 		switch {
 		case err != nil:
-			yield(Row{}, err)
+			yield(nil, err)
 			return false
 		case split:
 			left, right := span.Split()
 			return p.visit(ctx, left, yield) && p.visit(ctx, right, yield)
 		}
 	}
-	for id, r := range records {
-		if err := p.add(id, r); err != nil {
-			yield(Row{}, err)
-			return false
-		}
+	if len(p.pending) == 0 {
+		return yield(d, ctx.Err())
 	}
-	return p.emit(ctx, yield)
+	return p.merge(ctx, d.records, maps.Keys(d.records), yield)
 }
 
-func (p *pageSet) load(ctx context.Context, t *Table, span checkpoint.Range, scanning bool) (map[string]recordState, bool, error) {
+// Pending inserts have no stored record. Both cases build a private view.
+func (p *pageScan) merge(ctx context.Context, records map[string]recordState, ids iter.Seq[string], yield func(*pageData, error) bool) bool {
+	var view pageData
+	for id := range ids {
+		r := records[id]
+		if edits := p.pending[id]; len(edits) > 0 {
+			var err error
+			r, err = p.table.overlay(r, edits)
+			if err != nil {
+				yield(nil, err)
+				return false
+			}
+			delete(p.pending, id)
+		}
+		view.add(id, r)
+	}
+	return yield(&view, ctx.Err())
+}
+
+func (p *pageSet) load(ctx context.Context, t *Table, span checkpoint.Range, scanning bool) (*pageData, bool, error) {
 	switch err := ctx.Err(); {
 	case err != nil:
 		return nil, false, err
@@ -362,8 +357,8 @@ func (p *pageSet) load(ctx context.Context, t *Table, span checkpoint.Range, sca
 		return nil, false, ErrClosed
 	}
 	cache := t.store.cache
-	if records := cache.get(p, span); records != nil {
-		return records, false, nil
+	if d := cache.get(p, span); d != nil {
+		return d, false, nil
 	}
 	// Only one miss at a time allocates decode scratch for this store.
 	// Hits and callbacks never wait for I/O under the cache mutex.
@@ -371,13 +366,13 @@ func (p *pageSet) load(ctx context.Context, t *Table, span checkpoint.Range, sca
 		return nil, false, err
 	}
 	defer cache.load.Unlock()
-	if records := cache.get(p, span); records != nil {
-		return records, false, nil
+	if d := cache.get(p, span); d != nil {
+		return d, false, nil
 	}
 	return p.decode(ctx, t, span, scanning)
 }
 
-func (p *pageSet) decode(ctx context.Context, t *Table, span checkpoint.Range, scanning bool) (map[string]recordState, bool, error) {
+func (p *pageSet) decode(ctx context.Context, t *Table, span checkpoint.Range, scanning bool) (*pageData, bool, error) {
 	disk := t.disk()
 	names := p.segments
 	if scanning && p.routes == nil && len(names) > 0 && len(p.slots) > 1 {
@@ -398,8 +393,9 @@ func (p *pageSet) decode(ctx context.Context, t *Table, span checkpoint.Range, s
 	if err != nil || split {
 		return nil, split, err
 	}
-	t.store.cache.put(p, span, records)
-	return records, false, nil
+	d := &pageData{records: records}
+	t.store.cache.put(p, span, d, d.index())
+	return d, false, nil
 }
 
 // Ordered seeks fall back to SQL's ordinary filter and ranking plan.
@@ -427,9 +423,9 @@ func (t *Table) pageCursor(q *column.Seek) (func(), error) {
 // Unchanged shards can share a slot across generations. Eviction clears
 // the slot, while active scans keep their immutable record maps.
 type pageSlot struct {
-	link    *list.Element
-	records map[string]recordState
-	bytes   int64
+	link  *list.Element
+	data  *pageData
+	bytes int64
 }
 
 type pageCache struct {
@@ -439,7 +435,7 @@ type pageCache struct {
 	lru          list.List
 }
 
-func (c *pageCache) get(p *pageSet, span checkpoint.Range) map[string]recordState {
+func (c *pageCache) get(p *pageSet, span checkpoint.Range) *pageData {
 	if span != p.manifest.Span(span.Index) {
 		return nil
 	}
@@ -450,14 +446,14 @@ func (c *pageCache) get(p *pageSet, span checkpoint.Range) map[string]recordStat
 		return nil
 	}
 	c.lru.MoveToFront(slot.link)
-	return slot.records
+	return slot.data
 }
 
-func (c *pageCache) put(p *pageSet, span checkpoint.Range, records map[string]recordState) {
+func (c *pageCache) put(p *pageSet, span checkpoint.Range, data *pageData, size int64) {
 	if span != p.manifest.Span(span.Index) {
 		return
 	}
-	size := pageBytes(records)
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if size > c.budget {
@@ -465,7 +461,7 @@ func (c *pageCache) put(p *pageSet, span checkpoint.Range, records map[string]re
 	}
 	c.trim(c.budget - size)
 	// Never link the generation's backing array into the shared LRU.
-	slot := &pageSlot{records: records, bytes: size}
+	slot := &pageSlot{data: data, bytes: size}
 	slot.link = c.lru.PushFront(slot)
 	p.slots[span.Index] = slot
 	c.used += size
@@ -491,16 +487,13 @@ func (c *pageCache) trim(limit int64) {
 
 // Retain merge clocks for updates. Each shard has at most one column
 // block, plus individually encoded rows from subsequent segments.
-func pageBytes(records map[string]recordState) int64 {
+func (d *pageData) index() int64 {
 	size := int64(128)
-	var block *column.Block
-	for id, r := range records {
+	for id, r := range d.records {
+		d.add(id, r)
 		size += int64(128 + len(id) + cap(r.Payload) + 48*r.Len())
-		if r.Base != nil {
-			block = r.Base.Block
-		}
 	}
-	if block != nil {
+	if block := d.page.Block; block != nil {
 		size += int64(cap(block.Refs)*64) + columnBytes(&block.Row)
 		for _, masks := range block.Bools {
 			size += int64(64 + 8*(cap(masks[0])+cap(masks[1])))
@@ -509,7 +502,7 @@ func pageBytes(records map[string]recordState) int64 {
 			size += columnBytes(v)
 		}
 	}
-	return size
+	return size + int64(48*cap(d.delta)+8*cap(d.page.Visible))
 }
 
 func columnBytes(v *column.Values) int64 {

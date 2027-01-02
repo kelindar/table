@@ -174,13 +174,13 @@ func (t *Table) Stats() Stats {
 // Count returns the number of visible rows in the local view.
 func (t *Table) Count(ctx context.Context) (int, error) {
 	if t.pages != nil {
-		return scanPages(ctx, t, func(p *pageScan, ctx context.Context) (int, error) {
+		return scanPages(ctx, t, nil, func(p *pageScan, ctx context.Context) (int, error) {
 			n := 0
-			for _, err := range p.rows(ctx) {
+			for d, err := range p.walk(ctx) {
 				if err != nil {
 					return 0, err
 				}
-				n++
+				n += len(d.delta) + d.page.Visible.Count()
 			}
 			return n, nil
 		})
@@ -216,8 +216,8 @@ func (t *Table) rowCount() int {
 		defer t.store.cache.mu.Unlock()
 		n := 0
 		for _, slot := range t.pages.current.slots {
-			if slot != nil {
-				n += len(slot.records)
+			if slot != nil && slot.data != nil {
+				n += len(slot.data.records)
 			}
 		}
 		return n
