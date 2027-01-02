@@ -367,19 +367,13 @@ func (t *Table) replay(ctx context.Context, pos wal.Position, payload []byte) er
 		Fields: t.fields, MaxValueBytes: t.maxValueBytes(),
 		Hash: t.hash, BatchLimit: t.batchLimit(), MaxPendingBytes: opts.MaxPendingBytes,
 	}
-	lookup := t.record
-	var readErr error
-	if t.pages != nil {
-		lookup = func(id string) recordState {
-			var r recordState
-			r, _, readErr = t.pageRecord(ctx, id)
-			return r
+	item, changed, err := recovery.Prepare(payload, func(id string) (recordState, error) {
+		if t.pages == nil {
+			return t.record(id), nil
 		}
-	}
-	item, changed, err := recovery.Prepare(payload, lookup)
-	if readErr != nil {
-		return readErr
-	}
+		r, _, err := t.pageRecord(ctx, id)
+		return r, err
+	})
 	if err != nil || !changed {
 		return err
 	}

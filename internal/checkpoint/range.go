@@ -67,48 +67,43 @@ func (s Store) ReadRange(ctx context.Context, head Pointer, m Manifest, r Range)
 // Replay applies uncovered mutations to the supplied range. If the tail
 // outgrows a page, discard the partial result and retry smaller ranges.
 func (r Range) Replay(ctx context.Context, reader segment.Reader, names []string, records map[string]codec.Record) (codec.Stamp, bool, error) {
-	state := replay{Range: r, records: records}
+	var clock codec.Stamp
+	var layouts codec.Layouts
+	var growth int64
 	for _, name := range names {
 		seg, err := reader.Read(ctx, name)
 		if err != nil {
-			return state.clock, false, err
+			return clock, false, err
 		}
-		split, err := state.apply(reader.Fields, seg)
-		if err != nil || split {
-			return state.clock, split, err
+		for _, m := range seg.Mutations {
+			if !r.Contains(m.ID) {
+				continue
+			}
+			delta, err := applyMutation(reader.Fields, records, &layouts, &clock, &m)
+			if err != nil {
+				return clock, false, fmt.Errorf("table: apply segment %q for checkpoint: %w", seg.ID+".bin", err)
+			}
+			growth += delta
+			if growth > Target && r.Low < r.High && len(records) > 1 {
+				return clock, true, nil
+			}
 		}
 	}
-	return state.clock, false, nil
-}
-
-type replay struct {
-	Range
-	records map[string]codec.Record
-	layouts codec.Layouts
-	clock   codec.Stamp
-	growth  int64
+	return clock, false, nil
 }
 
 // Track payload replacement and the map entry for each new row.
-func (r *replay) apply(fields map[string]schema.Definition, seg segment.Segment[row.Mutation]) (bool, error) {
-	for _, m := range seg.Mutations {
-		if !r.Contains(m.ID) {
-			continue
-		}
-		old, ok := r.records[m.ID]
-		if err := m.Apply(r.records, fields, &r.layouts); err != nil {
-			return false, fmt.Errorf("table: apply segment %q for checkpoint: %w", seg.ID+".bin", err)
-		}
-		if m.Stamp.Newer(r.clock) {
-			r.clock = m.Stamp
-		}
-		r.growth += int64(len(r.records[m.ID].Payload) - len(old.Payload))
-		if !ok {
-			r.growth += int64(len(m.ID)) + 128
-		}
-		if r.growth > Target && r.Low < r.High && len(r.records) > 1 {
-			return true, nil
-		}
+func applyMutation(fields map[string]schema.Definition, records map[string]codec.Record, layouts *codec.Layouts, clock *codec.Stamp, m *row.Mutation) (int64, error) {
+	old, ok := records[m.ID]
+	if err := m.Apply(records, fields, layouts); err != nil {
+		return 0, err
 	}
-	return false, nil
+	if m.Stamp.Newer(*clock) {
+		*clock = m.Stamp
+	}
+	delta := int64(len(records[m.ID].Payload) - len(old.Payload))
+	if !ok {
+		delta += int64(len(m.ID)) + 128
+	}
+	return delta, nil
 }

@@ -108,6 +108,78 @@ func TestScanCleanup(t *testing.T) {
 	assert.Zero(t, root.Last)
 }
 
+func TestScanStorage(t *testing.T) {
+	ctx := t.Context()
+	server, bucket := testBucket(t)
+	writer := openShards(t, server.URL())
+	scores := seedShards(t, writer)
+	const location = "s3://table-test/sharded"
+	s := mustStore(t, location, WithBucket(bucket), WithMaxMemory(1<<20), WithRefreshInterval(time.Hour))
+	s.storage = failedDrain{s.storage} // Read-only credentials cannot write scan pins.
+	items := mustOpen(ctx, t, s, "items", nil)
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	for _, err := range items.Each(canceled) {
+		require.ErrorIs(t, err, context.Canceled)
+	}
+	checkScores(ctx, t, items, scores)
+	before := s.Stats()
+	checkScores(ctx, t, items, scores)
+	assert.Equal(t, before, s.Stats())
+	require.NoError(t, s.Close(ctx))
+	for _, err := range items.Each(ctx) {
+		require.ErrorIs(t, err, ErrClosed)
+	}
+}
+
+func TestPageUploads(t *testing.T) {
+	first := mutation{ID: "row", Stamp: stamp{Physical: 1}}
+	last := mutation{ID: "row", Stamp: stamp{Physical: 2}}
+	original := []mutation{first, last}
+	current := &pageSet{segments: []string{"last.bin"}}
+	items := &Table{pages: &pages{current: current, pending: map[string][]mutation{"row": original}}}
+
+	// A refresh can see an upload before the local worker confirms it.
+	items.uploaded(&batch{key: "last.bin", items: []queued{{Mutation: last}}})
+	assert.Same(t, current, items.pages.current)
+	assert.Equal(t, []mutation{first}, items.pages.pending["row"])
+	current.manifest.Meta.Coverage = []string{"first.bin"}
+	items.uploaded(&batch{key: "first.bin", items: []queued{{Mutation: first}}})
+	assert.Same(t, current, items.pages.current)
+	assert.Empty(t, items.pages.pending)
+	assert.Equal(t, []mutation{first, last}, original)
+}
+
+func TestPageCancellation(t *testing.T) {
+	ctx := t.Context()
+	_, bucket := testBucket(t)
+	s := mustStore(t, "s3://table-test/cancel", WithBucket(bucket), WithMaxMemory(1<<20), WithFlushInterval(time.Hour))
+	defer func() { assert.NoError(t, s.Close(ctx)) }()
+	items := mustOpen(ctx, t, s, "items", testSchema())
+	for _, id := range []string{"a", "b"} {
+		writeValues(t, items, ctx, id, map[string]any{scoreField: 1})
+	}
+	scan, cancel := context.WithCancel(ctx)
+	defer cancel()
+	seen := 0
+	for _, err := range items.Find(scan, scoreField, 1) {
+		if seen == 0 {
+			require.NoError(t, err)
+			cancel()
+		} else {
+			require.ErrorIs(t, err, context.Canceled)
+		}
+		seen++
+	}
+	require.Equal(t, 2, seen)
+	_, release, err := items.Cursor(&column.Seek{Context: scan})
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Nil(t, release)
+	for _, err := range items.Each(scan) {
+		require.ErrorIs(t, err, context.Canceled)
+	}
+}
+
 func TestPageRouting(t *testing.T) {
 	ctx := t.Context()
 	server, bucket := testBucket(t)
@@ -243,10 +315,18 @@ func TestPageRows(t *testing.T) {
 	}
 	assert.Equal(t, 48, count)
 	assert.Zero(t, reader.cache.used)
-	for _, err := range items.Each(ctx) {
+	for _, err := range items.Find(ctx, active, true) {
 		require.NoError(t, err)
 		break
 	}
+	r, receipt := items.Write(ctx, "0", func(*Row) error { return nil })
+	require.NoError(t, receipt.Wait())
+	require.Equal(t, 1, r.base.Block.Len())
+	err := items.DeleteIf(ctx, "0", func(r Row) error {
+		assert.Equal(t, 1, r.base.Block.Len())
+		return ErrReadOnly
+	}).Wait()
+	assert.ErrorIs(t, err, ErrReadOnly)
 }
 
 func TestPagedTail(t *testing.T) {

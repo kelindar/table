@@ -71,7 +71,44 @@ func TestPageSnapshot(t *testing.T) {
 		}
 		assert.Equal(t, 1, n)
 	})
+	checkInterruptedScans(t, items)
 	checkCapturedRows(t, items, input)
+}
+
+func checkInterruptedScans(t *testing.T, items *Table) {
+	t.Helper()
+	ctx := t.Context()
+	t.Run("cancel ranking", func(t *testing.T) {
+		scan, cancel := context.WithCancel(ctx)
+		defer cancel()
+		n := 0
+		for _, err := range items.Find(scan, "v", []float32{1, 0}) {
+			if n == 0 {
+				require.NoError(t, err)
+				cancel()
+			} else {
+				require.ErrorIs(t, err, context.Canceled)
+			}
+			n++
+		}
+		assert.Equal(t, 2, n)
+		for _, err := range items.Find(ctx, "v", []float32{1, 0}) {
+			require.NoError(t, err)
+			break
+		}
+	})
+	t.Run("interrupted spill", func(t *testing.T) {
+		n := 0
+		c, err := items.capturePages(ctx, 0, func(Row) (float64, bool, error) {
+			n++
+			if n == 40 {
+				return 0, false, errInjectedCheckpointCrash
+			}
+			return 0, true, nil
+		})
+		assert.Nil(t, c)
+		assert.ErrorIs(t, err, errInjectedCheckpointCrash)
+	})
 }
 
 func checkCapturedRows(t *testing.T, items *Table, input map[string][]byte) {

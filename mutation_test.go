@@ -692,6 +692,35 @@ func TestTableWALRecovery(t *testing.T) {
 	require.NoError(t, writerStore.Close(ctx))
 }
 
+func TestPagedRecovery(t *testing.T) {
+	ctx := t.Context()
+	server, bucket := testBucket(t)
+	writer := openShards(t, server.URL())
+	seedShards(t, writer)
+	opts := []Option{WithBucket(bucket), WithWAL(t.TempDir()), WithMaxMemory(1 << 20), WithFlushInterval(time.Hour)}
+	open := func() *Store { return mustStore(t, "s3://table-test/sharded", opts...) }
+	s := open()
+	items := mustOpen(ctx, t, s, "items", nil)
+	// Only the WAL survives the crash. The first recovery loses its base shard.
+	m := mutation{ID: "recover", Stamp: stamp{Physical: 1, Actor: "recovery"}, Existence: existenceVisible}
+	data, err := codec.Pack(objectMutation, m)
+	require.NoError(t, err)
+	_, err = items.wal.Append(data)
+	require.NoError(t, err)
+	require.NoError(t, s.Close(ctx))
+
+	s = open()
+	objects := &replacedManifest{objectStore: s.storage, skip: int(items.pages.current.head.Parts), replace: func() {}}
+	s.storage = objects
+	_, err = s.Open(ctx, "items", nil)
+	require.ErrorContains(t, err, "checkpoint object")
+	require.NoError(t, s.Close(ctx))
+	s = open()
+	defer func() { assert.NoError(t, s.Close(ctx)) }()
+	items = mustOpen(ctx, t, s, "items", nil)
+	mustRead(ctx, t, items, m.ID)
+}
+
 func TestWALBackpressure(t *testing.T) {
 	_, bucket := testBucket(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)

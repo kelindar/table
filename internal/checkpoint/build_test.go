@@ -41,7 +41,8 @@ func TestBuild(t *testing.T) {
 			require.Equal(t, stamp, built.Meta.MaxClock)
 			require.True(t, built.Meta.Records["a"].Exists)
 			require.True(t, built.Meta.Records["b"].Exists)
-			_, err = build(ctx, previous, next, []string{"missing.bin"}, reader)
+			missing := []string{"missing.bin"}
+			_, err = build(ctx, previous, next, missing, reader)
 			require.ErrorIs(t, err, fs.ErrNotExist)
 
 			// The first shard deliberately does not exist. Both rows hit the second.
@@ -55,6 +56,8 @@ func TestBuild(t *testing.T) {
 			require.Len(t, built.Shards, 2)
 			require.Equal(t, previous.Shards[0], built.Shards[0])
 			require.NotEqual(t, head.ID, built.Shards[1].ID)
+			_, err = build(ctx, previous, next, missing, reader)
+			require.ErrorIs(t, err, fs.ErrNotExist)
 			previous.Shards[1].ID = "missing"
 			_, err = build(ctx, previous, next, names, reader)
 			require.ErrorIs(t, err, fs.ErrNotExist)
