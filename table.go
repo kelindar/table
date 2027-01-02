@@ -174,9 +174,9 @@ func (t *Table) Stats() Stats {
 // Count returns the number of visible rows in the local view.
 func (t *Table) Count(ctx context.Context) (int, error) {
 	if t.pages != nil {
-		return scanPages(ctx, t, nil, func(p *pageScan, ctx context.Context) (int, error) {
+		return scanPages(ctx, t, nil, func(p *pageScan) (int, error) {
 			n := 0
-			for d, err := range p.walk(ctx) {
+			for d, err := range p.walk() {
 				if err != nil {
 					return 0, err
 				}

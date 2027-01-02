@@ -456,7 +456,7 @@ func TestPagedTail(t *testing.T) {
 	location := u.String()
 	writer := mustStore(t, location, WithRefreshInterval(time.Hour))
 	defer func() { assert.NoError(t, writer.Close(ctx)) }()
-	live := mustOpen(ctx, t, writer, "items", Schema{"payload": "BLOB"})
+	live := mustOpen(ctx, t, writer, "items", Schema{blobField: "BLOB"})
 	// Leave more than a shard of incompressible rows outside the checkpoint.
 	const size = 512 << 10
 	const rows = 17
@@ -464,25 +464,44 @@ func TestPagedTail(t *testing.T) {
 	for i := range rows {
 		rand.Read(data)
 		data[0] = byte(i)
-		_, receipt := live.Write(ctx, strconv.Itoa(i), func(r *Row) error { return r.Set("payload", data) })
+		_, receipt := live.Write(ctx, strconv.Itoa(i), func(r *Row) error { return r.Set(blobField, data) })
 		require.NoError(t, writer.Flush(ctx))
 		require.NoError(t, receipt.Wait())
 	}
-	reader := mustStore(t, location, WithMaxMemory(2<<20))
+	reader := mustStore(t, location, WithMaxMemory(2<<20), WithFlushInterval(time.Hour))
 	defer func() { assert.NoError(t, reader.Close(ctx)) }()
 	items := mustOpen(ctx, t, reader, "items", nil)
+	mustRead(ctx, t, items, "1")
+
+	// Pending rows must be applied exactly once even when replay splits the tail.
+	require.NoError(t, items.Delete(ctx, "1").err)
+	writeValues(t, items, ctx, "2", map[string]any{blobField: []byte("updated")})
+	writeValues(t, items, ctx, "new", map[string]any{blobField: []byte("inserted")})
+	checkTail(t, items, size, rows)
+}
+
+func checkTail(t *testing.T, items *Table, size, rows int) {
+	t.Helper()
 	seen := map[string]bool{}
-	for r, err := range items.Each(ctx) {
+	for r, err := range items.Each(t.Context()) {
 		require.NoError(t, err)
-		b, ok := r.Get[[]byte]("payload")
+		b, ok := r.Get[[]byte](blobField)
 		require.True(t, ok)
-		require.Len(t, b, size)
-		assert.Equal(t, r.ID(), strconv.Itoa(int(b[0])))
+		switch r.ID() {
+		case "2":
+			assert.Equal(t, "updated", string(b))
+		case "new":
+			assert.Equal(t, "inserted", string(b))
+		default:
+			require.Len(t, b, size)
+			assert.Equal(t, r.ID(), strconv.Itoa(int(b[0])))
+		}
 		assert.False(t, seen[r.ID()])
 		seen[r.ID()] = true
 	}
 	assert.Len(t, seen, rows)
-	mustRead(ctx, t, items, "1")
+	assert.False(t, seen["1"])
+	assert.True(t, seen["2"] && seen["new"])
 }
 
 type replacedManifest struct {

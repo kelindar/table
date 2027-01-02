@@ -140,33 +140,47 @@ func (t *Table) overlay(r recordState, edits []mutation) (recordState, error) {
 
 type pageScan struct {
 	*pageSet
-	table   *Table
-	pending map[string][]mutation
-	held    []*pageData
-	query   *scalarQuery
+	table    *Table
+	pending  map[string][]mutation
+	held     []*pageData
+	query    *scalarQuery
+	ctx      context.Context
+	release  func()
+	captured *pageIterator
 }
 
+// Call the prepared scan directly so resident SQL callbacks stay on the stack.
 func (t *Table) eachPage(ctx context.Context, query *scalarQuery, yield func(Row, error) bool) {
-	rows, err := scanPages(ctx, t, query, (*pageScan).prepare)
+	p, err := scanPages(ctx, t, query, (*pageScan).prepare)
 	if err != nil {
 		yield(Row{}, err)
 		return
 	}
-	rows(yield)
+	if p.captured != nil {
+		p.captured.each(ctx, func(m Match, err error) bool { return yield(m.Row, err) })
+		return
+	}
+	if p.release != nil {
+		defer p.release()
+	}
+	p.rows()(yield)
 }
 
 // A peer may replace and prune a checkpoint while we read it. Only retry
 // private work, before the caller has observed any rows.
-func scanPages[T any](ctx context.Context, t *Table, query *scalarQuery, run func(*pageScan, context.Context) (T, error)) (result T, err error) {
+func scanPages[T any](ctx context.Context, t *Table, query *scalarQuery, run func(*pageScan) (T, error)) (result T, err error) {
 	for attempt := 0; ; attempt++ {
 		t.mu.RLock()
-		p := pageScan{pageSet: t.pages.current, table: t, query: query, pending: maps.Clone(t.pages.pending)}
+		p := pageScan{pageSet: t.pages.current, table: t, query: query, ctx: ctx}
+		if len(t.pages.pending) > 0 {
+			p.pending = maps.Clone(t.pages.pending)
+		}
 		t.mu.RUnlock()
 		if t.store.state.Load() != storeOpen {
 			return result, ErrClosed
 		}
 		p.held = t.store.cache.hold(p.slots)
-		result, err = run(&p, ctx)
+		result, err = run(&p)
 		if err == nil || attempt != 0 || t.historical {
 			return result, err
 		}
@@ -196,9 +210,9 @@ func (p *pageScan) checkHead(ctx context.Context, original error) error {
 
 // Load at most one missing shard before yielding. Once all maps are held,
 // the scan cannot lose data to a concurrent eviction or checkpoint cleanup.
-func (p *pageScan) prepare(ctx context.Context) (iter.Seq2[Row, error], error) {
+func (p *pageScan) prepare() (*pageScan, error) {
 	if i := slices.Index(p.held, nil); i >= 0 {
-		d, split, err := p.load(ctx, p.table, p.manifest.Span(i), false)
+		d, split, err := p.load(p.ctx, p.table, p.manifest.Span(i), false)
 		if err != nil {
 			return nil, err
 		}
@@ -209,22 +223,17 @@ func (p *pageScan) prepare(ctx context.Context) (iter.Seq2[Row, error], error) {
 		}
 	}
 	if p.held != nil {
-		return p.rows(ctx), nil
+		return p, nil
 	}
 
 	// Register before checking the root so cleanup cannot miss our pin.
 	t := p.table
 	view := version.Snapshot{Head: p.head, Segments: p.segments}
-	scan, release, err := version.PinScan(ctx, t.store.storage, t.key("scans"), view)
+	scan, release, err := version.PinScan(p.ctx, t.store.storage, t.key("scans"), view)
 	if err != nil {
 		// Read-only credentials cannot publish a pin.
-		c, err := p.capture(ctx, 0, nil)
-		if err != nil {
-			return nil, err
-		}
-		return func(yield func(Row, error) bool) {
-			c.each(ctx, func(m Match, err error) bool { return yield(m.Row, err) })
-		}, nil
+		p.captured, err = p.capture(0, nil)
+		return p, err
 	}
 	if !t.historical {
 		if err := p.checkHead(scan, nil); err != nil {
@@ -232,10 +241,8 @@ func (p *pageScan) prepare(ctx context.Context) (iter.Seq2[Row, error], error) {
 			return nil, err
 		}
 	}
-	return func(yield func(Row, error) bool) {
-		defer release()
-		p.rows(scan)(yield)
-	}, nil
+	p.ctx, p.release = scan, release
+	return p, nil
 }
 
 // Take references under one lock so eviction cannot change the set mid-scan.
@@ -279,34 +286,36 @@ func (d *pageData) add(id string, r recordState) {
 	}
 }
 
-func (p *pageScan) rows(ctx context.Context) iter.Seq2[Row, error] {
+func (p *pageScan) rows() iter.Seq2[Row, error] {
 	return func(yield func(Row, error) bool) {
-		p.walk(ctx)(func(d *pageData, err error) bool {
+		p.walk()(func(d *pageData, err error) bool {
 			if err != nil {
 				yield(Row{}, err)
 				return false
 			}
 			s := scan{table: p.table}
 			s.Pages, s.Delta = []row.Page{d.page}, d.delta
-			return s.each(ctx, p.query, yield)
+			return s.each(p.ctx, p.query, yield)
 		})
 	}
 }
 
-func (p *pageScan) walk(ctx context.Context) iter.Seq2[*pageData, error] {
+func (p *pageScan) walk() iter.Seq2[*pageData, error] {
 	return func(yield func(*pageData, error) bool) {
+		byShard := make(map[int][]string)
+		for id := range p.pending {
+			i := checkpoint.Index(p.manifest.Shards, id)
+			byShard[i] = append(byShard[i], id)
+		}
 		for i := range p.slots {
-			if !p.visit(ctx, p.manifest.Span(i), yield) {
+			if !p.visit(p.manifest.Span(i), byShard[i], yield) {
 				return
 			}
-		}
-		if len(p.pending) > 0 {
-			p.merge(ctx, nil, maps.Keys(p.pending), yield)
 		}
 	}
 }
 
-func (p *pageScan) visit(ctx context.Context, span checkpoint.Range, yield func(*pageData, error) bool) bool {
+func (p *pageScan) visit(span checkpoint.Range, ids []string, yield func(*pageData, error) bool) bool {
 	var d *pageData
 	if p.held != nil {
 		d = p.held[span.Index]
@@ -314,39 +323,43 @@ func (p *pageScan) visit(ctx context.Context, span checkpoint.Range, yield func(
 	if d == nil {
 		var split bool
 		var err error
-		d, split, err = p.load(ctx, p.table, span, p.held == nil)
+		d, split, err = p.load(p.ctx, p.table, span, p.held == nil)
 		switch {
 		case err != nil:
 			yield(nil, err)
 			return false
 		case split:
 			left, right := span.Split()
-			return p.visit(ctx, left, yield) && p.visit(ctx, right, yield)
+			return p.visit(left, ids, yield) && p.visit(right, ids, yield)
 		}
 	}
-	if len(p.pending) == 0 {
-		return yield(d, ctx.Err())
+	if len(ids) == 0 {
+		return yield(d, p.ctx.Err())
 	}
-	return p.merge(ctx, d.records, maps.Keys(d.records), yield)
+	return p.merge(d, span, ids, yield)
 }
 
-// Pending inserts have no stored record. Both cases build a private view.
-func (p *pageScan) merge(ctx context.Context, records map[string]recordState, ids iter.Seq[string], yield func(*pageData, error) bool) bool {
-	var view pageData
-	for id := range ids {
-		r := records[id]
-		if edits := p.pending[id]; len(edits) > 0 {
-			var err error
-			r, err = p.table.overlay(r, edits)
-			if err != nil {
-				yield(nil, err)
-				return false
-			}
-			delete(p.pending, id)
+// Only changed shards need a private mask and a replacement tail.
+func (p *pageScan) merge(d *pageData, span checkpoint.Range, ids []string, yield func(*pageData, error) bool) bool {
+	view := pageData{page: d.page}
+	view.page.Visible = slices.Clone(d.page.Visible)
+	view.delta = slices.DeleteFunc(slices.Clone(d.delta), func(r row.ViewRow) bool { return p.pending[r.ID] != nil })
+	for _, id := range ids {
+		if !span.Contains(id) {
+			continue
+		}
+		r := d.records[id]
+		if r.Base != nil {
+			view.page.Visible.Remove(r.Base.Slot)
+		}
+		r, err := p.table.overlay(r, p.pending[id])
+		if err != nil {
+			yield(nil, err)
+			return false
 		}
 		view.add(id, r)
 	}
-	return yield(&view, ctx.Err())
+	return yield(&view, p.ctx.Err())
 }
 
 func (p *pageSet) load(ctx context.Context, t *Table, span checkpoint.Range, scanning bool) (*pageData, bool, error) {
@@ -509,22 +522,24 @@ func columnBytes(v *column.Values) int64 {
 	return int64(128 + cap(v.Data) + 4*cap(v.Ends) + 12*cap(v.Valid))
 }
 
-// stagePage exposes one row to the normal admission path under commandMu.
+// editPage exposes one row to the normal admission path under commandMu.
 // The callback sees earlier pending edits and the durable clocks for this ID.
-func (t *Table) stagePage(ctx context.Context, id string) error {
-	if t.pages.absent(id) {
-		return nil
+func (t *Table) editPage(ctx context.Context, id string, action func() Receipt) (Receipt, bool) {
+	if !t.pages.absent(id) {
+		r, ok, err := t.pageRecord(ctx, id)
+		if err != nil {
+			return Receipt{err: err}, errors.Is(err, fs.ErrNotExist)
+		}
+		if ok {
+			t.observe(r.Existence)
+			for _, s := range r.All {
+				t.observe(s)
+			}
+			t.records[id] = r
+			defer delete(t.records, id)
+		}
 	}
-	r, ok, err := t.pageRecord(ctx, id)
-	if err != nil || !ok {
-		return err
-	}
-	t.observe(r.Existence)
-	for _, s := range r.All {
-		t.observe(s)
-	}
-	t.records[id] = r
-	return nil
+	return action(), false
 }
 
 // The caller holds commandMu. A hash collision takes the full lookup path.

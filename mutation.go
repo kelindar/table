@@ -3,7 +3,6 @@ package table
 import (
 	"context"
 	"errors"
-	"io/fs"
 	"math"
 	"time"
 
@@ -137,7 +136,7 @@ func (t *Table) Write(ctx context.Context, id string, edit func(*Row) error) (Ro
 		return Row{}, receipt
 	}
 	if result.base.Block != nil && result.base.Block.Paged {
-		result = result.Clone()
+		return result.Clone(), receipt
 	}
 	return result, receipt
 }
@@ -210,12 +209,10 @@ func (t *Table) admitLocked(ctx context.Context, id string, action func() Receip
 		}
 	}()
 	if t.pages != nil {
-		if err := t.stagePage(ctx, id); err != nil {
-			return Receipt{err: err}, nil, errors.Is(err, fs.ErrNotExist)
-		}
-		defer delete(t.records, id)
+		receipt, missing = t.editPage(ctx, id, action)
+	} else {
+		receipt = action()
 	}
-	receipt = action()
 	return
 }
 

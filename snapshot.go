@@ -31,12 +31,12 @@ type snapshotBuffer struct {
 type rowScore func(Row) (float64, bool, error)
 
 func (t *Table) capturePages(ctx context.Context, limit int, score rowScore) (*pageIterator, error) {
-	return scanPages(ctx, t, nil, func(p *pageScan, ctx context.Context) (*pageIterator, error) {
-		return p.capture(ctx, limit, score)
+	return scanPages(ctx, t, nil, func(p *pageScan) (*pageIterator, error) {
+		return p.capture(limit, score)
 	})
 }
 
-func (p *pageScan) capture(ctx context.Context, limit int, score rowScore) (_ *pageIterator, err error) {
+func (p *pageScan) capture(limit int, score rowScore) (_ *pageIterator, err error) {
 	t := p.table
 	b := snapshotBuffer{batch: min(4<<20, max(64<<10, t.store.options.MaxMemory/8))}
 	defer func() {
@@ -44,7 +44,7 @@ func (p *pageScan) capture(ctx context.Context, limit int, score rowScore) (_ *p
 			err = cmp.Or(err, b.spill.Close())
 		}
 	}()
-	for r, err := range p.rows(ctx) {
+	for r, err := range p.rows() {
 		if err != nil {
 			return nil, err
 		}
@@ -61,7 +61,7 @@ func (p *pageScan) capture(ctx context.Context, limit int, score rowScore) (_ *p
 			}
 		}
 	}
-	if err := ctx.Err(); err != nil {
+	if err := p.ctx.Err(); err != nil {
 		return nil, err
 	}
 	return b.open(t.row("", nil))
