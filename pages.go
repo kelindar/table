@@ -130,6 +130,21 @@ type pageScan struct {
 	table   *Table
 	pending map[string][]mutation
 	held    []map[string]recordState
+	page    row.Page
+	delta   []row.ViewRow
+	query   *scalarQuery
+}
+
+func (t *Table) eachPage(ctx context.Context, query *scalarQuery, yield func(Row, error) bool) {
+	rows, err := scanPages(ctx, t, func(p *pageScan, ctx context.Context) (iter.Seq2[Row, error], error) {
+		p.query = query
+		return p.prepare(ctx)
+	})
+	if err != nil {
+		yield(Row{}, err)
+		return
+	}
+	rows(yield)
 }
 
 // A peer may replace and prune a checkpoint while we read it. Only retry
@@ -243,24 +258,52 @@ func (p *pageScan) rows(ctx context.Context) iter.Seq2[Row, error] {
 			}
 		}
 		for id := range p.pending {
-			if !p.send(ctx, id, recordState{}, yield) {
+			if err := p.add(id, recordState{}); err != nil {
+				yield(Row{}, err)
 				return
 			}
+		}
+		if len(p.delta) > 0 {
+			p.emit(ctx, yield)
 		}
 	}
 }
 
-func (p *pageScan) send(ctx context.Context, id string, r recordState, yield func(Row, error) bool) bool {
-	err := ctx.Err()
-	if edits := p.pending[id]; err == nil && len(edits) != 0 {
+// A checkpoint shard has one immutable block. Replayed rows and pending
+// changes form the delta consumed by the same cursor as a resident table.
+func (p *pageScan) add(id string, r recordState) error {
+	if edits := p.pending[id]; len(edits) != 0 {
+		var err error
 		r, err = p.table.overlay(r, edits)
+		if err != nil {
+			return err
+		}
 		delete(p.pending, id)
 	}
-	if err != nil {
-		yield(Row{}, err)
-		return false
+	if !r.Exists {
+		return nil
 	}
-	return !r.Exists || yield(p.table.recordRow(id, r.Payload, r.Base), nil)
+	if r.Base == nil {
+		p.delta = append(p.delta, row.ViewRow{ID: id, Payload: r.Payload})
+	} else {
+		p.page.Block = r.Base.Block
+		p.page.Visible.Set(r.Base.Slot)
+	}
+	return nil
+}
+
+func (p *pageScan) emit(ctx context.Context, yield func(Row, error) bool) bool {
+	s := scan{table: p.table}
+	s.Delta = p.delta
+	if p.page.Block != nil {
+		s.Pages = []row.Page{p.page}
+	}
+	more := s.each(ctx, p.query, yield)
+	clear(p.delta)
+	p.delta = p.delta[:0]
+	clear(p.page.Visible)
+	p.page.Block = nil
+	return more
 }
 
 func (p *pageScan) visit(ctx context.Context, span checkpoint.Range, yield func(Row, error) bool) bool {
@@ -281,11 +324,12 @@ func (p *pageScan) visit(ctx context.Context, span checkpoint.Range, yield func(
 		}
 	}
 	for id, r := range records {
-		if !p.send(ctx, id, r, yield) {
+		if err := p.add(id, r); err != nil {
+			yield(Row{}, err)
 			return false
 		}
 	}
-	return true
+	return p.emit(ctx, yield)
 }
 
 func (p *pageSet) load(ctx context.Context, t *Table, span checkpoint.Range, scanning bool) (map[string]recordState, bool, error) {
@@ -364,24 +408,6 @@ func (t *Table) pageCursor(q *column.Seek) (func(), error) {
 		return false
 	}
 	return stop, nil
-}
-
-func (t *Table) pageMatches(ctx context.Context, field string, d definition, match func(cell) bool, yield func(Match, error) bool) {
-	var buf row.Buffer
-	for r, err := range t.Each(ctx) {
-		if err != nil {
-			yield(Match{}, err)
-			return
-		}
-		value, _, err := r.lookup(field, d, &buf)
-		if err != nil {
-			yield(Match{}, err)
-			return
-		}
-		if value.Type != 0 && match(value) && !yield(Match{Row: r}, nil) {
-			return
-		}
-	}
 }
 
 // Slots are private to one generation. Evicting a slot drops the cache's

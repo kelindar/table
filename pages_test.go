@@ -329,6 +329,45 @@ func TestPageRows(t *testing.T) {
 	assert.ErrorIs(t, err, ErrReadOnly)
 }
 
+func TestPageFilters(t *testing.T) {
+	ctx := t.Context()
+	_, bucket := testBucket(t)
+	const location = "s3://table-test/filters"
+	const active = "active"
+	s := mustStore(t, location, WithBucket(bucket), WithMaxObjectBytes(8192))
+	items := mustOpen(ctx, t, s, "items", Schema{active: booleanType, blobField: blobType})
+	want := map[bool][]string{}
+	for i := range 256 {
+		id := strconv.Itoa(i)
+		data := make([]byte, 256)
+		rand.Read(data)
+		writeValues(t, items, ctx, id, map[string]any{active: i%2 == 0, blobField: data})
+		if i >= 2 {
+			want[i%2 == 0] = append(want[i%2 == 0], id)
+		}
+	}
+	require.NoError(t, s.Close(ctx))
+	want[false] = append(want[false], "0")
+	want[true] = append(want[true], "new")
+
+	reader := mustStore(t, location, WithBucket(bucket), WithMaxMemory(1<<20), WithFlushInterval(time.Hour))
+	defer func() { assert.NoError(t, reader.Close(ctx)) }()
+	items = mustOpen(ctx, t, reader, "items", nil)
+	require.Greater(t, len(items.pages.current.slots), 1)
+	writeValues(t, items, ctx, "0", map[string]any{active: false})
+	require.NoError(t, reader.Flush(ctx))
+	require.NoError(t, items.Delete(ctx, "1").err)
+	writeValues(t, items, ctx, "new", map[string]any{active: true})
+	for _, flag := range []bool{true, false, true} {
+		var ids []string
+		for m, err := range items.Find(ctx, active, flag) {
+			require.NoError(t, err)
+			ids = append(ids, m.ID())
+		}
+		assert.ElementsMatch(t, want[flag], ids)
+	}
+}
+
 func TestPagedTail(t *testing.T) {
 	ctx := t.Context()
 	u := url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(t.TempDir()), "/")}

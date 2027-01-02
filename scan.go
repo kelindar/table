@@ -24,12 +24,7 @@ import (
 func (t *Table) Each(ctx context.Context) iter.Seq2[Row, error] {
 	return func(yield func(Row, error) bool) {
 		if t.pages != nil {
-			rows, err := scanPages(ctx, t, (*pageScan).prepare)
-			if err != nil {
-				yield(Row{}, err)
-				return
-			}
-			rows(yield)
+			t.eachPage(ctx, nil, yield)
 			return
 		}
 		s, err := t.scan(ctx, 0)
@@ -37,23 +32,36 @@ func (t *Table) Each(ctx context.Context) iter.Seq2[Row, error] {
 			yield(Row{}, err)
 			return
 		}
-		s.each(ctx, yield)
+		s.each(ctx, nil, yield)
 	}
 }
 
-func (s *scan) each(ctx context.Context, yield func(Row, error) bool) {
-	row := s.table.row("", nil)
-	for s.advance(&row) {
-		if ctx.Err() != nil {
-			break
+// Both resident views and loaded shards use the same mask and delta cursor.
+func (s *scan) each(ctx context.Context, q *scalarQuery, yield func(Row, error) bool) bool {
+	if q != nil && q.filters != nil {
+		s.Filters = q.filters
+	}
+	r := s.table.row("", nil)
+	for s.advance(&r) && ctx.Err() == nil {
+		// Boolean masks already selected the matching column slots.
+		if q != nil && (q.filters == nil || s.Page >= len(s.Pages)) {
+			switch ok, err := q.accept(r); {
+			case err != nil:
+				yield(Row{}, err)
+				return false
+			case !ok:
+				continue
+			}
 		}
-		if !yield(row, nil) {
-			return
+		if !yield(r, nil) {
+			return false
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		yield(Row{}, err)
+		return false
 	}
+	return true
 }
 
 // A full SQL scan advances the reader in place. The pooled cursor keeps
@@ -235,22 +243,22 @@ func (t *Table) Find(ctx context.Context, field string, query any) iter.Seq2[Mat
 			return
 		}
 		if t.pages != nil {
-			if match != nil {
-				t.pageMatches(ctx, field, d, match, yield)
-			} else {
+			if match == nil {
 				t.pageVectors(ctx, field, d, vector, yield)
+			} else {
+				q := newScalarQuery(field, d, match)
+				t.eachPage(ctx, &q, func(r Row, err error) bool { return yield(Match{Row: r}, err) })
 			}
 			return
 		}
 		s, err := t.scan(ctx, 0)
-		switch {
-		case err != nil:
-			yield(Match{}, err)
-			return
-		case match == nil:
+		if err == nil {
+			if match != nil {
+				q := newScalarQuery(field, d, match)
+				s.each(ctx, &q, func(r Row, err error) bool { return yield(Match{Row: r}, err) })
+				return
+			}
 			err = s.findVector(ctx, field, d, vector, yield)
-		default:
-			err = s.findScalar(ctx, field, d, match, yield)
 		}
 		if err != nil {
 			yield(Match{}, err)
@@ -275,36 +283,30 @@ func (s *scan) findVector(ctx context.Context, field string, d definition, vecto
 	return nil
 }
 
-func (s *scan) findScalar(ctx context.Context, field string, d definition, match func(cell) bool, yield func(Match, error) bool) error {
-	var buf row.Buffer
+type scalarQuery struct {
+	field   string
+	d       definition
+	match   func(cell) bool
+	buf     row.Buffer
+	filters []column.Filter
+}
+
+// Lookups may unpack into the query's scratch buffer. Keep the yielded row independent.
+func (q *scalarQuery) accept(r Row) (bool, error) {
+	value, _, err := r.lookup(q.field, q.d, &q.buf)
+	return value.Type != 0 && q.match(value), err
+}
+
+func newScalarQuery(field string, d definition, match func(cell) bool) scalarQuery {
+	q := scalarQuery{field: field, d: d, match: match}
 	if d.Kind == schema.Boolean {
 		f := column.Filter{Name: field}
 		if match(cell{Type: schema.Boolean, Integer: 1}) {
 			f.Bit = 1
 		}
-		s.Filters = []column.Filter{f}
+		q.filters = []column.Filter{f}
 	}
-	row := s.table.row("", nil)
-	for s.advance(&row) {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		// Boolean pages already applied the filter to the visibility mask.
-		if d.Kind != schema.Boolean || s.Page >= len(s.Pages) {
-			view := row
-			value, _, err := view.lookup(field, d, &buf)
-			switch {
-			case err != nil:
-				return err
-			case value.Type == 0 || !match(value):
-				continue
-			}
-		}
-		if !yield(Match{Row: row}, nil) {
-			return nil
-		}
-	}
-	return ctx.Err()
+	return q
 }
 
 func (s *scan) vectorHits(ctx context.Context, field string, d definition, q simd.Cosine) ([]order.Entry[float32], error) {
