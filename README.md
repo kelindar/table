@@ -139,7 +139,14 @@ address-space and cgroup limits under `/sys/fs/cgroup`, and Windows job
 limits. Use bytes for an exact budget or when limits are hidden. Percentages
 are whole numbers from 0 to 100. Both `"0%"` and `0` disable paging.
 
-`Read` loads the shard for one ID. `Count` scans one page at a time.
+For large local BLOB and vector shards, new checkpoints can store independently
+readable blocks. With paging enabled, `Read` loads one block and caches the
+requested row. Older checkpoints, highly compressible shards, shards with
+unmerged segments and S3 use whole-shard reads. Existing files remain readable.
+Upgrade all local readers before writing these checkpoints as v0.9.0 cannot
+read the new blocks.
+
+`Count` scans one page at a time.
 `Each`, scalar `Find` and SQL scans stream pages. Single-page and fully
 cached views need no extra storage requests. Other scans write a temporary
 pin under `tables/<id>/scans/` and check the current checkpoint before

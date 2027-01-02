@@ -180,7 +180,10 @@ func (t *Table) Count(ctx context.Context) (int, error) {
 				if err != nil {
 					return 0, err
 				}
-				n += len(d.delta) + d.page.Visible.Count()
+				n += len(d.delta)
+				for _, block := range d.blocks {
+					n += block.Visible.Count()
+				}
 			}
 			return n, nil
 		})

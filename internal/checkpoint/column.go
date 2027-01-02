@@ -29,17 +29,25 @@ type columnCheckpoint struct {
 	Block column.Block
 }
 
-// PackColumns encodes a checkpoint with slots ordered by record ID.
-func PackColumns(c codec.Checkpoint, defs map[string]schema.Definition) ([]byte, error) {
+func columns(c codec.Checkpoint, defs map[string]schema.Definition) (columnCheckpoint, error) {
 	c.Slots = slices.AppendSeq(make([]string, 0, len(c.Records)), maps.Keys(c.Records))
 	slices.Sort(c.Slots)
 	b, err := row.BuildBlock(c.Slots, c.Records, defs)
 	if err != nil {
+		return columnCheckpoint{}, err
+	}
+	return columnCheckpoint{Meta: c, Block: *b}, nil
+}
+
+// PackColumns encodes a checkpoint with slots ordered by record ID.
+func PackColumns(c codec.Checkpoint, defs map[string]schema.Definition) ([]byte, error) {
+	page, err := columns(c, defs)
+	if err != nil {
 		return nil, err
 	}
 	var buf bytes.Buffer
-	buf.Grow(len(c.Slots)*128 + len(b.Row.Data))
-	if err := kbinary.MarshalTo(columnCheckpoint{Meta: c, Block: *b}, &buf); err != nil {
+	buf.Grow(len(page.Meta.Slots)*128 + len(page.Block.Row.Data))
+	if err := kbinary.MarshalTo(page, &buf); err != nil {
 		return nil, err
 	}
 	raw := buf.Bytes()
