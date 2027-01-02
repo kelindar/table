@@ -371,44 +371,42 @@ func Resize(raw []byte, end, delta int) []byte {
 
 // SetText replaces a string field in an owned row, escaping when necessary.
 func SetText(raw []byte, field, text string) ([]byte, error) {
-	if out := patchText(raw, field, text); out != nil {
-		return out, nil
+	if simd.PlainJSON(text) {
+		if out := PatchScalar(raw, field, text, `"`); out != nil {
+			return out, nil
+		}
 	}
 	return sjson.SetBytesOptions(raw, Path(field), text, &sjson.Options{Optimistic: true, ReplaceInPlace: true})
 }
 
-// patchText writes directly into an owned compact object. A nil result
-// leaves raw untouched for SJSON to handle escaping or other layouts.
-func patchText(raw []byte, field, text string) []byte {
+// PatchScalar writes plain text or an encoded number into an owned compact
+// object. A nil result leaves the input untouched for the general JSON path.
+func PatchScalar(raw []byte, field, value, quote string) []byte {
 	if len(raw) < 2 || raw[0] != '{' || raw[len(raw)-1] != '}' || (len(raw) > 2 && raw[1] != '"') ||
-		field == "" || !simd.PlainJSON(field) || !simd.PlainJSON(text) {
+		field == "" || !simd.PlainJSON(field) {
 		return nil
 	}
 	if len(raw) == 2 {
 		raw = raw[:1]
-	} else {
-		old := Lookup(raw, field)
-		if old.Exists() {
-			return overwriteText(raw, old, text)
+	} else if old := Lookup(raw, field); old.Exists() {
+		start, end := old.Index, old.Index+len(old.Raw)
+		if start <= 0 || end >= len(raw) {
+			return nil
 		}
+		raw = Resize(raw, end, len(value)+2*len(quote)-len(old.Raw))
+		start += copy(raw[start:], quote)
+		start += copy(raw[start:], value)
+		copy(raw[start:], quote)
+		return raw
+	} else {
 		raw[len(raw)-1] = ','
 	}
-	out := slices.Grow(raw, len(field)+len(text)+6)
+	out := slices.Grow(raw, len(field)+len(value)+6)
 	out = append(out, '"')
 	out = append(out, field...)
-	out = append(out, `":"`...)
-	out = append(out, text...)
-	return append(out, `"}`...)
-}
-
-func overwriteText(raw []byte, old gjson.Result, text string) []byte {
-	start, end := old.Index, old.Index+len(old.Raw)
-	if start <= 0 || end >= len(raw) {
-		return nil
-	}
-	raw = Resize(raw, end, len(text)+2-len(old.Raw))
-	raw[start] = '"'
-	copy(raw[start+1:], text)
-	raw[start+1+len(text)] = '"'
-	return raw
+	out = append(out, `":`...)
+	out = append(out, quote...)
+	out = append(out, value...)
+	out = append(out, quote...)
+	return append(out, '}')
 }

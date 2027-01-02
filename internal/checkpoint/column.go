@@ -1,6 +1,7 @@
 package checkpoint
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json/jsontext"
 	"errors"
@@ -8,7 +9,6 @@ import (
 	"slices"
 
 	kbinary "github.com/kelindar/binary"
-	"github.com/kelindar/bitmap"
 	"github.com/kelindar/table/internal/codec"
 	"github.com/kelindar/table/internal/column"
 	"github.com/kelindar/table/internal/row"
@@ -33,29 +33,18 @@ type columnCheckpoint struct {
 
 // PackColumns encodes a checkpoint with slots ordered by record ID.
 func PackColumns(c codec.Checkpoint, defs map[string]schema.Definition) ([]byte, error) {
-	ids := slices.Sorted(maps.Keys(c.Records))
-	b, err := row.BuildBlock(ids, c.Records, defs)
+	c.Slots = slices.AppendSeq(make([]string, 0, len(c.Records)), maps.Keys(c.Records))
+	slices.Sort(c.Slots)
+	b, err := row.BuildBlock(c.Slots, c.Records, defs)
 	if err != nil {
 		return nil, err
 	}
-	meta := c
-	meta.Records = make(map[string]codec.Record, len(ids))
-	slots := make([]byte, 8*len(ids))
-	for i, id := range ids {
-		r := c.Records[id]
-		size := uint32(len(r.Payload))
-		if r.Base != nil {
-			size = r.Base.FrameSize
-		}
-		r.Payload = slots[i*8 : i*8+8 : i*8+8]
-		binary.LittleEndian.PutUint32(r.Payload[4:], size)
-		binary.LittleEndian.PutUint32(r.Payload, uint32(i))
-		meta.Records[id] = r
-	}
-	raw, err := kbinary.Marshal(columnCheckpoint{Meta: meta, Block: *b})
-	if err != nil {
+	var buf bytes.Buffer
+	buf.Grow(len(c.Slots)*128 + len(b.Row.Data))
+	if err := kbinary.MarshalTo(columnCheckpoint{Meta: c, Block: *b}, &buf); err != nil {
 		return nil, err
 	}
+	raw := buf.Bytes()
 	if len(raw) > row.MaxBlockBytes {
 		return nil, store.ErrTooLarge
 	}
@@ -88,7 +77,6 @@ func bindColumns(page *columnCheckpoint, defs map[string]schema.Definition, hash
 		return err
 	}
 	b.Refs = make([]column.Ref, n)
-	var seen bitmap.Bitmap
 	values := 0
 	for _, col := range b.Fields {
 		values += col.Valid.Count()
@@ -98,10 +86,9 @@ func bindColumns(page *columnCheckpoint, defs map[string]schema.Definition, hash
 			return ErrInvalidSegment
 		}
 		slot := binary.LittleEndian.Uint32(r.Payload)
-		if slot >= uint32(n) || seen.Contains(slot) {
+		if slot >= uint32(n) || b.Refs[slot].Block != nil {
 			return ErrInvalidSegment
 		}
-		seen.Set(slot)
 		ref := &b.Refs[slot]
 		*ref = column.Ref{ID: id, Slot: slot, Block: b, FrameSize: binary.LittleEndian.Uint32(r.Payload[4:])}
 		count, err := checkSlot(ref, r.Fields, c.MaxClock, defs, maxValueBytes)

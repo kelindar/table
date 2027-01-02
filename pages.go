@@ -522,24 +522,22 @@ func columnBytes(v *column.Values) int64 {
 	return int64(128 + cap(v.Data) + 4*cap(v.Ends) + 12*cap(v.Valid))
 }
 
-// editPage exposes one row to the normal admission path under commandMu.
-// The callback sees earlier pending edits and the durable clocks for this ID.
-func (t *Table) editPage(ctx context.Context, id string, action func() Receipt) (Receipt, bool) {
-	if !t.pages.absent(id) {
-		r, ok, err := t.pageRecord(ctx, id)
-		if err != nil {
-			return Receipt{err: err}, errors.Is(err, fs.ErrNotExist)
-		}
-		if ok {
-			t.observe(r.Existence)
-			for _, s := range r.All {
-				t.observe(s)
-			}
-			t.records[id] = r
-			defer delete(t.records, id)
+// Advance the local clock before the callback edits a durable record.
+func (t *Table) editPage(ctx context.Context, id string, action func(recordState, bool) Receipt) (Receipt, bool) {
+	if t.pages.absent(id) {
+		return action(recordState{}, false), false
+	}
+	r, ok, err := t.pageRecord(ctx, id)
+	if err != nil {
+		return Receipt{err: err}, errors.Is(err, fs.ErrNotExist)
+	}
+	if ok {
+		t.observe(r.Existence)
+		for _, s := range r.All {
+			t.observe(s)
 		}
 	}
-	return action(), false
+	return action(r, ok), false
 }
 
 // The caller holds commandMu. A hash collision takes the full lookup path.

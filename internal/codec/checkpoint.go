@@ -2,8 +2,10 @@ package codec
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"reflect"
 
@@ -18,6 +20,7 @@ type Checkpoint struct {
 	Coverage   []string // Sorted by validation.
 	MaxClock   Stamp
 	Records    map[string]Record
+	Slots      []string // Encode column references in slot order instead of row payloads.
 }
 
 // Record owns either a delta payload or an immutable base slot.
@@ -66,7 +69,7 @@ func (checkpointCodec) EncodeTo(e *kbinary.Encoder, value reflect.Value) error {
 	}
 	writeCheckpointStamp(e, checkpoint.MaxClock)
 	e.WriteUvarint(uint64(len(checkpoint.Records)))
-	for id, record := range checkpoint.Records {
+	for id, record := range checkpoint.entries {
 		if err := writeCheckpointKey(e, id); err != nil {
 			return err
 		}
@@ -87,6 +90,28 @@ func (checkpointCodec) EncodeTo(e *kbinary.Encoder, value reflect.Value) error {
 		e.Write(record.Payload)
 	}
 	return nil
+}
+
+// Column metadata substitutes an eight-byte slot reference without copying the record map.
+func (c Checkpoint) entries(yield func(string, Record) bool) {
+	if c.Slots == nil {
+		maps.All(c.Records)(yield)
+		return
+	}
+	var slot [8]byte
+	for i, id := range c.Slots {
+		r := c.Records[id]
+		size := uint32(len(r.Payload))
+		if r.Base != nil {
+			size = r.Base.FrameSize
+		}
+		binary.LittleEndian.PutUint32(slot[:], uint32(i))
+		binary.LittleEndian.PutUint32(slot[4:], size)
+		r.Payload = slot[:]
+		if !yield(id, r) {
+			return
+		}
+	}
 }
 
 func (checkpointCodec) DecodeTo(d *kbinary.Decoder, value reflect.Value) error {

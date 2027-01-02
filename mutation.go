@@ -98,8 +98,7 @@ func (t *Table) Write(ctx context.Context, id string, edit func(*Row) error) (Ro
 		return Row{}, Receipt{err: err}
 	}
 	var result Row
-	receipt := t.edit(ctx, id, func() Receipt {
-		state, found := t.columns.Lookup(t.records, id)
+	receipt := t.edit(ctx, id, func(state recordState, found bool) Receipt {
 		if found && !state.Exists {
 			return Receipt{err: ErrNotFound}
 		}
@@ -130,7 +129,7 @@ func (t *Table) Write(ctx context.Context, id string, edit func(*Row) error) (Ro
 			m.Existence = existenceVisible
 		}
 		m.Field, m.Value, m.Values = rowChanges(result)
-		return t.commit(ctx, m)
+		return t.commit(ctx, m, &state)
 	})
 	if receipt.err != nil {
 		return Row{}, receipt
@@ -142,7 +141,7 @@ func (t *Table) Write(ctx context.Context, id string, edit func(*Row) error) (Ro
 }
 
 // Wait outside the command lock.
-func (t *Table) edit(ctx context.Context, id string, action func() Receipt) Receipt {
+func (t *Table) edit(ctx context.Context, id string, action func(recordState, bool) Receipt) Receipt {
 	if t.historical {
 		return Receipt{err: ErrReadOnly}
 	}
@@ -159,11 +158,11 @@ func (t *Table) edit(ctx context.Context, id string, action func() Receipt) Rece
 			continue
 		}
 		receipt, group, missing := t.admitLocked(ctx, id, action)
-		if err := group.Wait(); err != nil {
-			return Receipt{err: err}
-		}
 		// Only a missing page before the callback may retry after cleanup.
-		if !missing || refreshed {
+		switch err := group.Wait(); {
+		case err != nil:
+			return Receipt{err: err}
+		case !missing, refreshed:
 			return receipt
 		}
 		if err := t.Refresh(ctx); err != nil {
@@ -173,7 +172,7 @@ func (t *Table) edit(ctx context.Context, id string, action func() Receipt) Rece
 	}
 }
 
-func (t *Table) admitLocked(ctx context.Context, id string, action func() Receipt) (receipt Receipt, group *wal.Group, missing bool) {
+func (t *Table) admitLocked(ctx context.Context, id string, action func(recordState, bool) Receipt) (receipt Receipt, group *wal.Group, missing bool) {
 	defer func() {
 		if t.writer.Group != nil {
 			if group.Handoff(t.handoff, t.writer.Len()) {
@@ -211,7 +210,7 @@ func (t *Table) admitLocked(ctx context.Context, id string, action func() Receip
 	if t.pages != nil {
 		receipt, missing = t.editPage(ctx, id, action)
 	} else {
-		receipt = action()
+		receipt = action(t.columns.Lookup(t.records, id))
 	}
 	return
 }
@@ -248,8 +247,7 @@ func (t *Table) exist(ctx context.Context, id string, change existence, check fu
 	if err := validateID(id); err != nil {
 		return Receipt{err: err}
 	}
-	return t.edit(ctx, id, func() Receipt {
-		r, ok := t.columns.Lookup(t.records, id)
+	return t.edit(ctx, id, func(r recordState, ok bool) Receipt {
 		switch {
 		case !ok, change == existenceDeleted && !r.Exists:
 			return Receipt{err: ErrNotFound}
@@ -261,11 +259,11 @@ func (t *Table) exist(ctx context.Context, id string, change existence, check fu
 				return Receipt{err: err}
 			}
 		}
-		return t.commit(ctx, mutation{ID: id, Existence: change})
+		return t.commit(ctx, mutation{ID: id, Existence: change}, &r)
 	})
 }
 
-func (t *Table) commit(ctx context.Context, m mutation) Receipt {
+func (t *Table) commit(ctx context.Context, m mutation, current *recordState) Receipt {
 	stamp, err := t.nextStamp()
 	if err != nil {
 		return Receipt{err: err}
@@ -275,26 +273,13 @@ func (t *Table) commit(ctx context.Context, m mutation) Receipt {
 		return Receipt{err: err}
 	}
 	payload, size, err := t.wal.Encode(m, t.hash, t.batchLimit())
-	switch {
-	case err != nil:
+	if err != nil {
 		return Receipt{err: err}
-	case size > t.store.options.MaxPendingBytes-t.pendingBytes:
-		return Receipt{err: ErrBackpressure}
-	case len(payload) > defaultMaxObjectBytes:
-		return Receipt{err: ErrTooLarge}
 	}
-	// Reclaim even a small durable prefix before rejecting a write.
-	if t.wal != nil && size > t.store.options.MaxPendingBytes-t.wal.Bytes() {
-		if err := t.trimWAL(0); err != nil {
-			t.lastError = err
-			return Receipt{err: err}
-		}
-		if size > t.store.options.MaxPendingBytes-t.wal.Bytes() {
-			t.schedule(0)
-			return Receipt{err: ErrBackpressure}
-		}
+	if err := t.checkCapacity(size, len(payload)); err != nil {
+		return Receipt{err: err}
 	}
-	rowPayload, _, err := m.Prepare(t.record(m.ID), t.fields, cacheRows)
+	rowPayload, _, err := m.Prepare(*current, t.fields, cacheRows)
 	if err != nil {
 		return Receipt{err: err}
 	}
@@ -311,6 +296,28 @@ func (t *Table) commit(ctx context.Context, m mutation) Receipt {
 		t.publish([]wal.Write{item})
 	}
 	return Receipt{done: item.Done, ctx: context.Background()}
+}
+
+// Check the queue and reclaim any durable WAL prefix before rejecting a write.
+func (t *Table) checkCapacity(size int64, payloadBytes int) error {
+	limit := t.store.options.MaxPendingBytes - size
+	switch {
+	case t.pendingBytes > limit:
+		return ErrBackpressure
+	case payloadBytes > defaultMaxObjectBytes:
+		return ErrTooLarge
+	case t.wal == nil || t.wal.Bytes() <= limit:
+		return nil
+	}
+	if err := t.trimWAL(0); err != nil {
+		t.lastError = err
+		return err
+	}
+	if t.wal.Bytes() > limit {
+		t.schedule(0)
+		return ErrBackpressure
+	}
+	return nil
 }
 
 // Lock readers out only during installation.

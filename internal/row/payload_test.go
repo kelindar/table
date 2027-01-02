@@ -1,6 +1,8 @@
 package row
 
 import (
+	"math"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -9,6 +11,7 @@ import (
 	"github.com/kelindar/table/internal/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/sjson"
 )
 
 func TestRowFreeze(t *testing.T) {
@@ -124,6 +127,21 @@ func TestCachedPayload(t *testing.T) {
 		got, err := buf.Cached(frame)
 		require.NoError(t, err)
 		assert.Equal(t, p, got)
+	}
+}
+
+func TestPatchNumber(t *testing.T) {
+	for _, doc := range []string{"{}", "{ }", `{"v":0,"other":1}`, `{"v":{"n":1},"other":1}`, `{"x.y":9}`, `{"v":-123.456}`} {
+		for _, field := range []string{"v", "x.y", "0", ":key", `x"y`} {
+			for _, n := range []float64{0, -1.5, math.SmallestNonzeroFloat64, math.MaxFloat64} {
+				value := strconv.AppendFloat(nil, n, 'f', -1, 64)
+				want, err := sjson.SetRawBytesOptions([]byte(doc), codec.Path(field), value, &sjson.Options{Optimistic: true, ReplaceInPlace: true})
+				require.NoError(t, err)
+				got, err := PatchJSON([]byte(doc), field, schema.Cell{Type: schema.Real, Number: n})
+				require.NoError(t, err)
+				assert.Equal(t, string(want), string(got))
+			}
+		}
 	}
 }
 
