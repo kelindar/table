@@ -14,6 +14,13 @@ import (
 // Build replays uncovered segments in listing order, rewriting only dirty ranges.
 // It consumes the inline records of previous. Immutable shards are reused.
 func (s Store) Build(ctx context.Context, previous, next Manifest, names []string, reader segment.Reader) (*Manifest, error) {
+	// Publication and cleanup still need the complete listing.
+	if len(previous.Meta.Coverage) > 0 {
+		names = ExcludeNames(slices.Clone(names), previous.Meta.Coverage)
+	}
+	if s.Paged {
+		return s.buildPaged(ctx, previous, next, names, reader)
+	}
 	// Load only ranges touched by new durable mutations. An empty table
 	// and a legacy checkpoint both start with one full-range partition.
 	inline := len(previous.Shards) == 0
@@ -22,7 +29,7 @@ func (s Store) Build(ctx context.Context, previous, next Manifest, names []strin
 	}
 	dirty := make([]map[string]codec.Record, len(previous.Shards))
 	dirty[0] = previous.Meta.Records
-	for batch := range slices.Chunk(previous.pending(names), store.MaxShardReads) {
+	for batch := range slices.Chunk(names, store.MaxShardReads) {
 		segments, err := store.ReadBatch(ctx, len(batch), func(ctx context.Context, i int) (segment.Segment[row.Mutation], error) {
 			return reader.Read(ctx, batch[i])
 		})
@@ -48,21 +55,6 @@ func (s Store) Build(ctx context.Context, previous, next Manifest, names []strin
 	return &next, nil
 }
 
-// Keep the full listing intact for publication and cleanup. A fresh
-// checkpoint can replay the listing directly without copying any names.
-func (m Manifest) pending(names []string) []string {
-	if len(m.Meta.Coverage) == 0 {
-		return names
-	}
-	var pending []string
-	for _, name := range names {
-		if _, covered := slices.BinarySearch(m.Meta.Coverage, name); !covered {
-			pending = append(pending, name)
-		}
-	}
-	return pending
-}
-
 // Load each affected shard once, leaving untouched ranges for reuse.
 func (s Store) replaySegment(ctx context.Context, previous Manifest, next *Manifest, dirty []map[string]codec.Record, seg segment.Segment[row.Mutation]) error {
 	var err error
@@ -85,11 +77,11 @@ func (s Store) replaySegment(ctx context.Context, previous Manifest, next *Manif
 	return nil
 }
 
-// BuildPaged rewrites one dirty shard at a time. It has the same publication
+// buildPaged rewrites one dirty shard at a time. It has the same publication
 // contract as Build, but rereads segments instead of retaining all dirty rows.
-func (s Store) BuildPaged(ctx context.Context, previous, next Manifest, names []string, reader segment.Reader) (*Manifest, error) {
+func (s Store) buildPaged(ctx context.Context, previous, next Manifest, names []string, reader segment.Reader) (*Manifest, error) {
 	b := pagedBuild{Store: s, reader: reader, previous: previous, next: &next}
-	dirty, err := previous.Route(ctx, reader, previous.pending(names))
+	dirty, err := previous.Route(ctx, reader, names)
 	if err != nil {
 		return nil, err
 	}
@@ -156,4 +148,14 @@ func (b *pagedBuild) write(ctx context.Context, span Range, names []string) erro
 	}
 	Frame(records)
 	return b.WriteShard(ctx, b.next, span.High, records, inline)
+}
+
+// ExcludeNames removes covered entries in place from a sorted listing.
+func ExcludeNames(names, covered []string) []string {
+	return slices.DeleteFunc(names, func(name string) bool {
+		for len(covered) > 0 && covered[0] < name {
+			covered = covered[1:]
+		}
+		return len(covered) > 0 && covered[0] == name
+	})
 }

@@ -99,7 +99,7 @@ func TestCatalogPages(t *testing.T) {
 }
 
 func TestExcludeNames(t *testing.T) {
-	assert.Equal(t, []string{"c"}, ExcludeNames([]string{"b", "c"}, []string{"a", "b"}))
+	assert.Equal(t, []string{"c"}, checkpoint.ExcludeNames([]string{"b", "c"}, []string{"a", "b"}))
 }
 
 func TestRemovePin(t *testing.T) {

@@ -20,6 +20,7 @@ func TestRangeReplay(t *testing.T) {
 	s := testStore(t, 1<<20)
 	s.Limit = Target
 	s.Fields[nameField] = schema.Definition{Kind: schema.Blob}
+	s.Paged = true
 	memory, err := store.Connect(":memory:", nil, Target, false)
 	require.NoError(t, err)
 	reader := segment.Reader{Objects: memory.Objects, Table: "items", Hash: s.Hash, Fields: s.Fields, MaxValueBytes: s.MaxValueBytes}
@@ -39,7 +40,7 @@ func TestRangeReplay(t *testing.T) {
 		require.NoError(t, memory.Objects.Write(ctx, store.Key("", reader.Table, "segments/"+names[i]), encoded))
 	}
 	next := Manifest{Meta: codec.Checkpoint{SchemaHash: s.Hash}}
-	built, err := s.BuildPaged(ctx, Manifest{}, next, names, reader)
+	built, err := s.Build(ctx, Manifest{}, next, names, reader)
 	require.NoError(t, err)
 	require.True(t, built.Valid())
 	require.Greater(t, len(built.Shards), 1)
@@ -62,6 +63,7 @@ func TestRangeReplay(t *testing.T) {
 func TestMissingRange(t *testing.T) {
 	ctx := t.Context()
 	s := testStore(t, 8192)
+	s.Paged = true
 	memory, err := store.Connect(":memory:", nil, 8192, false)
 	require.NoError(t, err)
 	reader := segment.Reader{Objects: memory.Objects}
@@ -69,7 +71,7 @@ func TestMissingRange(t *testing.T) {
 	_, err = s.ReadRange(ctx, Pointer{}, previous, previous.Span(0))
 	assert.ErrorIs(t, err, fs.ErrNotExist)
 	for _, m := range []Manifest{previous, {}} {
-		_, err = s.BuildPaged(ctx, m, Manifest{}, []string{"missing.bin"}, reader)
+		_, err = s.Build(ctx, m, Manifest{}, []string{"missing.bin"}, reader)
 		assert.ErrorIs(t, err, fs.ErrNotExist)
 	}
 }

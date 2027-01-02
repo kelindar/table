@@ -485,18 +485,19 @@ func (t *Table) runActive(ctx context.Context, action func(context.Context) erro
 }
 
 func (t *Table) emptyView() *Table {
-	return &Table{commandMu: wait.NewGate(),
+	candidate := &Table{commandMu: wait.NewGate(),
 		store: t.store, id: t.id, hash: t.hash, schema: t.schema, fields: t.fields,
 		maxRowBytes: t.maxRowBytes,
 		records:     make(map[string]recordState), known: make(map[string]segmentState),
 	}
+	if t.store.cache != nil {
+		candidate.pages = &pages{pending: make(map[string][]mutation)}
+	}
+	return candidate
 }
 
 func (t *Table) load(ctx context.Context) (loaded *Table, err error) {
 	candidate := t.emptyView()
-	if t.store.cache != nil {
-		candidate.pages = &pages{pending: make(map[string][]mutation)}
-	}
 	candidate.wal, err = wal.OpenFor(t.store.options.WALDir, t.store.destination, t.store.prefix, t.id)
 	if err != nil {
 		return nil, err

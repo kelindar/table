@@ -63,12 +63,13 @@ func PackColumns(c codec.Checkpoint, defs map[string]schema.Definition) ([]byte,
 }
 
 // UnpackColumns decodes and validates a column checkpoint.
-func UnpackColumns(data []byte, defs map[string]schema.Definition, hash uint64, maxValueBytes int) (codec.Checkpoint, error) {
+func (s Store) UnpackColumns(data []byte) (codec.Checkpoint, error) {
 	var page columnCheckpoint
 	if err := decodeColumns(data, &page); err != nil {
 		return codec.Checkpoint{}, err
 	}
-	if err := bindColumns(&page, defs, hash, maxValueBytes); err != nil {
+	page.Block.Paged = s.Paged
+	if err := bindColumns(&page, s.Fields, s.Hash, s.MaxValueBytes); err != nil {
 		return codec.Checkpoint{}, err
 	}
 	return page.Meta, nil

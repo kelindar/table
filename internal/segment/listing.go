@@ -1,6 +1,7 @@
 package segment
 
 import (
+	"context"
 	"io/fs"
 	"strings"
 )
@@ -16,9 +17,15 @@ type State struct {
 
 // Unseen marks known segments and returns the names still to read.
 // Unseen segments are recorded only after their mutations have been applied.
-func (l Listing) Unseen(entries []fs.DirEntry, generation uint64) []string {
+func (l Listing) Unseen(ctx context.Context, entries []fs.DirEntry, generation uint64) ([]string, error) {
 	var names []string
+	if len(l) == 0 {
+		names = make([]string, 0, len(entries))
+	}
 	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		name := entry.Name()
 		if entry.IsDir() || !strings.HasSuffix(name, ".bin") {
 			continue
@@ -30,7 +37,7 @@ func (l Listing) Unseen(entries []fs.DirEntry, generation uint64) []string {
 			names = append(names, name)
 		}
 	}
-	return names
+	return names, nil
 }
 
 // Sweep forgets missing segments after a full scan and counts those held by pins.

@@ -17,10 +17,7 @@ func TestBuild(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
 			s := testStore(t, 8192)
-			build := s.Build
-			if paged {
-				build = s.BuildPaged
-			}
+			s.Paged = paged
 			_, bucket := storetest.Bucket(t, nil)
 			reader := segment.Reader{Objects: store.New(bucket, 8192), Table: "items", Hash: s.Hash, Fields: s.Fields, MaxValueBytes: s.MaxValueBytes}
 			stamp := codec.Stamp{Physical: 1, Actor: "writer"}
@@ -36,13 +33,13 @@ func TestBuild(t *testing.T) {
 			previous := Manifest{Meta: codec.Checkpoint{SchemaHash: s.Hash, Records: make(map[string]codec.Record), Coverage: []string{"old.bin"}}}
 			next := Manifest{Meta: codec.Checkpoint{SchemaHash: s.Hash}}
 			names := []string{"new.bin", "old.bin"}
-			built, err := build(ctx, previous, next, names, reader)
+			built, err := s.Build(ctx, previous, next, names, reader)
 			require.NoError(t, err)
 			require.Equal(t, stamp, built.Meta.MaxClock)
 			require.True(t, built.Meta.Records["a"].Exists)
 			require.True(t, built.Meta.Records["b"].Exists)
 			missing := []string{"missing.bin"}
-			_, err = build(ctx, previous, next, missing, reader)
+			_, err = s.Build(ctx, previous, next, missing, reader)
 			require.ErrorIs(t, err, fs.ErrNotExist)
 
 			// The first shard deliberately does not exist. Both rows hit the second.
@@ -51,15 +48,15 @@ func TestBuild(t *testing.T) {
 			previous.Meta.Records = nil
 			previous.Meta.MaxClock = stamp
 			previous.Shards = []Shard{{End: 0, ID: "untouched"}, {End: ^uint64(0), ID: head.ID}}
-			built, err = build(ctx, previous, next, names, reader)
+			built, err = s.Build(ctx, previous, next, names, reader)
 			require.NoError(t, err)
 			require.Len(t, built.Shards, 2)
 			require.Equal(t, previous.Shards[0], built.Shards[0])
 			require.NotEqual(t, head.ID, built.Shards[1].ID)
-			_, err = build(ctx, previous, next, missing, reader)
+			_, err = s.Build(ctx, previous, next, missing, reader)
 			require.ErrorIs(t, err, fs.ErrNotExist)
 			previous.Shards[1].ID = "missing"
-			_, err = build(ctx, previous, next, names, reader)
+			_, err = s.Build(ctx, previous, next, names, reader)
 			require.ErrorIs(t, err, fs.ErrNotExist)
 		})
 	}

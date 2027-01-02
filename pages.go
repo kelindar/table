@@ -38,36 +38,50 @@ type pageSet struct {
 }
 
 func (t *Table) setPages(ctx context.Context, root tableRoot, names []string) error {
-	p := &pageSet{head: root.Head}
-	disk := t.disk()
+	// Only refresh changes the checkpoint. Reuse immutable manifests on quiet polls.
+	t.mu.RLock()
+	current := t.pages.current
+	hasSegments := len(names)+len(t.known) > 0
+	t.mu.RUnlock()
+	var m checkpoint.Manifest
 	var err error
 	switch {
-	case p.head.Parts != 0:
-		p.manifest, err = disk.ReadCurrent(ctx, root, row.KeepFrames)
-	case p.head.ID != "" && len(names) > 0:
-		p.manifest.Meta.Coverage, err = disk.Coverage(ctx, root)
+	case current != nil && root.Head == current.head && root.Head.Parts != 0:
+		m = current.manifest
+	case root.Head.Parts != 0:
+		m, err = t.disk().ReadCurrent(ctx, root, row.KeepFrames)
+	case root.Head.ID != "" && hasSegments:
+		m.Meta.Coverage, err = t.disk().Coverage(ctx, root)
 	}
 	if err != nil {
 		return err
 	}
-	p.segments = version.ExcludeNames(names, p.manifest.Meta.Coverage)
-
-	if t.store.state.Load() != storeOpen {
-		return ErrClosed
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	old := t.pages.current
-	if old != nil && old.head == p.head && slices.Equal(old.segments, p.segments) {
+	return t.call(ctx, func() error {
+		if t.store.state.Load() != storeOpen {
+			return ErrClosed
+		}
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		// A paged table only needs local uploads that raced this listing.
+		t.known.Sweep(t.generation, false)
+		names = slices.AppendSeq(names, maps.Keys(t.known))
+		clear(t.known)
+		slices.Sort(names)
+		names = slices.Compact(names)
+		p := &pageSet{head: root.Head, manifest: m, segments: checkpoint.ExcludeNames(names, m.Meta.Coverage)}
+		old := t.pages.current
+		if old != nil && old.head == p.head && slices.Equal(old.segments, p.segments) {
+			return nil
+		}
+		t.pages.initial = nil
+		t.held = 0
+		t.pollDelay = 0
+		t.observe(p.manifest.Meta.MaxClock)
+		p.slots = make([]*pageSlot, max(1, len(p.manifest.Shards)))
+		t.pages.current = p
+		t.checkpoint = p.head.ID
 		return nil
-	}
-	t.pages.initial = nil
-	t.held = 0
-	t.pollDelay = 0
-	t.observe(p.manifest.Meta.MaxClock)
-	p.slots = make([]*pageSlot, max(1, len(p.manifest.Shards)))
-	t.pages.current = p
-	return nil
+	})
 }
 
 func (t *Table) readPage(ctx context.Context, id string) (Row, error) {
@@ -372,14 +386,6 @@ func (p *pageSet) decode(ctx context.Context, t *Table, span checkpoint.Range, s
 	if err != nil {
 		return nil, false, err
 	}
-	// Before replay, a checkpoint contains either plain rows or one shared
-	// column block. Retained rows must detach from that block.
-	for _, r := range records {
-		if r.Base != nil {
-			r.Base.Block.Paged = true
-		}
-		break
-	}
 	_, split, err := span.Replay(ctx, disk.Reader, names, records)
 	if err != nil || split {
 		return nil, split, err
@@ -538,8 +544,8 @@ func (p *pages) absent(id string) bool {
 // still own the previous listing and slices, including out-of-order batches.
 func (t *Table) uploaded(b *batch) {
 	name := path.Base(b.key)
+	t.known[name] = segmentState{Generation: t.generation}
 	if t.pages == nil {
-		t.known[name] = segmentState{Generation: t.generation}
 		return
 	}
 	t.pages.retire(b)

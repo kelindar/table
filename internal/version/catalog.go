@@ -193,16 +193,6 @@ func ValidParts(p checkpoint.Pointer) bool {
 	return p == (checkpoint.Pointer{}) || p.Parts > 0 && identity.Valid(p.ID)
 }
 
-// ExcludeNames removes covered entries in place from a sorted listing.
-func ExcludeNames(names, covered []string) []string {
-	return slices.DeleteFunc(names, func(name string) bool {
-		for len(covered) > 0 && covered[0] < name {
-			covered = covered[1:]
-		}
-		return len(covered) > 0 && covered[0] == name
-	})
-}
-
 // Latest returns the tail generation that can share a prefix with head.
 func (c Catalog) Latest(head checkpoint.Pointer) Generation {
 	if n := len(c.Tail); n != 0 && c.Tail[n-1].Head == head {

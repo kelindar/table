@@ -320,21 +320,15 @@ func (t *Table) refresh(ctx context.Context) error {
 }
 
 func (t *Table) refreshOnce(ctx context.Context, attempt int) (bool, error) {
-	// Resident uploads carry the generation of the listing they may miss.
-	// Paged tables serialize the listing with publication instead.
-	if t.pages == nil {
-		t.mu.Lock()
-		t.generation++
-		t.mu.Unlock()
-	} else {
+	if t.pages != nil {
 		if err := persistence.Attempt(ctx, attempt); err != nil {
 			return false, err
 		}
-		if err := t.commandMu.Acquire(ctx); err != nil {
-			return false, err
-		}
-		defer t.commandMu.Unlock()
 	}
+	// Uploads completed after this point may be missing from the listing.
+	t.mu.Lock()
+	t.generation++
+	t.mu.Unlock()
 
 	// List before reading the pointer: a segment already pruned from this
 	// listing must be represented by the snapshot we are about to read.
@@ -347,72 +341,73 @@ func (t *Table) refreshOnce(ctx context.Context, attempt int) (bool, error) {
 		return false, err
 	}
 	t.observeHistory(root.Last != 0, root.PendingRelease())
-	if t.pages != nil {
-		names, err := segments.Names(ctx, entries)
-		if err != nil {
-			return false, err
-		}
-		if err := t.setPages(ctx, root, names); err != nil {
-			return t.disk().RetryCheckpoint(ctx, etag, err)
-		}
-		t.checkpoint = root.Head.ID
-		return false, nil
-	}
-	return t.refreshResident(ctx, entries, root, etag)
-}
-
-func (t *Table) refreshResident(ctx context.Context, entries []fs.DirEntry, root tableRoot, etag string) (bool, error) {
 	if root.Coverage != t.covered.Head {
 		t.covered = version.Snapshot{}
 	}
-	head := root.Head
-	changed := head.ID != "" && head.ID != t.checkpoint
+	err = t.adopt(ctx, root, entries, nil)
+	if errors.Is(err, checkpoint.ErrConflict) {
+		return true, nil
+	}
+	return t.disk().RetryCheckpoint(ctx, etag, err)
+}
+
+// Live refresh starts with a listing. Historical views already have the
+// exact segment names from the version catalog.
+func (t *Table) adopt(ctx context.Context, root tableRoot, entries []fs.DirEntry, names []string) error {
+	changed := root.Head.ID != "" && root.Head.ID != t.checkpoint
 	if changed {
 		t.prefix = version.Snapshot{}
 		t.pollDelay = 0
-		retry, err := t.disk().RetryCheckpoint(ctx, etag, t.refreshCheckpoint(ctx, root))
-		if retry || err != nil {
-			return retry, err
+	}
+	if changed && t.pages == nil {
+		if err := t.refreshCheckpoint(ctx, root); err != nil {
+			return err
 		}
 	}
-	t.mu.Lock()
-	names := t.known.Unseen(entries, t.generation)
-	t.mu.Unlock()
-	retry, err := t.refreshSegments(ctx, names, etag, changed)
-	if retry || err != nil {
-		return retry, err
+	if !t.historical {
+		var err error
+		t.mu.Lock()
+		names, err = t.known.Unseen(ctx, entries, t.generation)
+		t.mu.Unlock()
+		if err != nil {
+			return err
+		}
+	}
+	if t.pages != nil {
+		return t.setPages(ctx, root, names)
+	}
+	if err := t.refreshSegments(ctx, names, changed); err != nil {
+		return err
 	}
 	t.mu.Lock()
 	t.held = t.known.Sweep(t.generation, t.versioned)
 	t.mu.Unlock()
-	return false, ctx.Err()
+	return ctx.Err()
 }
 
-func (t *Table) refreshSegments(ctx context.Context, names []string, etag string, changed bool) (bool, error) {
+func (t *Table) refreshSegments(ctx context.Context, names []string, changed bool) error {
 	for _, name := range names {
 		if err := ctx.Err(); err != nil {
-			return false, err
+			return err
 		}
 		t.pollDelay = 0
 		seg, err := t.disk().Reader.Read(ctx, name)
-
-		// The listing may predate more than one round of pruning.
-		if changed && errors.Is(err, fs.ErrNotExist) {
-			return true, nil
+		// A live listing may predate more than one round of pruning.
+		if changed && !t.historical && errors.Is(err, fs.ErrNotExist) {
+			return checkpoint.ErrConflict
 		}
 		if err != nil {
-			return t.disk().RetryCheckpoint(ctx, etag, err)
+			return err
 		}
 		if err := t.call(ctx, func() error {
 			t.mu.Lock()
 			defer t.unlockRows()
 			return t.mergeSegment(name, seg)
 		}); err != nil {
-			return false, err
+			return err
 		}
 	}
-
-	return false, nil
+	return nil
 }
 
 func (t *Table) refreshCheckpoint(ctx context.Context, root tableRoot) error {

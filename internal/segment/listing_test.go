@@ -21,7 +21,9 @@ func TestListing(t *testing.T) {
 	require.NoError(t, err)
 	seen := Listing{knownFile: {}, removedFile: {}, concurrentFile: {Generation: 1}}
 	seen.Cover([]string{knownFile, concurrentFile})
-	assert.Equal(t, []string{newFile}, seen.Unseen(entries, 1))
+	names, err := seen.Unseen(t.Context(), entries, 1)
+	require.NoError(t, err)
+	assert.Equal(t, []string{newFile}, names)
 	assert.False(t, seen.Covers([]string{newFile}))
 	assert.True(t, seen.Covers([]string{knownFile, removedFile}))
 	assert.Equal(t, 2, seen.Sweep(1, true))

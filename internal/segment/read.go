@@ -3,7 +3,6 @@ package segment
 import (
 	"context"
 	"fmt"
-	"io/fs"
 	"slices"
 	"strings"
 
@@ -50,31 +49,9 @@ func (r Reader) Names(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return Names(ctx, entries)
-}
-
-// Names returns sorted, distinct segments from an existing listing.
-func Names(ctx context.Context, entries []fs.DirEntry) ([]string, error) {
-	names := make([]string, 0, len(entries))
-	ordered := true
-	for _, entry := range entries {
-		switch err := ctx.Err(); {
-		case err != nil:
-			return nil, err
-		case entry.IsDir():
-			continue
-		}
-		name := entry.Name()
-		if !strings.HasSuffix(name, ".bin") {
-			continue
-		}
-		if n := len(names); n > 0 && names[n-1] >= name {
-			ordered = false
-		}
-		names = append(names, name)
-	}
-	if ordered {
-		return names, nil
+	names, err := Listing(nil).Unseen(ctx, entries, 0)
+	if err != nil {
+		return nil, err
 	}
 	slices.Sort(names)
 	return slices.Compact(names), nil

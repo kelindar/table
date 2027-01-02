@@ -34,7 +34,7 @@ func (t Table[V]) Parts() checkpoint.Parts {
 
 // Checkpoints binds the current schema and size limits to checkpoint storage.
 func (t Table[V]) Checkpoints() checkpoint.Store {
-	return checkpoint.Store{Parts: t.Parts(), Fields: t.Reader.Fields, Hash: t.Reader.Hash, MaxRowBytes: t.MaxRowBytes, MaxValueBytes: t.Reader.MaxValueBytes}
+	return checkpoint.Store{Paged: t.Paged, Parts: t.Parts(), Fields: t.Reader.Fields, Hash: t.Reader.Hash, MaxRowBytes: t.MaxRowBytes, MaxValueBytes: t.Reader.MaxValueBytes}
 }
 
 // ReadRoot returns the published root and its conditional write token.

@@ -119,7 +119,7 @@ func (change *Change) withoutPrefix(ctx context.Context, last Generation, p chec
 	if err != nil {
 		return nil, err
 	}
-	rest := ExcludeNames(names, covered)
+	rest := checkpoint.ExcludeNames(names, covered)
 	if len(names)-len(rest) != len(covered) {
 		return nil, fmt.Errorf("table: missing segment from version prefix: %w", fs.ErrNotExist)
 	}

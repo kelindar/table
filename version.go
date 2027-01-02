@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 
+	"github.com/kelindar/table/internal/checkpoint"
 	"github.com/kelindar/table/internal/persistence"
 	segments "github.com/kelindar/table/internal/segment"
 	"github.com/kelindar/table/internal/version"
@@ -123,7 +124,7 @@ func (t *Table) uncovered(ctx context.Context, root tableRoot) ([]string, error)
 			t.covered = version.Snapshot{Head: root.Coverage, Segments: covered}
 		}
 	}
-	return version.ExcludeNames(names, covered), nil
+	return checkpoint.ExcludeNames(names, covered), nil
 }
 
 // Version loads v as a read-only table. A missing or released version
@@ -220,25 +221,8 @@ func (t *Table) openVersion(ctx context.Context, root tableRoot, v Version, cach
 	slices.Sort(names)
 	view := t.emptyView()
 	view.historical = true
-	if t.pages != nil {
-		view.pages = new(pages)
-		if err := view.setPages(ctx, tableRoot{Head: p.Head}, names); err != nil {
-			return nil, err
-		}
-		return view, nil
-	}
-	if err := view.refreshCheckpoint(ctx, tableRoot{Head: p.Head}); err != nil {
+	if err := view.adopt(ctx, tableRoot{Head: p.Head}, nil, names); err != nil {
 		return nil, err
-	}
-	reader := view.disk().Reader
-	for _, name := range names {
-		seg, err := reader.Read(ctx, name)
-		if err != nil {
-			return nil, err
-		}
-		if err := view.mergeSegment(name, seg); err != nil {
-			return nil, err
-		}
 	}
 	view.columns.Compact(view.fields)
 	return view, nil

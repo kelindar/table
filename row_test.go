@@ -503,7 +503,7 @@ func TestColumnFallback(t *testing.T) {
 	packed, err := checkpoint.Pack(c, tbl.fields, tbl.store.options.MaxObjectBytes)
 	require.NoError(t, err)
 	require.Less(t, len(packed), len(legacy))
-	loaded, err := checkpoint.UnpackColumns(packed, tbl.fields, tbl.hash, tbl.maxValueBytes())
+	loaded, err := tbl.disk().Checkpoints().UnpackColumns(packed)
 	require.NoError(t, err)
 	require.NotNil(t, loaded.Records["row-0000"].Base)
 
@@ -524,7 +524,7 @@ func TestColumnFallback(t *testing.T) {
 	require.Equal(t, r.ID(), name)
 
 	tbl.hash++
-	_, err = checkpoint.UnpackColumns(packed, tbl.fields, tbl.hash, tbl.maxValueBytes())
+	_, err = tbl.disk().Checkpoints().UnpackColumns(packed)
 	require.ErrorIs(t, err, ErrInvalidSegment)
 }
 

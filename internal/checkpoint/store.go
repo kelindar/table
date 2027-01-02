@@ -15,6 +15,7 @@ import (
 
 // Store reads and writes immutable checkpoints for one table.
 type Store struct {
+	Paged bool
 	Parts
 	Fields        map[string]schema.Definition
 	Hash          uint64
@@ -28,7 +29,7 @@ func (t Store) readObject(ctx context.Context, id string, mode row.Mode) (codec.
 		return codec.Checkpoint{}, fmt.Errorf("table: read checkpoint object: %w", err)
 	}
 	if len(data) > 5 && data[5] == ObjectColumns {
-		return UnpackColumns(data, t.Fields, t.Hash, t.MaxValueBytes)
+		return t.UnpackColumns(data)
 	}
 	var checkpoint codec.Checkpoint
 	if err := codec.Unpack(ObjectRows, data, &checkpoint); err != nil {

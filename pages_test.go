@@ -34,6 +34,9 @@ func TestPages(t *testing.T) {
 		require.Nil(t, p.slots[i])
 	}
 	reads.reads = 0
+	require.NoError(t, items.Refresh(ctx))
+	assert.Same(t, p, items.pages.current)
+	assert.Zero(t, reads.reads, "a quiet refresh should reuse the manifest")
 	for id := range scores {
 		mustRead(ctx, t, items, id)
 		mustRead(ctx, t, items, id)
@@ -132,12 +135,39 @@ func TestScanStorage(t *testing.T) {
 	}
 }
 
+func TestPageRefreshUpload(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, bucket := testBucket(t)
+	s := mustStore(t, "s3://table-test/refresh-upload", WithBucket(bucket), WithMaxMemory(1<<20), WithRefreshInterval(time.Hour))
+	items := mustOpen(ctx, t, s, "items", testSchema())
+	require.NoError(t, duringListing(t, items, func() {
+		writeValues(t, items, ctx, "new", map[string]any{scoreField: 1})
+		require.NoError(t, s.Flush(ctx))
+	}))
+	mustRead(ctx, t, items, "new")
+
+	// A peer can also checkpoint and prune the new upload before the root read.
+	peer := mustStore(t, "s3://table-test/refresh-upload", WithBucket(bucket), WithRefreshInterval(time.Hour))
+	other := mustOpen(ctx, t, peer, "items", nil)
+	require.NoError(t, duringListing(t, items, func() {
+		writeValues(t, items, ctx, "later", map[string]any{scoreField: 2})
+		require.NoError(t, s.Flush(ctx))
+		require.NoError(t, other.writeCheckpoint(ctx))
+		require.NoError(t, other.prune(ctx))
+	}))
+	assert.Empty(t, items.pages.current.segments)
+	mustRead(ctx, t, items, "later")
+	require.NoError(t, peer.Close(ctx))
+	require.NoError(t, s.Close(ctx))
+}
+
 func TestPageUploads(t *testing.T) {
 	first := mutation{ID: "row", Stamp: stamp{Physical: 1}}
 	last := mutation{ID: "row", Stamp: stamp{Physical: 2}}
 	original := []mutation{first, last}
 	current := &pageSet{segments: []string{"last.bin"}}
-	items := &Table{pages: &pages{current: current, pending: map[string][]mutation{"row": original}}}
+	items := &Table{known: make(segmentListing), pages: &pages{current: current, pending: map[string][]mutation{"row": original}}}
 
 	// A refresh can see an upload before the local worker confirms it.
 	items.uploaded(&batch{key: "last.bin", items: []queued{{Mutation: last}}})
