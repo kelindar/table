@@ -86,10 +86,29 @@ func (t Store) decodeManifest(data []byte) (Manifest, error) {
 
 // ReadShard verifies the records against their manifest range and clock.
 func (t Store) ReadShard(ctx context.Context, m Manifest, i int, mode row.Mode) (map[string]codec.Record, error) {
-	data, err := t.Bucket.Read(ctx, path.Join(t.Dir, m.Shards[i].ID+".bin"))
+	key := path.Join(t.Dir, m.Shards[i].ID+".bin")
+	// The decoder owns the resulting columns. A scan can release its input
+	// mapping as soon as this shard has been decoded.
+	if t.Paged {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		switch view, err := store.MapObject(t.Bucket, key, t.Limit); {
+		case err != nil:
+			return nil, err
+		case view != nil:
+			defer view.Close()
+			return t.decodeShard(ctx, m, i, mode, view.Data)
+		}
+	}
+	data, err := t.Bucket.Read(ctx, key)
 	if err != nil {
 		return nil, fmt.Errorf("table: read checkpoint object: %w", err)
 	}
+	return t.decodeShard(ctx, m, i, mode, data)
+}
+
+func (t Store) decodeShard(ctx context.Context, m Manifest, i int, mode row.Mode, data []byte) (map[string]codec.Record, error) {
 	if len(data) > 5 && data[5] == objectBlocks {
 		return t.unpackBlocks(ctx, data, m, i)
 	}
@@ -132,6 +151,15 @@ func (t Store) WriteShard(ctx context.Context, m *Manifest, end uint64, records 
 		size, err = Size(c)
 		if err != nil {
 			return err
+		}
+	}
+	// Keep individual reads small in dense local binary shards. The on-disk
+	// directory remains identical, with fewer rows per block.
+	if len(t.Fields) == 1 && store.IsFile(t.Bucket) {
+		for _, d := range t.Fields {
+			if d.Kind.Binary() {
+				limit = min(limit, 3<<20)
+			}
 		}
 	}
 	if size > min(limit, Target) {

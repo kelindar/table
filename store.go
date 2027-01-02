@@ -107,6 +107,9 @@ func New(location string, opts ...Option) (*Store, error) {
 	var cache *pageCache
 	if config.MaxMemory > 0 {
 		cache = &pageCache{budget: config.MaxMemory, load: wait.NewGate()}
+		if store.IsFile(conn.Objects) {
+			cache.readers = checkpoint.NewReaders(config.MaxMemory)
+		}
 	}
 	actor, err := identity.New()
 	if err != nil {
@@ -314,6 +317,7 @@ func (s *Store) stopUploads() error {
 	}
 	s.cancel()
 	if s.cache != nil {
+		err = cmp.Or(err, s.cache.readers.Close())
 		s.cache.resize(0)
 	}
 	return err

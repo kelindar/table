@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -255,7 +256,13 @@ func IsFile(bucket Bucket) bool {
 // renames a complete file, so an open descriptor survives replacement.
 func OpenFile(bucket Bucket, key string) (*os.File, error) {
 	if s, ok := bucket.(*local); ok && s.memory == nil {
-		return os.Open(s.path(key))
+		name := s.path(key)
+		// OpenInRoot shares delete access on Windows. Cleanup can unlink a
+		// checkpoint even while another store still holds its read handle.
+		if runtime.GOOS == "windows" {
+			return os.OpenInRoot(filepath.Dir(name), filepath.Base(name))
+		}
+		return os.Open(name)
 	}
 	return nil, nil
 }

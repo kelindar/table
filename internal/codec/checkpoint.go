@@ -1,12 +1,14 @@
 package codec
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"maps"
 	"math"
 	"reflect"
+	"strings"
 
 	kbinary "github.com/kelindar/binary"
 	"github.com/kelindar/table/internal/column"
@@ -248,4 +250,157 @@ func writeCheckpointKey(e *kbinary.Encoder, key string) error {
 	e.WriteUint16(uint16(len(key)))
 	e.Write(kbinary.ToBytes(key))
 	return nil
+}
+
+// BinarySlot reads a single dense binary column from a checksummed frame.
+// It borrows the selected bytes. Other layouts use the normal decoder.
+func (c *Checkpoint) BinarySlot(kind byte, data []byte, id, field string, width int) (Record, []byte) {
+	var r Record
+	if Validate(kind, data) != nil {
+		return r, nil
+	}
+	d := slotReader(data[headerSize:])
+	if d.number() != c.SchemaHash || d.number() != 0 {
+		return r, nil
+	}
+	clock := d.stamp()
+	n := d.number()
+	if !clock.Valid() || clock.Newer(c.MaxClock) || n == 0 || n > 64 {
+		return r, nil
+	}
+	r, slot := d.record(id, field, int(n), clock, c.MaxClock.Actor)
+	if slot < 0 {
+		return r, nil
+	}
+	return r, d.value(field, int(n), slot, width)
+}
+
+// Dense blocks from bulk loads have one field stamp per row. Match the
+// two serialized clocks directly and let the regular decoder handle edits.
+func (d *slotReader) record(id, field string, n int, clock Stamp, actor string) (Record, int) {
+	var r Record
+	slot := -1
+	for i := range n {
+		key := d.key()
+		stamp, exists, ok := d.entry(field, i)
+		if !ok {
+			return r, -1
+		}
+		if key != id {
+			continue
+		}
+		if slot >= 0 || !stamp.Valid() || stamp.Newer(clock) {
+			return r, -1
+		}
+		slot = i
+		if stamp.Actor != actor {
+			actor = strings.Clone(stamp.Actor)
+		}
+		stamp.Actor = actor
+		r.Exists = exists
+		r.Existence = stamp
+		r.Advance(field, stamp)
+	}
+	return r, slot
+}
+
+func (d *slotReader) entry(field string, i int) (Stamp, bool, bool) {
+	exists := d.number()
+	start := *d
+	stamp := d.stamp()
+	encoded := start[:len(start)-len(*d)]
+	if exists > 1 || d.number() != 1 || d.key() != field || !bytes.Equal(d.take(len(encoded)), encoded) {
+		return Stamp{}, false, false
+	}
+	ref := d.take(9)
+	if len(ref) != 9 || ref[0] != 8 || int(binary.LittleEndian.Uint32(ref[1:])) != i {
+		return Stamp{}, false, false
+	}
+
+	return stamp, exists == 1, true
+}
+
+// slotReader keeps strings and column data borrowed until the selected
+// value is copied. A short read invalidates the remainder.
+type slotReader []byte
+
+func (d *slotReader) take(n int) []byte {
+	if n < 0 || len(*d) < n {
+		*d = nil
+		return nil
+	}
+	b := (*d)[:n]
+	*d = (*d)[n:]
+	return b
+}
+
+func (d *slotReader) number() uint64 {
+	v, n := binary.Uvarint(*d)
+	if n <= 0 {
+		*d = nil
+		return math.MaxUint64
+	}
+	*d = (*d)[n:]
+	return v
+}
+
+func (d *slotReader) key() string {
+	b := d.take(2)
+	if b == nil {
+		return ""
+	}
+	return Borrow(d.take(int(binary.LittleEndian.Uint16(b))))
+}
+
+func (d *slotReader) stamp() Stamp {
+	v, n := binary.Varint(*d)
+	if n <= 0 {
+		*d = nil
+		return Stamp{}
+	}
+	*d = (*d)[n:]
+	logical := d.number()
+	if logical > math.MaxUint32 {
+		*d = nil
+		return Stamp{}
+	}
+	size := d.number()
+	return Stamp{Physical: v, Logical: uint32(logical), Actor: Borrow(d.take(int(size)))}
+}
+
+func (d slotReader) value(field string, n, i, width int) []byte {
+	// Empty scalar column, one non-nil binary column, one full bitmap word.
+	if Borrow(d.take(4)) != "\x00\x00\x00\x01" || d.key() != field || d.number() != 0 || d.number() != 1 || d.number() != uint64(1)<<n-1 {
+		return nil
+	}
+	ends := d.number()
+	lo, hi := i*width, (i+1)*width
+	total := width * n
+	switch {
+	case width == 0:
+		if ends != uint64(n) {
+			return nil
+		}
+		lo, hi, total = d.bounds(n, i)
+	case ends != 0 || uint64(width) > uint64(len(d)/n):
+		return nil
+	}
+	if d.number() != uint64(total) || len(d) != total {
+		return nil
+	}
+	return d[lo:hi]
+}
+
+func (d *slotReader) bounds(n, i int) (lo, hi, total int) {
+	for j := range n {
+		end := d.number()
+		if end > math.MaxUint32 || int(end) < total {
+			return 0, 0, -1
+		}
+		if j == i {
+			lo, hi = total, int(end)
+		}
+		total = int(end)
+	}
+	return lo, hi, total
 }

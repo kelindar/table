@@ -9,6 +9,7 @@ import (
 	"maps"
 	"path"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/kelindar/table/internal/checkpoint"
@@ -31,6 +32,7 @@ type pages struct {
 
 // A scan retains one immutable generation, even across Refresh.
 type pageSet struct {
+	local    *checkpoint.Store
 	head     checkpoint.Pointer
 	manifest checkpoint.Manifest
 	segments []string
@@ -70,6 +72,10 @@ func (t *Table) setPages(ctx context.Context, root tableRoot, names []string) er
 		slices.Sort(names)
 		names = slices.Compact(names)
 		p := &pageSet{head: root.Head, manifest: m, segments: checkpoint.ExcludeNames(names, m.Meta.Coverage)}
+		if len(m.Shards) > 0 && len(p.segments) == 0 && store.IsFile(t.store.storage) {
+			local := t.disk().Checkpoints()
+			p.local = &local
+		}
 		old := t.pages.current
 		if old != nil && old.head == p.head && slices.Equal(old.segments, p.segments) {
 			return nil
@@ -120,7 +126,7 @@ func (t *Table) pageRecord(ctx context.Context, id string) (recordState, bool, e
 // Read a single block only for a sealed local shard. Uncovered segments
 // must still use the ordinary replay path, including field-level merges.
 func (p *pageSet) lookup(ctx context.Context, t *Table, id string, i int) (recordState, bool, error) {
-	if len(p.manifest.Shards) == 0 || len(p.segments) > 0 || !store.IsFile(t.store.storage) {
+	if p.local == nil {
 		return p.loadRecord(ctx, t, id, i)
 	}
 	switch err := ctx.Err(); {
@@ -134,19 +140,23 @@ func (p *pageSet) lookup(ctx context.Context, t *Table, id string, i int) (recor
 	if r, ok, hit := cache.point(p, i, key); hit {
 		return r, ok, nil
 	}
-	records, err := t.disk().Checkpoints().ReadBlock(ctx, p.manifest, i, id)
+	r, handled, err := cache.readers.ReadBlock(ctx, *p.local, p.manifest, i, id)
 	if err != nil {
 		return recordState{}, false, err
 	}
-	if records == nil {
+	if !handled {
 		return p.loadRecord(ctx, t, id, i)
 	}
-	r, ok := records[id]
+	ok := r.Base != nil || r.Payload != nil
 	if ok {
-		ref := t.recordRow(id, nil, r.Base).Clone().base
-		ref.FrameSize = r.Base.FrameSize
-		r.Base = &ref
-		key.id = ref.ID
+		if r.Base == nil {
+			key.id = strings.Clone(id)
+		} else {
+			ref := t.recordRow(id, nil, r.Base).Clone().base
+			ref.FrameSize = r.Base.FrameSize
+			r.Base = &ref
+			key.id = ref.ID
+		}
 		cache.keep(key, r)
 	}
 	return r, ok, nil
@@ -508,7 +518,10 @@ func (c *pageCache) point(p *pageSet, i int, key pointKey) (r recordState, ok, h
 }
 
 func (c *pageCache) keep(key pointKey, r recordState) {
-	size := int64(768+len(key.id)+48*r.Len()) + blockBytes(r.Base.Block)
+	size := int64(768 + len(key.id) + 48*r.Len() + cap(r.Payload))
+	if r.Base != nil {
+		size += blockBytes(r.Base.Block)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if size > c.budget || c.points[key] != nil {
@@ -523,6 +536,7 @@ func (c *pageCache) keep(key pointKey, r recordState) {
 }
 
 type pageCache struct {
+	readers      checkpoint.Readers
 	points       map[pointKey]*pageSlot
 	load         wait.Gate
 	mu           sync.Mutex

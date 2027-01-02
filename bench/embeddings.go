@@ -44,7 +44,7 @@ func main() {
 	n := flag.Int("rows", 32768, "number of embeddings")
 	count := flag.Int("reads", 3179, "random point reads per pass")
 	budget := flag.Int64("memory", 16, "Table memory budget (MiB)")
-	runs := flag.Int("runs", 3, "warm passes")
+	runs := flag.Int("runs", 3, "paired first and warm passes")
 	batch := flag.Int("batch", 128, "SQLite IN batch size")
 	flag.Parse()
 	if *n < *count || *count < 1 || *runs < 1 || *batch < 1 || *budget < 1 {
@@ -59,7 +59,7 @@ func main() {
 	location := (&url.URL{Scheme: "file", Path: path + "/store"}).String()
 	ctx := context.Background()
 	db := must(sql.Open("sqlite", filepath.Join(dir, "ref.db")))
-	defer db.Close()
+
 	db.SetMaxOpenConns(1)
 	must(db.Exec("CREATE TABLE embeddings(id TEXT PRIMARY KEY, data BLOB NOT NULL)"))
 	tx := must(db.Begin())
@@ -97,10 +97,8 @@ func main() {
 	check(tx.Commit())
 	check(writer.Close(ctx))
 	sample.Shuffle(len(ids), func(i, j int) { ids[i], ids[j] = ids[j], ids[i] })
-	s := must(table.New(location, table.WithMaxMemory(*budget<<20), table.WithRefreshInterval(time.Hour)))
-	defer func() { check(s.Close(ctx)) }()
-	t = must(s.Open(ctx, "embeddings", nil))
-	fmt.Printf("%d rows, %d random keys, %d MiB, %d warm runs\n", *n, *count, *budget, *runs)
+	check(db.Close())
+	fmt.Printf("%d rows, %d random keys, %d MiB, %d paired runs\n", *n, *count, *budget, *runs)
 	var stored int64
 	check(filepath.Walk(filepath.Join(dir, "store"), func(_ string, info fs.FileInfo, err error) error {
 		if err == nil && info.Mode().IsRegular() {
@@ -109,55 +107,80 @@ func main() {
 		return err
 	}))
 	fmt.Printf("Disk MiB        SQLite %.1f  Table %.1f\n", float64(must(os.Stat(filepath.Join(dir, "ref.db"))).Size())/(1<<20), float64(stored)/(1<<20))
-	measure := func(name string, run func(map[string][]byte)) {
-		samples := make([]time.Duration, *runs+1)
-		got := make(map[string][]byte, *count)
-		runtime.GC()
-		for i := range samples {
-			clear(got)
-			start := time.Now()
-			run(got)
-			samples[i] = time.Since(start)
-			for id, b := range want {
-				if !bytes.Equal(got[id], b) {
-					panic("incorrect " + name + " result for " + id)
-				}
-			}
-		}
-
-		fmt.Printf("%-15s first %s  warm %s\n", name, samples[0], median(samples[1:]))
-	}
 	args := make([]any, len(ids))
 	for i, id := range ids {
 		args[i] = id
 	}
-	stmts := make(map[int]*sql.Stmt)
-	for chunk := range slices.Chunk(args, *batch) {
-		if stmts[len(chunk)] == nil {
-			q := "SELECT id,data FROM embeddings WHERE id IN (?" + strings.Repeat(",?", len(chunk)-1) + ")"
-			stmts[len(chunk)] = must(db.Prepare(q))
-			defer stmts[len(chunk)].Close()
+	type timing struct{ first, warm []time.Duration }
+	var sqliteTimes, tableTimes timing
+	got := make(map[string][]byte, *count)
+	measure := func(times *timing, run func()) {
+		runtime.GC()
+		for _, sample := range []*[]time.Duration{&times.first, &times.warm} {
+			clear(got)
+			start := time.Now()
+			run()
+			*sample = append(*sample, time.Since(start))
+			for id, b := range want {
+				if !bytes.Equal(got[id], b) {
+					panic("incorrect result for " + id)
+				}
+			}
 		}
 	}
-	measure("SQLite batch", func(got map[string][]byte) {
+	sqlitePass := func() {
+		db := must(sql.Open("sqlite", filepath.Join(dir, "ref.db")))
+		defer db.Close()
+		db.SetMaxOpenConns(1)
+		stmts := make(map[int]*sql.Stmt)
 		for chunk := range slices.Chunk(args, *batch) {
-			rows := must(stmts[len(chunk)].Query(chunk...))
-			for rows.Next() {
-				var key string
-				var b []byte
-				check(rows.Scan(&key, &b))
-				got[key] = b
+			if stmts[len(chunk)] == nil {
+				q := "SELECT id,data FROM embeddings WHERE id IN (?" + strings.Repeat(",?", len(chunk)-1) + ")"
+				stmts[len(chunk)] = must(db.Prepare(q))
+				defer stmts[len(chunk)].Close()
 			}
-			check(rows.Err())
-			check(rows.Close())
 		}
-	})
-	measure("Table", func(got map[string][]byte) {
-		for _, key := range ids {
-			r := must(t.Read(ctx, key))
-			got[key], _ = r.Get[[]byte]("data")
+		measure(&sqliteTimes, func() {
+			for chunk := range slices.Chunk(args, *batch) {
+				rows := must(stmts[len(chunk)].Query(chunk...))
+				for rows.Next() {
+					var key string
+					var b []byte
+					check(rows.Scan(&key, &b))
+					got[key] = b
+				}
+				check(rows.Err())
+				check(rows.Close())
+			}
+		})
+	}
+	open := func() (*table.Store, *table.Table) {
+		s := must(table.New(location, table.WithMaxMemory(*budget<<20), table.WithRefreshInterval(time.Hour)))
+		return s, must(s.Open(ctx, "embeddings", nil))
+	}
+	tablePass := func() {
+		s, t := open()
+		defer func() { check(s.Close(ctx)) }()
+		measure(&tableTimes, func() {
+			for _, key := range ids {
+				r := must(t.Read(ctx, key))
+				got[key], _ = r.Get[[]byte]("data")
+			}
+		})
+	}
+	for i := range *runs {
+		if i%2 == 0 {
+			sqlitePass()
+			tablePass()
+		} else {
+			tablePass()
+			sqlitePass()
 		}
-	})
+	}
+	fmt.Printf("SQLite batch    first %s  warm %s\n", median(sqliteTimes.first), median(sqliteTimes.warm))
+	fmt.Printf("Table           first %s  warm %s\n", median(tableTimes.first), median(tableTimes.warm))
+	s, t := open()
+	defer func() { check(s.Close(ctx)) }()
 	scans := make([]time.Duration, *runs+1)
 	for i := range scans {
 		start := time.Now()
